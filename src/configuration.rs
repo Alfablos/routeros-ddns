@@ -1,52 +1,125 @@
-use std::fmt::{Debug, Display, Formatter};
-use config::{Config, ConfigError};
 use clap::Parser;
+use config::{File, FileFormat, Map};
+use config::{Config, ConfigError};
+use indexmap::map::Entry;
+use regex;
+use std::collections::{HashMap, HashSet};
+use crate::cli;
 
-use crate::{cli, configuration};
-
-
+const MAPPING_REGEX: &str = r"(.+):(.+)";
 
 fn from_cli() -> Result<Config, ConfigError> {
-    let cli_config = cli::Configuration::parse();
-    let config = config::Config::builder();
-    
-    config
+    let cli_config = cli::CLIConfig::parse();
+
+    let mappings = parse_mappings(cli_config.interface_mapping)?;
+
+    let config = config::Config::builder()
         .set_override_option("routeros_endpoint", cli_config.routeros_endpoint)?
         .set_override_option("routeros_username", cli_config.routeros_username)?
         .set_override_option("routeros_password", cli_config.routeros_password)?
+        .set_override_option("config_file", cli_config.config_file)?
         .set_override("log_level", cli_config.log_level.as_str())?
-        .build()
+        .set_override("interface_mappings", mappings)?;
+
+    config.build()
 }
 
 fn from_env() -> Result<Config, ConfigError> {
+    let env_mappings = std::env::var("INTERFACE_MAPPINGS").ok();
+    let mappings = if env_mappings.is_some() {
+        let env_mappings = env_mappings.unwrap();
+        parse_mappings(env_mappings.split(',').map(|s| s.to_string()).collect())
+            .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from INTERFACE_MAPPINGS environment value with content '{env_mappings}': {e}", )))
+    } else { Ok(Map::new()) };
+
     Config::builder()
+        .set_override_option("log_level", std::env::var("LOG_LEVEL").ok())?
         .set_override_option("routeros_endpoint", std::env::var("ROUTEROS_ENDPOINT").ok())?
         .set_override_option("routeros_username", std::env::var("ROUTEROS_USERNAME").ok())?
         .set_override_option("routeros_password", std::env::var("ROUTEROS_PASSWORD").ok())?
-        .set_override_option("log_level", std::env::var("LOG_LEVEL").ok())?
+        .set_override("interface_mappings", mappings?)?
+        .set_override_option("config_file", std::env::var("CONFIG_FILE").ok())?
         .build()
 }
 
-
-
 pub fn build_config() -> Result<Config, ConfigError> {
-
-    let config = Config::builder()
+    let cli_config = from_cli()?;
+    let env_config = from_env()?;
+    let file_path = env_config.get_string("config_file").ok()
+        .or(cli_config.get_string("config_file").ok());
+    
+    let mut config = Config::builder()
         .set_default("routeros_username", "admin")?
         .set_default("routeros_password", "")?
-        .add_source(configuration::from_cli()?)
-        .add_source(configuration::from_env()?)
-        .build()?;
-    check_config(&config)?;
+        .add_source(env_config)
+        .add_source(cli_config);
+
     
+    
+    if let Some(path) = file_path {
+        config = config.add_source(File::new(path.as_str(), FileFormat::Json).required(true));
+    }
+    
+    let config = config
+        .build()?;
+    
+    check_config(&config)?;
+
     Ok(config)
 }
 
 fn check_config(config: &Config) -> Result<(), ConfigError> {
     if config.get_string("routeros_endpoint").is_err() {
-        dbg!(config);
+        println!("{:#?}", config.clone().try_deserialize::<HashMap<String, String>>()?);
         return Err(ConfigError::NotFound("routeros_endpoint".to_string()));
     }
-    
+
     Ok(())
+}
+
+fn parse_mappings(mappings: Vec<String>) -> Result<Map<String, Vec<String>>, ConfigError> {
+    let mut result: Map<String, Vec<String>> = Map::new();
+    let mut result_set: HashSet<String> = HashSet::new();
+
+    let mapping_regex = regex::Regex::new(MAPPING_REGEX).unwrap();
+
+    for mapping in mappings {
+        let captures = mapping_regex.captures(&mapping);
+        if captures.is_none() {
+            log::warn!("Mapping {} did not match regex `(.+):(.+)` and will be excluded", mapping);
+            continue
+        }
+
+        for (_, [interface, record]) in captures.iter()
+            .map(|c| c.extract())
+        {
+            println!("Matched {} to {} from mapping \"{}\"", interface, record, mapping);
+
+            // Avoiding duplicate records!
+            // &str wouldn't live long enough, not as much as result_set
+            let is_new = result_set.insert(record.into());
+            if !is_new {
+                return Err(ConfigError::Message(format!(
+                    "Duplicate mapping for {record}"
+                )));
+            }
+
+            match result.entry(interface.into()) {
+                Entry::Occupied(records) => {
+                    if records.get().contains(&record.to_string()) {
+                        continue;
+                    }
+
+                    records.into_mut().push(record.into());
+                }
+                Entry::Vacant(_) => {
+                    let _ = result.insert(interface.into(), vec![record.into()]);
+                }
+            }
+        }
+
+
+    }
+
+    Ok(result)
 }
