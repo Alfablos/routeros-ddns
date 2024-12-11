@@ -77,6 +77,11 @@ fn check_config(config: &Config) -> Result<(), ConfigError> {
         return Err(ConfigError::NotFound("routeros_endpoint".to_string()));
     }
 
+    if config.get_table("interface_mappings").is_err() {
+        println!("{:#?}", config.clone().try_deserialize::<HashMap<String, String>>()?);
+        return Err(ConfigError::NotFound("interface_mappings".to_string()));
+    }
+
     Ok(())
 }
 

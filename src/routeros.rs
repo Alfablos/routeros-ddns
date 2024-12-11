@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 
 
-use crate::DDNS_ANNOTATION_TAG;
+use crate::DDNS_ANNOTATION_TAG_STR;
 
 pub struct ROSAuth {
     address: String,
@@ -140,6 +140,9 @@ impl RouterOSInterface {
     pub fn comment(&self) -> Option<&str> {
         self.comment.as_deref()
     }
+    pub fn is_available(&self) -> bool {
+        ! self.disabled && self.running
+    }
     pub fn get_ddns_in_comment(&self) -> Result<Vec<&str>, Error> {
         if self.comment.is_none() { return Ok(vec![]) }
         
@@ -154,17 +157,17 @@ impl RouterOSInterface {
             // Separator is space
             .split(' ')
             // Only interested in lines starting with DDNS_ANNOTATION_TAG after splitting
-            .filter(|line| line.starts_with(DDNS_ANNOTATION_TAG))
+            .filter(|line| line.starts_with(DDNS_ANNOTATION_TAG_STR))
             // Get rid of punctuation in cases such as a comment like `bla bla bla ddns:this.domain.com, and other stuff
             // Or `ddns:my.domain.com. This interface is very important
             .map(|line| line.trim_end_matches(|c: char| c.is_ascii_punctuation()))
             // We no longer need the DDNS_ANNOTATION_TAG
-            .map(|line| line.trim_start_matches(DDNS_ANNOTATION_TAG))
+            .map(|line| line.trim_start_matches(DDNS_ANNOTATION_TAG_STR))
             // for case `ddns:one.domain.com,two.domain.com,three.domain.com we need to flatten nested vectors
             .flat_map(|line| line.split(','))
             .collect::<Vec<&str>>();
         
-        if self.disabled || ! self.running {
+        if ! self.is_available() {
             return Err(Error::DisabledOrStoppedInterfaceError {
                 interface_name: self.name.clone(),
                 domains

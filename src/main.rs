@@ -1,19 +1,18 @@
 
 use std::str::FromStr;
 use simple_logger::SimpleLogger;
-
-
+use crate::ddns::DDNS;
 
 mod cli;
 mod configuration;
 
 mod routeros;
-
+mod ddns;
 
 use crate::routeros::{ROSAuth, ROSClient};
 
 const MAPPING_REGEX: &str = r"(.+):(.+)";
-const DDNS_ANNOTATION_TAG: &str = "ddns:";
+const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
 
 
 #[tokio::main(flavor = "current_thread")]
@@ -33,33 +32,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_utc_timestamps()
         .init()
         .unwrap();
+    
+    let ddns = DDNS::new(config)?;
 
-    let routeros_auth = ROSAuth::new(
-        config.get_string("routeros_endpoint")?,
-        config.get_string("routeros_username")?,
-        config.get_string("routeros_password")?,
-    );
-    
-    let routeros_client = ROSClient::try_from(routeros_auth)?;
-    
-    let interfaces = routeros_client.get_interfaces()
-        .await?;
-    
-    interfaces.into_iter()
-        .for_each(|i| {
-            i.get_ddns_in_comment()
-                .unwrap()
-                .into_iter()
-                .for_each(|ddns_line| println!("{}", ddns_line));
-            // let mut line = String::new();
-            // write!(&mut line, "| Id: {} ", i.id()).unwrap();
-            // write!(&mut line, "Name: {}", i.name()).unwrap();
-            // if let Some(comment) = i.comment() {
-            //     write!(&mut line, " Comment: {}", comment).unwrap();
-            // }
-            // println!("{}", line);
-        });
-    
 
     Ok(())
 }
