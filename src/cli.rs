@@ -1,16 +1,26 @@
+use std::path::PathBuf;
 use clap::Parser;
 use config::{Map, Source, Value};
 
 #[derive(Parser)]
-pub struct Configuration {
-    #[arg(long, value_name = "ADDRESS:PORT", alias = "ros-endpoint")]
+pub struct CLIConfig {
+    #[arg(long, value_name = "ADDRESS:PORT", aliases = ["ros-endpoint"])]
     pub routeros_endpoint: Option<String>,
-    #[arg(long, value_name = "STRING", alias = "ros-user")]
+    #[arg(long, value_name = "STRING", aliases = ["ros-user"])]
     pub routeros_username: Option<String>,
-    #[arg(long, value_name = "STRING", alias = "ros-pass")]
+    #[arg(long, value_name = "STRING", aliases = ["ros-pass"])]
     pub routeros_password: Option<String>,
-    #[arg(long, short = 'v', value_name = "LEVEL", alias = "verbosity", default_value = "warn",)]
-    pub log_level: log::LevelFilter
+    #[arg(
+        long,
+        short = 'v',
+        value_name = "LEVEL",
+        alias = "verbosity",
+        default_value = "info"
+    )]
+    pub log_level: log::LevelFilter,
+    /// Repeatable. Mapping between interface and DNS record. ONLY RECORDS of type A are supported. INTERFACE:DNS
+    #[arg(long, short = 'm', value_name = "MAPPING", aliases = ["iface-mapping", "mapping"])]
+    pub interface_mapping: Vec<String>,
+    #[arg(long, short = 'c', value_name = "PATH", aliases = ["config"])]
+    pub config_file: Option<String>,
 }
-
-
