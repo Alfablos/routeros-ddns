@@ -1,0 +1,7 @@
+/target
+
+.idea
+.devenv
+.devenv.flake.nix
+
+mikrotik-cloudlflare.drawio
