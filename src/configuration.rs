@@ -4,9 +4,12 @@ use config::{Config, ConfigError};
 use indexmap::map::Entry;
 use regex;
 use std::collections::{HashMap, HashSet};
-use crate::cli;
 
-const MAPPING_REGEX: &str = r"(.+):(.+)";
+
+
+use crate::{cli, MAPPING_REGEX};
+
+
 
 fn from_cli() -> Result<Config, ConfigError> {
     let cli_config = cli::CLIConfig::parse();

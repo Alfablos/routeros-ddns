@@ -1,15 +1,20 @@
+
+use std::str::FromStr;
+use simple_logger::SimpleLogger;
+
+
+
 mod cli;
 mod configuration;
-mod mikrotik;
 
-use crate::mikrotik::new_client;
-use config::{Config, ConfigBuilder};
-use mikrotik_rs::command::response::CommandResponse::Reply;
-use mikrotik_rs::command::response::ReplyResponse;
-use mikrotik_rs::command::CommandBuilder;
-use simple_logger::SimpleLogger;
-use std::error::Error;
-use std::str::FromStr;
+mod routeros;
+
+
+use crate::routeros::{ROSAuth, ROSClient};
+
+const MAPPING_REGEX: &str = r"(.+):(.+)";
+const DDNS_ANNOTATION_TAG: &str = "ddns:";
+
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,10 +25,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut config = config.unwrap();
 
-    println!("{:#?}", &config);
-    
-    
-
     SimpleLogger::new()
         .with_colors(true)
         .with_level(
@@ -33,46 +34,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init()
         .unwrap();
 
-    let mikrotik_client = match new_client(&config).await {
-        Ok(client) => client,
-        Err(e) => {
-            log::error!("Unable to connect to RouterOS instance: {:#?}", e);
-            std::process::exit(3);
-        }
-    };
-
-    let command = CommandBuilder::new().command("/ip/address/print").build();
-
-    let mut response_channel = mikrotik_client.send_command(command).await;
-
-    while let Some(response) = response_channel.recv().await {
-        if response.is_err() {
-            panic!("{}", response.err().unwrap())
-        }
-        let response = response.unwrap();
-
-        match response {
-            Reply(reply_response) => {
-                let if_name = reply_response
-                    .attributes
-                    .get("interface")
-                    .as_ref()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap();
-                let address = reply_response
-                    .attributes
-                    .get("address")
-                    .as_ref()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap();
-
-                println!("{} address {}", if_name, address);
-            }
-            _ => {}
-        }
-    }
+    let routeros_auth = ROSAuth::new(
+        config.get_string("routeros_endpoint")?,
+        config.get_string("routeros_username")?,
+        config.get_string("routeros_password")?,
+    );
+    
+    let routeros_client = ROSClient::try_from(routeros_auth)?;
+    
+    let interfaces = routeros_client.get_interfaces()
+        .await?;
+    
+    interfaces.into_iter()
+        .for_each(|i| {
+            i.get_ddns_in_comment()
+                .unwrap()
+                .into_iter()
+                .for_each(|ddns_line| println!("{}", ddns_line));
+            // let mut line = String::new();
+            // write!(&mut line, "| Id: {} ", i.id()).unwrap();
+            // write!(&mut line, "Name: {}", i.name()).unwrap();
+            // if let Some(comment) = i.comment() {
+            //     write!(&mut line, " Comment: {}", comment).unwrap();
+            // }
+            // println!("{}", line);
+        });
+    
 
     Ok(())
 }
