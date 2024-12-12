@@ -9,7 +9,8 @@ mod configuration;
 mod routeros;
 mod ddns;
 
-use crate::routeros::{ROSAuth, ROSClient};
+
+use routeros::{ROSAuth, ROSClient};
 
 const MAPPING_REGEX: &str = r"(.+):(.+)";
 const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
@@ -32,8 +33,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_utc_timestamps()
         .init()
         .unwrap();
+
+    let ros_auth = ROSAuth::new(
+        config.get_string("routeros_endpoint")
+            .map_err(|e| e.to_string())?,
+        config.get_string("routeros_username")
+            .map_err(|e| e.to_string())?,
+        config.get_string("routeros_password")
+            .map_err(|e| e.to_string())?,
+    );
+
+    let ros_client = ROSClient::try_from(ros_auth)?;
+
+    for interface in ros_client.get_interfaces().await? {
+        println!("{:?}", &interface);
+    }
     
-    let ddns = DDNS::new(config)?;
+    println!("{:#?}", &ros_client.get_interface_mapping().await);
 
 
     Ok(())
