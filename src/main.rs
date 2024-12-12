@@ -45,11 +45,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ros_client = ROSClient::try_from(ros_auth)?;
 
-    for interface in ros_client.get_interfaces().await? {
-        println!("{:?}", &interface);
-    }
+
     
-    println!("{:#?}", &ros_client.get_interface_mapping().await);
+    println!("{:#?}", &ros_client.get_ip_mapping().await);
 
 
     Ok(())

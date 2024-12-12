@@ -4,6 +4,9 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use crate::DDNS_ANNOTATION_TAG_STR;
 
+
+
+
 pub trait DomainState: Clone {}
 
 #[derive(Clone)]
@@ -33,7 +36,7 @@ pub struct ROSInterface<D: DomainState> {
 
 impl ROSInterface<WithDomains> {
     pub fn id(&self) -> &str { &self.id }
-    pub fn name(&self) -> String { self.name.clone() }
+    pub fn name(&self) -> &str { &self.name }
     pub fn domains(&self) -> Vec<String> { self.domains.clone() }
 }
 
@@ -63,6 +66,7 @@ impl ROSInterface<NoDomains> {
         ! self.disabled && self.running
     }
     pub fn parse_domains(self) -> Result<ROSInterface<WithDomains>, Error> {
+        log::debug!("Parsing domains for interface {}", self.name);
         
         let mut updated = ROSInterface {
             id: self.id.clone(),
@@ -109,6 +113,11 @@ impl ROSInterface<NoDomains> {
             // })
             log::warn!("An annotation was set for domains [{}] on interface {}, but the interface is either stopped or disabled. Subdomains will neither be created nor updated.", updated.domains.join(", "), self.name);
             updated.domains = vec![]
+        }
+        
+        match updated.domains.len() {
+            0 => log::debug!("No domains found for interface {} via annotations", self.name),
+            _ => log::debug!("Found domains for interface {} : [{}]", self.name, updated.domains.join(", "))
         }
                 
         Ok(updated)

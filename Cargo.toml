@@ -17,4 +17,5 @@ log = "0.4.22"
 regex = { version = "1.11", default-features = false }
 base64 = { version = "0.22.1", default-features = true }
 serde = { version = "1.0.215", features = ["derive"] }
+ipnetwork = { version = "0.20", default-features = false }
 
