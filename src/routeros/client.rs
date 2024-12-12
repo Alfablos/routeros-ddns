@@ -4,7 +4,6 @@ use base64::Engine;
 use reqwest::{Client as HttpClient, Method, Response};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use cloudflare::surf::http::other::RetryAfter;
 use ipnetwork::Ipv4Network;
 use serde::Serialize;
 
@@ -28,15 +27,15 @@ pub struct ROSClient {
 
 impl ROSClient {
     pub async fn get_ip_mapping(&self) -> Result<HashMap<Ipv4Network, Vec<String>>, Error> {
-        
+
         let interface_mapping = self.get_interface_mapping().await?;
-        
+
         let mut ip_mapping: HashMap<Ipv4Network, Vec<String>> = HashMap::new();
-    
+
         for (interface, address) in self.get_address_mapping()
             .await?
             .into_iter() {
-            
+
             let corresponding_interface = interface_mapping.get(&interface);
             if corresponding_interface.is_none() {
                 // The corresponding interface contains no domains (is not in the list from get_interface_mapping(), so no action needed
@@ -45,10 +44,10 @@ impl ROSClient {
             }
 
             let domains = corresponding_interface.unwrap();
-            log::debug!("Address {} is on an interface annotated for domains [{}]", address, domains.join(", "));
+            log::info!("Address {} is on an annotated interface for domains [{}]", address, domains.join(", "));
             let _ = ip_mapping.insert(address, domains.clone());
         }
-    
+
         Ok(ip_mapping)
     }
 }
@@ -56,7 +55,7 @@ impl ROSClient {
 impl ROSClient {
     async fn get_address_mapping(&self) -> Result<HashMap<String, Ipv4Network>, Error> {
         let mut address_mapping: HashMap<String, Ipv4Network> = HashMap::new();
-        
+
         for address in self.get_addresses()
             .await?
             .into_iter() {
@@ -64,7 +63,7 @@ impl ROSClient {
                 return Err(Error::DuplicateAddressPerInterface(address.interface().to_string()));
             }
         }
-        
+
         Ok(address_mapping)
     }
 
@@ -74,14 +73,14 @@ impl ROSClient {
             ROS_API_ADDRESS_PATH,
             None as Option<&str>,
         );
-        
+
         let addresses = serde_json::from_str::<Vec<ROSIpAddress>>(&addresses.await.unwrap().text().await.unwrap())
             .map_err(|e| Error::DeserializationError(e))?;
-        
+
         for address in addresses.iter() {
             log::trace!("Found address {} within associated interface {}", address.address().to_string(), address.interface());
         }
-        
+
         Ok(addresses)
     }
 

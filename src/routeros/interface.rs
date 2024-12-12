@@ -117,7 +117,7 @@ impl ROSInterface<NoDomains> {
         
         match updated.domains.len() {
             0 => log::debug!("No domains found for interface {} via annotations", self.name),
-            _ => log::debug!("Found domains for interface {} : [{}]", self.name, updated.domains.join(", "))
+            _ => log::info!("Found domains for interface {} : [{}]", self.name, updated.domains.join(", "))
         }
                 
         Ok(updated)
