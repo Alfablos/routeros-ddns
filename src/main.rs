@@ -47,7 +47,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 
     
-    println!("{:#?}", &ros_client.get_ip_mapping().await);
+    println!("{:#?}", &ros_client.get_ip_mapping(&config).await);
+    
+    println!("mapping from config:");
+    println!("{:?}", config.get_table("interface_mappings").unwrap());
 
 
     Ok(())
