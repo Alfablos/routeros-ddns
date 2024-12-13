@@ -1,9 +1,12 @@
 
 use std::collections::HashMap;
+use std::fmt::format;
+use std::net::Ipv4Addr;
 use base64::Engine;
 use reqwest::{Client as HttpClient, Method, Response};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use clap::value_parser;
 use ipnetwork::Ipv4Network;
 use serde::Serialize;
 
@@ -18,7 +21,7 @@ use crate::routeros::interface::{
     ROSInterface, WithDomains, NoDomains
 };
 use crate::routeros::Error;
-
+use crate::routeros::Error::AddressNotFoundForInterfaceError;
 
 pub struct ROSClient {
     endpoint: String,
@@ -26,33 +29,75 @@ pub struct ROSClient {
 }
 
 impl ROSClient {
-    pub async fn get_ip_mapping(&self, config: &config::Config) -> Result<HashMap<Ipv4Network, Vec<String>>, Error> {
-        
-        let interface_mapping = self.get_interface_mapping().await?;
-        
-        let mut ip_mapping: HashMap<Ipv4Network, Vec<String>> = HashMap::new();
-    
-        for (interface, address) in self.get_address_mapping()
+    pub async fn get_ip_mapping(&self, config: &config::Config) -> Result<HashMap<Ipv4Addr, Vec<String>>, Error> {
+        let provided_interface_mapping = config.get_table("interface_mapping").unwrap();
+        let local_interfaces: Vec<String> = self.get_interfaces()
             .await?
-            .into_iter() {
-            
-            let corresponding_interface = interface_mapping.get(&interface);
-            if corresponding_interface.is_none() {
-                // The corresponding interface contains no domains (is not in the list from get_interface_mapping(), so no action needed
-                log::debug!("Address {} is on interface {} which is not annotated. Skipping DDNS setup.", address, interface);
-                continue
+            .into_iter()
+            .map(|i| i.name().to_string())
+            .collect();
+        
+        // Interfaces check
+        for interface in provided_interface_mapping.keys() {
+            if ! local_interfaces.contains(interface) {
+                return Err(Error::InterfaceNotFoundError(interface.to_string()));
             }
-
-            let domains = corresponding_interface.unwrap();
-            log::info!("Address {} is on an annotated interface for domains [{}]", address, domains.join(", "));
-            let _ = ip_mapping.insert(address, domains.clone());
         }
-    
+        
+        // ==> Interface Mapping
+        let mut interface_mapping: HashMap<String, Vec<String>> = HashMap::new();
+        
+        // From config
+        for (interface, domains) in provided_interface_mapping.into_iter() {
+            let domains = domains.into_array()
+                // It's already a vector from configuration build
+                .unwrap()
+                .into_iter()
+                .map(|d| d.into_string().unwrap())
+                .collect::<Vec<String>>();
+            
+            // interface_mapping starts empty and interfaces are unique in the Indexmap::Map, no need to check for already existing values
+            let _ = interface_mapping.insert(interface, domains);
+            
+        }
+        
+        // From RouterOS (annotations)
+        if ! &config.get_bool("ignore_annotations")
+            .unwrap() {
+            for (interface, domains) in self.get_interface_mapping()
+                .await?
+                .into_iter() {
+                if let Some(already_mapped) = interface_mapping.insert(interface.clone(), domains) {
+                    return Err(Error::DuplicateInterfaceNameDetectedError(
+                        format!("Interface {} mapped both via CLI/env and annotation. Only one source for each interface is allowed.", interface)
+                    ))
+                }
+            }
+        }
+        
+        
+        
+        // ==> IP Mapping
+        let mut ip_mapping: HashMap<Ipv4Addr, Vec<String>> = HashMap::new();
+
+        // for the build interface mapping get the IP on that interface from /ip/address
+        let address_mapping = self.get_address_mapping().await?;
+        
+        for (interface, domains) in interface_mapping.into_iter() {
+            // Checks if an address on that interface exists
+            let ip = address_mapping.get(&interface)
+                // TODO: shold we check for non existing interfaces earlier?
+                .ok_or(AddressNotFoundForInterfaceError(interface.clone()))?;
+            
+            let _ = ip_mapping.insert(ip.ip(), domains);
+        }
+        
         Ok(ip_mapping)
     }
 }
 
 impl ROSClient {
+    /// Maps interfaces to their respective IP addresses, only if they have one
     async fn get_address_mapping(&self) -> Result<HashMap<String, Ipv4Network>, Error> {
         let mut address_mapping: HashMap<String, Ipv4Network> = HashMap::new();
         
@@ -68,6 +113,7 @@ impl ROSClient {
         Ok(address_mapping)
     }
 
+    /// Lists all the addresses from the RouterOS address table
     async fn get_addresses(&self) -> Result<Vec<ROSIpAddress>, Error> {
         let addresses = self.call(
             Method::GET,
@@ -79,12 +125,14 @@ impl ROSClient {
             .map_err(|e| Error::DeserializationError(e))?;
         
         for address in addresses.iter() {
-            log::trace!("Found address {} within associated interface {}", address.address().to_string(), address.interface());
+            log::trace!("Found address {} on associated interface {}", address.address().to_string(), address.interface());
         }
         
         Ok(addresses)
     }
 
+    /// Reads the annotations on RouterOS interfaces loogking for the pattern ddns:$domain1,$domain2...
+    /// *Only for autodiscovery*
     async fn get_interface_mapping(&self) -> Result<HashMap<String, Vec<String>>, Error> {
         let mut mapping: HashMap<String, Vec<String>> = HashMap::new();
 
@@ -105,6 +153,7 @@ impl ROSClient {
         Ok(mapping)
     }
 
+    /// Lists all available RouterOS interfaces
     pub(crate) async fn get_interfaces(&self) -> Result<Vec<ROSInterface<WithDomains>>, Error> {
         let resp = self.call(
             Method::GET,

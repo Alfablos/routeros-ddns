@@ -1,27 +1,17 @@
-use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter, Write};
-use std::marker::PhantomData;
+use std::net::Ipv4Addr;
 use std::str::FromStr;
 use base64::Engine;
-use reqwest::{Client as HttpClient, Method, Response};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use log::debug;
-use serde::{Deserialize, Serialize};
+use reqwest::Method;
+use serde::Deserialize;
 
 
-
-
-use crate::DDNS_ANNOTATION_TAG_STR;
 
 mod interface;
 mod address;
 mod client;
 mod auth;
 
-use interface::ROSInterface;
-use crate::routeros::Error::{HTTPClientError, ROSApiError};
-use crate::routeros::interface::{NoDomains, WithDomains};
 
 const ROS_API_INTERFACE_PATH: &str = "/rest/interface";
 const ROS_API_ADDRESS_PATH: &str = "/rest/ip/address";
@@ -64,6 +54,8 @@ pub enum Error {
     ROSInterfaceError(interface::Error),
     DuplicateInterfaceNameDetectedError(String),
     DuplicateAddressPerInterface(String),
+    InterfaceNotFoundError(String),
+    AddressNotFoundForInterfaceError(String),
     InternalError(String),
 }
 
@@ -84,6 +76,8 @@ impl Display for Error {
             Error::ROSInterfaceError(source) => write!(f, "RouterOS interface error: {}", source),
             Error::DuplicateInterfaceNameDetectedError(ifname) => write!(f, "Duplicate interface name detected: {}", ifname),
             Error::DuplicateAddressPerInterface(ifname) => write!(f, "More than one address registered for interface {}. Not supported", ifname),
+            Error::InterfaceNotFoundError(ifname) => write!(f, "Interface {} was not found on the router", ifname),
+            Error::AddressNotFoundForInterfaceError(interface) => write!(f, "An IP address was not found for interface {}", interface),
             Error::InternalError(source) => write!(f, "Internal error: {}", source),
         }
     }

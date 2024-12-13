@@ -22,17 +22,18 @@ fn from_cli() -> Result<Config, ConfigError> {
         .set_override_option("routeros_password", cli_config.routeros_password)?
         .set_override_option("config_file", cli_config.config_file)?
         .set_override("log_level", cli_config.log_level.as_str())?
-        .set_override("interface_mappings", mappings)?;
+        .set_override("interface_mapping", mappings)?
+        .set_override("ignore_annotations", cli_config.ignore_annotations)?;
 
     config.build()
 }
 
 fn from_env() -> Result<Config, ConfigError> {
-    let env_mappings = std::env::var("INTERFACE_MAPPINGS").ok();
-    let mappings = if env_mappings.is_some() {
-        let env_mappings = env_mappings.unwrap();
-        parse_mappings(env_mappings.split(',').map(|s| s.to_string()).collect())
-            .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from INTERFACE_MAPPINGS environment value with content '{env_mappings}': {e}", )))
+    let env_domain_mappings = std::env::var("INTERFACE_MAPPING").ok();
+    let mapping = if env_domain_mappings.is_some() {
+        let env_domain_mappings = env_domain_mappings.unwrap();
+        parse_mappings(env_domain_mappings.split(',').map(|domain| domain.to_string()).collect())
+            .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from INTERFACE_MAPPINGS environment value with content '{env_domain_mappings}': {e}", )))
     } else { Ok(Map::new()) };
 
     Config::builder()
@@ -40,8 +41,9 @@ fn from_env() -> Result<Config, ConfigError> {
         .set_override_option("routeros_endpoint", std::env::var("ROUTEROS_ENDPOINT").ok())?
         .set_override_option("routeros_username", std::env::var("ROUTEROS_USERNAME").ok())?
         .set_override_option("routeros_password", std::env::var("ROUTEROS_PASSWORD").ok())?
-        .set_override("interface_mappings", mappings?)?
+        .set_override("interface_mapping", mapping?)?
         .set_override_option("config_file", std::env::var("CONFIG_FILE").ok())?
+        .set_override("ignore_annotations", std::env::var("IGNORE_ANNOTATIONS").ok())?
         .build()
 }
 
@@ -77,10 +79,11 @@ fn check_config(config: &Config) -> Result<(), ConfigError> {
         return Err(ConfigError::NotFound("routeros_endpoint".to_string()));
     }
 
-    if config.get_table("interface_mappings").is_err() {
+    if config.get_table("interface_mapping").is_err() {
         println!("{:#?}", config.clone().try_deserialize::<HashMap<String, String>>()?);
         return Err(ConfigError::NotFound("interface_mappings".to_string()));
     }
+    
 
     Ok(())
 }

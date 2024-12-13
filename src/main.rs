@@ -1,4 +1,6 @@
-
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::process;
 use std::str::FromStr;
 use simple_logger::SimpleLogger;
 use crate::ddns::DDNS;
@@ -11,6 +13,7 @@ mod ddns;
 
 
 use routeros::{ROSAuth, ROSClient};
+use crate::routeros::Error;
 
 const MAPPING_REGEX: &str = r"(.+):(.+)";
 const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
@@ -23,7 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Configuration error: {}", config.err().unwrap());
         std::process::exit(3);
     }
-    let mut config = config.unwrap();
+    let config = config.unwrap();
 
     SimpleLogger::new()
         .with_colors(true)
@@ -47,10 +50,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 
     
-    println!("{:#?}", &ros_client.get_ip_mapping(&config).await);
+    match &ros_client.get_ip_mapping(&config).await {
+        Ok(map) => println!("{:#?}", map),
+        Err(e) => eprintln!("{}", e)
+    }
+    
     
     println!("mapping from config:");
-    println!("{:?}", config.get_table("interface_mappings").unwrap());
+    println!("{:?}", config.get_table("interface_mapping").unwrap());
 
 
     Ok(())
