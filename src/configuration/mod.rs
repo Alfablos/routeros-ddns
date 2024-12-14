@@ -7,9 +7,9 @@ use std::collections::{HashMap, HashSet};
 
 
 
-use crate::{cli, MAPPING_REGEX};
+use crate::MAPPING_REGEX;
 
-
+mod cli;
 
 fn from_cli() -> Result<Config, ConfigError> {
     let cli_config = cli::CLIConfig::parse();
