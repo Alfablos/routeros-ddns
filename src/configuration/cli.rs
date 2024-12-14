@@ -29,6 +29,8 @@ pub struct CLIConfig {
     // TODO: exclude ip ranges?
 }
 
+/// The token syntax follows the RFC6750 Section 2.1
+/// Reserved characters for the token: "-" / "." / "_" / "~" / "+" / "/"
 #[derive(Args, Debug)]
 #[group(multiple = false)]
 pub struct CloudflareAuthConfig {

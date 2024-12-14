@@ -3,31 +3,42 @@ use config::{File, FileFormat, Map};
 use config::{Config, ConfigError};
 use indexmap::map::Entry;
 use regex;
-use std::collections::{HashMap, HashSet};
-use clap::builder::Str;
+use std::{
+    collections::{HashMap, HashSet},
+    process
+};
+
 use indexmap::IndexMap;
+
+
+
 use crate::configuration::cli::CloudflareAuthConfig;
-use crate::MAPPING_REGEX;
+use mikrotik_cloudflare::MAPPING_REGEX;
 
 mod cli;
 
-enum CloudFlareAuthType<'s> {
-    GlobalApiKey(&'s(String, String)),
-    ApiToken(&'s Vec<(String, String)>)
+const CLOUDFLARE_AUTH_GLOBAL_API_KEY: &str = "global_api_key";
+const CLOUDFLARE_AUTH_API_TOKEN: &str = "api_token";
+
+
+#[derive(Clone)]
+enum CloudFlareAuthType {
+    GlobalApiKey((String, String)),
+    ApiToken(Vec<(String, String)>)
 }
-impl<'s> CloudFlareAuthType<'s> {
+impl CloudFlareAuthType {
     fn auth_type(&self) -> &str {
         match self {
-            CloudFlareAuthType::GlobalApiKey(_) => "global_api_key",
-            CloudFlareAuthType::ApiToken(_) => "api_token"
+            CloudFlareAuthType::GlobalApiKey(_) => CLOUDFLARE_AUTH_GLOBAL_API_KEY,
+            CloudFlareAuthType::ApiToken(_) => CLOUDFLARE_AUTH_API_TOKEN
         }
     }
     fn credentials(&self) -> Map<String, String> {
         let mut map: Map<String, String> = Map::new();
         match self {
             CloudFlareAuthType::GlobalApiKey(credentials) => {
-                let email = credentials.clone().to_owned().to_owned().0;
-                let api_key = credentials.clone().to_owned().to_owned().1;
+                let email = credentials.to_owned().0;
+                let api_key = credentials.to_owned().1;
                 
                 let _ = map.insert("email".into(), email);
                 let _ = map.insert("api_key".into(), api_key);
@@ -42,19 +53,22 @@ impl<'s> CloudFlareAuthType<'s> {
     }
 }
 
-impl<'s> TryFrom<&'s cli::CloudflareAuthConfig> for CloudFlareAuthType<'s> {
+/// API Tokens take precedence over the Global API Key
+impl<'a> TryFrom<&'a cli::CloudflareAuthConfig> for CloudFlareAuthType {
     type Error = ConfigError;
 
-    fn try_from(value: &'s CloudflareAuthConfig) -> Result<CloudFlareAuthType<'s>, Self::Error> {
+    fn try_from(value: &'a CloudflareAuthConfig) -> Result<Self, Self::Error> {
         if ! value.cloudflare_api_token_credentials.is_empty() {
-            return Ok(CloudFlareAuthType::ApiToken(&value.cloudflare_api_token_credentials))
+            return Ok(CloudFlareAuthType::ApiToken(value.cloudflare_api_token_credentials.clone()))
         } else if value.cloudflare_global_api_key_credentials.as_ref().is_some() {
-            return Ok(CloudFlareAuthType::GlobalApiKey(value.cloudflare_global_api_key_credentials.as_ref().unwrap()))
+            return Ok(CloudFlareAuthType::GlobalApiKey(value.cloudflare_global_api_key_credentials.clone().unwrap()))
         }
         
-        Err(ConfigError::NotFound("Internal Error: No configuration found for Cloudflare".to_string()))
+        Err(ConfigError::NotFound("No configuration found for Cloudflare from CLI. May be Ok.".to_string()))
     }
 }
+
+
 
 
 fn from_cli() -> Result<Config, ConfigError> {
@@ -63,7 +77,7 @@ fn from_cli() -> Result<Config, ConfigError> {
     let interface_mappings = parse_mappings(cli_config.interface_mapping)?;
 
 
-    let cloudflare_auth = CloudFlareAuthType::try_from(&cli_config.cloudflare_auth)?;
+    let cloudflare_auth = CloudFlareAuthType::try_from(&cli_config.cloudflare_auth).ok();
 
     let config = config::Config::builder()
         .set_override_option("routeros_endpoint", cli_config.ros_config.routeros_endpoint)?
@@ -71,16 +85,64 @@ fn from_cli() -> Result<Config, ConfigError> {
         .set_override_option("routeros_password", cli_config.ros_config.routeros_password)?
         .set_override("ignore_annotations", cli_config.ros_config.ignore_annotations)?
         .set_override_option("config_file", cli_config.config_file)?
-        .set_override("log_level", cli_config.log_level.as_str())?
+        .set_override(
+            "log_level",
+            cli_config
+                .log_level
+                .as_str()
+        )?
         .set_override("interface_mapping", interface_mappings)?
-        .set_override("cloudflare_auth_type", cloudflare_auth.auth_type())?
-        .set_override("cloudflare_auth_credentials", cloudflare_auth.credentials())?;
+        .set_override_option(
+            "cloudflare_auth_type",
+            cloudflare_auth
+                .as_ref()
+                .and_then(|auth| Some(auth.auth_type()))
+        )?
+        .set_override_option(
+            "cloudflare_auth_credentials",
+            cloudflare_auth.and_then(|auth| Some(auth.credentials()))
+        )?;
 
 
     config.build()
 }
 
 fn from_env() -> Result<Config, ConfigError> {
+    // CLOUDFLARE_GLOBAL_API_KEY_MAPPING: email:key
+    // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
+    let cloudfllare_global_api_key_mapping = std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING")
+        .and_then(|mapping_str| {
+            let pos = mapping_str.find(':');
+            if pos.is_none() {
+                log::error!("Unable to parse API token mapping, expected 'zone_id:token' got {}", mapping_str);
+                process::exit(1);
+            }
+            let pos = pos.unwrap();
+            let pair = (mapping_str[..pos].to_owned(), mapping_str[pos + 1..].to_owned());
+            Ok(CloudFlareAuthType::GlobalApiKey(pair))
+        }).ok();
+    let cloudflare_api_token_mapping = std::env::var("CLOUDFLARE_API_TOKEN_MAPPING")
+        .and_then(|mapping_str| {
+            let list = mapping_str.split(',').collect::<Vec<&str>>();
+            let mut pairs: Vec<(String, String)> = Vec::with_capacity(list.len());
+            for pair in list {
+                let pos = pair.find(':');
+                if pos.is_none() {
+                    log::error!("Unable to parse API token mapping, expected 'zone_id:token' got {}", pair);
+                    process::exit(1)
+                }
+                
+                let pos = pos.unwrap();
+                pairs.push((pair[..pos].to_string(), pair[pos + 1..].to_string()));
+                
+            }
+            Ok(CloudFlareAuthType::ApiToken(pairs))
+        })
+        .ok();
+
+    let whatever_auth_config = cloudflare_api_token_mapping.or(cloudfllare_global_api_key_mapping);
+
+
     let env_domain_mappings = std::env::var("INTERFACE_MAPPING").ok();
     let mapping = if env_domain_mappings.is_some() {
         let env_domain_mappings = env_domain_mappings.unwrap();
@@ -96,6 +158,15 @@ fn from_env() -> Result<Config, ConfigError> {
         .set_override("interface_mapping", mapping?)?
         .set_override_option("config_file", std::env::var("CONFIG_FILE").ok())?
         .set_override("ignore_annotations", std::env::var("IGNORE_ANNOTATIONS").ok())?
+        .set_override_option(
+            "cloudflare_auth_type",
+            whatever_auth_config.clone()
+                .and_then(|auth| Some(auth.auth_type()))
+        )?
+        .set_override_option(
+            "cloudflare_auth_credentials",
+            whatever_auth_config.and_then(|auth| Some(auth.credentials()))
+        )?
         .build()
 }
 

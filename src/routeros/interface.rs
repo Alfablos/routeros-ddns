@@ -2,7 +2,7 @@ use std::fmt::{Display, Formatter};
 use std::marker::PhantomData;
 use std::str::FromStr;
 use serde::{Deserialize, Serialize};
-use crate::DDNS_ANNOTATION_TAG_STR;
+use mikrotik_cloudflare::DDNS_ANNOTATION_TAG_STR;
 
 
 

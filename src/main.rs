@@ -7,8 +7,7 @@ mod ddns;
 
 
 use routeros::{ROSAuth, ROSClient};
-const MAPPING_REGEX: &str = r"(.+):(.+)";
-const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
+
 
 
 #[tokio::main(flavor = "current_thread")]
