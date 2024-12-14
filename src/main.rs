@@ -56,8 +56,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     
     
-    println!("mapping from config:");
-    println!("{:?}", config.get_table("interface_mapping").unwrap());
 
 
     Ok(())
