@@ -41,13 +41,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ros_client = ROSClient::try_from(ros_auth)?;
 
 
-    
+
     match &ros_client.get_ip_mapping(&config).await {
         Ok(map) => println!("{:#?}", map),
         Err(e) => eprintln!("{}", e)
     }
     
-    
+    println!("{:#?}", config);
+
+
 
 
     Ok(())
