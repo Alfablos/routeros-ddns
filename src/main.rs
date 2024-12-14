@@ -1,15 +1,23 @@
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::process;
+use std::str::FromStr;
+use simple_logger::SimpleLogger;
+use crate::ddns::DDNS;
+
 mod cli;
 mod configuration;
-mod mikrotik;
 
-use crate::mikrotik::new_client;
-use config::{Config, ConfigBuilder};
-use mikrotik_rs::command::response::CommandResponse::Reply;
-use mikrotik_rs::command::response::ReplyResponse;
-use mikrotik_rs::command::CommandBuilder;
-use simple_logger::SimpleLogger;
-use std::error::Error;
-use std::str::FromStr;
+mod routeros;
+mod ddns;
+
+
+use routeros::{ROSAuth, ROSClient};
+use crate::routeros::Error;
+
+const MAPPING_REGEX: &str = r"(.+):(.+)";
+const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
+
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -18,11 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Configuration error: {}", config.err().unwrap());
         std::process::exit(3);
     }
-    let mut config = config.unwrap();
-
-    println!("{:#?}", &config);
-    
-    
+    let config = config.unwrap();
 
     SimpleLogger::new()
         .with_colors(true)
@@ -33,46 +37,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init()
         .unwrap();
 
-    let mikrotik_client = match new_client(&config).await {
-        Ok(client) => client,
-        Err(e) => {
-            log::error!("Unable to connect to RouterOS instance: {:#?}", e);
-            std::process::exit(3);
-        }
-    };
+    let ros_auth = ROSAuth::new(
+        config.get_string("routeros_endpoint")
+            .map_err(|e| e.to_string())?,
+        config.get_string("routeros_username")
+            .map_err(|e| e.to_string())?,
+        config.get_string("routeros_password")
+            .map_err(|e| e.to_string())?,
+    );
 
-    let command = CommandBuilder::new().command("/ip/address/print").build();
+    let ros_client = ROSClient::try_from(ros_auth)?;
 
-    let mut response_channel = mikrotik_client.send_command(command).await;
 
-    while let Some(response) = response_channel.recv().await {
-        if response.is_err() {
-            panic!("{}", response.err().unwrap())
-        }
-        let response = response.unwrap();
-
-        match response {
-            Reply(reply_response) => {
-                let if_name = reply_response
-                    .attributes
-                    .get("interface")
-                    .as_ref()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap();
-                let address = reply_response
-                    .attributes
-                    .get("address")
-                    .as_ref()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap();
-
-                println!("{} address {}", if_name, address);
-            }
-            _ => {}
-        }
+    
+    match &ros_client.get_ip_mapping(&config).await {
+        Ok(map) => println!("{:#?}", map),
+        Err(e) => eprintln!("{}", e)
     }
+    
+    
+
 
     Ok(())
 }

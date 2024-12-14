@@ -1,6 +1,5 @@
-use std::path::PathBuf;
 use clap::Parser;
-use config::{Map, Source, Value};
+
 
 #[derive(Parser)]
 pub struct CLIConfig {
@@ -18,9 +17,14 @@ pub struct CLIConfig {
         default_value = "info"
     )]
     pub log_level: log::LevelFilter,
-    /// Repeatable. Mapping between interface and DNS record. ONLY RECORDS of type A are supported. INTERFACE:DNS
-    #[arg(long, short = 'm', value_name = "MAPPING", aliases = ["iface-mapping", "mapping"])]
+    /// Repeatable. Mapping between interface and DNS record. ONLY RECORDS of type A are supported. INTERFACE:DNS_RECORD
+    #[arg(long, short = 'm', value_name = "MAPPING", aliases = ["iface-mapping", "mapping", "map"])]
     pub interface_mapping: Vec<String>,
     #[arg(long, short = 'c', value_name = "PATH", aliases = ["config"])]
     pub config_file: Option<String>,
+    #[arg(long, value_name = "BOOL", default_value = "false")]
+    pub ignore_annotations: bool,
+    
+    // TODO: exclude interfaces
+    // TODO: exclude ip ranges
 }
