@@ -1,11 +1,5 @@
-use std::collections::HashMap;
-use std::net::Ipv4Addr;
-use std::process;
 use std::str::FromStr;
 use simple_logger::SimpleLogger;
-use crate::ddns::DDNS;
-
-mod cli;
 mod configuration;
 
 mod routeros;
@@ -13,8 +7,6 @@ mod ddns;
 
 
 use routeros::{ROSAuth, ROSClient};
-use crate::routeros::Error;
-
 const MAPPING_REGEX: &str = r"(.+):(.+)";
 const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
 
