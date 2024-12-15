@@ -4,8 +4,10 @@ use config::{Config, ConfigError};
 use indexmap::map::Entry;
 use regex;
 use std::collections::{HashMap, HashSet};
+use mikrotik_cloudflare::validators;
+use mikrotik_cloudflare::validators::validate_colon_mapping;
 use crate::cloudflare::CloudflareAuthCLI;
-use crate::MAPPING_REGEX;
+
 
 mod cli;
 
@@ -120,42 +122,42 @@ fn parse_interface_mapping(mappings: Vec<String>) -> Result<Map<String, Vec<Stri
     let mut result: Map<String, Vec<String>> = Map::new();
     let mut result_set: HashSet<String> = HashSet::new();
 
-    let mapping_regex = regex::Regex::new(MAPPING_REGEX).unwrap();
+    
 
     for mapping in mappings {
-        let captures = mapping_regex.captures(&mapping);
-        if captures.is_none() {
-            log::warn!("Mapping {} did not match regex `(.+):(.+)` and will be excluded", mapping);
-            continue
+        validators::validate_colon_mapping(&mapping)
+            .map_err(|e| ConfigError::Message(e))?;
+
+        // Regex already matched
+        let (_, [interface, record]) = validators::MAPPING_REGEX
+            .captures(&mapping)
+            .unwrap()
+            .extract();
+        
+        log::debug!("Matched {} to {} from mapping \"{}\"", interface, record, mapping);
+
+        // Avoiding duplicate records!
+        // &str wouldn't live long enough, not as much as result_set
+        let is_new = result_set.insert(record.into());
+        if !is_new {
+            return Err(ConfigError::Message(format!(
+                "Duplicate mapping for {record}"
+            )));
         }
 
-        for (_, [interface, record]) in captures.iter()
-            .map(|c| c.extract())
-        {
-            println!("Matched {} to {} from mapping \"{}\"", interface, record, mapping);
+        match result.entry(interface.into()) {
+            Entry::Occupied(records) => {
+                if records.get().contains(&record.to_string()) {
+                    continue;
+                }
 
-            // Avoiding duplicate records!
-            // &str wouldn't live long enough, not as much as result_set
-            let is_new = result_set.insert(record.into());
-            if !is_new {
-                return Err(ConfigError::Message(format!(
-                    "Duplicate mapping for {record}"
-                )));
+                records.into_mut().push(record.into());
             }
-
-            match result.entry(interface.into()) {
-                Entry::Occupied(records) => {
-                    if records.get().contains(&record.to_string()) {
-                        continue;
-                    }
-
-                    records.into_mut().push(record.into());
-                }
-                Entry::Vacant(_) => {
-                    let _ = result.insert(interface.into(), vec![record.into()]);
-                }
+            Entry::Vacant(_) => {
+                let _ = result.insert(interface.into(), vec![record.into()]);
             }
         }
+    
 
 
     }

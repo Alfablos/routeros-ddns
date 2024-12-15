@@ -3,7 +3,7 @@ use clap::Args;
 use config::Map;
 use serde::de::Expected;
 use mikrotik_cloudflare::{Pair, ParseError};
-
+use mikrotik_cloudflare::validators::validate_email;
 
 pub enum AuthType {
     GlobalApiKey,
@@ -44,6 +44,8 @@ impl CloudflareAuthCLI {
         let mut map: Map<String, String> = Map::new();
         let _ = map.insert("auth_type".to_string(), "global_api_key".to_string());
         let pair = Pair::with_separator(s,',')?;
+        validate_email(pair.key())
+            .map_err(|e| ParseError::new(e))?;
         let _ = map.insert(pair.key().to_string(), pair.value().to_string());
         Ok(map)
     }

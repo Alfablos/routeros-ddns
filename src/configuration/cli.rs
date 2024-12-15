@@ -40,11 +40,3 @@ pub struct RouterOSCliConfig {
 }
 
 
-
-
-
-/* Cloudflare
-    --cf-global-api-auth me@gmail.com:toooooooken
-    // or
-    --cf-api-token-auth 29034875:toooooken1 --cf-api-token-auth 4359874:toooooken2
-*/
