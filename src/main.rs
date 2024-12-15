@@ -4,11 +4,11 @@ mod configuration;
 
 mod routeros;
 mod ddns;
-
+mod cloudflare;
 
 use routeros::{ROSAuth, ROSClient};
-const MAPPING_REGEX: &str = r"(.+):(.+)";
-const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
+use mikrotik_cloudflare::MAPPING_REGEX;
+use mikrotik_cloudflare::DDNS_ANNOTATION_TAG_STR;
 
 
 #[tokio::main(flavor = "current_thread")]

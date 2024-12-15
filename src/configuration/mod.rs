@@ -14,16 +14,16 @@ mod cli;
 fn from_cli() -> Result<Config, ConfigError> {
     let cli_config = cli::CLIConfig::parse();
 
-    let mappings = parse_mappings(cli_config.interface_mapping)?;
+    let mappings = parse_interface_mapping(cli_config.interface_mapping)?;
 
     let config = config::Config::builder()
-        .set_override_option("routeros_endpoint", cli_config.routeros_endpoint)?
-        .set_override_option("routeros_username", cli_config.routeros_username)?
-        .set_override_option("routeros_password", cli_config.routeros_password)?
+        .set_override_option("routeros_endpoint", cli_config.ros_config.routeros_endpoint)?
+        .set_override_option("routeros_username", cli_config.ros_config.routeros_username)?
+        .set_override_option("routeros_password", cli_config.ros_config.routeros_password)?
         .set_override_option("config_file", cli_config.config_file)?
         .set_override("log_level", cli_config.log_level.as_str())?
         .set_override("interface_mapping", mappings)?
-        .set_override("ignore_annotations", cli_config.ignore_annotations)?;
+        .set_override("ignore_annotations", cli_config.ros_config.ignore_annotations)?;
 
     config.build()
 }
@@ -32,7 +32,7 @@ fn from_env() -> Result<Config, ConfigError> {
     let env_domain_mappings = std::env::var("INTERFACE_MAPPING").ok();
     let mapping = if env_domain_mappings.is_some() {
         let env_domain_mappings = env_domain_mappings.unwrap();
-        parse_mappings(env_domain_mappings.split(',').map(|domain| domain.to_string()).collect())
+        parse_interface_mapping(env_domain_mappings.split(',').map(|domain| domain.to_string()).collect())
             .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from INTERFACE_MAPPINGS environment value with content '{env_domain_mappings}': {e}", )))
     } else { Ok(Map::new()) };
 
@@ -88,7 +88,7 @@ fn check_config(config: &Config) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn parse_mappings(mappings: Vec<String>) -> Result<Map<String, Vec<String>>, ConfigError> {
+fn parse_interface_mapping(mappings: Vec<String>) -> Result<Map<String, Vec<String>>, ConfigError> {
     let mut result: Map<String, Vec<String>> = Map::new();
     let mut result_set: HashSet<String> = HashSet::new();
 
