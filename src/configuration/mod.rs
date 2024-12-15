@@ -7,7 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     process
 };
-
+use std::fmt::{Debug, Display, Formatter};
 use indexmap::IndexMap;
 
 
@@ -21,47 +21,48 @@ const CLOUDFLARE_AUTH_GLOBAL_API_KEY: &str = "global_api_key";
 const CLOUDFLARE_AUTH_API_TOKEN: &str = "api_token";
 
 
-#[derive(Clone)]
-enum CloudFlareAuthType {
+#[derive(Clone, Debug)]
+enum CloudflareAuthType {
     GlobalApiKey((String, String)),
-    ApiToken(Vec<(String, String)>)
+    ApiToken((String, String))
 }
-impl CloudFlareAuthType {
-    fn auth_type(&self) -> &str {
+impl CloudflareAuthType {
+    fn auth_type(&self) -> String {
         match self {
-            CloudFlareAuthType::GlobalApiKey(_) => CLOUDFLARE_AUTH_GLOBAL_API_KEY,
-            CloudFlareAuthType::ApiToken(_) => CLOUDFLARE_AUTH_API_TOKEN
+            CloudflareAuthType::GlobalApiKey(_) => CLOUDFLARE_AUTH_GLOBAL_API_KEY.into(),
+            CloudflareAuthType::ApiToken(_) => CLOUDFLARE_AUTH_API_TOKEN.into()
         }
     }
     fn credentials(&self) -> Map<String, String> {
         let mut map: Map<String, String> = Map::new();
         match self {
-            CloudFlareAuthType::GlobalApiKey(credentials) => {
+            CloudflareAuthType::GlobalApiKey(credentials) => {
                 let email = credentials.to_owned().0;
                 let api_key = credentials.to_owned().1;
                 
                 let _ = map.insert("email".into(), email);
                 let _ = map.insert("api_key".into(), api_key);
             },
-            CloudFlareAuthType::ApiToken(credentials) => credentials
-                .into_iter()
-                .for_each(|(zone_id, token)| {
-                    let _ = map.insert(zone_id.to_string(), token.to_string());
-                })
+            CloudflareAuthType::ApiToken(credentials) => {
+                let _ = map.insert(
+                    credentials.0.clone(),  // Zone ID
+                    credentials.1.clone(),  // Token
+                );
+            }
         }
         map
     }
 }
 
 /// API Tokens take precedence over the Global API Key
-impl<'a> TryFrom<&'a cli::CloudflareAuthConfig> for CloudFlareAuthType {
+impl<'a> TryFrom<&'a cli::CloudflareAuthConfig> for CloudflareAuthType {
     type Error = ConfigError;
 
     fn try_from(value: &'a CloudflareAuthConfig) -> Result<Self, Self::Error> {
         if ! value.cloudflare_api_token_credentials.is_empty() {
-            return Ok(CloudFlareAuthType::ApiToken(value.cloudflare_api_token_credentials.clone()))
+            return Ok(CloudflareAuthType::ApiToken(value.cloudflare_api_token_credentials.clone()))
         } else if value.cloudflare_global_api_key_credentials.as_ref().is_some() {
-            return Ok(CloudFlareAuthType::GlobalApiKey(value.cloudflare_global_api_key_credentials.clone().unwrap()))
+            return Ok(CloudflareAuthType::GlobalApiKey(value.cloudflare_global_api_key_credentials.clone().unwrap()))
         }
         
         Err(ConfigError::NotFound("No configuration found for Cloudflare from CLI. May be Ok.".to_string()))
@@ -77,7 +78,7 @@ fn from_cli() -> Result<Config, ConfigError> {
     let interface_mappings = parse_mappings(cli_config.interface_mapping)?;
 
 
-    let cloudflare_auth = CloudFlareAuthType::try_from(&cli_config.cloudflare_auth).ok();
+    let cloudflare_auth = CloudflareAuthType::try_from(&cli_config.cloudflare_auth).ok();
 
     let config = config::Config::builder()
         .set_override_option("routeros_endpoint", cli_config.ros_config.routeros_endpoint)?
@@ -119,7 +120,7 @@ fn from_env() -> Result<Config, ConfigError> {
             }
             let pos = pos.unwrap();
             let pair = (mapping_str[..pos].to_owned(), mapping_str[pos + 1..].to_owned());
-            Ok(CloudFlareAuthType::GlobalApiKey(pair))
+            Ok(CloudflareAuthType::GlobalApiKey(pair))
         }).ok();
     let cloudflare_api_token_mapping = std::env::var("CLOUDFLARE_API_TOKEN_MAPPING")
         .and_then(|mapping_str| {
@@ -136,7 +137,7 @@ fn from_env() -> Result<Config, ConfigError> {
                 pairs.push((pair[..pos].to_string(), pair[pos + 1..].to_string()));
                 
             }
-            Ok(CloudFlareAuthType::ApiToken(pairs))
+            Ok(CloudflareAuthType::ApiToken(pairs))
         })
         .ok();
 
@@ -258,4 +259,28 @@ fn parse_mappings(mappings: Vec<String>) -> Result<Map<String, Vec<String>>, Con
     }
 
     Ok(result)
+}
+
+#[derive(Debug)]
+enum Error {
+    InvalidCloudflareGlobalApiKeyError,
+    InvalidCloudflareApiTokenError,
+    InvalidEmailError,
+    InvalidCloudflareZoneIdError
+}
+
+
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::InvalidCloudflareGlobalApiKeyError => write!(f, "Invalid Cloudflare API key"),
+            Error::InvalidCloudflareApiTokenError => write!(f, "Invalid Cloudflare API token"),
+            Error::InvalidEmailError => write!(f, "Invalid email"),
+            Error::InvalidCloudflareZoneIdError => write!(f, "Invalid zone ID"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    
 }
