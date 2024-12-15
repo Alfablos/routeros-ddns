@@ -4,11 +4,11 @@ mod configuration;
 
 mod routeros;
 mod ddns;
-
+mod cloudflare;
 
 use routeros::{ROSAuth, ROSClient};
-const MAPPING_REGEX: &str = r"(.+):(.+)";
-const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
+use mikrotik_cloudflare::MAPPING_REGEX;
+use mikrotik_cloudflare::DDNS_ANNOTATION_TAG_STR;
 
 
 #[tokio::main(flavor = "current_thread")]
@@ -38,15 +38,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| e.to_string())?,
     );
 
-    let ros_client = ROSClient::try_from(ros_auth)?;
-
+    // let ros_client = ROSClient::try_from(ros_auth)?;
 
     
-    match &ros_client.get_ip_mapping(&config).await {
-        Ok(map) => println!("{:#?}", map),
-        Err(e) => eprintln!("{}", e)
-    }
+    // match &ros_client.get_ip_mapping(&config).await {
+    //     Ok(map) => println!("{:#?}", map),
+    //     Err(e) => eprintln!("{}", e)
+    // }
     
+    println!("{:#?}", config);
     
 
 

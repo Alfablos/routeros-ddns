@@ -1,14 +1,13 @@
-use clap::Parser;
-
+use clap::{Args, Parser};
+use crate::cloudflare::CloudflareAuthCLI;
 
 #[derive(Parser)]
 pub struct CLIConfig {
-    #[arg(long, value_name = "ADDRESS:PORT", aliases = ["ros-endpoint"])]
-    pub routeros_endpoint: Option<String>,
-    #[arg(long, value_name = "STRING", aliases = ["ros-user"])]
-    pub routeros_username: Option<String>,
-    #[arg(long, value_name = "STRING", aliases = ["ros-pass"])]
-    pub routeros_password: Option<String>,
+    #[command(flatten)]
+    pub ros_config: RouterOSCliConfig,
+    #[command(flatten)]
+    pub cloudflare_auth: Option<CloudflareAuthCLI>,
+    
     #[arg(
         long,
         short = 'v',
@@ -22,9 +21,30 @@ pub struct CLIConfig {
     pub interface_mapping: Vec<String>,
     #[arg(long, short = 'c', value_name = "PATH", aliases = ["config"])]
     pub config_file: Option<String>,
-    #[arg(long, value_name = "BOOL", default_value = "false")]
-    pub ignore_annotations: bool,
     
     // TODO: exclude interfaces
     // TODO: exclude ip ranges
 }
+
+#[derive(Args)]
+#[group(multiple = true)]
+pub struct RouterOSCliConfig {
+    #[arg(long, value_name = "ADDRESS:PORT", aliases = ["ros-endpoint"])]
+    pub routeros_endpoint: Option<String>,
+    #[arg(long, value_name = "STRING", aliases = ["ros-user"])]
+    pub routeros_username: Option<String>,
+    #[arg(long, value_name = "STRING", aliases = ["ros-pass"])]
+    pub routeros_password: Option<String>,
+    #[arg(long, value_name = "BOOL", default_value = "false")]
+    pub ignore_annotations: bool
+}
+
+
+
+
+
+/* Cloudflare
+    --cf-global-api-auth me@gmail.com:toooooooken
+    // or
+    --cf-api-token-auth 29034875:toooooken1 --cf-api-token-auth 4359874:toooooken2
+*/
