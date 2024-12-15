@@ -1,11 +1,13 @@
 use clap::{Args, Parser};
-
+use crate::cloudflare::CloudflareAuthCLI;
 
 #[derive(Parser)]
 pub struct CLIConfig {
     #[command(flatten)]
     pub ros_config: RouterOSCliConfig,
-
+    #[command(flatten)]
+    pub cloudflare_auth: Option<CloudflareAuthCLI>,
+    
     #[arg(
         long,
         short = 'v',
