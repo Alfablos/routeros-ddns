@@ -1,11 +1,10 @@
 use std::fmt::{Display, Formatter};
 use std::marker::PhantomData;
-use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
-use crate::DDNS_ANNOTATION_TAG_STR;
-
-
-
+use mikrotik_cloudflare::DDNS_ANNOTATION_TAG_STR;
+use mikrotik_cloudflare::validators::is_valid_domain;
+use mikrotik_cloudflare::de_bool_from_str;
 
 pub trait DomainState: Clone {}
 
@@ -104,6 +103,11 @@ impl ROSInterface<NoDomains> {
             .map(String::from)
             .collect::<Vec<String>>();
         
+        for domain in &domains {
+            is_valid_domain(domain)
+                .map_err(|e| Error::InvalidDomainError(e))?
+        }
+        
         updated.domains = domains;
         
         // No list is returned if the interface is not available
@@ -130,6 +134,7 @@ pub enum Error {
         interface_name: String,
     },
     DeserializationError(serde_json::Error),
+    InvalidDomainError(String),
 }
 
 impl Display for Error {
@@ -138,7 +143,8 @@ impl Display for Error {
             Error::DisabledOrStoppedInterfaceError {
                 interface_name
             } => writeln!(f, "Interface `{}` is either disabled or stopped. Associated DNS records cannot be created/updated", interface_name),
-            Error::DeserializationError(err) => writeln!(f, "Failed to deserialize ROS interface: {}", err)
+            Error::DeserializationError(err) => writeln!(f, "Failed to deserialize ROS interface: {}", err),
+            Error::InvalidDomainError(domain) => writeln!(f, "Invalid domain name: {}", domain),
         }
     }
 }
@@ -146,9 +152,3 @@ impl Display for Error {
 impl std::error::Error for Error {}
 
 
-fn de_bool_from_str<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where D: serde::Deserializer<'de>
-{
-    let s = String::deserialize(deserializer)?;
-    bool::from_str(&s).map_err(serde::de::Error::custom)
-}

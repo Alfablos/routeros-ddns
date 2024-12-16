@@ -17,13 +17,14 @@ pub struct CLIConfig {
     )]
     pub log_level: log::LevelFilter,
     /// Repeatable. Mapping between interface and DNS record. ONLY RECORDS of type A are supported. INTERFACE:DNS_RECORD
-    #[arg(long, short = 'm', value_name = "MAPPING", aliases = ["iface-mapping", "mapping", "map"])]
+    /// Example: pppoe1:my.domain.com pppoe1:first.domain.com,second.domain.com pppoe1:*.domain.com
+    #[arg(long, short = 'm', value_name = "INTERFACE:DNS_RECORD", aliases = ["iface-mapping", "mapping", "map"])]
     pub interface_mapping: Vec<String>,
     #[arg(long, short = 'c', value_name = "PATH", aliases = ["config"])]
     pub config_file: Option<String>,
     
-    // TODO: exclude interfaces
-    // TODO: exclude ip ranges
+    // TODO: exclude interfaces?
+    // TODO: exclude ip ranges?
 }
 
 #[derive(Args)]
@@ -40,11 +41,3 @@ pub struct RouterOSCliConfig {
 }
 
 
-
-
-
-/* Cloudflare
-    --cf-global-api-auth me@gmail.com:toooooooken
-    // or
-    --cf-api-token-auth 29034875:toooooken1 --cf-api-token-auth 4359874:toooooken2
-*/

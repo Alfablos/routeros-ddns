@@ -7,8 +7,7 @@ mod ddns;
 mod cloudflare;
 
 use routeros::{ROSAuth, ROSClient};
-use mikrotik_cloudflare::MAPPING_REGEX;
-use mikrotik_cloudflare::DDNS_ANNOTATION_TAG_STR;
+
 
 
 #[tokio::main(flavor = "current_thread")]
