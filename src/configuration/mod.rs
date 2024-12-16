@@ -11,6 +11,61 @@ use crate::cloudflare::CloudflareAuthCLI;
 
 mod cli;
 
+const CLOUDFLARE_AUTH_GLOBAL_API_KEY: &str = "global_api_key";
+const CLOUDFLARE_AUTH_API_TOKEN: &str = "api_token";
+
+
+#[derive(Clone, Debug)]
+enum CloudflareAuthType {
+    GlobalApiKey((String, String)),
+    ApiToken((String, String))
+}
+impl CloudflareAuthType {
+    fn auth_type(&self) -> String {
+        match self {
+            CloudflareAuthType::GlobalApiKey(_) => CLOUDFLARE_AUTH_GLOBAL_API_KEY.into(),
+            CloudflareAuthType::ApiToken(_) => CLOUDFLARE_AUTH_API_TOKEN.into()
+        }
+    }
+    fn credentials(&self) -> Map<String, String> {
+        let mut map: Map<String, String> = Map::new();
+        match self {
+            CloudflareAuthType::GlobalApiKey(credentials) => {
+                let email = credentials.to_owned().0;
+                let api_key = credentials.to_owned().1;
+                
+                let _ = map.insert("email".into(), email);
+                let _ = map.insert("api_key".into(), api_key);
+            },
+            CloudflareAuthType::ApiToken(credentials) => {
+                let _ = map.insert(
+                    credentials.0.clone(),  // Zone ID
+                    credentials.1.clone(),  // Token
+                );
+            }
+        }
+        map
+    }
+}
+
+/// API Tokens take precedence over the Global API Key
+impl<'a> TryFrom<&'a cli::CloudflareAuthConfig> for CloudflareAuthType {
+    type Error = ConfigError;
+
+    fn try_from(value: &'a CloudflareAuthConfig) -> Result<Self, Self::Error> {
+        if ! value.cloudflare_api_token_credentials.is_empty() {
+            return Ok(CloudflareAuthType::ApiToken(value.cloudflare_api_token_credentials.clone()))
+        } else if value.cloudflare_global_api_key_credentials.as_ref().is_some() {
+            return Ok(CloudflareAuthType::GlobalApiKey(value.cloudflare_global_api_key_credentials.clone().unwrap()))
+        }
+        
+        Err(ConfigError::NotFound("No configuration found for Cloudflare from CLI. May be Ok.".to_string()))
+    }
+}
+
+
+
+
 fn from_cli() -> Result<Config, ConfigError> {
     let cli_config = cli::CLIConfig::parse();
 
@@ -38,6 +93,41 @@ fn from_cli() -> Result<Config, ConfigError> {
 }
 
 fn from_env() -> Result<Config, ConfigError> {
+    // CLOUDFLARE_GLOBAL_API_KEY_MAPPING: email:key
+    // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
+    let cloudfllare_global_api_key_mapping = std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING")
+        .and_then(|mapping_str| {
+            let pos = mapping_str.find(':');
+            if pos.is_none() {
+                log::error!("Unable to parse API token mapping, expected 'zone_id:token' got {}", mapping_str);
+                process::exit(1);
+            }
+            let pos = pos.unwrap();
+            let pair = (mapping_str[..pos].to_owned(), mapping_str[pos + 1..].to_owned());
+            Ok(CloudflareAuthType::GlobalApiKey(pair))
+        }).ok();
+    let cloudflare_api_token_mapping = std::env::var("CLOUDFLARE_API_TOKEN_MAPPING")
+        .and_then(|mapping_str| {
+            let list = mapping_str.split(',').collect::<Vec<&str>>();
+            let mut pairs: Vec<(String, String)> = Vec::with_capacity(list.len());
+            for pair in list {
+                let pos = pair.find(':');
+                if pos.is_none() {
+                    log::error!("Unable to parse API token mapping, expected 'zone_id:token' got {}", pair);
+                    process::exit(1)
+                }
+                
+                let pos = pos.unwrap();
+                pairs.push((pair[..pos].to_string(), pair[pos + 1..].to_string()));
+                
+            }
+            Ok(CloudflareAuthType::ApiToken(pairs))
+        })
+        .ok();
+
+    let whatever_auth_config = cloudflare_api_token_mapping.or(cloudfllare_global_api_key_mapping);
+
+
     let env_domain_mappings = std::env::var("INTERFACE_MAPPING").ok();
     let mapping = if env_domain_mappings.is_some() {
         let env_domain_mappings = env_domain_mappings.unwrap();
@@ -113,6 +203,8 @@ fn check_config(config: &Config) -> Result<(), ConfigError> {
         println!("{:#?}", config.clone().try_deserialize::<HashMap<String, String>>()?);
         return Err(ConfigError::NotFound("interface_mappings".to_string()));
     }
+
+    // Valid domains with domain regex
     
 
     Ok(())
@@ -163,4 +255,28 @@ fn parse_interface_mapping(mappings: Vec<String>) -> Result<Map<String, Vec<Stri
     }
 
     Ok(result)
+}
+
+#[derive(Debug)]
+enum Error {
+    InvalidCloudflareGlobalApiKeyError,
+    InvalidCloudflareApiTokenError,
+    InvalidEmailError,
+    InvalidCloudflareZoneIdError
+}
+
+
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::InvalidCloudflareGlobalApiKeyError => write!(f, "Invalid Cloudflare API key"),
+            Error::InvalidCloudflareApiTokenError => write!(f, "Invalid Cloudflare API token"),
+            Error::InvalidEmailError => write!(f, "Invalid email"),
+            Error::InvalidCloudflareZoneIdError => write!(f, "Invalid zone ID"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    
 }
