@@ -86,9 +86,3 @@ impl Display for Error {
 impl std::error::Error for Error {}
 
 
-fn de_bool_from_str<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where D: serde::Deserializer<'de>
-{
-    let s = String::deserialize(deserializer)?;
-    bool::from_str(&s).map_err(serde::de::Error::custom)
-}
