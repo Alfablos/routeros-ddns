@@ -16,6 +16,7 @@
     tmux
     cargo-watch
     openssl
+    clippy
   ];
 
   env.GREET = "<-- Mikrotik Cloudflare -->";
@@ -29,6 +30,7 @@
   scripts.run.exec = "cargo run";
 
   # Convenience scripts to run RustRover (not included)
+  # Before first usage: `nix shell nixpkgs#kleopatra --command kleopatra` and add a gpg key
   # scripts.rustrover.exec = "~/.local/share/JetBrains/Toolbox/apps/rustrover/bin/rustrover . & disown";
   scripts.rustrover.exec = "tmux new -d '~/.local/share/JetBrains/Toolbox/apps/rustrover/bin/rustrover .'";
 
