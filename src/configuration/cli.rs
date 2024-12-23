@@ -1,12 +1,12 @@
 use clap::{Args, Parser};
-use crate::cloudflare::CloudflareAuthCLI;
+use crate::cloudflare::CloudflareAuthCconfig;
 
 #[derive(Parser)]
 pub struct CLIConfig {
     #[command(flatten)]
     pub ros_config: RouterOSCliConfig,
     #[command(flatten)]
-    pub cloudflare_auth: Option<CloudflareAuthCLI>,
+    pub cloudflare_auth: Option<CloudflareAuthCconfig>,
     
     #[arg(
         long,
@@ -32,9 +32,9 @@ pub struct CLIConfig {
 pub struct RouterOSCliConfig {
     #[arg(long, value_name = "ADDRESS:PORT", aliases = ["ros-endpoint"])]
     pub routeros_endpoint: Option<String>,
-    #[arg(long, value_name = "STRING", aliases = ["ros-user"])]
+    #[arg(long, value_name = "STRING", aliases = ["ros-user", "ros-username"])]
     pub routeros_username: Option<String>,
-    #[arg(long, value_name = "STRING", aliases = ["ros-pass"])]
+    #[arg(long, value_name = "STRING", aliases = ["ros-pass", "ros-password"])]
     pub routeros_password: Option<String>,
     #[arg(long, value_name = "BOOL", default_value = "false")]
     pub ignore_annotations: bool

@@ -1,9 +1,13 @@
 use std::fmt::Display;
 use clap::Args;
 use config::Map;
-use serde::de::Expected;
-use mikrotik_cloudflare::{Pair, ParseError};
-use mikrotik_cloudflare::validators::validate_email;
+
+use crate::{
+    utils::Pair,
+    errors::ParseError,
+    validators::validate_email
+};
+
 
 pub enum AuthType {
     GlobalApiKey,
@@ -24,7 +28,7 @@ impl Display for AuthType {
 
 #[derive(Args)]
 #[group(multiple = false)]
-pub struct CloudflareAuthCLI {
+pub struct CloudflareAuthCconfig {
     #[arg(
         long,
         value_name = "EMAIL:API_KEY",
@@ -39,7 +43,8 @@ pub struct CloudflareAuthCLI {
     pub cloudflare_api_token_auth: Vec<String>,
 }
 
-impl CloudflareAuthCLI {
+
+impl CloudflareAuthCconfig {
     pub fn global_from_str(s: &str) -> Result<Map<String, String>, ParseError> {
         let mut map: Map<String, String> = Map::new();
         let _ = map.insert("auth_type".to_string(), "global_api_key".to_string());
@@ -61,7 +66,7 @@ impl CloudflareAuthCLI {
     }
 }
 
-impl TryInto<Map<String, String>> for CloudflareAuthCLI {
+impl TryInto<Map<String, String>> for CloudflareAuthCconfig {
     type Error = ParseError;
 
     fn try_into(self) -> Result<Map<String, String>,Self::Error> {

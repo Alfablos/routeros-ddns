@@ -1,10 +1,12 @@
 use std::fmt::{Display, Formatter};
 use std::marker::PhantomData;
 
+
+
 use serde::{Deserialize, Serialize};
-use mikrotik_cloudflare::DDNS_ANNOTATION_TAG_STR;
-use mikrotik_cloudflare::validators::is_valid_domain;
-use mikrotik_cloudflare::de_bool_from_str;
+use crate::DDNS_ANNOTATION_TAG_STR;
+use crate::validators::is_valid_domain;
+use crate::de_bool_from_str;
 
 pub trait DomainState: Clone {}
 

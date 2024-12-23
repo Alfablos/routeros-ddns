@@ -1,10 +1,17 @@
+
+
 use std::str::FromStr;
 use simple_logger::SimpleLogger;
-mod configuration;
 
-mod routeros;
-mod ddns;
-mod cloudflare;
+
+use mikrotik_cloudflare::{
+    routeros,
+    configuration
+};
+
+
+use mikrotik_cloudflare::errors::ParseError;
+use mikrotik_cloudflare::utils::Pair;
 
 use routeros::{ROSAuth, ROSClient};
 
@@ -47,7 +54,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     
     println!("{:#?}", config);
     
-
-
     Ok(())
 }
