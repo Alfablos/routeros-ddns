@@ -5,14 +5,19 @@ use indexmap::map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::env::VarError;
 use std::fmt::Display;
-use crate::validators;
-use crate::cloudflare::CloudflareAuthCconfig;
 
+
+
+use crate::{
+    CLOUDFLARE_AUTH_API_TOKEN,
+    CLOUDFLARE_AUTH_GLOBAL_API_KEY
+};
+use crate::cloudflare::CloudflareAuthCconfig;
+use crate::validators;
 
 mod cli;
 
-const CLOUDFLARE_AUTH_GLOBAL_API_KEY: &str = "global_api_key";
-const CLOUDFLARE_AUTH_API_TOKEN: &str = "api_token";
+
 
 /// Higher level
 #[derive(Clone, Debug)]

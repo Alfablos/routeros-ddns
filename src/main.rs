@@ -10,9 +10,6 @@ use mikrotik_cloudflare::{
 };
 
 
-use mikrotik_cloudflare::errors::ParseError;
-use mikrotik_cloudflare::utils::Pair;
-
 use routeros::{ROSAuth, ROSClient};
 
 

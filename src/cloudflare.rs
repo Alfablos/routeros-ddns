@@ -9,21 +9,10 @@ use crate::{
 };
 
 
-pub enum AuthType {
-    GlobalApiKey,
-    ApiToken
-}
-
-impl Display for AuthType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let str = match self {
-            AuthType::GlobalApiKey => "global_api_key".to_string(),
-            AuthType::ApiToken => "api_token".to_string()
-        };
-        write!(f, "{}", str)
-    }
-}
-
+use crate::{
+    CLOUDFLARE_AUTH_GLOBAL_API_KEY,
+    CLOUDFLARE_AUTH_API_TOKEN
+};
 
 
 #[derive(Args)]
@@ -69,18 +58,19 @@ impl CloudflareAuthCconfig {
 impl TryInto<Map<String, String>> for CloudflareAuthCconfig {
     type Error = ParseError;
 
-    fn try_into(self) -> Result<Map<String, String>,Self::Error> {
+    fn try_into(self) -> Result<Map<String, String>, Self::Error> {
         // The first key of the map is the authentication type.
         // If type is global api key, only one additional key-value is needed,
         // to store the email:global_api_key mapping. Use map.get_range(1).
         // If the type is api_token read to end with map.get_range(1..)
         let auth_type = (! self.cloudflare_api_token_auth.is_empty())
-            .then_some(AuthType::ApiToken)
-            .or(Some(AuthType::GlobalApiKey)).unwrap();
+            .then_some(CLOUDFLARE_AUTH_API_TOKEN)
+            .or(Some(CLOUDFLARE_AUTH_GLOBAL_API_KEY)).unwrap();
         
         Ok(match auth_type {
-            AuthType::GlobalApiKey => Self::global_from_str(&self.cloudflare_global_api_key_auth.as_ref().unwrap())?,
-            AuthType::ApiToken => Self::api_token_from_list(&self.cloudflare_api_token_auth)?,
+            CLOUDFLARE_AUTH_GLOBAL_API_KEY => Self::global_from_str(&self.cloudflare_global_api_key_auth.as_ref().unwrap())?,
+            CLOUDFLARE_AUTH_API_TOKEN => Self::api_token_from_list(&self.cloudflare_api_token_auth)?,
+            _ => unreachable!()
         })
     }
 }

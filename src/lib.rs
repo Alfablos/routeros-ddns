@@ -18,7 +18,8 @@ pub use cloudflare::CloudflareAuthCconfig;
 
 
 pub const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
-
+const CLOUDFLARE_AUTH_GLOBAL_API_KEY: &str = "global_api_key";
+const CLOUDFLARE_AUTH_API_TOKEN: &str = "api_token";
 
 
 pub fn de_bool_from_str<'de, D>(deserializer: D) -> Result<bool, D::Error>
