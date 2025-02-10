@@ -21,7 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Configuration error: {}", config.err().unwrap());
         std::process::exit(3);
     }
-    let config = config.unwrap();
+    let config = config?;
 
     SimpleLogger::new()
         .with_colors(true)

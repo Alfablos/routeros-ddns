@@ -7,6 +7,7 @@ use reqwest::{Client as HttpClient, Method, Response};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use clap::value_parser;
+use config::Map;
 use ipnetwork::Ipv4Network;
 use serde::Serialize;
 
@@ -75,8 +76,6 @@ impl ROSClient {
             }
         }
         
-        
-        
         // ==> IP Mapping
         let mut ip_mapping: HashMap<Ipv4Addr, Vec<String>> = HashMap::new();
 
@@ -133,8 +132,8 @@ impl ROSClient {
 
     /// Reads the annotations on RouterOS interfaces loogking for the pattern ddns:$domain1,$domain2...
     /// *Only for autodiscovery*
-    async fn get_interface_mapping(&self) -> Result<HashMap<String, Vec<String>>, Error> {
-        let mut mapping: HashMap<String, Vec<String>> = HashMap::new();
+    async fn get_interface_mapping(&self) -> Result<Map<String, Vec<String>>, Error> {
+        let mut mapping: Map<String, Vec<String>> = Map::new();
 
         for interface in self.get_interfaces()
             .await?

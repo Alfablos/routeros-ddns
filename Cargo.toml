@@ -6,12 +6,10 @@ edition = "2021"
 
 
 [dependencies]
-# mikrotik-rs = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls"] }
 serde_json = { version = "1", default-features = false }
-cloudflare-rs = { version = "0.7", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
-clap = { version = "4.5.23", features = ["derive", "std", "help", "usage", "suggestions"] }
+clap = { version = "4.5.23", default-features = false, features = ["derive", "std", "help", "usage", "suggestions"] }
 config = { version = "0.14", default-features = false, features = ["convert-case", "preserve_order", "json"] }
 indexmap = { version = "2.7", default-features = false }
 simple_logger = { version = "5", default-features = false, features = ["colors", "timestamps"] }

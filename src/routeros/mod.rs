@@ -2,6 +2,7 @@ use std::fmt::{Debug, Display, Formatter, Write};
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 use base64::Engine;
+use clap::Args;
 use reqwest::Method;
 use serde::Deserialize;
 
@@ -20,17 +21,19 @@ pub use client::ROSClient;
 pub use auth::ROSAuth;
 
 
-pub fn report_err<E: std::error::Error>(error: E) -> String {
 
-    let mut error_src = error.source();
-    let mut s = format!("{}", error);
 
-    while let Some(src) = error_src {
-        let _ = write!(s, "\n\ncaused by: {}", src);
-        error_src = src.source();
-    }
-
-    s
+#[derive(Args)]
+#[group(multiple = true)]
+pub struct RouterOSCliConfig {
+    #[arg(long, value_name = "ADDRESS:PORT", aliases = ["ros-endpoint"])]
+    pub routeros_endpoint: Option<String>,
+    #[arg(long, value_name = "STRING", aliases = ["routeros-user", "ros-user", "ros-username"])]
+    pub routeros_username: Option<String>,
+    #[arg(long, value_name = "STRING", aliases = ["routeros-pass", "ros-pass", "ros-password"])]
+    pub routeros_password: Option<String>,
+    #[arg(long, value_name = "BOOL", aliases = ["no-annotations"], default_value = "false")]
+    pub ignore_annotations: bool
 }
 
 

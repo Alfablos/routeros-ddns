@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use serde::{Deserialize, Serialize};
 use crate::DDNS_ANNOTATION_TAG_STR;
 use crate::validators::is_valid_domain;
-use crate::de_bool_from_str;
+use crate::utils::de_bool_from_str;
 
 pub trait DomainState: Clone {}
 
@@ -41,23 +41,8 @@ impl ROSInterface<WithDomains> {
     pub fn domains(&self) -> Vec<String> { self.domains.clone() }
 }
 
-impl From<ROSInterface<NoDomains>> for ROSInterface<WithDomains> {
-    fn from(interface: ROSInterface<NoDomains>) -> Self {
-        ROSInterface {
-            id: "".to_string(),
-            name: "".to_string(),
-            comment: None,
-            disabled: false,
-            running: false,
-            domains: vec![],
-            phantom_data: Default::default(),
-        }
-    }
-}
-
 
 impl ROSInterface<NoDomains> {
-
     fn comment(&self) -> Option<&str> {
         self.comment.as_deref()
     }
