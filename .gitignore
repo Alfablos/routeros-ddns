@@ -4,5 +4,5 @@
 .devenv
 .devenv.flake.nix
 
-mikrotik-cloudlflare.drawio
-.$mikrotik-cloudlflare.drawio.bkp
+*.drawio
+*.drawio.bkp

@@ -13,8 +13,11 @@ pub mod validators;
 pub mod configuration;
 
 pub mod utils;
-pub mod errors;
-pub use cloudflare::CloudflareCliCconfig;
+pub use r#mod::{
+    CloudflareCliCconfig,
+    CloudflareAuth,
+    CloudflareAuthType
+};
 
 
 pub const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";

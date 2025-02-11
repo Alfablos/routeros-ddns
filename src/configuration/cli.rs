@@ -1,7 +1,6 @@
-use clap::{Args, Parser};
-use crate::cloudflare::CloudflareCliCconfig;
+use crate::r#mod::CloudflareCliCconfig;
 use crate::routeros::RouterOSCliConfig;
-
+use clap::{Args, Parser};
 
 #[derive(Parser)]
 pub struct CLIConfig {
@@ -9,7 +8,7 @@ pub struct CLIConfig {
     pub ros_config: RouterOSCliConfig,
     #[command(flatten)]
     pub cloudflare_auth: Option<CloudflareCliCconfig>,
-    
+
     #[arg(
         long,
         short = 'v',
@@ -24,11 +23,6 @@ pub struct CLIConfig {
     pub interface_mapping: Vec<String>,
     #[arg(long, short = 'c', value_name = "PATH", aliases = ["config"])]
     pub config_file: Option<String>,
-    
     // TODO: exclude interfaces?
     // TODO: exclude ip ranges?
 }
-
-
-
-

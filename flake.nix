@@ -62,6 +62,7 @@
                 llvmPackages.bintools
                 pkg-config
                 rustMixed
+                nodejs-slim
               ];
               shellHook = ''
                 alias rustrover="tmux new -d '$HOME/.local/share/JetBrains/Toolbox/apps/rustrover/bin/rustrover .'"

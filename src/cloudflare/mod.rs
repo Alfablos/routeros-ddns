@@ -1,0 +1,116 @@
+
+use std::collections::HashMap;
+use clap::{Args, Parser};
+use config::{ConfigError, Map};
+use std::fmt::{Display, Formatter};
+use std::marker::PhantomData;
+use std::str::FromStr;
+use indexmap::IndexMap;
+use reqwest::{Method, Url};
+use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION};
+use crate::{utils::StringMapping, validators, validators::validate_email};
+
+
+
+pub mod auth;
+use auth::{CloudflareAuth, CloudflareAuthType, NoZones, Zone, ZoneAuth};
+
+
+/* CLI */
+
+#[derive(Args)]
+#[group(multiple = false)]
+pub struct CloudflareCliCconfig {
+    #[arg(
+        long,
+        value_name = "EMAIL:API_KEY",
+        visible_aliases = ["cf-global-api-credentials", "cf-global-credentials"]
+    )]
+    pub cloudflare_global_api_key_credentials: Option<String>,
+    #[arg(
+        long,
+        value_name = "ZONE_ID:API_TOKEN",
+        visible_aliases = ["cf-api-token-credentials", "cf-token-map"]
+    )]
+    pub cloudflare_api_token_credentials: Vec<String>,
+}
+
+impl CloudflareCliCconfig {
+    pub fn global_from_str(s: &str) -> Result<Map<String, String>, validators::Error> {
+        let mut map: Map<String, String> = Map::new();
+        let _ = map.insert("auth_type".to_string(), "global_api_key".to_string());
+        let pair = StringMapping::with_separator(s, ':')?;
+        validate_email(pair.key())?;
+        let _ = map.insert(pair.key().to_string(), pair.value().to_string());
+        Ok(map)
+    }
+
+    pub fn api_token_from_list(list: &Vec<String>) -> Result<Map<String, String>, validators::Error> {
+        let mut map: Map<String, String> = Map::new();
+        let _ = map.insert("auth_type".to_string(), "api_token".to_string());
+        for pair in list {
+            let pair = StringMapping::with_separator(&pair, ':')?;
+            map.insert(pair.key().to_string(), pair.value().to_string());
+        }
+        Ok(map)
+    }
+}
+
+
+impl CloudflareCliCconfig {
+    pub fn auth<Z: Zone>(self) -> Result<CloudflareAuth<NoZones>, validators::Error> {
+        match self.cloudflare_global_api_key_credentials {
+            Some(credentials) => {
+                let map = Self::global_from_str(&credentials)?;
+                let (email, api_key) = map.get_index(1).unwrap();
+                let mut zone_mapping: IndexMap<String, ZoneAuth> = IndexMap::with_capacity(1);
+                let _ = zone_mapping.insert("global_api_key".into(), ZoneAuth::new(Some(email.to_string()), api_key.to_string()));
+
+                Ok(CloudflareAuth::new(CloudflareAuthType::GlobalApiKey, zone_mapping))
+            },
+            None => {
+                if self.cloudflare_api_token_credentials.is_empty() {
+                    return Err(validators::Error::MissingDataError(
+                        "No Cloudflare credentials specified",
+                    ));
+                }
+                let map = Self::api_token_from_list(
+                    &self.cloudflare_api_token_credentials,
+                )?;
+
+                let mut zone_mapping: IndexMap<String, ZoneAuth> = IndexMap::with_capacity(map.len());
+                map
+                    .into_iter()
+                    .for_each(|(zone, api_token)| {
+                        let _ = zone_mapping.insert(zone, ZoneAuth::new(None, api_token) );
+                    });
+
+                Ok(CloudflareAuth::new(CloudflareAuthType::ApiToken, zone_mapping))
+            }
+        }
+    }
+}
+
+
+
+// impl TryInto<Map<String, String>> for CloudflareCliCconfig {
+//     type Error = ParseError;
+//
+//     fn try_into(self) -> Result<Map<String, String>, Self::Error> {
+//         // The first key of the map is the authentication type.
+//         // If type is global api key, only one additional key-value is needed,
+//         // to store the email:global_api_key mapping. Use map.get_range(1).
+//         // If the type is api_token read to end with map.get_range(1..)
+//         let auth_type = (! self.cloudflare_api_token_credentials.is_empty())
+//             .then_some(CLOUDFLARE_AUTH_API_TOKEN)
+//             .or(Some(CLOUDFLARE_AUTH_GLOBAL_API_KEY)).unwrap();
+//
+//         Ok(match auth_type {
+//             CLOUDFLARE_AUTH_GLOBAL_API_KEY => Self::global_from_str(&self.cloudflare_global_api_key_credentials.as_ref().unwrap())?,
+//             CLOUDFLARE_AUTH_API_TOKEN => Self::api_token_from_list(&self.cloudflare_api_token_credentials)?,
+//             _ => unreachable!()
+//         })
+//     }
+// }
+//
+
