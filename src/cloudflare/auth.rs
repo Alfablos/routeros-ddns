@@ -49,6 +49,7 @@ pub struct CloudflareAuth<Z: Zone> {
     phantom_data_zone: PhantomData<Z>
 }
 
+
 impl<Z: Zone> CloudflareAuth<Z> {
     pub fn new(auth_type: CloudflareAuthType, zone_mapping: IndexMap<String, ZoneAuth>) -> CloudflareAuth<NoZones> {
         Self { auth_type, zone_mapping, phantom_data_zone: PhantomData::default() }

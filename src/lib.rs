@@ -13,7 +13,7 @@ pub mod validators;
 pub mod configuration;
 
 pub mod utils;
-pub use r#mod::{
+pub use cloudflare::{
     CloudflareCliCconfig,
     CloudflareAuth,
     CloudflareAuthType
@@ -25,3 +25,6 @@ pub const CLOUDFLARE_AUTH_GLOBAL_API_KEY: &str = "global_api_key";
 pub const CLOUDFLARE_AUTH_API_TOKEN: &str = "api_token";
 
 
+pub trait SurrealId {
+    const TABLE_NAME: &'static str;
+}

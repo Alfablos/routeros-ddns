@@ -13,6 +13,9 @@ use crate::{utils::StringMapping, validators, validators::validate_email};
 
 
 pub mod auth;
+mod client;
+mod api;
+
 use auth::{CloudflareAuth, CloudflareAuthType, NoZones, Zone, ZoneAuth};
 
 
