@@ -36,7 +36,8 @@ impl CloudFlareClient<NoZones>
     }
 
     pub async fn consolidate(&mut self) {
-        self.auth.build_zones(&self.inner).await.unwrap()
+        self.auth.build_zones(&self.inner).await.unwrap();
+        todo!()
     } // -> CloudFlareClient<WithZones>
 
     pub fn with_client<Z: Zone>(auth: CloudflareAuth<NoZones>, client: reqwest::Client) -> Self {

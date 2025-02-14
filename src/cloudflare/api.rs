@@ -51,7 +51,7 @@ pub struct CFZonesResponse {
 }
 
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CFRecordResponse {
     created_on: String, // (format: date-time)
     meta: HashMap<String, Value>,
