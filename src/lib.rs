@@ -8,15 +8,20 @@ use serde::Deserialize;
 
 pub mod routeros;
 mod ddns;
-pub mod cloudflare;
+mod cloudflare;
 pub mod validators;
 pub mod configuration;
 
 pub mod utils;
+
+pub use configuration::cli::CLIConfig;
 pub use cloudflare::{
     CloudflareCliCconfig,
-    CloudflareAuth,
-    CloudflareAuthType
+    auth::{
+        CloudflareAuth,
+        CloudflareAuthType
+    },
+    CloudFlareClient
 };
 
 

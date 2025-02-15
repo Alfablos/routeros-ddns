@@ -1,44 +1,41 @@
 use clap::Parser;
-use config::{Config, ConfigError};
+use config::{Config, ConfigError, Value};
 use config::{File, FileFormat, Map};
 use indexmap::map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::env::VarError;
 use std::fmt::Display;
-
-use crate::cloudflare::{CloudflareCliCconfig, NoZones};
+use indexmap::IndexMap;
+use serde::de::IntoDeserializer;
+use crate::cloudflare::{CloudflareCliCconfig, auth::NoZones};
 use crate::cloudflare::auth::{CloudflareAuth, CloudflareAuthType};
 use crate::routeros::{ROSAuth, ROSClient};
 use crate::validators;
 use crate::{CLOUDFLARE_AUTH_API_TOKEN, CLOUDFLARE_AUTH_GLOBAL_API_KEY};
+use crate::configuration::cli::CLIConfig;
 
-mod cli;
+pub mod cli;
 
-fn from_cli() -> Result<Config, ConfigError> {
-    let cli_config = cli::CLIConfig::parse();
+/// Parses configuration from CLI
+fn from_cli(cli: &cli::CLIConfig) -> Result<Config, ConfigError> {
+    let mappings = parse_interface_mapping(&cli.interface_mapping)?;
+    
+  
+    let cloudflare_auth = if let Some(cf_auth) = cli.cloudflare_auth.clone() {
+        Some(IndexMap::try_from(cf_auth)?)
+    } else { None };
 
-    let mappings = parse_interface_mapping(cli_config.interface_mapping)?;
-
-    let cloudflare_auth: Option<Map<String, String>> =
-        if let Some(auth) = cli_config.cloudflare_auth {
-            
-            let auth: CloudflareAuth<NoZones> = auth.auth::<NoZones>()?;
-            Some(Map::from(auth))
-        } else {
-            None
-        };
-
+    let routeros_auth = IndexMap::from(&cli.ros_config);
+    
     let config = config::Config::builder()
-        .set_override_option("routeros_endpoint", cli_config.ros_config.routeros_endpoint)?
-        .set_override_option("routeros_username", cli_config.ros_config.routeros_username)?
-        .set_override_option("routeros_password", cli_config.ros_config.routeros_password)?
+        .set_override_option("routeros_authentication", Some(routeros_auth))?
         .set_override_option("cloudflare_authentication", cloudflare_auth)?
         .set_override(
             "ignore_annotations",
-            cli_config.ros_config.ignore_annotations,
+            cli.ros_config.ignore_annotations,
         )?
-        .set_override_option("config_file", cli_config.config_file)?
-        .set_override("log_level", cli_config.log_level.as_str())?
+        .set_override_option("config_file", cli.config_file.clone())?
+        .set_override("log_level", cli.log_level.as_str())?
         .set_override("interface_mapping", mappings)?;
 
     config.build()
@@ -47,27 +44,33 @@ fn from_cli() -> Result<Config, ConfigError> {
 fn from_env() -> Result<Config, ConfigError> {
     // CLOUDFLARE_GLOBAL_API_KEY_MAPPING: email:key
     // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
-    let cloudfllare_global_api_key_mapping: Option<Map<String, String>> =
-        std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING")
-            .and_then(|mapping_str| {
-                CloudflareCliCconfig::global_from_str(&mapping_str)
-                    .map_err(|_| VarError::NotPresent)
-            })
-            .ok();
-    let cloudflare_api_token_mapping: Option<Map<String, String>> =
-        std::env::var("CLOUDFLARE_API_TOKEN_MAPPING")
-            .and_then(|mapping_str| {
-                let list = mapping_str.split(',').map(String::from).collect::<Vec<_>>();
-                CloudflareCliCconfig::api_token_from_list(&list).map_err(|_| VarError::NotPresent)
-            })
-            .ok();
+    let cloudflare_global_api_key_mapping=
+        std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING");
+    let cloudflare_global_api_key_mapping = if cloudflare_global_api_key_mapping.is_ok() {
+        let mapping = cloudflare_global_api_key_mapping.unwrap();
+        let mut map  = CloudflareCliCconfig::global_from_str(&mapping)
+            .map_err(|e| ConfigError::Message("No Cloudflare Global API Key authentication provided. May be ok".into()))?;
+        map.insert("type".into(), "global_api_key".into());
+        Ok(map)
+    } else { Err(ConfigError::Message("No Cloudflare Global API Key authentication provided. May be ok".into())) };
+    
+    let cloudflare_api_token_mapping=
+        std::env::var("CLOUDFLARE_API_TOKEN_MAPPING");
+    let cloudflare_api_token_mapping = if cloudflare_api_token_mapping.is_ok() {
+        let list = cloudflare_api_token_mapping.unwrap().split(',').map(String::from).collect::<Vec<_>>();
+        let mut map = CloudflareCliCconfig::api_token_from_list(&list)?;
+        let _ = map.insert("type".into(), "api_token".into());
+        Ok(map)
+    } else { Err(ConfigError::Message("Ok.".into())) };
 
-    let whatever_auth_config = cloudflare_api_token_mapping.or(cloudfllare_global_api_key_mapping);
+    // API Token authentication will be preferred
+    let whatever_auth_config = cloudflare_api_token_mapping.or(cloudflare_global_api_key_mapping);
 
     let env_domain_mappings = std::env::var("INTERFACE_MAPPING").ok();
     let mapping = if env_domain_mappings.is_some() {
         let env_domain_mappings = env_domain_mappings.unwrap();
-        parse_interface_mapping(env_domain_mappings.split(',').map(|domain| domain.to_string()).collect())
+        let split: Vec<String> = env_domain_mappings.split(',').map(String::from).collect();
+        parse_interface_mapping(&split)
             .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from INTERFACE_MAPPINGS environment value with content '{env_domain_mappings}': {e}", )))
     } else {
         Ok(Map::new())
@@ -75,10 +78,10 @@ fn from_env() -> Result<Config, ConfigError> {
 
     let config = Config::builder()
         .set_override_option("log_level", std::env::var("LOG_LEVEL").ok())?
-        .set_override_option("routeros_endpoint", std::env::var("ROUTEROS_ENDPOINT").ok())?
-        .set_override_option("routeros_username", std::env::var("ROUTEROS_USERNAME").ok())?
-        .set_override_option("routeros_password", std::env::var("ROUTEROS_PASSWORD").ok())?
-        .set_override_option("cloudflare_authentication", whatever_auth_config)?
+        .set_override_option("routeros_authentication.routeros_endpoint", std::env::var("ROUTEROS_ENDPOINT").ok()).unwrap()
+        .set_override_option("routeros_authentication.routeros_username", std::env::var("ROUTEROS_USERNAME").ok()).unwrap()
+        .set_override_option("routeros_authentication.routeros_password", std::env::var("ROUTEROS_PASSWORD").ok()).unwrap()
+        .set_override_option("cloudflare_authentication", whatever_auth_config.ok())?
         .set_override(
             "ignore_annotations",
             std::env::var("IGNORE_ANNOTATIONS").map_or_else(|_| false, |v| v.parse().unwrap()),
@@ -89,8 +92,8 @@ fn from_env() -> Result<Config, ConfigError> {
     config.build()
 }
 
-pub fn build_config() -> Result<Config, ConfigError> {
-    let cli_config = from_cli()?;
+pub async fn build_config(cli: &cli::CLIConfig) -> Result<Config, ConfigError> {
+    let cli_config = from_cli(cli)?;
     let env_config = from_env()?;
     let file_path = env_config
         .get_string("config_file")
@@ -98,44 +101,64 @@ pub fn build_config() -> Result<Config, ConfigError> {
         .or(cli_config.get_string("config_file").ok());
 
     let with_annotations = !(cli_config.get_bool("ignore_annotations")?
-        || env_config.get_bool("ignore_annotations")?);
+        || !env_config.get_bool("ignore_annotations")?);
     log::info!("With annotations? {}", with_annotations);
 
     // TODO: read interfaces annotations before returning the config. When should the RouterOS client be built? How to build it before returning the configuratio??
 
     let mut config = Config::builder()
-        .set_default("routeros_username", "admin")?
-        .set_default("routeros_password", "")?
-        .add_source(env_config)
-        .add_source(cli_config);
+        .set_default("routeros_authentication.routeros_username", "admin").unwrap()
+        .set_default("routeros_authentication.routeros_password", "").unwrap()
+        .add_source(env_config);
 
     if let Some(path) = file_path {
         config = config.add_source(File::new(path.as_str(), FileFormat::Json).required(true));
     }
+    // CLI takes precedence
+    config = config.add_source(cli_config);
 
-    let config = config.build()?;
+    let cloned_config = config.build_cloned().unwrap();
 
-    check_config(&config)?;
+    // let ros_auth = ROSAuth::new(
+    //     cloned_config.get::<String>("routeros_authentication.routeros_endpoint")?,
+    //     cloned_config.get::<String>("routeros_authentication.routeros_username")?,
+    //     cloned_config.get::<String>("routeros_authentication.routeros_password")?,
+    // );
+    let ros_auth = ROSAuth::try_from(&cloned_config).unwrap();
+    let ros_client = ROSClient::try_from(ros_auth).unwrap();
+        // .map_err(|e| ConfigError::Message(format!("Unable to build a RouterOS client with provided authentication data: {e}")))?;
+
+    let router_annotations_mapping = ros_client.get_interface_mapping()
+        .await
+        .map_err(|e| ConfigError::Message(format!("{e}"))).unwrap();
+    
+    config = config.set_override("interface_mapping", router_annotations_mapping).unwrap();
+        
+
+    let config = config.build().unwrap();
+
+    check_config(&config).unwrap();
 
     Ok(config)
 }
 
 fn check_config(config: &Config) -> Result<(), ConfigError> {
-    if config.get_string("routeros_endpoint").is_err() {
-        println!(
-            "{:#?}",
-            config
-                .clone()
-                .try_deserialize::<HashMap<String, String>>()?
-        );
-        return Err(ConfigError::NotFound("routeros_endpoint".to_string()));
+    if config.get_table("routeros_authentication").is_err() {
+        log::error!("Unable to get table for routeros_authentication");
+        return Err(ConfigError::NotFound("routeros_authentication".to_string()));
     }
+    
+    if config.get_table("cloudflare_authentication").is_err() {
+        log::error!("Unable to get table for cloudflare_authentication");
+        return Err(ConfigError::NotFound("cloudflare_authentication".to_string()));
+    }
+    
 
     // Valid domains with domain regex
     Ok(())
 }
 
-fn parse_interface_mapping(mappings: Vec<String>) -> Result<Map<String, Vec<String>>, ConfigError> {
+fn parse_interface_mapping(mappings: &Vec<String>) -> Result<Map<String, Vec<String>>, ConfigError> {
     let mut result: Map<String, Vec<String>> = Map::new();
     let mut result_set: HashSet<String> = HashSet::new();
 

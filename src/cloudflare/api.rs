@@ -10,7 +10,7 @@ use crate::SurrealId;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(untagged)]
-enum CloudflareResult {
+pub enum CloudflareResult {
     RecordResponse(Vec<CFRecordResponse>),
     ZonesResponse(Vec<CFZonesResponse>)
 }
@@ -22,6 +22,12 @@ pub struct CFResponse {
     success: bool,
     pub result_info: CFPaginationInfo,
     result: CloudflareResult
+}
+
+impl CFResponse {
+    pub fn result(&self) -> &CloudflareResult {
+        &self.result
+    }
 }
 
 impl CFResponse {
@@ -45,13 +51,21 @@ pub struct CFPaginationInfo {
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct CFZonesResponse {
-    id: RecordId,
-    cf_id: String,
+    id: String,
     name: String
 }
 
+impl CFZonesResponse {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
 
-#[derive(Deserialize, Debug, Clone)]
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CFRecordResponse {
     created_on: String, // (format: date-time)
     meta: HashMap<String, Value>,
