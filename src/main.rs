@@ -9,13 +9,12 @@ use mikrotik_cloudflare::{routeros, configuration, CloudflareAuth};
 
 
 use routeros::{ROSAuth, ROSClient};
-use mikrotik_cloudflare::CLIConfig;
 
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     
-    let config = configuration::build_config();
+    let config = configuration::build_config().await;
     if config.is_err() {
         eprintln!("Configuration error: {}", config.err().unwrap());
         std::process::exit(3);
@@ -34,13 +33,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cloudflare_auth = CloudflareAuth::try_from(&config)?;
     
     let ros_auth = ROSAuth::new(
-        config.get_string("routeros_endpoint")
+        config.get_string("routeros_authentication.routeros_endpoint")
             .map_err(|e| e.to_string())?,
-        config.get_string("routeros_username")
+        config.get_string("routeros_authentication.routeros_username")
             .map_err(|e| e.to_string())?,
-        config.get_string("routeros_password")
+        config.get_string("routeros_authentication.routeros_password")
             .map_err(|e| e.to_string())?,
     );
+    
+    let cf_auth_type = config.get_string("cloudflare_authentication.type").unwrap();
+    println!("{cf_auth_type}");
 
     // let ros_client = ROSClient::try_from(ros_auth)?;
 
@@ -52,7 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     
     
     
-    println!("{:#?}", config);
+    // println!("{:#?}", config);
     
     Ok(())
 }

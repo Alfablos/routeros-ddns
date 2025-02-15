@@ -1,3 +1,4 @@
+#[derive(Debug)]
 pub struct ROSAuth {
     endpoint: String,
     username: String,

@@ -92,9 +92,6 @@ where
 {
     fn from(value: CloudflareAuth<Z>) -> Self {
         let mut map: Map<String, Value> = Map::new();
-
-        println!("Building Map from auth {}", serde_json::to_string(&value).unwrap());
-
         match value.auth_type {
             CloudflareAuthType::GlobalApiKey => {
                 let _ = map.insert("type".into(), config::Value::from("global_api_key"));
@@ -134,13 +131,8 @@ impl TryFrom<&Config> for CloudflareAuth<NoZones> {
                 })
             }
             "api_token" => {
-                // let zone_auths = auth.get("zone_mapping")
-                //     .ok_or(ConfigError::Message("Malformed configuration: could not find api_token authentication data (zone mapping)".to_string()))?
-                //     .clone()
-                //     .into_table()?;
                 let mut zone_mapping: IndexMap<String, ZoneAuth> = IndexMap::new();
                 for (zone_name, zone_auth) in auth.get_range(1..).unwrap() {
-                    println!("Deserializing {} into a ZoneAuth", zone_auth);
                     let zone_auth: ZoneAuth = zone_auth.clone().try_deserialize()
                         .map_err(|e| ConfigError::Message(format!("Unable to deserialize zone authentication for {zone_name}: '{e}'")))?;
                     let _ = zone_mapping.insert(zone_name.into(), zone_auth);
@@ -179,8 +171,6 @@ impl CloudflareAuth<NoZones> {
                 let auth = self.zone_mapping.get("global_api_key").unwrap();
                 if auth.id.is_none() { panic!("Id is none?!") }
                 headers.insert("X-Auth-Key", HeaderValue::from_str(&format!("{}", auth.api_token.clone())).unwrap());
-                println!("{:#?}", &self.zone_mapping);
-                println!("{:#?}", &headers);
                 headers.insert("X-Auth-Email", HeaderValue::from_str(auth.id.as_ref().unwrap()).unwrap());
                 request.headers_mut().extend(headers);
                 let resp_str = http_client.execute(request).await.unwrap().text().await.unwrap();

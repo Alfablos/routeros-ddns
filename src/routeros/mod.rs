@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter, Write};
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 use base64::Engine;
 use clap::Args;
+use indexmap::IndexMap;
 use reqwest::Method;
+use serde::de::Unexpected::Map;
 use serde::Deserialize;
 
 
@@ -34,6 +37,18 @@ pub struct RouterOSCliConfig {
     pub routeros_password: Option<String>,
     #[arg(long, value_name = "BOOL", aliases = ["no-annotations"], default_value = "false")]
     pub ignore_annotations: bool
+}
+
+impl RouterOSCliConfig {
+    pub fn auth(&self) -> HashMap<String, Option<String>> {
+        let mut map = HashMap::new();
+        
+        map.insert("routeros_endpoint".to_string(), self.routeros_endpoint.clone());
+        map.insert("routeros_username".to_string(), self.routeros_username.clone());
+        map.insert("routeros_password".to_string(), self.routeros_password.clone());
+        
+        map
+    }
 }
 
 

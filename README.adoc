@@ -2,7 +2,7 @@
 
 == Usage
 run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint 10.0.100.1 --cf-global-credentials "antonio.galanti@gmail.com::s0m34p1k3y" --log-level=debug
-run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint 10.0.100.1 --cf-token-map "test.domain.com::s0m3t0k3ny" --cf-token-map "test2.domain.com::s0m3t0k3ny2" --log-level=debug
+run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint https://10.0.100.1 --cf-token-map "test.domain.com::s0m3t0k3ny" --cf-token-map "test2.domain.com::s0m3t0k3ny2" --log-level=debug -m ether2:test.mydomanin.com -m ether1:test.otherdomain.com
 
 
 
