@@ -1,6 +1,6 @@
 
 use clap::{Args, Parser};
-use config::Map;
+use config::{ConfigError, Map};
 use std::fmt::Display;
 use std::str::FromStr;
 use indexmap::IndexMap;
@@ -13,7 +13,7 @@ mod client;
 mod api;
 
 use auth::{CloudflareAuth, CloudflareAuthType, NoZones, Zone, ZoneAuth};
-
+pub use client::CloudFlareClient;
 
 /* CLI */
 
@@ -34,17 +34,35 @@ pub struct CloudflareCliCconfig {
     pub cloudflare_api_token_credentials: Vec<String>,
 }
 
+impl TryFrom<CloudflareCliCconfig> for IndexMap<String, String> {
+    type Error = validators::Error;
+    fn try_from(value: CloudflareCliCconfig) -> Result<Self, Self::Error> {
+        let mut map: IndexMap<String, String> = IndexMap::new();
+        let api_token = CloudflareCliCconfig::api_token_from_list(&value.cloudflare_api_token_credentials);
+        let global_api_key = if let Some(s) = value.cloudflare_global_api_key_credentials {
+            Ok(CloudflareCliCconfig::global_from_str(&s)?)
+        } else {
+            Err(validators::Error::MissingDataError("No Cloudflare credentials specified"))
+        };
+        api_token
+            .or(global_api_key)
+    }
+}
+
 impl CloudflareCliCconfig {
     pub fn global_from_str(s: &str) -> Result<Map<String, String>, validators::Error> {
         let mut map: Map<String, String> = Map::new();
         let pair = StringMapping::with_separator(s, ':')?;
         validate_email(pair.key())?;
-        let _ = map.insert(pair.key().to_string(), pair.value().to_string());
+        let _ = map.insert("type".into(), "global_api_key".into());
+        let _ = map.insert("email".to_string(), pair.key().to_string());
+        let _ = map.insert("global_api_key".to_string(), pair.value().to_string());
         Ok(map)
     }
 
     pub fn api_token_from_list(list: &Vec<String>) -> Result<Map<String, String>, validators::Error> {
         let mut map: Map<String, String> = Map::new();
+        let _ = map.insert("type".into(), "api_token".into());
         for pair in list {
             let pair = StringMapping::with_separator(&pair, ':')?;
             map.insert(pair.key().to_string(), pair.value().to_string());

@@ -39,13 +39,19 @@ pub struct RouterOSCliConfig {
     pub ignore_annotations: bool
 }
 
-impl RouterOSCliConfig {
-    pub fn auth(&self) -> HashMap<String, Option<String>> {
-        let mut map = HashMap::new();
-        
-        map.insert("routeros_endpoint".to_string(), self.routeros_endpoint.clone());
-        map.insert("routeros_username".to_string(), self.routeros_username.clone());
-        map.insert("routeros_password".to_string(), self.routeros_password.clone());
+impl From<&RouterOSCliConfig> for IndexMap<String, String> {
+    fn from(value: &RouterOSCliConfig) -> Self {
+        let mut map: IndexMap<String, String> = IndexMap::new();
+
+        if let Some(endpoint) = value.routeros_endpoint.clone() {
+            map.insert("routeros_endpoint".to_string(), endpoint);
+        }
+        if let Some(username) = value.routeros_username.clone() {
+            map.insert("routeros_username".to_string(), username);
+        }
+        if let Some(password) = value.routeros_password.clone() {
+            map.insert("routeros_password".to_string(), password);
+        }
         
         map
     }

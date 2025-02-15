@@ -8,6 +8,7 @@ use reqwest::header::HeaderValue;
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize};
 use surrealdb::sql::value;
+use crate::cloudflare::api::{CFResponse, CloudflareResult};
 /* AUTH */
 
 // pub trait CFAuth: Zone {}
@@ -21,6 +22,7 @@ use surrealdb::sql::value;
 pub trait Zone {}
 pub struct WithZones {}
 impl Zone for WithZones {}
+#[derive(Debug)]
 pub struct NoZones {}
 impl Zone for NoZones {}
 
@@ -64,7 +66,7 @@ impl ZoneAuth {
 }
 
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct CloudflareAuth<Z: Zone> {
     auth_type: CloudflareAuthType,
     zone_mapping: IndexMap<String, ZoneAuth>,
@@ -86,7 +88,7 @@ impl<Z: Zone> CloudflareAuth<Z> {
 //     }
 // }
 
-impl<'v, Z> From<CloudflareAuth<Z>> for Map<String, config::Value>
+impl<'v, Z> From<CloudflareAuth<Z>> for IndexMap<String, config::Value>
 where
     Z: Zone,
 {
@@ -96,6 +98,7 @@ where
             CloudflareAuthType::GlobalApiKey => {
                 let _ = map.insert("type".into(), config::Value::from("global_api_key"));
                 let _ = map.insert("email".into(), config::Value::from(value.zone_mapping.get_index(0).unwrap().1.clone().id.unwrap()));
+                log::trace!("Writing 'global_api_key into config");
                 let _ = map.insert("global_api_key".into(), config::Value::from(value.zone_mapping.get_index(0).unwrap().1.clone().api_token));
             }
             CloudflareAuthType::ApiToken => {
@@ -114,16 +117,17 @@ impl TryFrom<&Config> for CloudflareAuth<NoZones> {
     type Error = config::ConfigError;
 
     fn try_from(c: &Config) -> Result<Self, Self::Error> {
-        println!("{c:#?}");
         let auth = c.get_table("cloudflare_authentication")?;
-        let auth_type = auth.get("type").unwrap().to_string();
+        let auth_type = auth.get("type")
+            .ok_or(ConfigError::Message("Unable to build CloudflareAuth from Config: missing 'type' field in cloudflare_authentication".to_string()))?
+            .to_string();
         match auth_type.as_ref() {
             "global_api_key" => {
                 let email = auth.get("email").unwrap().to_string();
                 let key = auth.get("global_api_key").unwrap().to_string();
                 let zone = ZoneAuth { id: Some(email.clone()), api_token: key };
                 let mut zone_mapping: IndexMap<String, ZoneAuth> = IndexMap::new();
-                let _ = zone_mapping.insert(email, zone);
+                let _ = zone_mapping.insert("global_api_key".to_string(), zone);
                 Ok(CloudflareAuth {
                     auth_type: CloudflareAuthType::GlobalApiKey,
                     zone_mapping,
@@ -168,13 +172,22 @@ impl CloudflareAuth<NoZones> {
         let mut headers = reqwest::header::HeaderMap::with_capacity(1);
         match self.auth_type {
             CloudflareAuthType::GlobalApiKey => {
-                let auth = self.zone_mapping.get("global_api_key").unwrap();
-                if auth.id.is_none() { panic!("Id is none?!") }
+                let auth = self.zone_mapping.get("global_api_key").unwrap();     // Actually the global_api_key
                 headers.insert("X-Auth-Key", HeaderValue::from_str(&format!("{}", auth.api_token.clone())).unwrap());
                 headers.insert("X-Auth-Email", HeaderValue::from_str(auth.id.as_ref().unwrap()).unwrap());
                 request.headers_mut().extend(headers);
-                let resp_str = http_client.execute(request).await.unwrap().text().await.unwrap();
-                println!("{resp_str}")
+                // let resp_str = http_client.execute(request).await.unwrap().text().await.unwrap();
+                let resp_bytes = http_client.execute(request).await.unwrap().bytes().await.unwrap();
+                println!("{}", String::from_utf8(resp_bytes.clone().to_vec()).unwrap());
+                let zones: CFResponse = serde_json::from_slice(&resp_bytes).unwrap();
+                let result = match zones.result() {
+                    CloudflareResult::RecordResponse(r) => unreachable!(),
+                    CloudflareResult::ZonesResponse(zones) => {
+                        for zone in zones {
+                            println!("{} -> {}", zone.name(), zone.id())
+                        }
+                    }
+                };
             },
             CloudflareAuthType::ApiToken => {
                 unimplemented!()

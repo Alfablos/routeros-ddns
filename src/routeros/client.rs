@@ -205,7 +205,7 @@ impl ROSClient {
                 } else {
                     let resp = resp?;
                     let sc = resp.status();
-                    println!("{} returned {sc}", url.clone());
+                    log::debug!("{} returned {sc}", url.clone());
                     Ok(resp)
                 }
                 
