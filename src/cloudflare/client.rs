@@ -10,6 +10,8 @@ use auth::{CloudflareAuth, NoZones, WithZones, Zone};
 use reqwest::{Client, Error, IntoUrl, Method, Response, StatusCode};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Serialize;
+use serde_json::Value;
+use crate::http::HClient;
 
 
 const CLOUDFLARE_API_BASE: &str = "";
@@ -17,18 +19,18 @@ const CLOUDFLARE_API_BASE: &str = "";
 
 use crate::cloudflare::api::{CFRecordResponse, CFResponse};
 
-pub struct CloudFlareClient<Z: Zone> {
-    inner: reqwest::Client,
+pub struct CloudFlareClient<Z: Zone, C: HClient> {
+    inner: C,
     auth: CloudflareAuth<Z>,
     phantom_data: PhantomData<Z>
 }
 
-impl CloudFlareClient<NoZones>
+impl<C> CloudFlareClient<NoZones, C>
 {
-    pub fn new(auth: CloudflareAuth<NoZones>) -> Self {
+    pub fn new(inner: C, auth: CloudflareAuth<NoZones>) -> Self {
         Self {
             auth,
-            inner: reqwest::Client::new(),
+            inner,
             phantom_data: Default::default()
         }
     }
@@ -42,123 +44,13 @@ impl CloudFlareClient<NoZones>
         }
     }
 
-    pub fn with_client<Z: Zone>(auth: CloudflareAuth<NoZones>, client: reqwest::Client) -> Self {
+    pub fn with_client<Z: Zone>(auth: CloudflareAuth<NoZones>, client: C) -> Self {
         Self { auth, inner: client, phantom_data: Default::default() }
     }
 
     // pub async fn list_records() ->
 }
 
-
-impl<Z> CloudFlareClient<Z>
-where Z: Zone
-{
-    pub async fn paginate<T, U>(
-        &self,
-        url: impl IntoUrl + Clone,
-        method: reqwest::Method,
-        mut params: HashMap<String, String>,
-        headers: HashMap<String, String>,
-        data: Option<&T>
-    ) -> Result<Vec<serde_json::Value>, CFClientError>
-    where
-        T: serde::Serialize,
-        U: IntoUrl
-    {
-        use serde_json::Value;
-        let mut resp_v = self.with_params(
-            url.clone(),
-            &method,
-            &params,
-            &headers,
-            data
-        )
-            .await?;
-        
-        let mut page: u32 = serde_json::from_value(resp_v["result_info"]["page"].clone())?;
-        let mut total_pages: u32 = serde_json::from_value(resp_v["result_info"]["total_pages"].clone())?;
-        let errors: Vec<Value> = serde_json::from_value(resp_v["errors"].clone())?;
-
-        let mut resps: Vec<serde_json::Value> = Vec::with_capacity(total_pages as usize);
-
-
-        if errors.len() > 0 {
-            log::error!("{:?}", errors.iter().map(|e| e.to_string()).collect::<Vec<String>>().join("\n"));
-            return Err(CFClientError::PaginationError(errors.into_iter()
-                .map(|e| e.to_string())
-                .collect()))
-        }
-        resps.push(resp_v);
-
-        if total_pages > 1 {
-            while page <= total_pages {
-                let _ = params.insert("page".to_string(), (page + 1).to_string());
-                resps.push(self.with_params(url.clone(), &method, &params, &headers, data).await?);
-                page += 1;
-            }
-        }
-
-        Ok(resps)
-    }
-
-    async fn with_params<T, U>
-    (
-        &self,
-        url: U,
-        method: &reqwest::Method,
-        params: &HashMap<String, String>,
-        headers: &HashMap<String, String>,
-        data: Option<&T>
-    )
-        -> Result<serde_json::Value, CFClientError>
-    where
-        T: serde::Serialize,
-        U: IntoUrl
-    {
-        let url = reqwest::Url::parse_with_params(url.as_str(), params)?;
-        Ok(self.call_to_value(url, method, headers, data).await?)
-    }
-
-    async fn call_to_value<T: serde::Serialize>
-    (
-        &self,
-        url: impl IntoUrl,
-        method: &Method,
-        headers: &HashMap<String, String>,
-        data: Option<&T>
-    ) -> Result<serde_json::Value, CFClientError> {
-        let response = self.call(url, method, &headers, data)
-            .await?
-            .json::<serde_json::Value>()
-            .await?;
-        serde_json::to_value(&response)
-            .map_err(|e| e.into())
-    }
-
-    async fn call<T: serde::Serialize>
-    (
-        &self,
-        url: impl IntoUrl,
-        method: &Method,
-        headers: &HashMap<String, String>,
-        data: Option<&T>
-    ) -> reqwest::Result<Response>
-    where
-        T: Serialize
-    {
-        let headers: HeaderMap = headers.into_iter()
-            .map(|(k, v)| (HeaderName::from_str(k).unwrap(), HeaderValue::from_str(v).unwrap()))
-            .collect();
-        let mut request = self.inner.request(method.clone(), url.into_url()?)
-        .headers(headers.into());
-        
-        if let Some(d) = data {
-            request = request.json(d);
-        }
-        
-        request.send().await
-    }
-}
 
 
 #[derive(Debug)]

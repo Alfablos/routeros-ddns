@@ -197,6 +197,7 @@ impl CloudflareAuth<NoZones> {
                 return Ok(CloudflareAuth { auth_type: self.auth_type, zone_mapping: map, phantom_data_zone: Default::default() })
             },
             CloudflareAuthType::ApiToken => {
+                // TODO: unimplemented
                 unimplemented!()
             }
         }

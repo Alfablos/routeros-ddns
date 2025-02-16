@@ -11,7 +11,7 @@ mod ddns;
 mod cloudflare;
 pub mod validators;
 pub mod configuration;
-
+mod http;
 pub mod utils;
 
 pub use configuration::cli::CLIConfig;
