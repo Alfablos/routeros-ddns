@@ -1,0 +1,33 @@
+= Mikrotik Cloudflare DDNS
+
+== Usage
+run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint 10.0.100.1 --cf-global-credentials "antonio.galanti@gmail.com::s0m34p1k3y" --log-level=debug
+run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint https://10.0.100.1 --cf-token-map "test.domain.com::s0m3t0k3ny" --cf-token-map "test2.domain.com::s0m3t0k3ny2" --log-level=debug -m ether2:test.mydomanin.com -m ether1:test.otherdomain.com
+
+
+
+[source,shell]
+----
+# RouterOS
+--routeros-endpoint | --ros-endpoint | $ROUTEROS_ENDPOINT
+--routeros-username | --routeros-user | --ros-username | --ros-user | $ROUTEROS_USERNAME
+--routeros-password | --routeros-pass | --ros-password | --ros-pass | $ROUTEROS_PASSWORD
+--ignore-annotations | --no-annotations | $IGNORE_ANNOTATIONS
+
+# Cloudflare
+--cloudflare-global-api-key-credentials | --cf-global-api-credentials | --cf-global-credentials | $CLOUDFLARE_GLOBAL_API_KEY_MAPPING
+--cloudflare-api-token-credentials | --cf-api-token-credentials | --cf-token-map | $CLOUDFLARE_API_TOKEN_MAPPING
+
+--log-level | -v | $LOG_LEVEL
+--interface-mapping | --iface-mapping | --mapping | --map | -m | $INTERFACE_MAPPING
+--config-file | --config | -c | $CONFIG_FILE
+----
+
+
+== Arch
+
+- Main thread: locked config
+- thread group 1: read current ip on each interface and send result (even if not changed)
+- thread: receive from group 1send query CF (rate limiting) and update if necessary
+
+

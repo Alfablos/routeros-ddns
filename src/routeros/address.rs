@@ -1,8 +1,7 @@
+use ipnetwork::Ipv4Network;
+use serde::Deserialize;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
-use serde::Deserialize;
-use ipnetwork::Ipv4Network;
-
 
 #[derive(Deserialize, Debug)]
 pub struct ROSIpAddress {
@@ -17,13 +16,14 @@ impl ROSIpAddress {
     pub fn address(&self) -> Ipv4Network {
         self.address
     }
-    pub fn interface(&self) -> &str { &self.interface }
+    pub fn interface(&self) -> &str {
+        &self.interface
+    }
 }
 
-
-
 fn de_ipv4address_from_str<'de, D>(deserializer: D) -> Result<Ipv4Network, D::Error>
-where D: serde::Deserializer<'de>
+where
+    D: serde::Deserializer<'de>,
 {
     let s = String::deserialize(deserializer)?;
     Ipv4Network::from_str(&s).map_err(serde::de::Error::custom)

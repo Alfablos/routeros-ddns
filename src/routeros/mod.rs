@@ -1,8 +1,12 @@
+use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter, Write};
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 use base64::Engine;
+use clap::Args;
+use indexmap::IndexMap;
 use reqwest::Method;
+use serde::de::Unexpected::Map;
 use serde::Deserialize;
 
 
@@ -20,17 +24,37 @@ pub use client::ROSClient;
 pub use auth::ROSAuth;
 
 
-pub fn report_err<E: std::error::Error>(error: E) -> String {
 
-    let mut error_src = error.source();
-    let mut s = format!("{}", error);
 
-    while let Some(src) = error_src {
-        let _ = write!(s, "\n\ncaused by: {}", src);
-        error_src = src.source();
+#[derive(Args)]
+#[group(multiple = true)]
+pub struct RouterOSCliConfig {
+    #[arg(long, value_name = "ADDRESS:PORT", aliases = ["ros-endpoint"])]
+    pub routeros_endpoint: Option<String>,
+    #[arg(long, value_name = "STRING", aliases = ["routeros-user", "ros-user", "ros-username"])]
+    pub routeros_username: Option<String>,
+    #[arg(long, value_name = "STRING", aliases = ["routeros-pass", "ros-pass", "ros-password"])]
+    pub routeros_password: Option<String>,
+    #[arg(long, value_name = "BOOL", aliases = ["no-annotations"], default_value = "false")]
+    pub ignore_annotations: bool
+}
+
+impl From<&RouterOSCliConfig> for IndexMap<String, String> {
+    fn from(value: &RouterOSCliConfig) -> Self {
+        let mut map: IndexMap<String, String> = IndexMap::new();
+
+        if let Some(endpoint) = value.routeros_endpoint.clone() {
+            map.insert("routeros_endpoint".to_string(), endpoint);
+        }
+        if let Some(username) = value.routeros_username.clone() {
+            map.insert("routeros_username".to_string(), username);
+        }
+        if let Some(password) = value.routeros_password.clone() {
+            map.insert("routeros_password".to_string(), password);
+        }
+        
+        map
     }
-
-    s
 }
 
 

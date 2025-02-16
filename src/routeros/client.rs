@@ -7,6 +7,7 @@ use reqwest::{Client as HttpClient, Method, Response};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use clap::value_parser;
+use config::Map;
 use ipnetwork::Ipv4Network;
 use serde::Serialize;
 
@@ -75,8 +76,6 @@ impl ROSClient {
             }
         }
         
-        
-        
         // ==> IP Mapping
         let mut ip_mapping: HashMap<Ipv4Addr, Vec<String>> = HashMap::new();
 
@@ -133,8 +132,8 @@ impl ROSClient {
 
     /// Reads the annotations on RouterOS interfaces loogking for the pattern ddns:$domain1,$domain2...
     /// *Only for autodiscovery*
-    async fn get_interface_mapping(&self) -> Result<HashMap<String, Vec<String>>, Error> {
-        let mut mapping: HashMap<String, Vec<String>> = HashMap::new();
+    pub async fn get_interface_mapping(&self) -> Result<Map<String, Vec<String>>, Error> {
+        let mut mapping: Map<String, Vec<String>> = Map::new();
 
         for interface in self.get_interfaces()
             .await?
@@ -187,16 +186,31 @@ impl ROSClient {
     async fn call<T: Serialize + ?Sized>(&self, method: Method, path: impl AsRef<str>, data: Option<&T>) -> Result<Response, Error> {
         let url = self.endpoint.clone() + path.as_ref();
         match method {
-            Method::GET => self
-                .client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| Error::HTTPClientError {
-                    source: e,
-                    url,
-                    method,
-                }),
+            Method::GET => {
+                log::debug!("Calling {url}");
+                let resp = self
+                    .client
+                    .get(url.clone())
+                    .send()
+                    .await
+                    .map_err(|e| Error::HTTPClientError {
+                        source: e,
+                        url: url.clone(),
+                        method,
+                    });
+                
+                if resp.is_err() {
+                    log::error!("{}", resp.unwrap_err());
+                    Err(Error::InternalError(String::from("GET failed")))
+                } else {
+                    let resp = resp?;
+                    let sc = resp.status();
+                    log::debug!("{} returned {sc}", url.clone());
+                    Ok(resp)
+                }
+                
+                
+            },
 
             Method::POST => {
                 let mut req = self.client
