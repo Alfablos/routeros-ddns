@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::marker::PhantomData;
 use std::str::FromStr;
@@ -8,7 +9,10 @@ use reqwest::header::HeaderValue;
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize};
 use surrealdb::sql::value;
-use crate::cloudflare::api::{CFResponse, CloudflareResult};
+use crate::cloudflare::api::{CFResponse, CFZonesResponse, CloudflareResult};
+use crate::cloudflare::client::CFClientError;
+use super::CloudFlareClient;
+
 /* AUTH */
 
 // pub trait CFAuth: Zone {}
@@ -22,7 +26,7 @@ use crate::cloudflare::api::{CFResponse, CloudflareResult};
 pub trait Zone {}
 pub struct WithZones {}
 impl Zone for WithZones {}
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NoZones {}
 impl Zone for NoZones {}
 
@@ -66,7 +70,7 @@ impl ZoneAuth {
 }
 
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 pub struct CloudflareAuth<Z: Zone> {
     auth_type: CloudflareAuthType,
     zone_mapping: IndexMap<String, ZoneAuth>,
@@ -167,40 +171,53 @@ impl CloudflareAuth<NoZones> {
         Ok(())
     }
 
-    pub async fn build_zones(&mut self, http_client: &reqwest::Client) -> Result<(), String> {
-        let mut request = reqwest::Request::new(Method::GET, Url::parse("https://api.cloudflare.com/client/v4/zones").unwrap());
-        let mut headers = reqwest::header::HeaderMap::with_capacity(1);
+    pub async fn build_zones(mut self, http_client: &CloudFlareClient<NoZones>) -> Result<CloudflareAuth<WithZones>, CFClientError> {
+        let url = "https://api.cloudflare.com/client/v4/zones";
+        let mut headers: HashMap<String, String> = HashMap::with_capacity(2);
         match self.auth_type {
             CloudflareAuthType::GlobalApiKey => {
                 let auth = self.zone_mapping.get("global_api_key").unwrap();     // Actually the global_api_key
-                headers.insert("X-Auth-Key", HeaderValue::from_str(&format!("{}", auth.api_token.clone())).unwrap());
-                headers.insert("X-Auth-Email", HeaderValue::from_str(auth.id.as_ref().unwrap()).unwrap());
-                request.headers_mut().extend(headers);
-                // let resp_str = http_client.execute(request).await.unwrap().text().await.unwrap();
-                let resp_bytes = http_client.execute(request).await.unwrap().bytes().await.unwrap();
-                println!("{}", String::from_utf8(resp_bytes.clone().to_vec()).unwrap());
-                let zones: CFResponse = serde_json::from_slice(&resp_bytes).unwrap();
-                let result = match zones.result() {
-                    CloudflareResult::RecordResponse(r) => unreachable!(),
-                    CloudflareResult::ZonesResponse(zones) => {
-                        for zone in zones {
-                            println!("{} -> {}", zone.name(), zone.id())
-                        }
+                headers.insert("X-Auth-Key".to_string(), format!("{}", auth.api_token.clone()));
+                headers.insert("X-Auth-Email".to_string(), auth.id.clone().unwrap());
+                let resp_pages = http_client.paginate::<(), &str>(
+                    url,
+                    reqwest::Method::GET,
+                    HashMap::new(),
+                    headers,
+                    None as Option<&()>
+                ).await;
+                let resp_pages = resp_pages.unwrap();
+                let mut map: IndexMap<String, ZoneAuth> = IndexMap::new();
+                for page in resp_pages  {
+                    let zones: CFResponse<CFZonesResponse> = serde_json::from_value(page).unwrap();
+                    for zone in zones.result() {
+                        map.extend(IndexMap::<String, ZoneAuth>::from(zone))
                     }
-                };
+                }
+                return Ok(CloudflareAuth { auth_type: self.auth_type, zone_mapping: map, phantom_data_zone: Default::default() })
             },
             CloudflareAuthType::ApiToken => {
                 unimplemented!()
             }
         }
 
-        for (zone, auth) in &self.zone_mapping {
-
-        }
-
-        Ok(())
+        // for (zone, auth) in &self.zone_mapping {
+        // 
+        // }
+        // 
+        // Ok(())
     }
     // pub fn finalize
+}
+
+impl From<&CFZonesResponse> for IndexMap<String, ZoneAuth> {
+    fn from(value: &CFZonesResponse) -> Self {
+        let mut zones: IndexMap<String, ZoneAuth> = IndexMap::new();
+        let id = value.id().to_string();
+        let name = value.name().to_string();
+        zones.insert(name.clone(), ZoneAuth::new(Some(id), name));
+        zones
+    }
 }
 
 

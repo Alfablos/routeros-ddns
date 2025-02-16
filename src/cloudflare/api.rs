@@ -8,36 +8,36 @@ use surrealdb::RecordId;
 use crate::SurrealId;
 
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(untagged)]
-pub enum CloudflareResult {
-    RecordResponse(Vec<CFRecordResponse>),
-    ZonesResponse(Vec<CFZonesResponse>)
-}
+pub trait CloudflareResult {}
+impl CloudflareResult for CFRecordResponse {}
+impl CloudflareResult for CFZonesResponse {}
 
 #[derive(Deserialize, Debug)]
-pub struct CFResponse {
+pub struct CFResponse<R: CloudflareResult> {
     errors: Vec<String>,
     messages: Vec<String>,
     success: bool,
-    pub result_info: CFPaginationInfo,
-    result: CloudflareResult
+    result_info: CFPaginationInfo,
+    result: Vec<R>
 }
 
-impl CFResponse {
-    pub fn result(&self) -> &CloudflareResult {
-        &self.result
-    }
+
+
+impl<R: CloudflareResult> CFResponse<R> {
+    pub fn errors(&self) -> &[String] { &self.errors }
+    pub fn messages(&self) -> &[String] { &self.messages }
+    pub fn success(&self) -> bool { self.success }
+    pub fn result_info(&self) -> &CFPaginationInfo { &self.result_info }
 }
 
-impl CFResponse {
-    pub fn get_result(&self) -> &CloudflareResult {
-        &self.result
-    }
-    pub fn errors(&self) -> &[String] {
-        &self.errors
-    }
+impl CFResponse<CFRecordResponse> {
+    pub fn result(&self) -> &[CFRecordResponse] { &self.result }
 }
+
+impl CFResponse<CFZonesResponse> {
+    pub fn result(&self) -> &[CFZonesResponse] { &self.result }
+}
+
 
 #[derive(Deserialize, Debug)]
 pub struct CFPaginationInfo {

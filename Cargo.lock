@@ -2011,6 +2011,7 @@ dependencies = [
  "simple_logger",
  "surrealdb",
  "tokio",
+ "url",
 ]
 
 [[package]]
