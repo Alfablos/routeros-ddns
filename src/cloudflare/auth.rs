@@ -10,18 +10,12 @@ use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize};
 use surrealdb::sql::value;
 use crate::cloudflare::api::{CFResponse, CFZonesResponse, CloudflareResult};
-use crate::cloudflare::client::CFClientError;
 use super::CloudFlareClient;
+
+use crate::{HTTPClient, HTTPClientError, HClient};
 
 /* AUTH */
 
-// pub trait CFAuth: Zone {}
-// pub struct GlobalApiKey;
-// impl CFAuth for GlobalApiKey {}
-// impl Zone for GlobalApiKey {}
-// pub struct APIToken;
-// impl CFAuth for APIToken {}
-// impl Zone for APIToken {}
 
 pub trait Zone {}
 pub struct WithZones {}
@@ -171,7 +165,7 @@ impl CloudflareAuth<NoZones> {
         Ok(())
     }
 
-    pub async fn build_zones(mut self, http_client: &CloudFlareClient<NoZones>) -> Result<CloudflareAuth<WithZones>, CFClientError> {
+    pub async fn build_zones(mut self, http_client: &HTTPClient) -> Result<CloudflareAuth<WithZones>, HTTPClientError> {
         let url = "https://api.cloudflare.com/client/v4/zones";
         let mut headers: HashMap<String, String> = HashMap::with_capacity(2);
         match self.auth_type {
@@ -181,7 +175,7 @@ impl CloudflareAuth<NoZones> {
                 headers.insert("X-Auth-Email".to_string(), auth.id.clone().unwrap());
                 let resp_pages = http_client.paginate::<(), &str>(
                     url,
-                    reqwest::Method::GET,
+                    "GET",
                     HashMap::new(),
                     headers,
                     None as Option<&()>
@@ -197,6 +191,7 @@ impl CloudflareAuth<NoZones> {
                 return Ok(CloudflareAuth { auth_type: self.auth_type, zone_mapping: map, phantom_data_zone: Default::default() })
             },
             CloudflareAuthType::ApiToken => {
+                // TODO: unimplemented
                 unimplemented!()
             }
         }
