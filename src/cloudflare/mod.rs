@@ -20,15 +20,19 @@ pub use client::CloudFlareClient;
 #[derive(Args, Clone)]
 #[group(multiple = false)]
 pub struct CloudflareCliCconfig {
+    /// A single mapping between an email and a Global API Key. Discouraged, prefer API token authentication. See https://developers.cloudflare.com/fundamentals/api/get-started/keys/ for more information.
     #[arg(
         long,
         value_name = "EMAIL:API_KEY",
         visible_aliases = ["cf-global-api-credentials", "cf-global-credentials"]
     )]
     pub cloudflare_global_api_key_credentials: Option<String>,
+
+    /// Repeatable. Mapping between A ZONE NAME and an API token with (read and) write access to that zone.
+    /// For clarifications about what a zone is and how it differs from a record see: https://www.cloudflare.com/it-it/learning/dns/glossary/dns-zone
     #[arg(
         long,
-        value_name = "ZONE_ID:API_TOKEN",
+        value_name = "ZONE_NAME:API_TOKEN",
         visible_aliases = ["cf-api-token-credentials", "cf-token-map"]
     )]
     pub cloudflare_api_token_credentials: Vec<String>,

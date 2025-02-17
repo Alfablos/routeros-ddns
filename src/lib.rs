@@ -2,8 +2,6 @@
 
 use std::fmt::{Debug, Display, Formatter};
 use std::str::FromStr;
-use config::ConfigError;
-use serde::Deserialize;
 
 
 pub mod routeros;
@@ -14,6 +12,7 @@ pub mod configuration;
 mod http;
 pub mod utils;
 
+pub use http::{HTTPClient, HTTPClientError, HClient};
 pub use configuration::cli::CLIConfig;
 pub use cloudflare::{
     CloudflareCliCconfig,

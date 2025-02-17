@@ -5,7 +5,7 @@ use clap::Parser;
 use simple_logger::SimpleLogger;
 
 
-use mikrotik_cloudflare::{routeros, configuration, CloudflareAuth, CloudFlareClient, CLIConfig};
+use mikrotik_cloudflare::{routeros, configuration, CloudflareAuth, CloudFlareClient, CLIConfig, HTTPClient};
 
 
 use routeros::{ROSAuth, ROSClient};
@@ -32,7 +32,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     
     let ros_auth = ROSAuth::try_from(&config).unwrap();
     
-    let mut cf_client = CloudFlareClient::new(cloudflare_auth);
+    let mut cf_client = CloudFlareClient::new(
+        HTTPClient::new(reqwest::Client::new()), cloudflare_auth
+    );
     
     let zones = cf_client.consolidate().await;
 
