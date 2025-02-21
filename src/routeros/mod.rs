@@ -1,12 +1,9 @@
-use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter, Write};
-use std::net::Ipv4Addr;
 use std::str::FromStr;
 use base64::Engine;
 use clap::Args;
 use indexmap::IndexMap;
 use reqwest::Method;
-use serde::de::Unexpected::Map;
 use serde::Deserialize;
 
 
@@ -22,9 +19,6 @@ const ROS_API_ADDRESS_PATH: &str = "/rest/ip/address";
 
 pub use client::ROSClient;
 pub use auth::ROSAuth;
-
-
-
 
 #[derive(Args)]
 #[group(multiple = true)]
