@@ -11,6 +11,7 @@
     #   url = "github:nix-community/fenix";
     #   inputs.nixpkgs.follows = "nixpkgs";
     # };
+    oxalica-rust.url = "github:oxalica/rust-overlay";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
@@ -20,12 +21,14 @@
       nixpkgs,
       crate2nix,
       fenix,
+      oxalica-rust,
       flake-utils
     }:
     flake-utils.lib.eachDefaultSystem (
       system:
       let
-        pkgs = import nixpkgs { inherit system; };
+        overlays = [ (import oxalica-rust) ];
+        pkgs = import nixpkgs { inherit system overlays; };
         buildRust = cargoNixOverrides:
         let
           cargoNix = pkgs.callPackage ./Cargo.nix {
@@ -46,33 +49,38 @@
 
         devShells =
           let
-              rustMixed = with pkgs; symlinkJoin {
-                name = "rust-mixed";
-                # Do NOT include rustup. Rustrover will go nuts trying to call cargo with rustup flags.
-                paths = [ rustc cargo rust-analyzer clippy cargo-watch rustfmt rustPlatform.rustcSrc ];
-                # paths = [ fenix-toolchain rustPlatform.rustcSrc ];
-              };
+              # rustMixed = with pkgs; symlinkJoin {
+              #   name = "rust-mixed";
+              #   # Do NOT include rustup. Rustrover will go nuts trying to call cargo with rustup flags.
+              #   paths = [ rustc cargo rust-analyzer clippy cargo-watch rustfmt rustPlatform.rustcSrc ];
+              #   # paths = [ fenix-toolchain rustPlatform.rustcSrc ];
+              # };
               # fenix-toolchain = fenix.packages.${system}.default.toolchain;
+              oxalica-override = pkgs.rust-bin.stable."1.84.0".default.override {
+                extensions = [ "rust-src" "clippy" "rust-analyzer" "rustfmt" ];
+              };
           in
           {
             default = pkgs.mkShell {
               # inputsFrom = [ self.packages.${system}.default ];
-              RUST_SRC_PATH = "${rustMixed}/library";
+              RUST_SRC_PATH = "${oxalica-override}/lib/rustlib/src/rust/library";
               buildInputs = with pkgs; [
                 llvmPackages.bintools
                 pkg-config
-                rustMixed
-                nodejs-slim
+                # rustMixed
+                oxalica-override
+                nodejs-slim   # For Tabby
+
+                # Since aliases don't work
+                (writeShellScriptBin "rustrover" "tmux new -d '$HOME/.local/share/JetBrains/Toolbox/apps/rustrover/bin/rustrover .'")
               ];
               shellHook = ''
-                alias rustrover="tmux new -d '$HOME/.local/share/JetBrains/Toolbox/apps/rustrover/bin/rustrover .'"
-                alias v=nvim
+                # alias rustrover="tmux new -d '$HOME/.local/share/JetBrains/Toolbox/apps/rustrover/bin/rustrover .'";
+                alias v=nvim;
 
                 echo "Rust version: $(rustc --version)"
                 echo "Cargo version: $(cargo --version)"
-                echo "Rust toolchain location: ${rustMixed}/bin"
-                echo "Rust stdlib location: ${rustMixed}/library"
-                echo "RUST_SRC_PATH (stdlib location): ${rustMixed}/library"
+                echo "RUST_SRC_PATH (stdlib location): $RUST_SRC_PATH"
               '';
             };
           };
