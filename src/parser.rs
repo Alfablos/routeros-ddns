@@ -28,7 +28,7 @@ const COMMENT_PARSE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 pub struct CommentParser {}
 
 impl CommentParser {
-    pub fn parse(comment: &str) -> Result<Vec<Domain>, CommentParserError> {
+    pub fn parse_comment(comment: &str) -> Result<Vec<Domain>, CommentParserError> {
         let r = COMMENT_PARSE_REGEX;
         let mut domains: Vec<Domain> = vec![];
         let comment_directives = r.find_iter(comment).map(|m| m.as_str()).collect::<Vec<&str>>(); // [ "@ddns(mysub.domain.com<comment=this is a comment!;ttl=360;proxied=true>,othersub.domain.com)", "@ddns(othersub2.domain.com)" ]
@@ -40,14 +40,14 @@ impl CommentParser {
                 .split(',')
                 .collect();
             for domain_config in domain_configs {
-                let parsed_domain = Self::parse_domain_config(domain_config)?;
+                let parsed_domain = Self::parse_domain_spec(domain_config)?;
                 domains.push(parsed_domain)
             }
         }
         Ok(domains)
     }
 
-    fn parse_domain_config(domain_config: &str) -> Result<Domain, CommentParserError> {
+    fn parse_domain_spec(domain_config: &str) -> Result<Domain, CommentParserError> {
         // mysub.domain.com<comment=this is a comment!;ttl=360;proxied=true>
         // or
         // othersub.domain.com
@@ -69,14 +69,14 @@ impl CommentParser {
             Some(cfg) => {
                 Ok(Domain::with_config(
                     name,
-                    Self::parse_config(cfg.as_str())?
+                    Self::parse_domain_config(cfg.as_str())?
                 ))
             }
         }
 
     }
 
-    fn parse_config(config: &str) -> Result<DomainConfig, CommentParserError> {
+    fn parse_domain_config(config: &str) -> Result<DomainConfig, CommentParserError> {
         let config: Vec<&str> = config
             .trim_start_matches('<')
             .trim_end_matches('>')

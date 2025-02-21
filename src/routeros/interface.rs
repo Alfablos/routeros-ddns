@@ -81,7 +81,7 @@ impl ROSInterface<NoDomains> {
     // - ddns:my.domain.com,my.other.domain.com
     // - some cool info in the comment ddns:m.y.domain.com,mydomain.com and other stuff
     let domains: Vec<Domain> = if let Some(comment) = self.comment.as_deref() {
-      let domains = CommentParser::parse(&comment)?;
+      let domains = CommentParser::parse_comment(&comment)?;
       for domain in &domains {
         is_valid_domain(domain.name()).map_err(|e| Error::InvalidDomainError(e.to_string()))?
       }
