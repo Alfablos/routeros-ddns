@@ -1,6 +1,5 @@
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use clap::value_parser;
 use config::Map;
 use ipnetwork::Ipv4Network;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
@@ -9,7 +8,11 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt::format;
 use std::net::Ipv4Addr;
-
+use std::sync::Arc;
+use surrealdb::engine::any::Any;
+use surrealdb::opt::IntoQuery;
+use surrealdb::Surreal;
+use crate::ddns::Subdomain;
 use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH};
 
 use crate::routeros::address::ROSIpAddress;
@@ -17,6 +20,8 @@ use crate::routeros::auth::ROSAuth;
 use crate::routeros::interface::{NoDomains, ROSInterface, WithDomains};
 use crate::routeros::Error;
 use crate::routeros::Error::AddressNotFoundForInterfaceError;
+
+use crate::DB_INTERFACES_TABLE;
 
 pub struct ROSClient {
   endpoint: String,
@@ -27,9 +32,14 @@ impl ROSClient {
   // TODO: review!
   pub async fn get_ip_mapping(
     &self,
-    config: &config::Config,
-  ) -> Result<HashMap<Ipv4Addr, Vec<String>>, Error> {
-    let provided_interface_mapping = config.get_table("interface_mapping").unwrap();
+    db: Arc<Surreal<Any>>,
+    config: &config::Config
+  ) -> Result<HashMap<Ipv4Addr, Vec<Subdomain>>, Error> {
+    let mut db_response = db.query(r#"SELECT VALUE name from $table"#)
+        .bind(("table", DB_INTERFACES_TABLE))
+        .await?;
+    let provided_interfaces: Vec<String> = db_response.take(0)?;
+
     let local_interfaces: Vec<String> = self
       .get_interfaces()
       .await?
@@ -39,42 +49,36 @@ impl ROSClient {
 
     // Interfaces check
     // TODO: with HashSet
-    for interface in provided_interface_mapping.keys() {
-      if !local_interfaces.contains(interface) {
+    for interface in &provided_interfaces {
+      if !(&local_interfaces).contains(&interface) {
         return Err(Error::InterfaceNotFoundError(interface.to_string()));
       }
     }
 
     // ==> Interface Mapping
-    let mut interface_mapping: HashMap<String, Vec<String>> = HashMap::new();
+    let mut interface_mapping: HashMap<String, Vec<Subdomain>> = HashMap::new();
 
     // From config
-    for (interface, domains) in provided_interface_mapping.into_iter() {
-      let domains = domains
-        .into_array()
-        // It's already a vector from configuration build
-        .unwrap()
-        .into_iter()
-        .map(|d| d.into_string().unwrap())
-        .collect::<Vec<String>>();
+    for interface in provided_interfaces.into_iter() {
+      let mut subdomains = db.query(r#"SELECT VALUE ->handles->subdomains.* FROM interfaces:$interface"#)
+          .bind(("interface", interface.clone()))
+          .await?;
+      let subdomains: Vec<Subdomain> = subdomains.take(0)?;
 
       // interface_mapping starts empty and interfaces are unique in the Indexmap::Map, no need to check for already existing values
-      let _ = interface_mapping.insert(interface, domains);
+      let _ = interface_mapping.insert(interface, subdomains);
     }
 
-    // From RouterOS (annotations)
-    if !&config.get_bool("ignore_annotations").unwrap() {
+    // Getting mapping for the same interface via multiple sources (cli, env, annotations, file is allowed
+    // but a precedence mechanism will take place
+    if !config.get_bool("ignore_annotations").unwrap() {
       for (interface, domains) in self.get_interface_mapping().await?.into_iter() {
-        if let Some(already_mapped) = interface_mapping.insert(interface.clone(), domains) {
-          return Err(Error::DuplicateInterfaceNameDetectedError(
-                        format!("Interface {} mapped both via CLI/env and annotation. Only one source for each interface is allowed.", interface)
-                    ));
-        }
+        let _ = interface_mapping.insert(interface.clone(), domains);
       }
     }
-
+    
     // ==> IP Mapping
-    let mut ip_mapping: HashMap<Ipv4Addr, Vec<String>> = HashMap::new();
+    let mut ip_mapping: HashMap<Ipv4Addr, Vec<Subdomain>> = HashMap::new();
 
     // for the build interface mapping get the IP on that interface from /ip/address
     let address_mapping = self.get_address_mapping().await?;
@@ -131,30 +135,36 @@ impl ROSClient {
     Ok(addresses)
   }
 
-  /// Reads the annotations on RouterOS interfaces loogking for the pattern ddns:$domain1,$domain2...
+  /// Reads the annotations on RouterOS interfaces
   /// *Only for autodiscovery*
-  pub async fn get_interface_mapping(&self) -> Result<Map<String, Vec<String>>, Error> {
-    let mut mapping: Map<String, Vec<String>> = Map::new();
+  pub async fn get_interface_mapping(&self) -> Result<Map<String, Vec<Subdomain>>, Error> {
+    let mut mapping: Map<String, Vec<Subdomain>> = Map::new();
 
     for interface in self.get_interfaces().await?.into_iter() {
       log::trace!("Working on interface {}", interface.name());
-      // Only want relevant interfaces
-      if interface.domains().len() != 0 {
-        log::trace!(
-          "Interface {} has domains [{}]",
-          interface.name(),
-          interface.domains().iter().map(|d| d.name()).collect::<Vec<&str>>().join(", ")
-        );
-        // Make sure names are unique
-        if let Some(_already) = mapping.insert(interface.name().to_string(), interface.domains().into_iter()
-            .map(|d| d.name().to_string()).collect()) {
-          return Err(Error::DuplicateInterfaceNameDetectedError(
-            interface.name().to_string(),
-          ));
-        }
+
+      let subdomains: Vec<Subdomain> = interface
+          .domains()
+          .into_iter()
+          .map(|s| {
+            log::trace!("Found subdomain {} for interface {}", s.name(), interface.name());
+            s.clone()
+          })
+          .collect();
+
+      if subdomains.is_empty() {
+        log::trace!("No domains found for interface {}", interface.name());
+        continue
+      }
+
+      // Make sure names are unique
+      let if_name = interface.name().to_string();
+      if let Some(_already) = mapping.insert(if_name, subdomains) {
+        return Err(Error::DuplicateInterfaceNameDetectedError(
+          interface.name().to_string(),
+        ));
       }
     }
-
     Ok(mapping)
   }
 

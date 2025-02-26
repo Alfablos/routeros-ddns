@@ -92,38 +92,6 @@ pub struct CFRecordResponse {
   r#type: String,
 }
 
-/*
-// Trying to fix
-// Error: Db(Serialization("untagged and internally tagged enums do not support enum input"))
-
-#[derive(Deserialize, Serialize, Debug, Clone)]
-#[serde(untagged)]
-pub enum CFRecordIdVar {
-    RecordId(RecordId),
-    String(String),
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone)]
-pub struct CFRecordId {
-    id: CFRecordIdVar,
-}
-
-impl From<String> for CFRecordId {
-    fn from(value: String) -> Self {
-        Self { id: CFRecordIdVar::String(value) }
-    }
-}
-
-impl From<&CFRecordId> for RecordId {
-    fn from(value: &CFRecordId) -> Self {
-        match &value.id {
-            CFRecordIdVar::RecordId(r) => r.clone(),
-            CFRecordIdVar::String(s) => RecordId::from((CFRecord::TABLE_NAME, s.clone())),
-        }
-    }
-}
-
-*/
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct CFRecord {
@@ -163,12 +131,6 @@ impl CFRecord {
 impl From<CFRecordResponse> for CFRecord {
   fn from(value: CFRecordResponse) -> Self {
     let CFRecordResponse {
-      created_on,
-      meta,
-      modified_on,
-      proxiable,
-      comment_modified_on,
-      tags_modified_on,
       id,
       content,
       name,
@@ -176,6 +138,7 @@ impl From<CFRecordResponse> for CFRecord {
       tags,
       ttl,
       r#type,
+      ..
     } = value;
 
     CFRecord {

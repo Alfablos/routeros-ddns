@@ -4,8 +4,8 @@ use std::sync::LazyLock;
 use regex::{Match, Regex};
 use surrealdb::sql::parse;
 use crate::ddns;
-use crate::ddns::{Domain, DomainConfig};
-use crate::parser::CommentParserError::{InvalidTTLValue, ValidationError};
+use crate::ddns::{Subdomain, SubdomainConfig};
+use crate::parser::DomainParserError::{InvalidTTLValue, ValidationError};
 use crate::validators::Error as ValidatorsError;
 use crate::validators;
 
@@ -25,12 +25,12 @@ const COMMENT_PARSE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 
 
 
-pub struct CommentParser {}
+pub struct DomainParser {}
 
-impl CommentParser {
-    pub fn parse_comment(comment: &str) -> Result<Vec<Domain>, CommentParserError> {
+impl DomainParser {
+    pub fn parse_comment(comment: &str) -> Result<Vec<Subdomain>, DomainParserError> {
         let r = COMMENT_PARSE_REGEX;
-        let mut domains: Vec<Domain> = vec![];
+        let mut domains: Vec<Subdomain> = vec![];
         let comment_directives = r.find_iter(comment).map(|m| m.as_str()).collect::<Vec<&str>>(); // [ "@ddns(mysub.domain.com<comment=this is a comment!;ttl=360;proxied=true>,othersub.domain.com)", "@ddns(othersub2.domain.com)" ]
 
         for directive_str in comment_directives {
@@ -47,27 +47,32 @@ impl CommentParser {
         Ok(domains)
     }
 
-    fn parse_domain_spec(domain_config: &str) -> Result<Domain, CommentParserError> {
+    pub fn parse_domain_spec(domain_config: &str) -> Result<Subdomain, DomainParserError> {
         // mysub.domain.com<comment=this is a comment!;ttl=360;proxied=true>
         // or
         // othersub.domain.com
         let captures = DOMAIN_CONFIG_PARSE_REGEX.captures(domain_config)
-            .ok_or(CommentParserError::InvalidDomainSpec(domain_config.to_string()))?;
+            .ok_or(DomainParserError::InvalidDomainSpec(domain_config.to_string()))?;
 
+        log::debug!("Parsing domain {:?}", &captures);
+        
         let name = captures.name("domain")
             .map(|ma| ma.as_str().to_string())
-            .ok_or(CommentParserError::InvalidDomainSpec(domain_config.to_string()))?;
+            .ok_or(DomainParserError::InvalidDomainSpec(domain_config.to_string()))?;
         
 
         if let Err(e) = validators::is_valid_domain(&name) {
-            return Err(CommentParserError::ValidationError(e))
+            return Err(DomainParserError::ValidationError(e))
         }
         
         
         match captures.name("config") {
-            None => Ok(Domain::new(name)),
+            None => {
+                log::debug!("No configuration provided for domain {name}, using defaults...");
+                Ok(Subdomain::new(name))
+            },
             Some(cfg) => {
-                Ok(Domain::with_config(
+                Ok(Subdomain::with_config(
                     name,
                     Self::parse_domain_config(cfg.as_str())?
                 ))
@@ -76,7 +81,7 @@ impl CommentParser {
 
     }
 
-    fn parse_domain_config(config: &str) -> Result<DomainConfig, CommentParserError> {
+    fn parse_domain_config(config: &str) -> Result<SubdomainConfig, DomainParserError> {
         let config: Vec<&str> = config
             .trim_start_matches('<')
             .trim_end_matches('>')
@@ -99,7 +104,7 @@ impl CommentParser {
             .map(|s| s.split('=').collect::<Vec<&str>>()[1]);
         let proxied = if let Some(proxied) = proxied {
             Some(proxied.parse::<bool>()
-                .map_err(|_| CommentParserError::InvalidProxiedValue(proxied.to_string()))?)
+                .map_err(|_| DomainParserError::InvalidProxiedValue(proxied.to_string()))?)
         } else { None };
 
         let comment = config
@@ -107,33 +112,33 @@ impl CommentParser {
             .find(|s| s.starts_with("comment"))
             .map(|s| s.to_string());
         
-        Ok(DomainConfig::new(ttl, proxied, comment))
+        Ok(SubdomainConfig::new(ttl, proxied, comment))
     }
 }
 
 
 #[derive(Debug)]
-pub enum CommentParserError {
+pub enum DomainParserError {
     InvalidDomainSpec(String),
     ValidationError(crate::validators::Error),
     InvalidTTLValue(String),
     InvalidProxiedValue(String),
 }
 
-impl Display for CommentParserError {
+impl Display for DomainParserError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            CommentParserError::InvalidDomainSpec(s) => {
+            DomainParserError::InvalidDomainSpec(s) => {
                 write!(f, "Malformed domain specification. A ddns directive was passed in but I was unable to decode it. Value: {}\n", s)?;
                 write!(f, "Valid configurations are, for example, `@ddns(mysub.domain.com)`, `@ddns(mysub.domain.com<ttl=60>)` or `mysub.domain.com<comment=a comment;ttl=360;proxied=true>)`")
             },
-            CommentParserError::ValidationError(ve) => write!(f, "Validation error while parsing: {ve}"),
-            CommentParserError::InvalidTTLValue(ttl) => write!(f, "Unable to parse TTL value as u32: {ttl}"),
-            CommentParserError::InvalidProxiedValue(proxied) => write!(f, "Unable to parse `proxied` value as boolean: {proxied}"),
+            DomainParserError::ValidationError(ve) => write!(f, "Validation error while parsing: {ve}"),
+            DomainParserError::InvalidTTLValue(ttl) => write!(f, "Unable to parse TTL value as u32: {ttl}"),
+            DomainParserError::InvalidProxiedValue(proxied) => write!(f, "Unable to parse `proxied` value as boolean: {proxied}"),
         }
     }
 }
 
-impl std::error::Error for CommentParserError {
+impl std::error::Error for DomainParserError {
     
 }

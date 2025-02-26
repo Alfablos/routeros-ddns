@@ -63,7 +63,7 @@
           {
             default = pkgs.mkShell {
               # inputsFrom = [ self.packages.${system}.default ];
-              RUST_SRC_PATH = "${oxalica-override}/lib/rustlib/src/rust/library";
+              RUST_SRC_PATH = "${oxalica-override}/lib/rustlib/src/rust";
               buildInputs = with pkgs; [
                 llvmPackages.bintools
                 pkg-config

@@ -1,41 +1,78 @@
+use std::cmp::Ordering;
+use std::fmt::{Display, Formatter};
+use std::net::ToSocketAddrs;
+use std::sync::Arc;
+use config::{Map, Value};
 use serde::{Deserialize, Serialize};
+use surrealdb::kvs::Val;
+use surrealdb::{RecordId, Surreal};
 use crate::routeros::{ROSAuth, ROSClient};
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct Domain {
+use crate::configuration::Source;
+
+
+#[derive(serde::Serialize, Deserialize, Debug, Clone, Eq, Hash)]
+pub struct Subdomain {
+  id: RecordId,
   name: String,
-  #[serde(flatten)]
-  config: Option<DomainConfig>
-}
-
-impl Domain {
-  pub fn config(&self) -> &Option<DomainConfig> {
-    &self.config
-  }
+  config: Option<SubdomainConfig>,
 }
 
 
-impl Domain {
-  pub fn new(name: String) -> Self {
-    Self { name, config: None }
+impl Subdomain
+{
+  pub fn new<S: ToString + Clone>(name: S) -> Self {
+    Self {
+      id: RecordId::from(("subdomains", name.clone().to_string())),
+      name: name.to_string(),
+      config: None
+    }
   }
-  pub fn with_config(name: String, config: DomainConfig) -> Self {
-    let DomainConfig { ttl, proxied, comment } = config;
-    Self { name, config: Some(DomainConfig { ttl, proxied, comment }) }
+  pub fn with_config<S: ToString>(name: S, config: SubdomainConfig ) -> Self {
+    let SubdomainConfig { ttl, proxied, comment } = config;
+    Self {
+      id: RecordId::from(("subdomains", name.to_string().clone())),
+      name: name.to_string(),
+      config: Some(SubdomainConfig { ttl, proxied, comment }) }
   }
   pub fn name(&self) -> &str {
     &self.name
   }
+  pub fn config(&self) -> Option<&SubdomainConfig> {
+    self.config.as_ref()
+  }
+  pub fn id(&self) -> &RecordId {
+    &self.id
+  }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct DomainConfig {
+
+impl Display for Subdomain {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    write!(f, "{}", self.name)?;
+    if let Some(config) = &self.config {
+      write!(f, "{}", config)?;
+    }
+    Ok(())
+  }
+}
+
+impl PartialEq for Subdomain {
+  fn eq(&self, other: &Self) -> bool {
+    self.name == other.name && self.config == other.config
+  }
+}
+
+
+
+#[derive(Serialize, Deserialize, Debug, Clone, Eq, Hash)]
+pub struct SubdomainConfig {
   ttl: Option<u32>,
   proxied: Option<bool>,
   comment: Option<String>
 }
 
-impl DomainConfig {
+impl SubdomainConfig {
   pub fn new(ttl: Option<u32>, proxied: Option<bool>, comment: Option<String>) -> Self {
     Self { ttl, proxied, comment }
   }
@@ -45,8 +82,126 @@ impl DomainConfig {
   pub fn proxied(&self) -> &Option<bool> {
     &self.proxied
   }
-  pub fn comment(&self) -> &Option<String> {
-    &self.comment
+  pub fn comment(&self) -> Option<&String> {
+    self.comment.as_ref()
+  }
+}
+
+impl Display for SubdomainConfig {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    write!(f, "<")?;
+    if let Some(ttl) = self.ttl {
+      write!(f, "ttl={};",ttl)?;
+    }
+    if let Some(proxied) = self.proxied {
+      write!(f, "proxied={};",proxied)?;
+    }
+    if let Some(comment) = &self.comment {
+      write!(f, "comment={}",comment)?;
+    }
+    write!(f, ">")
+  }
+}
+
+
+impl PartialEq for SubdomainConfig {
+  fn eq(&self, other: &Self) -> bool {
+    self.ttl == other.ttl &&
+        self.proxied == other.proxied &&
+        self.comment == other.comment
+  }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Interface {
+  id: RecordId,
+  name: String
+}
+
+impl Interface {
+  pub fn new(name: String) -> Self {
+    Interface {
+      id: RecordId::from(("interfaces", name.clone())),
+      name
+    }
+  }
+  pub fn id(&self) -> &RecordId {
+    &self.id
+  }
+  pub fn name(&self) -> &str {
+    &self.name
+  }
+}
+
+impl std::fmt::Display for Interface {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    write!(f, "{}", &self.name)
+  }
+}
+
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Handles {
+  id: RecordId,
+  #[serde(rename = "in")]
+  interface: RecordId,
+  #[serde(rename = "out")]
+  subdomain: RecordId,
+  source: Source
+}
+
+
+impl Handles {
+  pub fn new(interface_id: RecordId, subdomain_id: RecordId, source: Source) -> Self {
+    let subdomain_id_key = subdomain_id.key().to_string();
+    let clean_subdomain_id_key = subdomain_id_key
+        .trim_start_matches('⟨')
+        .trim_end_matches('⟩');
+    Self {
+      id: RecordId::from(("handles", clean_subdomain_id_key)),
+      interface: interface_id,
+      subdomain: subdomain_id,
+      source
+    }
+  }
+  pub fn interface(&self) -> String {
+    self.interface.key().to_string()
+  }
+  pub fn subdomain(&self) -> String {
+    self.subdomain.key().to_string()
+  }
+  pub fn id(&self) -> &RecordId {
+    &self.id
+  }
+}
+
+impl Eq for Handles {}
+
+impl PartialEq<Self> for Handles {
+  fn eq(&self, other: &Self) -> bool {
+    self.id.eq(&other.id)
+  }
+}
+
+impl PartialOrd<Self> for Handles {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.interface.cmp(&other.interface))
+  }
+}
+
+impl Ord for Handles {
+  fn cmp(&self, other: &Self) -> Ordering {
+    self.interface.cmp(&other.interface)
+  }
+}
+
+impl std::fmt::Display for Handles {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    write!(f,
+           "{} -> handles -> {}",
+           self.interface.key(),
+           self.subdomain.key()
+    )
   }
 }
 

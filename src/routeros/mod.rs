@@ -60,6 +60,7 @@ pub enum Error {
         method: Method,
     },
     HTTPClientBuildError(String),
+    DatabaseError(surrealdb::Error),
     DeserializationError(serde_json::Error),
     UnimplementedMethod(Method),
     UnimplementedProtocol(String),
@@ -97,10 +98,15 @@ impl Display for Error {
             Error::InterfaceNotFoundError(ifname) => write!(f, "Interface {} was not found on the router", ifname),
             Error::AddressNotFoundForInterfaceError(interface) => write!(f, "An IP address was not found for interface {}", interface),
             Error::InternalError(source) => write!(f, "Internal error: {}", source),
+            Error::DatabaseError(e) => write!(f, "Database error: {e}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
 
-
+impl From<surrealdb::Error> for Error {
+    fn from(serr: surrealdb::Error) -> Self {
+        Error::DatabaseError(serr)
+    }
+}

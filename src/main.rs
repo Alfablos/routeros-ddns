@@ -1,7 +1,9 @@
 use clap::Parser;
 use simple_logger::SimpleLogger;
 use std::str::FromStr;
-
+use std::sync::Arc;
+use surrealdb::Surreal;
+use surrealdb::opt::auth::Root;
 use mikrotik_cloudflare::{
   configuration, routeros, CLIConfig, CloudFlareClient, CloudflareAuth, HTTPClient,
 };
@@ -11,7 +13,30 @@ use routeros::{ROSAuth, ROSClient};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+  let db = surrealdb::engine::any::connect("ws://10.0.100.10:8000")
+      .await?;
+  db.signin(Root{
+    username: "root",
+    password: "password"
+  }).await?;
+
+  db
+      .query("BEGIN TRANSACTION")
+      .query("DEFINE NAMESPACE IF NOT EXISTS ddns2;")
+      .query("USE NAMESPACE ddns2")
+      .query("DEFINE DATABASE IF NOT EXISTS ddns2;")
+      .query("USE DATABASE ddns2")
+      .query("DEFINE TABLE IF NOT EXISTS interfaces")
+      .query("DEFINE TABLE IF NOT EXISTS subdomains")
+      .query("DEFINE TABLE IF NOT EXISTS handles TYPE RELATION FROM interfaces TO subdomains")
+      .query("COMMIT TRANSACTION")
+      .await?;
+  db.use_ns("ddns2").use_db("ddns2").await?;
+
+  let db = Arc::new(db);
+
   let cli = CLIConfig::parse();
+  
   SimpleLogger::new()
     .with_colors(true)
     .with_level(cli.log_level)
@@ -19,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .init()
     .unwrap();
 
-  let config = configuration::build_config(&cli).await;
+  let config = configuration::build_config(&cli, Arc::clone(&db)).await;
   if config.is_err() {
     eprintln!("Configuration error: {}", config.err().unwrap());
     std::process::exit(3);
@@ -46,3 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   Ok(())
 }
+
+
+
+
