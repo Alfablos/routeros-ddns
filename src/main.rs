@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .init()
     .unwrap();
 
-  let config = configuration::build_config(&cli, Arc::clone(&db)).await;
+  let config = configuration::init(&cli, Arc::clone(&db)).await;
   if config.is_err() {
     eprintln!("Configuration error: {}", config.err().unwrap());
     std::process::exit(3);
@@ -60,12 +60,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   let zones = cf_client.consolidate().await;
 
-  // let ros_client = ROSClient::try_from(ros_auth)?;
+  let ros_client = ROSClient::try_from(ros_auth)?;
 
-  // match &ros_client.get_ip_mapping(&config).await {
-  //     Ok(map) => println!("{:#?}", map),
-  //     Err(e) => eprintln!("{}", e)
-  // }
+  match &ros_client.get_ip_mapping(Arc::clone(&db), &config).await {
+      Ok(map) => println!("{:#?}", map),
+      Err(e) => eprintln!("{}", e)
+  }
 
   // println!("{:#?}", config);
 

@@ -15,24 +15,30 @@ use crate::configuration::Source;
 pub struct Subdomain {
   id: RecordId,
   name: String,
+  enabled: bool,
+  source: Source,
   config: Option<SubdomainConfig>,
 }
 
 
 impl Subdomain
 {
-  pub fn new<S: ToString + Clone>(name: S) -> Self {
+  pub fn new<S: ToString + Clone>(name: &S, source: Source) -> Self {
     Self {
       id: RecordId::from(("subdomains", name.clone().to_string())),
       name: name.to_string(),
+      enabled: true,
+      source,
       config: None
     }
   }
-  pub fn with_config<S: ToString>(name: S, config: SubdomainConfig ) -> Self {
+  pub fn with_config<S: ToString>(name: &S, config: SubdomainConfig, source: Source ) -> Self {
     let SubdomainConfig { ttl, proxied, comment } = config;
     Self {
       id: RecordId::from(("subdomains", name.to_string().clone())),
       name: name.to_string(),
+      enabled: true,
+      source,
       config: Some(SubdomainConfig { ttl, proxied, comment }) }
   }
   pub fn name(&self) -> &str {
@@ -43,6 +49,18 @@ impl Subdomain
   }
   pub fn id(&self) -> &RecordId {
     &self.id
+  }
+  pub fn source(&self) -> &Source {
+    &self.source
+  }
+  pub fn enabled(&self) -> bool {
+    self.enabled
+  }
+  pub fn enable(&mut self) {
+    self.enabled = true;
+  }
+  pub fn disable(&mut self) {
+    self.enabled = false;
   }
 }
 
@@ -112,17 +130,21 @@ impl PartialEq for SubdomainConfig {
   }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Interface {
   id: RecordId,
-  name: String
+  name: String,
+  enabled: bool,
+  source: Source
 }
 
 impl Interface {
-  pub fn new(name: String) -> Self {
+  pub fn new(name: String, source: Source) -> Self {
     Interface {
       id: RecordId::from(("interfaces", name.clone())),
-      name
+      name,
+      enabled: true,
+      source
     }
   }
   pub fn id(&self) -> &RecordId {
@@ -130,6 +152,18 @@ impl Interface {
   }
   pub fn name(&self) -> &str {
     &self.name
+  }
+  pub fn source(&self) -> &Source {
+    &self.source
+  }
+  pub fn enabled(&self) -> bool {
+    self.enabled
+  }
+  pub fn enable(&mut self) {
+    self.enabled = true;
+  }
+  pub fn disable(&mut self) {
+    self.enabled = false;
   }
 }
 
@@ -205,4 +239,21 @@ impl std::fmt::Display for Handles {
   }
 }
 
+
+#[derive(Serialize, Deserialize)]
+pub struct IPContent {
+  id: RecordId,
+  content: String,
+  #[serde(skip_serializing)]
+  ip_version: u8
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct HasIp {
+  id: RecordId,
+  #[serde(rename = "in")]
+  interface: RecordId,
+  #[serde(rename = "out")]
+  ip: RecordId
+}
 

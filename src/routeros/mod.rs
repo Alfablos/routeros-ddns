@@ -19,6 +19,7 @@ const ROS_API_ADDRESS_PATH: &str = "/rest/ip/address";
 
 pub use client::ROSClient;
 pub use auth::ROSAuth;
+use crate::parser::DomainParserError;
 
 #[derive(Args)]
 #[group(multiple = true)]
@@ -76,6 +77,7 @@ pub enum Error {
     InterfaceNotFoundError(String),
     AddressNotFoundForInterfaceError(String),
     InternalError(String),
+    ParseError(DomainParserError),
 }
 
 impl Display for Error {

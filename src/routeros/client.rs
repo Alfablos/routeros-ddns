@@ -4,15 +4,16 @@ use config::Map;
 use ipnetwork::Ipv4Network;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client as HttpClient, Method, Response};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::format;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::IntoQuery;
-use surrealdb::Surreal;
-use crate::ddns::Subdomain;
+use surrealdb::{Connection, Surreal};
+use url::Url;
+use crate::ddns::{Interface, Subdomain};
 use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH};
 
 use crate::routeros::address::ROSIpAddress;
@@ -21,27 +22,46 @@ use crate::routeros::interface::{NoDomains, ROSInterface, WithDomains};
 use crate::routeros::Error;
 use crate::routeros::Error::AddressNotFoundForInterfaceError;
 
-use crate::DB_INTERFACES_TABLE;
+use crate::{db, HClient};
+use db::DB_INTERFACES_TABLE;
+use crate::configuration::Source;
 
-pub struct ROSClient {
-  endpoint: String,
-  client: HttpClient,
+#[derive(Deserialize)]
+struct InterfaceNameResponse {
+  name: String
 }
 
-impl ROSClient {
+impl InterfaceNameResponse {
+  fn inner(self) -> String {
+    self.name
+  }
+}
+
+
+/// Reads from RouterOS and
+/// 1. Writes on the DB the mapping between interfaces and subdomains.
+/// 2. Writes on the DB the mapping between interfaces and IP addresses.
+pub struct ROSClient<C: Connection> {
+  endpoint: String,
+  client: HttpClient,
+  db: Arc<Surreal<C>>
+}
+
+impl<C: Connection> ROSClient<C> {
   // TODO: review!
   pub async fn get_ip_mapping(
     &self,
     db: Arc<Surreal<Any>>,
     config: &config::Config
-  ) -> Result<HashMap<Ipv4Addr, Vec<Subdomain>>, Error> {
-    let mut db_response = db.query(r#"SELECT VALUE name from $table"#)
-        .bind(("table", DB_INTERFACES_TABLE))
+  )
+    -> Result<HashMap<Ipv4Addr, Vec<Subdomain>>, Error> {
+    let mut db_response = db.query(r#"SELECT VALUE name from type::table($iftable)"#)
+        .bind(("iftable", DB_INTERFACES_TABLE))
         .await?;
     let provided_interfaces: Vec<String> = db_response.take(0)?;
 
     let local_interfaces: Vec<String> = self
-      .get_interfaces()
+      .get_interfaces_with_domains()
       .await?
       .into_iter()
       .map(|i| i.name().to_string())
@@ -49,6 +69,8 @@ impl ROSClient {
 
     // Interfaces check
     // TODO: with HashSet
+
+		
     for interface in &provided_interfaces {
       if !(&local_interfaces).contains(&interface) {
         return Err(Error::InterfaceNotFoundError(interface.to_string()));
@@ -60,10 +82,13 @@ impl ROSClient {
 
     // From config
     for interface in provided_interfaces.into_iter() {
-      let mut subdomains = db.query(r#"SELECT VALUE ->handles->subdomains.* FROM interfaces:$interface"#)
+      let mut subdomains = db.query(r#"SELECT VALUE ->handles->subdomains.* FROM type::thing(interfaces, $interface)"#)
           .bind(("interface", interface.clone()))
           .await?;
-      let subdomains: Vec<Subdomain> = subdomains.take(0)?;
+      let subdomains: Vec<Subdomain> = subdomains.take::<Vec<Vec<Subdomain>>>(0)?
+          .into_iter()
+          .flatten()
+          .collect();
 
       // interface_mapping starts empty and interfaces are unique in the Indexmap::Map, no need to check for already existing values
       let _ = interface_mapping.insert(interface, subdomains);
@@ -97,7 +122,7 @@ impl ROSClient {
   }
 }
 
-impl ROSClient {
+impl<C: Connection> ROSClient<C> {
   /// Maps interfaces to their respective IP addresses, only if they have one
   async fn get_address_mapping(&self) -> Result<HashMap<String, Ipv4Network>, Error> {
     let mut address_mapping: HashMap<String, Ipv4Network> = HashMap::new();
@@ -118,7 +143,7 @@ impl ROSClient {
 
   /// Lists all the addresses from the RouterOS address table
   async fn get_addresses(&self) -> Result<Vec<ROSIpAddress>, Error> {
-    let addresses = self.call(Method::GET, ROS_API_ADDRESS_PATH, None as Option<&str>);
+    let addresses = self.call(Method::GET, ROS_API_ADDRESS_PATH, HashMap::new(), None as Option<&str>);
 
     let addresses =
       serde_json::from_str::<Vec<ROSIpAddress>>(&addresses.await.unwrap().text().await.unwrap())
@@ -135,43 +160,41 @@ impl ROSClient {
     Ok(addresses)
   }
 
-  /// Reads the annotations on RouterOS interfaces
-  /// *Only for autodiscovery*
-  pub async fn get_interface_mapping(&self) -> Result<Map<String, Vec<Subdomain>>, Error> {
-    let mut mapping: Map<String, Vec<Subdomain>> = Map::new();
 
-    for interface in self.get_interfaces().await?.into_iter() {
-      log::trace!("Working on interface {}", interface.name());
 
-      let subdomains: Vec<Subdomain> = interface
-          .domains()
-          .into_iter()
-          .map(|s| {
-            log::trace!("Found subdomain {} for interface {}", s.name(), interface.name());
-            s.clone()
-          })
-          .collect();
-
-      if subdomains.is_empty() {
-        log::trace!("No domains found for interface {}", interface.name());
-        continue
-      }
-
-      // Make sure names are unique
-      let if_name = interface.name().to_string();
-      if let Some(_already) = mapping.insert(if_name, subdomains) {
-        return Err(Error::DuplicateInterfaceNameDetectedError(
-          interface.name().to_string(),
-        ));
-      }
-    }
-    Ok(mapping)
-  }
-
-  /// Lists all available RouterOS interfaces
-  pub(crate) async fn get_interfaces(&self) -> Result<Vec<ROSInterface<WithDomains>>, Error> {
+  pub(crate) async fn get_interface_names(&self) -> Result<Vec<String>, Error>{
+    let props = Vec::from(["name"]);
+    let data: HashMap<&str, Vec<&str>> = HashMap::from([(".proplist", props)]);
+    let url = ROS_API_INTERFACE_PATH.to_string() + "/print";
+    
     let resp = self
-      .call(Method::GET, ROS_API_INTERFACE_PATH, None as Option<&str>)
+        .call(
+          Method::POST,
+          &url,
+          HashMap::new(),
+          Some(&data)
+        )
+        .await?;
+        
+    Ok(resp.json::<Vec<InterfaceNameResponse>>()   // RouterOS returns [{"name": "ether1"},{"name": "ether2"},{"name": "ether3"}]
+        .await
+        .map_err(|e| Error::HTTPClientError { source: e, url, method: Method::POST })?
+        .into_iter()
+        .map(InterfaceNameResponse::inner)
+        .collect::<Vec<String>>())
+  }
+  
+  pub async fn upload_interface_mapping(&self) -> Result<(), Error> {
+    for (interface, subdomains) in self.get_interface_mapping().await? {
+      db::upsert_mapping(Arc::clone(&self.db), interface, &subdomains, Source::Annotation).await?
+    }
+    Ok(())
+  }
+  
+  /// Parses RouterOS interfaces and returns annotated ones with their subdomains
+  pub(crate) async fn get_interface_mapping(&self) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
+    let resp = self
+      .call(Method::GET, ROS_API_INTERFACE_PATH, HashMap::new(), None as Option<&str>)
       .await?;
 
     let text = resp.text().await;
@@ -183,29 +206,38 @@ impl ROSClient {
       });
     }
 
-    let interfaces_no_domain = serde_json::from_str::<Vec<ROSInterface<NoDomains>>>(&text.unwrap())
+    let ros_interfaces = serde_json::from_str::<Vec<ROSInterface>>(&text.unwrap())
       .map_err(|e| Error::DeserializationError(e))?;
 
-    let mut interfaces_with_domains: Vec<ROSInterface<WithDomains>> = vec![];
+    let mut mapping: HashMap<Interface, Vec<Subdomain>> = HashMap::with_capacity(ros_interfaces.len());
 
-    for interface_no_domain in interfaces_no_domain {
-      let with_domains = interface_no_domain
-        .parse_domains()
-        .map_err(|e| Error::ROSInterfaceError(e))?;
-
-      interfaces_with_domains.push(with_domains);
+    for interface in ros_interfaces {
+      if let Some(single_mapping) = interface.parse_domains()
+          .map_err(|e| Error::ParseError(e))? {
+        mapping.extend(single_mapping);
+      }
     }
 
-    Ok(interfaces_with_domains)
+    Ok(mapping)
   }
 
   async fn call<T: Serialize + ?Sized>(
     &self,
     method: Method,
     path: impl AsRef<str>,
+    query_params: HashMap<&str, &str>,
     data: Option<&T>,
-  ) -> Result<Response, Error> {
-    let url = self.endpoint.clone() + path.as_ref();
+  )
+    -> Result<Response, Error> {
+    let url_string = self.endpoint.clone() + path.as_ref();
+    let mut url: Url = Url::parse(&url_string)
+        .map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
+    
+    if query_params.len() != 0 {
+      url = reqwest::Url::parse_with_params(&url_string, query_params)
+          .map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
+    }
+    
     match method {
       Method::GET => {
         log::debug!("Calling {url}");
@@ -216,7 +248,7 @@ impl ROSClient {
           .await
           .map_err(|e| Error::HTTPClientError {
             source: e,
-            url: url.clone(),
+            url: url.to_string(),
             method,
           });
 
@@ -232,59 +264,58 @@ impl ROSClient {
       }
 
       Method::POST => {
-        let mut req = self.client.post(&url);
+        let mut req = self.client.post(url.as_str());
 
         if let Some(data) = data {
-          req = req.json(data)
+          req = req.json(data);
         }
 
         let resp = req.send().await;
         if resp.is_err() {
           Err(Error::HTTPClientError {
             source: resp.unwrap_err(),
-            url,
+            url: url.to_string(),
             method,
           })
         } else {
           resp.map_err(|e| Error::HTTPClientError {
             source: e,
-            url,
+            url: url.to_string(),
             method,
           })
         }
       }
-
       _ => Err(Error::UnimplementedMethod(Method::POST)),
     }
   }
 }
 
-impl<'c> TryFrom<ROSAuth> for ROSClient {
-  type Error = Error;
-
-  fn try_from(value: ROSAuth) -> Result<ROSClient, Self::Error> {
-    if !value.endpoint().starts_with("https://") {
-      return Err(Error::UnimplementedProtocol("HTTP".into()));
-    }
-
-    let mut header_map = HeaderMap::new();
-
-    let base64_auth = BASE64_STANDARD.encode(value.username().to_owned() + ":" + value.password());
-    let auth_header_value_string = "Basic ".to_owned() + &base64_auth;
-    let mut auth_header = HeaderValue::from_str(&auth_header_value_string).unwrap();
-    auth_header.set_sensitive(false);
-
-    header_map.insert(AUTHORIZATION, auth_header);
-    header_map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-
-    let endpoint = value.endpoint().trim_end_matches("/").to_owned();
-    let client = HttpClient::builder()
-      .https_only(true)
-      .danger_accept_invalid_certs(true)
-      .default_headers(header_map)
-      .build()
-      .map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
-
-    Ok(Self { endpoint, client })
-  }
-}
+// impl<'c> TryFrom<ROSAuth> for ROSClient {
+//   type Error = Error;
+// 
+//   fn try_from(value: ROSAuth) -> Result<ROSClient, Self::Error> {
+//     if !value.endpoint().starts_with("https://") {
+//       return Err(Error::UnimplementedProtocol("HTTP".into()));
+//     }
+// 
+//     let mut header_map = HeaderMap::new();
+// 
+//     let base64_auth = BASE64_STANDARD.encode(value.username().to_owned() + ":" + value.password());
+//     let auth_header_value_string = "Basic ".to_owned() + &base64_auth;
+//     let mut auth_header = HeaderValue::from_str(&auth_header_value_string).unwrap();
+//     auth_header.set_sensitive(false);
+// 
+//     header_map.insert(AUTHORIZATION, auth_header);
+//     header_map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+// 
+//     let endpoint = value.endpoint().trim_end_matches("/").to_owned();
+//     let client = HttpClient::builder()
+//       .https_only(true)
+//       .danger_accept_invalid_certs(true)
+//       .default_headers(header_map)
+//       .build()
+//       .map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
+// 
+//     Ok(Self { endpoint, client })
+//   }
+// }
