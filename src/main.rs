@@ -13,6 +13,15 @@ use routeros::{ROSAuth, ROSClient};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+  let cli = CLIConfig::parse();
+
+  SimpleLogger::new()
+      .with_colors(true)
+      .with_level(cli.log_level)
+      .with_utc_timestamps()
+      .init()
+      .unwrap();
+  
   let db = surrealdb::engine::any::connect("ws://10.0.100.10:8000")
       .await?;
   db.signin(Root{
@@ -20,31 +29,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     password: "password"
   }).await?;
 
-  db
+  let mut db_init = db
       .query("BEGIN TRANSACTION")
-      .query("DEFINE NAMESPACE IF NOT EXISTS ddns2;")
+      .query("DEFINE NAMESPACE IF NOT EXISTS ddns2")
       .query("USE NAMESPACE ddns2")
-      .query("DEFINE DATABASE IF NOT EXISTS ddns2;")
+      .query("DEFINE DATABASE IF NOT EXISTS ddns2")
       .query("USE DATABASE ddns2")
-      .query("DEFINE TABLE IF NOT EXISTS interfaces")
-      .query("DEFINE TABLE IF NOT EXISTS subdomains")
-      .query("DEFINE TABLE IF NOT EXISTS handles TYPE RELATION FROM interfaces TO subdomains")
-      .query(r#"DEFINE FIELD OVERWRITE key ON TABLE handles VALUE <string>[in, out].sort()"#)
-      .query(r#"DEFINE INDEX unique_handles ON TABLE friends_with FIELDS key UNIQUE"#)
+      .query("DEFINE TABLE OVERWRITE interfaces")
+      .query("DEFINE TABLE OVERWRITE subdomains")
+      .query("DEFINE TABLE OVERWRITE handles TYPE RELATION FROM interfaces TO subdomains")
+      .query("DEFINE FIELD OVERWRITE key ON TABLE handles VALUE <string>[in, out].sort()")
+      .query("DEFINE INDEX OVERWRITE unique_handles ON TABLE handles FIELDS key UNIQUE")
+      .query("DEFINE TABLE OVERWRITE ip_addresses SCHEMAFULL")
+      .query("DEFINE FIELD OVERWRITE content ON TABLE ip_addresses TYPE string ASSERT $value.is_ip()")
+      .query("DEFINE FIELD OVERWRITE version ON TABLE ip_addresses VALUE IF content.is_ipv4() THEN { 4 } ELSE { 6 } END")
       .query("COMMIT TRANSACTION")
       .await?;
+  let init_errors = db_init.take_errors();
+  if !init_errors.is_empty() {
+    init_errors
+        .into_iter()
+        .for_each(|(_, e)| log::error!("Database initialization error: {e}"));
+    std::process::exit(2)
+  }
+  
   db.use_ns("ddns2").use_db("ddns2").await?;
 
   let db = Arc::new(db);
 
-  let cli = CLIConfig::parse();
-  
-  SimpleLogger::new()
-    .with_colors(true)
-    .with_level(cli.log_level)
-    .with_utc_timestamps()
-    .init()
-    .unwrap();
 
   let config = configuration::init(&cli, Arc::clone(&db)).await;
   if config.is_err() {

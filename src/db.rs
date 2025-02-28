@@ -1,37 +1,32 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::fmt::{write, Display, Formatter};
 use std::sync::Arc;
 use surrealdb::{Connection, Response, Surreal};
 
 use crate::configuration::Source;
 
-use crate::ddns::{
-    Subdomain,
-    Interface,
-    Handles
-};
-
-pub const DB_INTERFACES_TABLE: &str = "interfaces";
-pub const DB_SUBDOMAINS_TABLE: &str = "subdomains";
-pub const DB_HANDLES_TABLE: &str = "handles";
+use crate::ddns::{Subdomain, Interface, Handles, IPAddress};
 
 
+pub trait SurrealId {
+    const TABLE_NAME: &'static str;
+}
 
-pub async fn upsert_handles_mapping<C: Connection>(db: Arc<Surreal<C>>, interface: Interface, subdomains: &Vec<Subdomain>, source: Source) -> surrealdb::Result<()> {
+pub async fn upsert_handles_mapping<C: Connection>(db: Arc<Surreal<C>>, interface: &Interface, subdomains: &Vec<Subdomain>, source: Source) -> surrealdb::Result<()> {
     let if_name = interface.to_string().clone();
     
-    let all_subdomains: HashMap<String, Subdomain> = db.select::<Vec<Subdomain>>(DB_SUBDOMAINS_TABLE)
+    let all_subdomains: HashMap<String, Subdomain> = db.select::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
         .await?
         .into_iter()
         .map(|s| (s.name().to_string(), s))
         .collect();
     
-    let all_interfaces: Vec<Interface> = db.select(DB_INTERFACES_TABLE)
-        .await?;
+
 
     let query = r#"SELECT VALUE ->handles->subdomains.* FROM type::thing(interfaces, $interface)"#;
     let fetched_subdomains_for_if: Vec<Subdomain> = db.query(query)
-        .bind((DB_INTERFACES_TABLE, if_name.clone()))
+        .bind((Interface::TABLE_NAME, if_name.clone()))
         .await?
         .take::<Vec<Vec<Subdomain>>>(0)?
         .into_iter()
@@ -55,7 +50,7 @@ pub async fn upsert_handles_mapping<C: Connection>(db: Arc<Surreal<C>>, interfac
     );
 
     
-    let existing_if = all_interfaces.iter().find(|i| i.name() == interface.name());
+    let existing_if: Option<Interface> = db.select((Interface::TABLE_NAME, interface.name())).await?;
     if existing_if.is_some() {
         let existing = existing_if.unwrap();
         // if !(existing.source() == interface.source()) {
@@ -66,7 +61,7 @@ pub async fn upsert_handles_mapping<C: Connection>(db: Arc<Surreal<C>>, interfac
                 log::warn!("Replacing existing interface `{}` (declared via {}) with one from a higher priority source ({})", existing.name(), existing.source(), interface.source());
             }
             Ordering::Equal => {
-                if &interface == existing { log::trace!("No update needed for interface `{interface}` in the database") } else {
+                if interface.eq(&existing) { log::trace!("No update needed for interface `{interface}` in the database") } else {
                     log::debug!("Updating interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
                 }
             }
@@ -77,7 +72,7 @@ pub async fn upsert_handles_mapping<C: Connection>(db: Arc<Surreal<C>>, interfac
         }
     }
 
-    db.upsert::<Vec<Interface>>(DB_INTERFACES_TABLE)
+    db.upsert::<Vec<Interface>>(Interface::TABLE_NAME)
         .content(interface.clone())
         .await?;
 
@@ -101,11 +96,11 @@ pub async fn upsert_handles_mapping<C: Connection>(db: Arc<Surreal<C>>, interfac
             }
         }
 
-        db.upsert::<Vec<Subdomain>>(DB_SUBDOMAINS_TABLE)
+        db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
             .content(subdomain.clone())
             .await?;
         
-        let existing_handles: Option<Handles> = db.select((DB_HANDLES_TABLE, subdomain.name()))
+        let existing_handles: Option<Handles> = db.select((Handles::TABLE_NAME, subdomain.name()))
             .await?;
         let new_handles = Handles::new(interface.id().clone(), subdomain.id().clone(), source.clone());
         
@@ -138,4 +133,14 @@ pub async fn upsert_handles_mapping<C: Connection>(db: Arc<Surreal<C>>, interfac
     //     }
     // }
     Ok(())
+}
+
+/// Maps interfaces and subdomains to IP addresses
+pub async fn upsert_ip_mapping<C: Connection>(db: Arc<Surreal<C>>, interface: &Interface, addresses: &Vec<IPAddress>) -> surrealdb::Result<()> {
+    let existing_interface: Interface = db.select((Interface::TABLE_NAME, interface.name()))
+        .await?
+        .unwrap();  // The interface has to exist, it's a bug otherwise
+    
+    todo!("Restart from here!")
+    
 }

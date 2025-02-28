@@ -1,4 +1,4 @@
-use crate::SurrealId;
+use crate::db::SurrealId;
 use reqwest::{IntoUrl, Method, Response};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -154,6 +154,6 @@ impl From<CFRecordResponse> for CFRecord {
   }
 }
 
-impl crate::SurrealId for CFRecord {
+impl crate::db::SurrealId for CFRecord {
   const TABLE_NAME: &'static str = "records";
 }

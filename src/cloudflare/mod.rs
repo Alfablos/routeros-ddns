@@ -14,6 +14,7 @@ mod client;
 
 use auth::{CloudflareAuth, CloudflareAuthType, NoZones, Zone, ZoneAuth};
 pub use client::CloudFlareClient;
+pub use api::CFRecord;
 
 /* CLI */
 

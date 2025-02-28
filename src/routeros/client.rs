@@ -13,7 +13,7 @@ use surrealdb::engine::any::Any;
 use surrealdb::opt::IntoQuery;
 use surrealdb::{Connection, Surreal};
 use url::Url;
-use crate::ddns::{Interface, Subdomain};
+use crate::ddns::{IPAddress, Interface, Subdomain};
 use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH};
 
 use crate::routeros::address::ROSIpAddress;
@@ -23,7 +23,6 @@ use crate::routeros::Error;
 use crate::routeros::Error::AddressNotFoundForInterfaceError;
 
 use crate::{db, HClient};
-use db::DB_INTERFACES_TABLE;
 use crate::configuration::Source;
 
 #[derive(Deserialize)]
@@ -47,16 +46,17 @@ pub struct ROSClient<C: Connection> {
   db: Arc<Surreal<C>>
 }
 
+
 impl<C: Connection> ROSClient<C> {
   pub fn new(ros_auth: ROSAuth, db: Arc<Surreal<C>>) -> Result<Self, Error>{
     let endpoint = ros_auth.endpoint().trim_end_matches('/').to_owned();
     let username = ros_auth.username();
     let password = ros_auth.password();
-    
+
     if !endpoint.starts_with("https://") {
       return Err(Error::UnimplementedProtocol("HTTP".into()));
     }
-    
+
     let mut header_map = HeaderMap::new();
 
     let base64_auth = BASE64_STANDARD.encode(username.to_owned() + ":" + password);
@@ -65,17 +65,21 @@ impl<C: Connection> ROSClient<C> {
     auth_header.set_sensitive(true);
     header_map.insert(AUTHORIZATION, auth_header);
     header_map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    
-        let client = HttpClient::builder()
-          .https_only(true)
-          .danger_accept_invalid_certs(true)
-          .default_headers(header_map)
-          .build()
-          .map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
-    
-        Ok(Self { endpoint, client, db })
+
+    let client = HttpClient::builder()
+        .https_only(true)
+        .danger_accept_invalid_certs(true)
+        .default_headers(header_map)
+        .build()
+        .map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
+
+    Ok(Self { endpoint, client, db })
   }
   
+  /// Syncs new annotation-sourced subdomains with existing ones, deleting those which are no longer needed
+  pub async fn sync() {
+    let existing = "SELECT VALUE name FROM subdomains WHERE source == \"annotations\"";
+  }
   // TODO: review!
   // pub async fn get_ip_mapping(
   //   &self,
@@ -98,7 +102,7 @@ impl<C: Connection> ROSClient<C> {
   //   // Interfaces check
   //   // TODO: with HashSet
   // 
-	// 	
+  // 	
   //   for interface in &provided_interfaces {
   //     if !(&local_interfaces).contains(&interface) {
   //       return Err(Error::InterfaceNotFoundError(interface.to_string()));
@@ -148,11 +152,8 @@ impl<C: Connection> ROSClient<C> {
   // 
   //   Ok(ip_mapping)
   // }
-}
-
-impl<C: Connection> ROSClient<C> {
   /// Maps interfaces to their respective IP addresses, only if they have one
-  async fn get_address_mapping(&self) -> Result<HashMap<String, Ipv4Network>, Error> {
+  async fn get_address_mappinguuuuu(&self) -> Result<HashMap<String, Ipv4Network>, Error> {
     let mut address_mapping: HashMap<String, Ipv4Network> = HashMap::new();
 
     for address in self.get_addresses().await?.into_iter() {
@@ -169,6 +170,9 @@ impl<C: Connection> ROSClient<C> {
     Ok(address_mapping)
   }
 
+  // pub async fn get_address_mapping(&self) -> HashMap<Interface, IPAddress> {
+  //   
+  // }
   /// Lists all the addresses from the RouterOS address table
   async fn get_addresses(&self) -> Result<Vec<ROSIpAddress>, Error> {
     let addresses = self.call(Method::GET, ROS_API_ADDRESS_PATH, HashMap::new(), None as Option<&str>);
@@ -189,8 +193,7 @@ impl<C: Connection> ROSClient<C> {
   }
 
 
-
-  pub(crate) async fn get_interface_names(&self) -> Result<Vec<String>, Error>{
+  pub async fn get_interface_names(&self) -> Result<Vec<String>, Error>{
     let props = Vec::from(["name"]);
     let data: HashMap<&str, Vec<&str>> = HashMap::from([(".proplist", props)]);
     let url = ROS_API_INTERFACE_PATH.to_string() + "/print";
@@ -214,7 +217,7 @@ impl<C: Connection> ROSClient<C> {
   
   pub async fn upload_interface_mapping(&self) -> Result<(), Error> {
     for (interface, subdomains) in self.get_interface_mapping().await? {
-      db::upsert_handles_mapping(Arc::clone(&self.db), interface, &subdomains, Source::Annotation).await?
+      db::upsert_handles_mapping(Arc::clone(&self.db), &interface, &subdomains, Source::Annotation).await?
     }
     Ok(())
   }
@@ -225,21 +228,20 @@ impl<C: Connection> ROSClient<C> {
       .call(Method::GET, ROS_API_INTERFACE_PATH, HashMap::new(), None as Option<&str>)
       .await?;
 
-    let text = resp.text().await;
-    if text.is_err() {
+    let interfaces: reqwest::Result<Vec<ROSInterface>> = resp.json().await;
+    if interfaces.is_err() {
       return Err(Error::ROSApiError {
-        source: text.unwrap_err(),
+        source: interfaces.unwrap_err(),
         path: ROS_API_INTERFACE_PATH.to_string(),
         method: Method::GET,
       });
     }
+    let interfaces = interfaces.unwrap();
 
-    let ros_interfaces = serde_json::from_str::<Vec<ROSInterface>>(&text.unwrap())
-      .map_err(|e| Error::DeserializationError(e))?;
 
-    let mut mapping: HashMap<Interface, Vec<Subdomain>> = HashMap::with_capacity(ros_interfaces.len());
+    let mut mapping: HashMap<Interface, Vec<Subdomain>> = HashMap::with_capacity(interfaces.len());
 
-    for interface in ros_interfaces {
+    for interface in interfaces {
       if let Some(single_mapping) = interface.parse_domains()
           .map_err(|e| Error::ParseError(e))? {
         mapping.extend(single_mapping);
@@ -318,32 +320,3 @@ impl<C: Connection> ROSClient<C> {
   }
 }
 
-// impl<'c> TryFrom<ROSAuth> for ROSClient {
-//   type Error = Error;
-// 
-//   fn try_from(value: ROSAuth) -> Result<ROSClient, Self::Error> {
-//     if !value.endpoint().starts_with("https://") {
-//       return Err(Error::UnimplementedProtocol("HTTP".into()));
-//     }
-// 
-//     let mut header_map = HeaderMap::new();
-// 
-//     let base64_auth = BASE64_STANDARD.encode(value.username().to_owned() + ":" + value.password());
-//     let auth_header_value_string = "Basic ".to_owned() + &base64_auth;
-//     let mut auth_header = HeaderValue::from_str(&auth_header_value_string).unwrap();
-//     auth_header.set_sensitive(false);
-// 
-//     header_map.insert(AUTHORIZATION, auth_header);
-//     header_map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-// 
-//     let endpoint = value.endpoint().trim_end_matches("/").to_owned();
-//     let client = HttpClient::builder()
-//       .https_only(true)
-//       .danger_accept_invalid_certs(true)
-//       .default_headers(header_map)
-//       .build()
-//       .map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
-// 
-//     Ok(Self { endpoint, client })
-//   }
-// }

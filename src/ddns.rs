@@ -9,7 +9,8 @@ use surrealdb::{RecordId, Surreal};
 use crate::routeros::{ROSAuth, ROSClient};
 
 use crate::configuration::Source;
-use crate::db::DB_INTERFACES_TABLE;
+use crate::db::SurrealId;
+use crate::cloudflare::CFRecord;
 
 #[derive(serde::Serialize, Deserialize, Debug, Clone, Eq, Hash)]
 pub struct Subdomain {
@@ -20,6 +21,9 @@ pub struct Subdomain {
   config: Option<SubdomainConfig>,
 }
 
+impl SurrealId for Subdomain {
+  const TABLE_NAME: &'static str = "subdomains";
+}
 
 impl Subdomain
 {
@@ -61,6 +65,9 @@ impl Subdomain
   }
   pub fn disable(&mut self) {
     self.enabled = false;
+  }
+  pub fn make_resolve_to(&self, address: &IPAddress) -> Result<ResolvesTo, String> {
+    ResolvesTo::new(self.id(), address)
   }
 }
 
@@ -138,10 +145,14 @@ pub struct Interface {
   source: Source
 }
 
+impl crate::db::SurrealId for Interface {
+  const TABLE_NAME: &'static str = "interfaces";
+}
+
 impl Interface {
   pub fn new(name: String, source: Source) -> Self {
     Interface {
-      id: RecordId::from((DB_INTERFACES_TABLE, name.clone())),
+      id: RecordId::from((Interface::TABLE_NAME, name.clone())),
       name,
       enabled: true,
       source
@@ -204,6 +215,9 @@ pub struct Handles {
   source: Source
 }
 
+impl SurrealId for Handles {
+  const TABLE_NAME: &'static str = "handles";
+}
 
 impl Handles {
   pub fn new(interface_id: RecordId, subdomain_id: RecordId, source: Source) -> Self {
@@ -262,11 +276,26 @@ impl std::fmt::Display for Handles {
 
 
 #[derive(Serialize, Deserialize)]
-pub struct IPContent {
+pub struct IPAddress {
   id: RecordId,
   content: String,
+  // The IP version will be assigned by the database in insert
   #[serde(skip_serializing)]
   ip_version: u8
+}
+
+impl SurrealId for IPAddress {
+  const TABLE_NAME: &'static str = "ip_addresses";
+}
+
+impl IPAddress {
+  pub fn new(content: String) -> Self {
+    let id = RecordId::from((IPAddress::TABLE_NAME, &content));
+    Self { id, content, ip_version: 0}
+  }
+  pub fn content(&self) -> &str {
+    &self.content
+  }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -276,5 +305,34 @@ pub struct HasIp {
   interface: RecordId,
   #[serde(rename = "out")]
   ip: RecordId
+}
+
+
+#[derive(Serialize, Deserialize)]
+pub struct ResolvesTo {
+  id: RecordId,
+  // Both a CFRecord and a Subdomain can resolve to an IP
+  #[serde(rename = "in")]
+  entity: RecordId,
+  #[serde(rename = "out")]
+  ip: RecordId
+}
+
+impl SurrealId for ResolvesTo {
+  const TABLE_NAME: &'static str = "resolves_to";
+}
+
+impl ResolvesTo {
+  pub fn new(entity: &RecordId, address: &IPAddress) -> Result<Self, String> {
+    let entity_table = entity.table();
+    if ![CFRecord::TABLE_NAME, Subdomain::TABLE_NAME].contains(&entity_table) {
+      return Err(format!("Cannot create relation `resolves_to` between IP addresses and {entity_table}"))
+    }
+    Ok(Self {
+      id: RecordId::from((ResolvesTo::TABLE_NAME, address.content())),
+      entity: entity.clone(),
+      ip: address.id.clone()
+    })
+  }
 }
 

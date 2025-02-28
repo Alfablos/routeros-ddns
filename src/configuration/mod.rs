@@ -217,7 +217,7 @@ pub async fn init<C: Connection>(cli: &cli::CLIConfig, db: Arc<Surreal<C>>) -> R
       subdomains.iter_mut()
           .for_each(|s| s.disable())
     }
-    db::upsert_handles_mapping(Arc::clone(&db), interface, &subdomains, Source::Env).await
+    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::Env).await
         .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from ENV in DB: {e}")))?;
   }
   for (interface_string, mut subdomains) in cli_mapping {
@@ -228,7 +228,7 @@ pub async fn init<C: Connection>(cli: &cli::CLIConfig, db: Arc<Surreal<C>>) -> R
       subdomains.iter_mut()
           .for_each(|s| s.disable())
     }
-    db::upsert_handles_mapping(Arc::clone(&db), interface, &subdomains, Source::CLI).await
+    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::CLI).await
         .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from CLI in DB: {e}")))?;
   }
   for (mut interface, mut subdomains) in router_annotations_mapping {
@@ -238,7 +238,7 @@ pub async fn init<C: Connection>(cli: &cli::CLIConfig, db: Arc<Surreal<C>>) -> R
       subdomains.iter_mut()
           .for_each(|s| s.disable())
     }
-    db::upsert_handles_mapping(Arc::clone(&db), interface, &subdomains, Source::Annotation).await
+    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::Annotation).await
         .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from annotations in DB: {e}")))?;
   }
 
