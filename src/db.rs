@@ -64,17 +64,11 @@ pub async fn upsert_handles_mapping<C: Connection>(db: Arc<Surreal<C>>, interfac
         match interface.source().cmp(existing.source()) {
             Ordering::Greater => {
                 log::warn!("Replacing existing interface `{}` (declared via {}) with one from a higher priority source ({})", existing.name(), existing.source(), interface.source());
-                db.upsert::<Vec<Interface>>(DB_INTERFACES_TABLE)
-                    .content(interface.clone())
-                    .await?;
             }
             Ordering::Equal => {
                 if &interface == existing { log::trace!("No update needed for interface `{interface}` in the database") } else {
                     log::debug!("Updating interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
                 }
-                db.upsert::<Vec<Interface>>(DB_INTERFACES_TABLE)
-                    .content(interface.clone())
-                    .await?;
             }
             Ordering::Less => {
                 log::error!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
@@ -82,7 +76,10 @@ pub async fn upsert_handles_mapping<C: Connection>(db: Arc<Surreal<C>>, interfac
             }
         }
     }
-    
+
+    db.upsert::<Vec<Interface>>(DB_INTERFACES_TABLE)
+        .content(interface.clone())
+        .await?;
 
     for subdomain in subdomains {
         let existing: Option<&Subdomain> = all_subdomains.get(subdomain.name());
@@ -91,44 +88,40 @@ pub async fn upsert_handles_mapping<C: Connection>(db: Arc<Surreal<C>>, interfac
             match subdomain.source().cmp(existing.source()) {
                 Ordering::Greater => {
                     log::warn!("Replacing existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a higher priority source ({})", existing.name(), existing.source(), interface.source());
-                    db.upsert::<Vec<Subdomain>>(DB_SUBDOMAINS_TABLE)
-                        .content(subdomain.clone())
-                        .await?;
                 }
                 Ordering::Equal => {
                     if subdomain.eq(&existing) { log::trace!("No update needed for subdomain `{interface}` in the database") } else {
                         log::trace!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
                     }
-                    db.upsert::<Vec<Interface>>(DB_INTERFACES_TABLE)
-                        .content(interface.clone())
-                        .await?;
                 }
                 Ordering::Less => {
-                    log::error!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
-                    return Ok(())
+                    log::error!("Refusing to update subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
+                    continue
                 }
             }
         }
-        
 
-        let previous_handles: Option<Handles> = db.select((DB_HANDLES_TABLE, subdomain.name()))
+        db.upsert::<Vec<Subdomain>>(DB_SUBDOMAINS_TABLE)
+            .content(subdomain.clone())
             .await?;
-
-        match previous_handles {
-            Some(h) => log::trace!("Deleting previous `handles` relation for subdomain {} [interface = {if_name}]: {}", subdomain.name(), &h),
-            None => log::trace!("No handles had been found for subdomain {}.", subdomain.name())
+        
+        let existing_handles: Option<Handles> = db.select((DB_HANDLES_TABLE, subdomain.name()))
+            .await?;
+        let new_handles = Handles::new(interface.id().clone(), subdomain.id().clone(), source.clone());
+        
+        if let Some(existing_handles) = existing_handles {
+            if existing_handles.eq(&new_handles) {
+                log::trace!("No need to create or update {existing_handles} for subdomain {subdomain} on interface `{interface}`");
+                return Ok(())
+            }
         }
-
-
+        
         let _ = db.delete::<Option<Handles>>(("handles", subdomain.name()))
             .await?;
 
-        // Recreate them
-        log::trace!("Recreating `handle` relation for subdomain {}", subdomain.name());
+        log::trace!("Creating `handle` relation for subdomain {subdomain} on interface `{interface}`");
         db.insert::<Vec<Handles>>(())
-            .relation(vec![
-                Handles::new(interface.id().clone(), subdomain.id().clone(), source.clone())
-            ])
+            .relation(vec![ new_handles ])
             .await?;
     }
 

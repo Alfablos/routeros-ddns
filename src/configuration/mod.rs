@@ -260,7 +260,6 @@ fn check_config(config: &Config) -> Result<(), ConfigError> {
     ));
   }
 
-  // Valid domains with domain regex
   Ok(())
 }
 
