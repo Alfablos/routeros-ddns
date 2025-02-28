@@ -18,7 +18,7 @@ use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH};
 
 use crate::routeros::address::ROSIpAddress;
 use crate::routeros::auth::ROSAuth;
-use crate::routeros::interface::{NoDomains, ROSInterface, WithDomains};
+use crate::routeros::interface::ROSInterface;
 use crate::routeros::Error;
 use crate::routeros::Error::AddressNotFoundForInterfaceError;
 
@@ -48,78 +48,106 @@ pub struct ROSClient<C: Connection> {
 }
 
 impl<C: Connection> ROSClient<C> {
-  // TODO: review!
-  pub async fn get_ip_mapping(
-    &self,
-    db: Arc<Surreal<Any>>,
-    config: &config::Config
-  )
-    -> Result<HashMap<Ipv4Addr, Vec<Subdomain>>, Error> {
-    let mut db_response = db.query(r#"SELECT VALUE name from type::table($iftable)"#)
-        .bind(("iftable", DB_INTERFACES_TABLE))
-        .await?;
-    let provided_interfaces: Vec<String> = db_response.take(0)?;
-
-    let local_interfaces: Vec<String> = self
-      .get_interfaces_with_domains()
-      .await?
-      .into_iter()
-      .map(|i| i.name().to_string())
-      .collect();
-
-    // Interfaces check
-    // TODO: with HashSet
-
-		
-    for interface in &provided_interfaces {
-      if !(&local_interfaces).contains(&interface) {
-        return Err(Error::InterfaceNotFoundError(interface.to_string()));
-      }
-    }
-
-    // ==> Interface Mapping
-    let mut interface_mapping: HashMap<String, Vec<Subdomain>> = HashMap::new();
-
-    // From config
-    for interface in provided_interfaces.into_iter() {
-      let mut subdomains = db.query(r#"SELECT VALUE ->handles->subdomains.* FROM type::thing(interfaces, $interface)"#)
-          .bind(("interface", interface.clone()))
-          .await?;
-      let subdomains: Vec<Subdomain> = subdomains.take::<Vec<Vec<Subdomain>>>(0)?
-          .into_iter()
-          .flatten()
-          .collect();
-
-      // interface_mapping starts empty and interfaces are unique in the Indexmap::Map, no need to check for already existing values
-      let _ = interface_mapping.insert(interface, subdomains);
-    }
-
-    // Getting mapping for the same interface via multiple sources (cli, env, annotations, file is allowed
-    // but a precedence mechanism will take place
-    if !config.get_bool("ignore_annotations").unwrap() {
-      for (interface, domains) in self.get_interface_mapping().await?.into_iter() {
-        let _ = interface_mapping.insert(interface.clone(), domains);
-      }
+  pub fn new(ros_auth: ROSAuth, db: Arc<Surreal<C>>) -> Result<Self, Error>{
+    let endpoint = ros_auth.endpoint().trim_end_matches('/').to_owned();
+    let username = ros_auth.username();
+    let password = ros_auth.password();
+    
+    if !endpoint.starts_with("https://") {
+      return Err(Error::UnimplementedProtocol("HTTP".into()));
     }
     
-    // ==> IP Mapping
-    let mut ip_mapping: HashMap<Ipv4Addr, Vec<Subdomain>> = HashMap::new();
+    let mut header_map = HeaderMap::new();
 
-    // for the build interface mapping get the IP on that interface from /ip/address
-    let address_mapping = self.get_address_mapping().await?;
-
-    for (interface, domains) in interface_mapping.into_iter() {
-      // Checks if an address on that interface exists
-      let ip = address_mapping
-        .get(&interface)
-        // TODO: shold we check for non existing interfaces earlier?
-        .ok_or(AddressNotFoundForInterfaceError(interface.clone()))?;
-
-      let _ = ip_mapping.insert(ip.ip(), domains);
-    }
-
-    Ok(ip_mapping)
+    let base64_auth = BASE64_STANDARD.encode(username.to_owned() + ":" + password);
+    let auth_header_value_string = "Basic ".to_owned() + &base64_auth;
+    let mut auth_header = HeaderValue::from_str(&auth_header_value_string).unwrap();
+    auth_header.set_sensitive(true);
+    header_map.insert(AUTHORIZATION, auth_header);
+    header_map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    
+        let client = HttpClient::builder()
+          .https_only(true)
+          .danger_accept_invalid_certs(true)
+          .default_headers(header_map)
+          .build()
+          .map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
+    
+        Ok(Self { endpoint, client, db })
   }
+  
+  // TODO: review!
+  // pub async fn get_ip_mapping(
+  //   &self,
+  //   db: Arc<Surreal<Any>>,
+  //   config: &config::Config
+  // )
+  //   -> Result<HashMap<Ipv4Addr, Vec<Subdomain>>, Error> {
+  //   let mut db_response = db.query(r#"SELECT VALUE name from type::table($iftable)"#)
+  //       .bind(("iftable", DB_INTERFACES_TABLE))
+  //       .await?;
+  //   let provided_interfaces: Vec<String> = db_response.take(0)?;
+  // 
+  //   let local_interfaces: Vec<String> = self
+  //     .get_interfaces_with_domains()
+  //     .await?
+  //     .into_iter()
+  //     .map(|i| i.name().to_string())
+  //     .collect();
+  // 
+  //   // Interfaces check
+  //   // TODO: with HashSet
+  // 
+	// 	
+  //   for interface in &provided_interfaces {
+  //     if !(&local_interfaces).contains(&interface) {
+  //       return Err(Error::InterfaceNotFoundError(interface.to_string()));
+  //     }
+  //   }
+  // 
+  //   // ==> Interface Mapping
+  //   let mut interface_mapping: HashMap<String, Vec<Subdomain>> = HashMap::new();
+  // 
+  //   // From config
+  //   for interface in provided_interfaces.into_iter() {
+  //     let mut subdomains = db.query(r#"SELECT VALUE ->handles->subdomains.* FROM type::thing(interfaces, $interface)"#)
+  //         .bind(("interface", interface.clone()))
+  //         .await?;
+  //     let subdomains: Vec<Subdomain> = subdomains.take::<Vec<Vec<Subdomain>>>(0)?
+  //         .into_iter()
+  //         .flatten()
+  //         .collect();
+  // 
+  //     // interface_mapping starts empty and interfaces are unique in the Indexmap::Map, no need to check for already existing values
+  //     let _ = interface_mapping.insert(interface, subdomains);
+  //   }
+  // 
+  //   // Getting mapping for the same interface via multiple sources (cli, env, annotations, file is allowed
+  //   // but a precedence mechanism will take place
+  //   if !config.get_bool("ignore_annotations").unwrap() {
+  //     for (interface, domains) in self.get_interface_mapping().await?.into_iter() {
+  //       let _ = interface_mapping.insert(interface.clone(), domains);
+  //     }
+  //   }
+  //   
+  //   // ==> IP Mapping
+  //   let mut ip_mapping: HashMap<Ipv4Addr, Vec<Subdomain>> = HashMap::new();
+  // 
+  //   // for the build interface mapping get the IP on that interface from /ip/address
+  //   let address_mapping = self.get_address_mapping().await?;
+  // 
+  //   for (interface, domains) in interface_mapping.into_iter() {
+  //     // Checks if an address on that interface exists
+  //     let ip = address_mapping
+  //       .get(&interface)
+  //       // TODO: shold we check for non existing interfaces earlier?
+  //       .ok_or(AddressNotFoundForInterfaceError(interface.clone()))?;
+  // 
+  //     let _ = ip_mapping.insert(ip.ip(), domains);
+  //   }
+  // 
+  //   Ok(ip_mapping)
+  // }
 }
 
 impl<C: Connection> ROSClient<C> {
@@ -186,7 +214,7 @@ impl<C: Connection> ROSClient<C> {
   
   pub async fn upload_interface_mapping(&self) -> Result<(), Error> {
     for (interface, subdomains) in self.get_interface_mapping().await? {
-      db::upsert_mapping(Arc::clone(&self.db), interface, &subdomains, Source::Annotation).await?
+      db::upsert_handles_mapping(Arc::clone(&self.db), interface, &subdomains, Source::Annotation).await?
     }
     Ok(())
   }

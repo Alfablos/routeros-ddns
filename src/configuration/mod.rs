@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use crate::cloudflare::auth::{CloudflareAuth, CloudflareAuthType};
 use crate::cloudflare::{auth::NoZones, CloudflareCliCconfig};
 use crate::configuration::cli::CLIConfig;
@@ -8,6 +9,7 @@ use config::{File, FileFormat, Map};
 use indexmap::IndexMap;
 use std::collections::{HashMap, hash_map::Entry, HashSet};
 use std::fmt::{Display, Formatter};
+use std::ops::Deref;
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use surrealdb::{Connection, Surreal};
@@ -32,6 +34,34 @@ impl std::fmt::Display for Source {
       Source::CLI => write!(f, "CLI"),
       Source::File =>  write!(f, "FILE"),
       Source::Env =>   write!(f, "ENV"),
+    }
+  }
+}
+
+impl PartialOrd<Self> for Source {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for Source {
+  fn cmp(&self, other: &Self) -> Ordering {
+    match self {
+      Source::Annotation => if other == &Source::Annotation { Ordering::Equal } else { Ordering::Less },
+      Source::CLI => match other {
+        &Source::Annotation => Ordering::Less,
+        &Source::CLI => Ordering::Equal,
+        _ => Ordering::Greater
+      }
+      Source::File => match other {
+        &Source::Annotation | &Source::CLI => Ordering::Less,
+        &Source::File => Ordering::Equal,
+        &Source::Env => Ordering::Greater
+      }
+      Source::Env => match other {
+        &Source::Env => Ordering::Equal,
+        _ => Ordering::Less
+      }
     }
   }
 }
@@ -161,10 +191,10 @@ pub async fn init<C: Connection>(cli: &cli::CLIConfig, db: Arc<Surreal<C>>) -> R
   // CLI takes precedence
   config = config.add_source(cli_config);
 
-  let cloned_config = config.build_cloned().unwrap();
+  let cloned_config = config.build_cloned()?;
 
   let ros_auth = ROSAuth::try_from(&cloned_config)?;
-  let ros_client = ROSClient::try_from(ros_auth)
+  let ros_client = ROSClient::new(ros_auth, Arc::clone(&db))
       .map_err(|e| ConfigError::Message(format!("Unable to build a RouterOS client from provided authentication: {e}")))?;
   // .map_err(|e| ConfigError::Message(format!("Unable to build a RouterOS client with provided authentication data: {e}")))?;
 
@@ -187,7 +217,7 @@ pub async fn init<C: Connection>(cli: &cli::CLIConfig, db: Arc<Surreal<C>>) -> R
       subdomains.iter_mut()
           .for_each(|s| s.disable())
     }
-    db::upsert_mapping(Arc::clone(&db), interface, &subdomains, Source::Env).await
+    db::upsert_handles_mapping(Arc::clone(&db), interface, &subdomains, Source::Env).await
         .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from ENV in DB: {e}")))?;
   }
   for (interface_string, mut subdomains) in cli_mapping {
@@ -198,26 +228,22 @@ pub async fn init<C: Connection>(cli: &cli::CLIConfig, db: Arc<Surreal<C>>) -> R
       subdomains.iter_mut()
           .for_each(|s| s.disable())
     }
-    db::upsert_mapping(Arc::clone(&db), interface, &subdomains, Source::CLI).await
+    db::upsert_handles_mapping(Arc::clone(&db), interface, &subdomains, Source::CLI).await
         .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from CLI in DB: {e}")))?;
   }
-  for (interface_string, mut subdomains) in router_annotations_mapping {
-    let mut interface = Interface::new(interface_string.clone(), Source::Annotation);
-    if !&router_interfaces.contains(&interface_string) {
+  for (mut interface, mut subdomains) in router_annotations_mapping {
+    if !router_interfaces.iter().any(|i| i == interface.name()) {
       log::error!("Interface `{interface}` declared in an ANNOTATION is not (yet?) present on the router, not including it. The mapping will not be effective until the interface shows up and acquires an IP address.");
       interface.disable();
       subdomains.iter_mut()
           .for_each(|s| s.disable())
     }
-    db::upsert_mapping(Arc::clone(&db), interface, &subdomains, Source::Annotation).await
+    db::upsert_handles_mapping(Arc::clone(&db), interface, &subdomains, Source::Annotation).await
         .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from annotations in DB: {e}")))?;
   }
 
-
   let config = config.build()?;
-
   check_config(&config)?;
-
   Ok(config)
 }
 

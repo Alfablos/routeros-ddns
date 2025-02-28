@@ -101,6 +101,7 @@ impl Display for Error {
             Error::AddressNotFoundForInterfaceError(interface) => write!(f, "An IP address was not found for interface {}", interface),
             Error::InternalError(source) => write!(f, "Internal error: {}", source),
             Error::DatabaseError(e) => write!(f, "Database error: {e}"),
+            Error::ParseError(e) => write!(f, "Parse error: {e}"),
         }
     }
 }

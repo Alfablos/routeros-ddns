@@ -29,6 +29,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       .query("DEFINE TABLE IF NOT EXISTS interfaces")
       .query("DEFINE TABLE IF NOT EXISTS subdomains")
       .query("DEFINE TABLE IF NOT EXISTS handles TYPE RELATION FROM interfaces TO subdomains")
+      .query(r#"DEFINE FIELD OVERWRITE key ON TABLE handles VALUE <string>[in, out].sort()"#)
+      .query(r#"DEFINE INDEX unique_handles ON TABLE friends_with FIELDS key UNIQUE"#)
       .query("COMMIT TRANSACTION")
       .await?;
   db.use_ns("ddns2").use_db("ddns2").await?;
@@ -46,7 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   let config = configuration::init(&cli, Arc::clone(&db)).await;
   if config.is_err() {
-    eprintln!("Configuration error: {}", config.err().unwrap());
+    log::error!("Configuration error: {}", config.err().unwrap());
     std::process::exit(3);
   }
   let config = config?;
@@ -60,12 +62,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   let zones = cf_client.consolidate().await;
 
-  let ros_client = ROSClient::try_from(ros_auth)?;
+  let ros_client = ROSClient::new(ros_auth, Arc::clone(&db))?;
 
-  match &ros_client.get_ip_mapping(Arc::clone(&db), &config).await {
-      Ok(map) => println!("{:#?}", map),
-      Err(e) => eprintln!("{}", e)
-  }
+  // match &ros_client.get_ip_mapping(Arc::clone(&db), &config).await {
+  //     Ok(map) => println!("{:#?}", map),
+  //     Err(e) => eprintln!("{}", e)
+  // }
 
   // println!("{:#?}", config);
 

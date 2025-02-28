@@ -9,7 +9,7 @@ use surrealdb::{RecordId, Surreal};
 use crate::routeros::{ROSAuth, ROSClient};
 
 use crate::configuration::Source;
-
+use crate::db::DB_INTERFACES_TABLE;
 
 #[derive(serde::Serialize, Deserialize, Debug, Clone, Eq, Hash)]
 pub struct Subdomain {
@@ -130,7 +130,7 @@ impl PartialEq for SubdomainConfig {
   }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Debug, Clone, Hash)]
 pub struct Interface {
   id: RecordId,
   name: String,
@@ -141,7 +141,7 @@ pub struct Interface {
 impl Interface {
   pub fn new(name: String, source: Source) -> Self {
     Interface {
-      id: RecordId::from(("interfaces", name.clone())),
+      id: RecordId::from((DB_INTERFACES_TABLE, name.clone())),
       name,
       enabled: true,
       source
@@ -173,10 +173,30 @@ impl std::fmt::Display for Interface {
   }
 }
 
+impl PartialEq<Self> for Interface {
+  fn eq(&self, other: &Self) -> bool {
+    self.name == other.name
+        // && self.id == other.id       // Not needed since it only depends on name and table (which is a const)
+        && self.source == other.source
+  }
+}
+
+impl Eq for Interface {
+
+}
+
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Handles {
   id: RecordId,
+  /*
+    No matter what value is given to `key`,
+    the field in the DB is computed as
+    `VALUE <string>[in, out].sort()`;
+    Not using SELECT ... OMIT in queries, since I
+    could never use native methods from the SDK.
+  */
+  key: String,
   #[serde(rename = "in")]
   interface: RecordId,
   #[serde(rename = "out")]
@@ -193,6 +213,7 @@ impl Handles {
         .trim_end_matches('⟩');
     Self {
       id: RecordId::from(("handles", clean_subdomain_id_key)),
+      key: String::new(),
       interface: interface_id,
       subdomain: subdomain_id,
       source

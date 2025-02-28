@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use surrealdb::{Connection, Response, Surreal};
@@ -16,7 +17,7 @@ pub const DB_HANDLES_TABLE: &str = "handles";
 
 
 
-pub async fn upsert_mapping<C: Connection>(db: Arc<Surreal<C>>, interface: Interface, subdomains: &Vec<Subdomain>, source: Source) -> surrealdb::Result<()> {
+pub async fn upsert_handles_mapping<C: Connection>(db: Arc<Surreal<C>>, interface: Interface, subdomains: &Vec<Subdomain>, source: Source) -> surrealdb::Result<()> {
     let if_name = interface.to_string().clone();
     
     let all_subdomains: HashMap<String, Subdomain> = db.select::<Vec<Subdomain>>(DB_SUBDOMAINS_TABLE)
@@ -28,7 +29,7 @@ pub async fn upsert_mapping<C: Connection>(db: Arc<Surreal<C>>, interface: Inter
     let all_interfaces: Vec<Interface> = db.select(DB_INTERFACES_TABLE)
         .await?;
 
-    let query = r#"SELECT VALUE ->handles->subdomains.* as subs FROM type::thing(interfaces, $interface)"#;
+    let query = r#"SELECT VALUE ->handles->subdomains.* FROM type::thing(interfaces, $interface)"#;
     let fetched_subdomains_for_if: Vec<Subdomain> = db.query(query)
         .bind((DB_INTERFACES_TABLE, if_name.clone()))
         .await?
@@ -53,42 +54,70 @@ pub async fn upsert_mapping<C: Connection>(db: Arc<Surreal<C>>, interface: Inter
         subdomains.iter().map(|s| s.name()).collect::<Vec<&str>>().join(", ")
     );
 
-    log::info!("Upserting interface {}", if_name);
     
     let existing_if = all_interfaces.iter().find(|i| i.name() == interface.name());
     if existing_if.is_some() {
         let existing = existing_if.unwrap();
-        if !(existing.source() == interface.source()) {
-            log::warn!("Replacing existing interface `{}` (declared via {}) with current one (declared via {})", existing.name(), existing.source(), interface.source())
+        // if !(existing.source() == interface.source()) {
+        //     log::warn!("Replacing existing interface `{}` (declared via {}) with current one (declared via {})", existing.name(), existing.source(), interface.source())
+        // }
+        match interface.source().cmp(existing.source()) {
+            Ordering::Greater => {
+                log::warn!("Replacing existing interface `{}` (declared via {}) with one from a higher priority source ({})", existing.name(), existing.source(), interface.source());
+                db.upsert::<Vec<Interface>>(DB_INTERFACES_TABLE)
+                    .content(interface.clone())
+                    .await?;
+            }
+            Ordering::Equal => {
+                if &interface == existing { log::trace!("No update needed for interface `{interface}` in the database") } else {
+                    log::debug!("Updating interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
+                }
+                db.upsert::<Vec<Interface>>(DB_INTERFACES_TABLE)
+                    .content(interface.clone())
+                    .await?;
+            }
+            Ordering::Less => {
+                log::error!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
+                return Ok(())
+            }
         }
     }
     
-    db.upsert::<Vec<Interface>>("interfaces")
-        .content(interface.clone())
-        .await?;
 
     for subdomain in subdomains {
-        let existing_sd: Option<&Subdomain> = all_subdomains.get(subdomain.name());
-        if existing_sd.is_some() {
-            let existing = existing_sd.unwrap();
-            if !(existing.source() == subdomain.source()) {
-                log::warn!("Replacing existing subdomain `{}` (declared via {}) with current one (declared via {})", existing.name(), existing.source(), subdomain.source())
+        let existing: Option<&Subdomain> = all_subdomains.get(subdomain.name());
+        if existing.is_some() {
+            let existing = existing.unwrap();
+            match subdomain.source().cmp(existing.source()) {
+                Ordering::Greater => {
+                    log::warn!("Replacing existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a higher priority source ({})", existing.name(), existing.source(), interface.source());
+                    db.upsert::<Vec<Subdomain>>(DB_SUBDOMAINS_TABLE)
+                        .content(subdomain.clone())
+                        .await?;
+                }
+                Ordering::Equal => {
+                    if subdomain.eq(&existing) { log::trace!("No update needed for subdomain `{interface}` in the database") } else {
+                        log::trace!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
+                    }
+                    db.upsert::<Vec<Interface>>(DB_INTERFACES_TABLE)
+                        .content(interface.clone())
+                        .await?;
+                }
+                Ordering::Less => {
+                    log::error!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
+                    return Ok(())
+                }
             }
         }
         
-        log::debug!("Upserting subdomain {} [interface = {if_name}]...", subdomain.name());
 
-        let previous_handles: Option<Handles> = db.select(("handles", subdomain.name()))
+        let previous_handles: Option<Handles> = db.select((DB_HANDLES_TABLE, subdomain.name()))
             .await?;
 
         match previous_handles {
             Some(h) => log::trace!("Deleting previous `handles` relation for subdomain {} [interface = {if_name}]: {}", subdomain.name(), &h),
             None => log::trace!("No handles had been found for subdomain {}.", subdomain.name())
         }
-
-        db.upsert::<Vec<Subdomain>>("subdomains")
-            .content(subdomain.clone())
-            .await?;
 
 
         let _ = db.delete::<Option<Handles>>(("handles", subdomain.name()))

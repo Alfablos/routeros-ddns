@@ -40,7 +40,6 @@ impl ROSInterface {
 
     let mut interface: Interface = Interface::new(self.name.to_string(), Source::Annotation);
     
-
     if self.comment.is_none() {
       log::trace!(
         "No domains found for interface {} via annotations",
