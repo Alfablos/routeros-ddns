@@ -35,7 +35,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
 
   // let fetched_domains_hs: HashSet<&Subdomain> = fetched_domains_for_if.into_iter().collect();
   if !fetched_subdomains_for_if.is_empty() {
-    log::trace!(
+    log::debug!(
       "Found the following domains for interface `{}` in database while inserting new ones: {}",
       &if_name,
       &fetched_subdomains_for_if
@@ -69,13 +69,13 @@ pub async fn upsert_handles_mapping<C: Connection>(
       }
       Ordering::Equal => {
         if interface.eq(&existing) {
-          log::trace!("No update needed for interface `{interface}` in the database")
+          log::debug!("No update needed for interface `{interface}` in the database")
         } else {
           log::debug!("Updating interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
         }
       }
       Ordering::Less => {
-        log::error!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
+        log::error!("Refusing to update interface `{existing}` (declared via {}) in database with one from a higher priority source ({})", existing.source(), interface.source());
         return Ok(());
       }
     }
@@ -102,15 +102,13 @@ pub async fn upsert_handles_mapping<C: Connection>(
         }
         Ordering::Equal => {
           if subdomain.eq(&existing) {
-            log::trace!("No update needed for subdomain `{subdomain}` in the database");
-            log::info!("No update needed for subdomain `{subdomain}` in the database");
+            log::debug!("No update needed for subdomain `{subdomain}` in the database");
           } else {
-            log::trace!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
-            log::info!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
+            log::debug!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
           }
         }
         Ordering::Less => {
-          log::error!("Refusing to update subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
+          log::error!("Refusing to update subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a higher priority source ({})", existing.source(), subdomain.source());
           continue;
         }
       }
@@ -130,18 +128,18 @@ pub async fn upsert_handles_mapping<C: Connection>(
 
     if let Some(existing_handles) = existing_handles {
       if existing_handles.eq(&new_handles) {
-        log::trace!("No need to create or update {existing_handles} in the database");
-        log::info!("No need to create or update {existing_handles} in the database");
+        log::debug!("No need to create or update {existing_handles} in the database");
         continue
       }
     }
 
-    let _ = db
+    if let Some(existing) = db
       .delete::<Option<Handles>>(("handles", subdomain.name()))
-      .await?;
+      .await? {
+      log::debug!("Deleted relation {existing}");
+    }
 
-    log::trace!("Creating relation {new_handles} in the database");
-    log::info!("Creating relation {new_handles} in the database");
+    log::debug!("Creating relation {new_handles}");
     db.insert::<Vec<Handles>>(())
       .relation(vec![new_handles])
       .await?;
