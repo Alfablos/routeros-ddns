@@ -214,7 +214,7 @@ pub async fn init<C: Connection>(
       "Unable to collect interface mapping from RouterOS client: {e}"
     ))
   })?;
-  let router_interfaces: Vec<String> = ros_client.get_interface_names().await.map_err(|e| {
+  let router_interfaces: Vec<String> = ros_client.get_all_interface_names().await.map_err(|e| {
     ConfigError::Message(format!(
       "Unable to collect interface names from RouterOS client: {e}"
     ))
@@ -247,7 +247,7 @@ pub async fn init<C: Connection>(
   }
   for (mut interface, mut subdomains) in router_annotations_mapping {
     if !router_interfaces_str.contains(&interface.name()) {
-      log::error!("Interface `{interface}` declared in an ANNOTATION is not (yet?) present on the router, not including it. The mapping will not be effective until the interface shows up and acquires an IP address.");
+      log::error!("Interface `{interface}` declared in an ANNOTATION is not (yet?) present on the router, storing it as disabled. The mapping will not be effective until the interface shows up and acquires an IP address.");
       interface.disable();
       subdomains.iter_mut().for_each(|s| s.disable())
     }
@@ -259,6 +259,12 @@ pub async fn init<C: Connection>(
         ))
       })?;
   }
+  
+  ros_client.insert_address_mapping().await.map_err(|e| {
+    ConfigError::Message(format!(
+      "Unable to store address mapping in the database: {e}"
+    ))
+  })?;
 
   let config = config.build()?;
   check_config(&config)?;

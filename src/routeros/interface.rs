@@ -17,6 +17,8 @@ pub struct ROSInterface {
   id: String,
   name: String,
   comment: Option<String>,
+  // Interfaces can be disabled either because they don't exist (yet?)
+  // or because they do but don't have an IP address
   #[serde(deserialize_with = "de_bool_from_str")]
   disabled: bool,
   #[serde(deserialize_with = "de_bool_from_str")]

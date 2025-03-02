@@ -21,12 +21,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
 ) -> surrealdb::Result<()> {
   let if_name = interface.to_string().clone();
 
-  let all_subdomains: HashMap<String, Subdomain> = db
-    .select::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
-    .await?
-    .into_iter()
-    .map(|s| (s.name().to_string(), s))
-    .collect();
+
 
   let query = r#"SELECT VALUE ->handles->subdomains.* FROM type::thing(interfaces, $interface)"#;
   let fetched_subdomains_for_if: Vec<Subdomain> = db
@@ -91,6 +86,13 @@ pub async fn upsert_handles_mapping<C: Connection>(
     .await?;
 
   for subdomain in subdomains {
+    let all_subdomains: HashMap<String, Subdomain> = db
+        .select::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
+        .await?
+        .into_iter()
+        .map(|s| (s.name().to_string(), s))
+        .collect();
+    
     let existing: Option<&Subdomain> = all_subdomains.get(subdomain.name());
     if existing.is_some() {
       let existing = existing.unwrap();
@@ -100,9 +102,11 @@ pub async fn upsert_handles_mapping<C: Connection>(
         }
         Ordering::Equal => {
           if subdomain.eq(&existing) {
-            log::trace!("No update needed for subdomain `{interface}` in the database")
+            log::trace!("No update needed for subdomain `{subdomain}` in the database");
+            log::info!("No update needed for subdomain `{subdomain}` in the database");
           } else {
             log::trace!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
+            log::info!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
           }
         }
         Ordering::Less => {
@@ -127,7 +131,8 @@ pub async fn upsert_handles_mapping<C: Connection>(
     if let Some(existing_handles) = existing_handles {
       if existing_handles.eq(&new_handles) {
         log::trace!("No need to create or update {existing_handles} in the database");
-        return Ok(());
+        log::info!("No need to create or update {existing_handles} in the database");
+        continue
       }
     }
 
@@ -136,6 +141,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
       .await?;
 
     log::trace!("Creating relation {new_handles} in the database");
+    log::info!("Creating relation {new_handles} in the database");
     db.insert::<Vec<Handles>>(())
       .relation(vec![new_handles])
       .await?;
@@ -153,6 +159,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
   //             .await?;
   //     }
   // }
+  
   Ok(())
 }
 
@@ -221,6 +228,15 @@ pub async fn upsert_ip_mapping<C: Connection>(
 
   for subdomain in subdomains_for_interface {
     let resolves_to = subdomain.make_resolve_to(address).unwrap(); // Safe unwrap
+    if let Some(existing) = db.select::<Option<ResolvesTo>>(resolves_to.id())
+        .await? {
+      if !resolves_to.eq(&existing) {
+        dbg!(&resolves_to); dbg!(&existing);
+        db.delete::<Option<ResolvesTo>>(existing.id())
+            .await?;
+        log::info!("Deleted mapping {existing} from database");
+      }
+    }
     db.insert::<Vec<ResolvesTo>>(())
         .relation(vec![resolves_to])
         .await?;

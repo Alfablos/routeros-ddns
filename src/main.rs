@@ -59,7 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   let ros_client = ROSClient::new(ros_auth, Arc::clone(&db))?;
   
-  let address_mapping = ros_client.insert_address_mapping().await?;
+  
 
   // match &ros_client.get_ip_mapping(Arc::clone(&db), &config).await {
   //     Ok(map) => println!("{:#?}", map),

@@ -261,7 +261,10 @@ impl Eq for Handles {}
 
 impl PartialEq<Self> for Handles {
   fn eq(&self, other: &Self) -> bool {
-    self.id.eq(&other.id)
+    self.id == other.id
+    && self.subdomain == other.subdomain
+    && self.interface == other.interface
+    && self.source == other.source
   }
 }
 
@@ -288,7 +291,7 @@ impl std::fmt::Display for Handles {
   }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct IPAddress {
   id: RecordId,
   content: String,
@@ -318,7 +321,16 @@ impl IPAddress {
   }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+impl PartialEq for IPAddress {    // Excludes the `version` field
+  fn eq(&self, other: &Self) -> bool {
+    self.id == other.id
+    && self.content == other.content
+  }
+}
+
+impl Eq for IPAddress {}
+
+#[derive(Serialize, Deserialize)]
 pub struct HasIp {
   id: RecordId,
   #[serde(rename = "in")]
@@ -356,6 +368,16 @@ impl HasIp {
   }
 }
 
+impl PartialEq<Self> for HasIp {      // Excludes the `key` field
+  fn eq(&self, other: &Self) -> bool {
+    self.id == other.id
+    && self.ip_address == other.ip_address
+    && self.interface == other.interface
+  }
+}
+
+impl Eq for HasIp {}
+
 impl std::fmt::Display for HasIp {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     write!(
@@ -372,7 +394,7 @@ pub trait CanResolveTo: SurrealId {
   fn table(&self) -> &str;
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct ResolvesTo {
   id: RecordId,
   // Both a CFRecord and a Subdomain can resolve to an IP
@@ -415,6 +437,13 @@ impl ResolvesTo {
   }
 }
 
+impl PartialEq for ResolvesTo {   // Excludes the `key` field
+  fn eq(&self, other: &Self) -> bool {
+    self.id == other.id && self.entity == other.entity && self.ip_address == other.ip_address
+  }
+}
+
+impl Eq for ResolvesTo {}
 
 impl std::fmt::Display for ResolvesTo {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {

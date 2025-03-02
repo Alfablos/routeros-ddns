@@ -79,78 +79,7 @@ impl<C: Connection> ROSClient<C> {
   pub async fn sync() {
     let existing = "SELECT VALUE name FROM subdomains WHERE source == \"annotations\"";
   }
-  // TODO: review!
-  // pub async fn get_ip_mapping(
-  //   &self,
-  //   db: Arc<Surreal<Any>>,
-  //   config: &config::Config
-  // )
-  //   -> Result<HashMap<Ipv4Addr, Vec<Subdomain>>, Error> {
-  //   let mut db_response = db.query(r#"SELECT VALUE name from type::table($iftable)"#)
-  //       .bind(("iftable", DB_INTERFACES_TABLE))
-  //       .await?;
-  //   let provided_interfaces: Vec<String> = db_response.take(0)?;
-  //
-  //   let local_interfaces: Vec<String> = self
-  //     .get_interfaces_with_domains()
-  //     .await?
-  //     .into_iter()
-  //     .map(|i| i.name().to_string())
-  //     .collect();
-  //
-  //   // Interfaces check
-  //   // TODO: with HashSet
-  //
-  //
-  //   for interface in &provided_interfaces {
-  //     if !(&local_interfaces).contains(&interface) {
-  //       return Err(Error::InterfaceNotFoundError(interface.to_string()));
-  //     }
-  //   }
-  //
-  //   // ==> Interface Mapping
-  //   let mut interface_mapping: HashMap<String, Vec<Subdomain>> = HashMap::new();
-  //
-  //   // From config
-  //   for interface in provided_interfaces.into_iter() {
-  //     let mut subdomains = db.query(r#"SELECT VALUE ->handles->subdomains.* FROM type::thing(interfaces, $interface)"#)
-  //         .bind(("interface", interface.clone()))
-  //         .await?;
-  //     let subdomains: Vec<Subdomain> = subdomains.take::<Vec<Vec<Subdomain>>>(0)?
-  //         .into_iter()
-  //         .flatten()
-  //         .collect();
-  //
-  //     // interface_mapping starts empty and interfaces are unique in the Indexmap::Map, no need to check for already existing values
-  //     let _ = interface_mapping.insert(interface, subdomains);
-  //   }
-  //
-  //   // Getting mapping for the same interface via multiple sources (cli, env, annotations, file is allowed
-  //   // but a precedence mechanism will take place
-  //   if !config.get_bool("ignore_annotations").unwrap() {
-  //     for (interface, domains) in self.get_interface_mapping().await?.into_iter() {
-  //       let _ = interface_mapping.insert(interface.clone(), domains);
-  //     }
-  //   }
-  //
-  //   // ==> IP Mapping
-  //   let mut ip_mapping: HashMap<Ipv4Addr, Vec<Subdomain>> = HashMap::new();
-  //
-  //   // for the build interface mapping get the IP on that interface from /ip/address
-  //   let address_mapping = self.get_address_mapping().await?;
-  //
-  //   for (interface, domains) in interface_mapping.into_iter() {
-  //     // Checks if an address on that interface exists
-  //     let ip = address_mapping
-  //       .get(&interface)
-  //       // TODO: shold we check for non existing interfaces earlier?
-  //       .ok_or(AddressNotFoundForInterfaceError(interface.clone()))?;
-  //
-  //     let _ = ip_mapping.insert(ip.ip(), domains);
-  //   }
-  //
-  //   Ok(ip_mapping)
-  // }
+
   pub async fn insert_address_mapping(&self) -> Result<(), Error> {
     for (interface, address) in self.get_address_mapping()
         .await? {
@@ -159,6 +88,7 @@ impl<C: Connection> ROSClient<C> {
     }
     Ok(())
   }
+  
   /// Maps interfaces to their respective IP addresses, only if they have one
   pub async fn get_address_mapping(&self) -> Result<HashMap<Interface, IPAddress>, Error> {
     let mut address_mapping: HashMap<Interface, IPAddress> = HashMap::new();
@@ -167,16 +97,21 @@ impl<C: Connection> ROSClient<C> {
         .await?;
 
     for address in self.get_addresses().await?.into_iter() {
-      let ip_address = IPAddress::new(address.address().to_owned());
-      let interface = &interfaces.iter().find(|i| i.name() == address.interface());
+      // Try to find the interface in the DB
+      let interface = interfaces.iter_mut().find(|i| i.name() == address.interface());
+      // If It's not found it's because we're not interested in It and Its IP address
       if interface.is_none() {
         continue  // We're not interested in that interface
       }
+      
       let interface = interface.unwrap();
       if !interface.enabled() {
-        panic!("Interface is not enabled") // We shouldn't have disabled interfaces here at this point  // Not taking into account the interface until it's enabled and has an IP address
+        // If an IP address is now found for a previously disabled interface, enable it
+        log::info!("Enabling previously disabled interface {interface} since it now has an IP address");
+        interface.enable()
       }
-      
+
+      let ip_address = IPAddress::new(address.address().to_owned());
       // Only one ip per interface is allowed
       if let Some(_already) =
         address_mapping.insert(interface.clone(), ip_address)
@@ -186,27 +121,24 @@ impl<C: Connection> ROSClient<C> {
         ));
       }
     }
-    let mut disable_interfaces: Vec<Interface> = Vec::with_capacity(interfaces.len());
-    for mut interface in interfaces {
+    
+    for interface in &mut interfaces {
       if let None = address_mapping.get(&interface) {
         log::warn!("Disabling interface {interface} since it has no IP addresses");
         interface.disable();
-        disable_interfaces.push(interface.clone());
       }
     }
     
-    for disabled in disable_interfaces {
-      self.db.update::<Option<Interface>>(disabled.id().clone())
-          .content(disabled)
+    for interface in interfaces {
+      self.db.update::<Option<Interface>>(interface.id().clone())
+          .content(interface)
           .await?;
     }
-
+    
     Ok(address_mapping)
   }
 
-  // pub async fn get_address_mapping(&self) -> HashMap<Interface, IPAddress> {
-  //
-  // }
+
   /// Lists all the addresses from the RouterOS address table
   async fn get_addresses(&self) -> Result<Vec<ROSIpAddress>, Error> {
     let addresses = self.call(
@@ -221,7 +153,7 @@ impl<C: Connection> ROSClient<C> {
         .map_err(|e| Error::DeserializationError(e))?;
 
     for address in addresses.iter() {
-      log::debug!(
+      log::trace!(
         "Found address {} on associated interface {}",
         address.address().to_string(),
         address.interface()
@@ -231,7 +163,9 @@ impl<C: Connection> ROSClient<C> {
     Ok(addresses)
   }
 
-  pub async fn get_interface_names(&self) -> Result<Vec<String>, Error> {
+  /// Retrieves all the interface names on the router.
+  /// Useful to check if mapping passed via CLI or env need to be put on hold due to unexisting interface.
+  pub async fn get_all_interface_names(&self) -> Result<Vec<String>, Error> {
     let props = Vec::from(["name"]);
     let data: HashMap<&str, Vec<&str>> = HashMap::from([(".proplist", props)]);
     let url = ROS_API_INTERFACE_PATH.to_string() + "/print";
@@ -255,7 +189,8 @@ impl<C: Connection> ROSClient<C> {
     )
   }
 
-  pub async fn upload_interface_mapping(&self) -> Result<(), Error> {
+  /// Inserts interface mappings into the database
+  pub async fn insert_interface_mapping(&self) -> Result<(), Error> {
     for (interface, subdomains) in self.get_interface_mapping().await? {
       db::upsert_handles_mapping(
         Arc::clone(&self.db),
@@ -268,7 +203,7 @@ impl<C: Connection> ROSClient<C> {
     Ok(())
   }
 
-  /// Parses RouterOS interfaces and returns annotated ones with their subdomains
+  /// Parses RouterOS interfaces and returns *annotated ones* with their associated subdomains
   pub(crate) async fn get_interface_mapping(
     &self,
   ) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
@@ -305,6 +240,7 @@ impl<C: Connection> ROSClient<C> {
     Ok(mapping)
   }
 
+  /// Base method for performing API calls against RouterOS
   async fn call<T: Serialize + ?Sized>(
     &self,
     method: Method,
