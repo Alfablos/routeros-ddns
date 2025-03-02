@@ -1,6 +1,6 @@
 use crate::{
   validators::{self, validate_email},
-  StringMapping
+  StringMapping,
 };
 use clap::{Args, Parser};
 use config::{ConfigError, Map};
@@ -12,9 +12,9 @@ mod api;
 pub mod auth;
 mod client;
 
+pub use api::CFRecord;
 use auth::{CloudflareAuth, CloudflareAuthType, NoZones, Zone, ZoneAuth};
 pub use client::CloudFlareClient;
-pub use api::CFRecord;
 
 /* CLI */
 

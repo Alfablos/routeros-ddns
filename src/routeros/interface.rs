@@ -2,15 +2,14 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::marker::PhantomData;
 
-use crate::utils::de_bool_from_str;
-use crate::validators::is_valid_domain;
-use crate::DDNS_ANNOTATION_TAG_STR;
-use serde::{Deserialize, Serialize};
 use crate::configuration::Source;
 use crate::ddns::{Interface, Subdomain};
 use crate::parser;
 use crate::parser::{DomainParser, DomainParserError};
-
+use crate::utils::de_bool_from_str;
+use crate::validators::is_valid_domain;
+use crate::DDNS_ANNOTATION_TAG_STR;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ROSInterface {
@@ -35,11 +34,13 @@ impl ROSInterface {
   fn is_available(&self) -> bool {
     !self.disabled && self.running
   }
-  pub fn parse_domains(self) -> Result<Option<HashMap<Interface, Vec<Subdomain>>>, DomainParserError> {
+  pub fn parse_domains(
+    self,
+  ) -> Result<Option<HashMap<Interface, Vec<Subdomain>>>, DomainParserError> {
     log::trace!("Parsing domains for interface {}", self.name);
 
     let mut interface: Interface = Interface::new(self.name.to_string(), Source::Annotation);
-    
+
     if self.comment.is_none() {
       log::trace!(
         "No domains found for interface {} via annotations",
@@ -47,21 +48,21 @@ impl ROSInterface {
       );
       return Ok(None);
     }
-    
+
     let mut subdomains = DomainParser::parse_comment(&self.comment.as_ref().unwrap())?;
-    
+
     if subdomains.is_empty() {
       log::trace!(
         "No domains found for interface {} via annotations",
         self.name
       );
-      return Ok(None)
+      return Ok(None);
     }
 
     subdomains
-        .iter()
-        .for_each(|s| log::trace!("Found subdomain `{}` on interface `{}`", s, interface));
-    
+      .iter()
+      .for_each(|s| log::trace!("Found subdomain `{}` on interface `{}`", s, interface));
+
     if !self.is_available() {
       log::warn!(
         "An annotation was set for domains [{}] on interface `{}`, but the interface is disabled or not running. DNS records will not be created until an IP address is assigned.",
@@ -69,14 +70,16 @@ impl ROSInterface {
         self.name
       );
       interface.disable();
-      subdomains
-          .iter_mut()
-          .for_each(|s| {
-            log::warn!("Subdomain `{}` on interface `{}` will be disabled.", s, interface);
-            s.disable()
-          })
+      subdomains.iter_mut().for_each(|s| {
+        log::warn!(
+          "Subdomain `{}` on interface `{}` will be disabled.",
+          s,
+          interface
+        );
+        s.disable()
+      })
     }
-    
+
     Ok(Some(HashMap::from([(interface, subdomains)])))
   }
 }

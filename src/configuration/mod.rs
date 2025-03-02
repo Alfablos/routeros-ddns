@@ -1,22 +1,22 @@
-use std::cmp::Ordering;
 use crate::cloudflare::auth::{CloudflareAuth, CloudflareAuthType};
 use crate::cloudflare::{auth::NoZones, CloudflareCliCconfig};
 use crate::configuration::cli::CLIConfig;
+use crate::ddns::{Interface, Subdomain};
 use crate::routeros::{ROSAuth, ROSClient};
 use crate::{db, validators};
 use config::{Config, ConfigError, Value};
 use config::{File, FileFormat, Map};
 use indexmap::IndexMap;
-use std::collections::{HashMap, hash_map::Entry, HashSet};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::ops::Deref;
 use std::sync::Arc;
-use serde::{Deserialize, Serialize};
 use surrealdb::{Connection, Surreal};
-use crate::ddns::{Interface, Subdomain};
 
 pub mod cli;
-use crate::parser::{DomainParser, parse_interface_mapping};
+use crate::parser::{parse_interface_mapping, DomainParser};
 
 /// CLI > Annotation > File > Env
 #[derive(Serialize, Deserialize, Debug, Clone, Eq, Hash, PartialEq)]
@@ -24,7 +24,7 @@ pub enum Source {
   Annotation,
   CLI,
   File,
-  Env
+  Env,
 }
 
 impl std::fmt::Display for Source {
@@ -32,8 +32,8 @@ impl std::fmt::Display for Source {
     match *self {
       Source::Annotation => write!(f, "ANNOTATION"),
       Source::CLI => write!(f, "CLI"),
-      Source::File =>  write!(f, "FILE"),
-      Source::Env =>   write!(f, "ENV"),
+      Source::File => write!(f, "FILE"),
+      Source::Env => write!(f, "ENV"),
     }
   }
 }
@@ -47,28 +47,35 @@ impl PartialOrd<Self> for Source {
 impl Ord for Source {
   fn cmp(&self, other: &Self) -> Ordering {
     match self {
-      Source::Annotation => if other == &Source::Annotation { Ordering::Equal } else { Ordering::Less },
+      Source::Annotation => {
+        if other == &Source::Annotation {
+          Ordering::Equal
+        } else {
+          Ordering::Less
+        }
+      }
       Source::CLI => match other {
         &Source::Annotation => Ordering::Less,
         &Source::CLI => Ordering::Equal,
-        _ => Ordering::Greater
-      }
+        _ => Ordering::Greater,
+      },
       Source::File => match other {
         &Source::Annotation | &Source::CLI => Ordering::Less,
         &Source::File => Ordering::Equal,
-        &Source::Env => Ordering::Greater
-      }
+        &Source::Env => Ordering::Greater,
+      },
       Source::Env => match other {
         &Source::Env => Ordering::Equal,
-        _ => Ordering::Less
-      }
+        _ => Ordering::Less,
+      },
     }
   }
 }
 
-
 /// Parses configuration and mappings from CLI
-fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<String, Vec<Subdomain>>), ConfigError> {
+fn from_cli(
+  cli: &cli::CLIConfig,
+) -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigError> {
   let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)?;
 
   let cloudflare_auth = if let Some(cf_auth) = cli.cloudflare_auth.clone() {
@@ -85,17 +92,16 @@ fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<String, Vec<Subdoma
     .set_override("ignore_annotations", cli.ros_config.ignore_annotations)?
     .set_override_option("config_file", cli.config_file.clone())?
     .set_override("log_level", cli.log_level.as_str())?;
-    // .set_override("interface_mapping", mappings)?;
+  // .set_override("interface_mapping", mappings)?;
 
   Ok((config.build()?, mapping))
 }
 
-
-fn from_env() -> Result<(Config, HashMap<String, Vec<Subdomain>>), ConfigError> {
+fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigError> {
   // CLOUDFLARE_GLOBAL_API_KEY_MAPPING: email:key
   // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
   let cloudflare_global_api_key_mapping = std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING");
-  let cloudflare_global_api_key_mapping = if cloudflare_global_api_key_mapping.is_ok() { 
+  let cloudflare_global_api_key_mapping = if cloudflare_global_api_key_mapping.is_ok() {
     let mapping = cloudflare_global_api_key_mapping.unwrap();
     let mut map = CloudflareCliCconfig::global_from_str(&mapping).map_err(|e| {
       ConfigError::Message("No Cloudflare Global API Key authentication provided. May be ok".into())
@@ -135,7 +141,6 @@ fn from_env() -> Result<(Config, HashMap<String, Vec<Subdomain>>), ConfigError> 
     HashMap::new()
   };
 
-
   let config = Config::builder()
     .set_override_option("log_level", std::env::var("LOG_LEVEL").ok())?
     .set_override_option(
@@ -164,7 +169,10 @@ fn from_env() -> Result<(Config, HashMap<String, Vec<Subdomain>>), ConfigError> 
   Ok((config.build()?, mapping))
 }
 
-pub async fn init<C: Connection>(cli: &cli::CLIConfig, db: Arc<Surreal<C>>) -> Result<Config, ConfigError> {
+pub async fn init<C: Connection>(
+  cli: &cli::CLIConfig,
+  db: Arc<Surreal<C>>,
+) -> Result<Config, ConfigError> {
   let (cli_config, cli_mapping) = from_cli(cli)?;
   let (env_config, env_mapping) = from_env()?;
   let file_path = env_config
@@ -194,52 +202,62 @@ pub async fn init<C: Connection>(cli: &cli::CLIConfig, db: Arc<Surreal<C>>) -> R
   let cloned_config = config.build_cloned()?;
 
   let ros_auth = ROSAuth::try_from(&cloned_config)?;
-  let ros_client = ROSClient::new(ros_auth, Arc::clone(&db))
-      .map_err(|e| ConfigError::Message(format!("Unable to build a RouterOS client from provided authentication: {e}")))?;
+  let ros_client = ROSClient::new(ros_auth, Arc::clone(&db)).map_err(|e| {
+    ConfigError::Message(format!(
+      "Unable to build a RouterOS client from provided authentication: {e}"
+    ))
+  })?;
   // .map_err(|e| ConfigError::Message(format!("Unable to build a RouterOS client with provided authentication data: {e}")))?;
 
-  let router_annotations_mapping = ros_client
-    .get_interface_mapping()
-    .await
-    .map_err(|e| ConfigError::Message(format!("Unable to collect interface mapping from RouterOS client: {e}")))?;
-  let router_interfaces = ros_client
-      .get_interface_names()
-      .await
-      .map_err(|e| ConfigError::Message(format!("Unable to collect interface names from RouterOS client: {e}")))?;
+  let router_annotations_mapping = ros_client.get_interface_mapping().await.map_err(|e| {
+    ConfigError::Message(format!(
+      "Unable to collect interface mapping from RouterOS client: {e}"
+    ))
+  })?;
+  let router_interfaces: Vec<String> = ros_client.get_interface_names().await.map_err(|e| {
+    ConfigError::Message(format!(
+      "Unable to collect interface names from RouterOS client: {e}"
+    ))
+  })?;
   
-  
+  let router_interfaces_str: Vec<&str> = router_interfaces
+      .iter()
+      .map(|i| i.as_str()).collect();
+
   // lowest priority first
-  for (interface_string, mut subdomains) in env_mapping {
-    let mut interface = Interface::new(interface_string.clone(), Source::Env);
-    if !&router_interfaces.contains(&interface_string) {
+  for (mut interface, mut subdomains) in env_mapping {
+    if !router_interfaces_str.contains(&interface.name()) {
       log::error!("Interface `{interface}` declared in ENV is not (yet?) present on the router, not including it. The mapping will not be effective until the interface shows up and acquires an IP address.");
       interface.disable();
-      subdomains.iter_mut()
-          .for_each(|s| s.disable())
+      subdomains.iter_mut().for_each(|s| s.disable())
     }
-    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::Env).await
-        .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from ENV in DB: {e}")))?;
+    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::Env)
+      .await
+      .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from ENV in DB: {e}")))?;
   }
-  for (interface_string, mut subdomains) in cli_mapping {
-    let mut interface = Interface::new(interface_string.clone(), Source::CLI);
-    if !&router_interfaces.contains(&interface_string) {
+  for (mut interface, mut subdomains) in cli_mapping {
+    if !router_interfaces_str.contains(&interface.name()) {
       log::error!("Interface `{interface}` declared in CLI is not (yet?) present on the router, not including it. The mapping will not be effective until the interface shows up and acquires an IP address.");
       interface.disable();
-      subdomains.iter_mut()
-          .for_each(|s| s.disable())
+      subdomains.iter_mut().for_each(|s| s.disable())
     }
-    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::CLI).await
-        .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from CLI in DB: {e}")))?;
+    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::CLI)
+      .await
+      .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from CLI in DB: {e}")))?;
   }
   for (mut interface, mut subdomains) in router_annotations_mapping {
-    if !router_interfaces.iter().any(|i| i == interface.name()) {
+    if !router_interfaces_str.contains(&interface.name()) {
       log::error!("Interface `{interface}` declared in an ANNOTATION is not (yet?) present on the router, not including it. The mapping will not be effective until the interface shows up and acquires an IP address.");
       interface.disable();
-      subdomains.iter_mut()
-          .for_each(|s| s.disable())
+      subdomains.iter_mut().for_each(|s| s.disable())
     }
-    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::Annotation).await
-        .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from annotations in DB: {e}")))?;
+    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::Annotation)
+      .await
+      .map_err(|e| {
+        ConfigError::Message(format!(
+          "Unable to insert mapping from annotations in DB: {e}"
+        ))
+      })?;
   }
 
   let config = config.build()?;
@@ -262,10 +280,6 @@ fn check_config(config: &Config) -> Result<(), ConfigError> {
 
   Ok(())
 }
-
-
-
-
 
 #[derive(Debug)]
 pub enum Error {

@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use surrealdb::RecordId;
 
+use crate::ddns::CanResolveTo;
+
 pub trait CloudflareResult {}
 impl CloudflareResult for CFRecordResponse {}
 impl CloudflareResult for CFZonesResponse {}
@@ -92,7 +94,6 @@ pub struct CFRecordResponse {
   r#type: String,
 }
 
-
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct CFRecord {
   // Vedere cosa è optional
@@ -106,14 +107,10 @@ pub struct CFRecord {
   tags: Vec<String>,
   #[serde(default)]
   ttl: u32,
-  // #[serde(rename = "type")]
   r#type: String,
 }
 
 impl CFRecord {
-  pub fn id(&self) -> RecordId {
-    RecordId::from((CFRecord::TABLE_NAME, self.name.clone()))
-  }
   pub fn r#type(&self) -> &str {
     &self.r#type
   }
@@ -125,6 +122,16 @@ impl CFRecord {
   }
   pub fn zone_for_record<'z>(&self, zones: &'z [&str]) -> Option<&&'z str> {
     zones.into_iter().find(|zone| self.is_in_zone(zone))
+  }
+}
+
+impl CanResolveTo for CFRecord {
+  fn enity_dns_name(&self) -> &str {
+    &self.name
+  }
+
+  fn table(&self) -> &str {
+    &self.id.table()
   }
 }
 
@@ -156,4 +163,7 @@ impl From<CFRecordResponse> for CFRecord {
 
 impl crate::db::SurrealId for CFRecord {
   const TABLE_NAME: &'static str = "records";
+  fn id(&self) -> &RecordId {
+    &self.id
+  }
 }
