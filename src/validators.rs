@@ -9,7 +9,8 @@ lazy_static! {
     static ref DOMAIN_REGEX: Regex = Regex::new(r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,6}$").unwrap();
 
     // Matches the las ':'. ':' in an interface name is legal in RouterOS
-    pub static ref MAPPING_REGEX: Regex = Regex::new(r"(.+):(.+)").unwrap();
+    // pub static ref MAPPING_REGEX: Regex = Regex::new(r"(.+):(.+)").unwrap();
+    pub static ref MAPPING_REGEX: Regex = Regex::new(r".+:[^<]+").unwrap();
 }
 
 pub fn validate_email(email: &str) -> Result<(), Error> {

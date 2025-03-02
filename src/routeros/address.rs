@@ -1,30 +1,38 @@
-use ipnetwork::Ipv4Network;
 use serde::Deserialize;
-use std::net::Ipv4Addr;
-use std::str::FromStr;
+use std::sync::LazyLock;
+use regex::Regex;
+
+const IP_NOMASK_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new("[^/]+").unwrap());
 
 #[derive(Deserialize, Debug)]
 pub struct ROSIpAddress {
   #[serde(rename = ".id")]
   _id: String,
-  #[serde(deserialize_with = "de_ipv4address_from_str")]
-  address: Ipv4Network,
+  #[serde(deserialize_with = "de_ip_address_nomask")]
+  address: String,
   interface: String,
 }
 
 impl ROSIpAddress {
-  pub fn address(&self) -> Ipv4Network {
-    self.address
+  pub fn address(&self) -> &str {
+    &self.address
   }
   pub fn interface(&self) -> &str {
     &self.interface
   }
 }
 
-fn de_ipv4address_from_str<'de, D>(deserializer: D) -> Result<Ipv4Network, D::Error>
+fn de_ip_address_nomask<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
   D: serde::Deserializer<'de>,
 {
   let s = String::deserialize(deserializer)?;
-  Ipv4Network::from_str(&s).map_err(serde::de::Error::custom)
+  let captures = IP_NOMASK_REGEX
+      .captures(&s)
+      .ok_or(serde::de::Error::custom(format!("IP address {s} didn't match regex `[^/]+`")))?;
+  
+  let m = captures.get(0)
+      .ok_or(serde::de::Error::custom(format!("IP address {s} didn't match regex `[^/]+`")))?;
+  
+  Ok(m.as_str().to_string())
 }

@@ -1,4 +1,4 @@
-use crate::SurrealId;
+use crate::db::SurrealId;
 use reqwest::{IntoUrl, Method, Response};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -6,6 +6,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use surrealdb::RecordId;
+
+use crate::ddns::CanResolveTo;
 
 pub trait CloudflareResult {}
 impl CloudflareResult for CFRecordResponse {}
@@ -92,39 +94,6 @@ pub struct CFRecordResponse {
   r#type: String,
 }
 
-/*
-// Trying to fix
-// Error: Db(Serialization("untagged and internally tagged enums do not support enum input"))
-
-#[derive(Deserialize, Serialize, Debug, Clone)]
-#[serde(untagged)]
-pub enum CFRecordIdVar {
-    RecordId(RecordId),
-    String(String),
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone)]
-pub struct CFRecordId {
-    id: CFRecordIdVar,
-}
-
-impl From<String> for CFRecordId {
-    fn from(value: String) -> Self {
-        Self { id: CFRecordIdVar::String(value) }
-    }
-}
-
-impl From<&CFRecordId> for RecordId {
-    fn from(value: &CFRecordId) -> Self {
-        match &value.id {
-            CFRecordIdVar::RecordId(r) => r.clone(),
-            CFRecordIdVar::String(s) => RecordId::from((CFRecord::TABLE_NAME, s.clone())),
-        }
-    }
-}
-
-*/
-
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct CFRecord {
   // Vedere cosa è optional
@@ -138,14 +107,10 @@ pub struct CFRecord {
   tags: Vec<String>,
   #[serde(default)]
   ttl: u32,
-  // #[serde(rename = "type")]
   r#type: String,
 }
 
 impl CFRecord {
-  pub fn id(&self) -> RecordId {
-    RecordId::from((CFRecord::TABLE_NAME, self.name.clone()))
-  }
   pub fn r#type(&self) -> &str {
     &self.r#type
   }
@@ -160,15 +125,19 @@ impl CFRecord {
   }
 }
 
+impl CanResolveTo for CFRecord {
+  fn enity_dns_name(&self) -> &str {
+    &self.name
+  }
+
+  fn table(&self) -> &str {
+    &self.id.table()
+  }
+}
+
 impl From<CFRecordResponse> for CFRecord {
   fn from(value: CFRecordResponse) -> Self {
     let CFRecordResponse {
-      created_on,
-      meta,
-      modified_on,
-      proxiable,
-      comment_modified_on,
-      tags_modified_on,
       id,
       content,
       name,
@@ -176,6 +145,7 @@ impl From<CFRecordResponse> for CFRecord {
       tags,
       ttl,
       r#type,
+      ..
     } = value;
 
     CFRecord {
@@ -191,6 +161,9 @@ impl From<CFRecordResponse> for CFRecord {
   }
 }
 
-impl crate::SurrealId for CFRecord {
+impl crate::db::SurrealId for CFRecord {
   const TABLE_NAME: &'static str = "records";
+  fn id(&self) -> &RecordId {
+    &self.id
+  }
 }
