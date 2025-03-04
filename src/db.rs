@@ -16,17 +16,16 @@ pub trait SurrealId {
 
 
 pub async fn sync_db<C: Connection>(db: Arc<Surreal<C>>, ros_client: &ROSClient<C>, mut mappings: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>) -> Result<(), Error> {
-
   // Here we're calling ros_client.check_interface_mapping() as many times as the sources
   // because merging sources first and then calling it would cause the loss of fine-grained logging
   // (for example signaling when a domain is being specified more than once using a different source with a different priority) 
   for source in [ Source::Env, Source::File, Source::CLI, Source::Annotation ] {
-    let mapping = mappings.get_mut(&source);
+    let mapping = mappings.remove(&source);
     if mapping.is_none() { continue }
     
-    let mut original_mapping = mapping.unwrap();
-    let final_mapping = ros_client.check_interface_mapping(&mut original_mapping).await?;
-    println!("{final_mapping:?}");
+    let original_mapping = mapping.unwrap().clone();
+    let final_mapping = ros_client.check_interface_mapping(original_mapping).await?;
+    
     // lowest priority first
     for (interface, subdomains) in final_mapping {
       db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, source)
@@ -34,20 +33,24 @@ pub async fn sync_db<C: Connection>(db: Arc<Surreal<C>>, ros_client: &ROSClient<
     }
 
   }
-  // ros_client.insert_address_mapping().await?;
 
-  let new_interfaces = mappings.values()
+  let new_interfaces_names = mappings.values()
       .map(|h| h.keys().collect::<Vec<&Interface>>())
       .flatten()
-      .collect::<Vec<&Interface>>();
+      .map(|i| i.name())
+      .collect::<Vec<&str>>();
 
+  
   let db_interfaces: Vec<Interface> = db.select(Interface::TABLE_NAME).await?;
 
-  // Cleanup
+  // Cleanup: we're only interested if they need to be kept or not.
+  // We can't use the whole &Interface since PartialEq would consider as different a
+  // disabled interface with the same name
   for interface in db_interfaces {
-    if !new_interfaces.contains(&&interface) {
+    if !new_interfaces_names.contains(&interface.name()) {
       // cleanup_interface(Arc::clone(&db), interface.name().to_string())
       //     .await?;
+      log::warn!(target: "db::sync_db", "Removing interface {} because it's not in `db::sync_db -> new_interfaces`", interface.name());
       db.delete::<Option<Interface>>(interface.id()).await?;
     }
   }
@@ -399,10 +402,8 @@ pub async fn init<C: Connection>(db: Arc<Surreal<C>>) -> surrealdb::Result<Respo
         LET $address = type::thing("ip_addresses", $if_name);
         LET $subdomains = SELECT id FROM subdomains WHERE interface == $if_name;
 
-        INSERT INTO dellog { interface: $before.id, deletion: { address: $address, subdomains: $subdomains } };
-
         DELETE $address RETURN NONE;
-        FOR $sub in $subdomains { DELETE $sub; };
+        FOR $sub in $subdomains { DELETE $sub RETURN NONE; };
       };
       "#)
       .query("COMMIT TRANSACTION")

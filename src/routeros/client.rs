@@ -86,18 +86,19 @@ impl<C: Connection> ROSClient<C> {
   // an IP address is available for interface, otherwise they disable interfaces, subdomains and addresses (if the address is available but disabled)
 
   pub async fn check_ip_mapping(mut mapping: HashMap<Interface, IPAddress>) {}
-  pub async fn check_interface_mapping(&self, mapping: &mut HashMap<Interface, Vec<Subdomain>>) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
+  pub async fn check_interface_mapping(&self, mut mapping: HashMap<Interface, Vec<Subdomain>>) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
     let addresses: HashMap<String, ROSIpAddress> = self.get_addresses().await?
         .into_iter()
         .map(|a| (a.interface().to_string(), a))
         .collect();
 
-
     let router_interfaces: HashMap<String, ROSInterface> = self.get_interfaces().await?;
-
     let mut final_mapping: HashMap<Interface, Vec<Subdomain>> = HashMap::with_capacity(mapping.len());
 
-    for (interface, subdomains) in mapping {
+    // Is the interface in the router?
+    // Is the interface enabled?
+    //   If so, does it have an IP address?
+    for (interface, subdomains) in mapping.iter_mut() {
       let mut interface = interface.clone();
       let in_router = router_interfaces.get(interface.name());
       if in_router.is_none() {
@@ -245,7 +246,8 @@ impl<C: Connection> ROSClient<C> {
 
   /// Inserts interface mappings into the database
   pub async fn insert_interface_mapping(&self) -> Result<(), Error> {
-    for (interface, subdomains) in self.get_interface_mapping().await? {
+    let mapping = self.get_annontated_interface_mapping().await?;
+    for (interface, subdomains) in self.get_annontated_interface_mapping().await? {
       db::upsert_handles_mapping(
         Arc::clone(&self.db),
         &interface,
@@ -283,7 +285,7 @@ impl<C: Connection> ROSClient<C> {
   }
   
   /// Parses RouterOS interfaces and returns *annotated ones* with their associated subdomains
-  pub(crate) async fn get_interface_mapping(
+  pub async fn get_annontated_interface_mapping(
     &self,
   ) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
     let interfaces: Vec<ROSInterface> = self.get_interfaces().await?
@@ -292,14 +294,17 @@ impl<C: Connection> ROSClient<C> {
     let mut mapping: HashMap<Interface, Vec<Subdomain>> = HashMap::with_capacity(interfaces.len());
 
     for interface in interfaces {
+      let if_name = interface.name().to_string();
       if let Some(single_mapping) = interface
         .parse_domains()
         .map_err(|e| Error::ParseError(e))?
       {
         mapping.extend(single_mapping);
+      } else {
+        log::debug!("No domains found for interface {} via annotation", if_name);
       }
     }
-    let mapping = self.check_interface_mapping(&mut mapping).await?;
+    // let mapping = self.check_interface_mapping(&mut mapping).await?;
     Ok(mapping)
   }
 

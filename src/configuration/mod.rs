@@ -215,7 +215,7 @@ pub async fn init<C: Connection>(
   })?;
   
   if with_annotations {
-    let router_annotations_mapping = ros_client.get_interface_mapping().await.map_err(|e| {
+    let router_annotations_mapping = ros_client.get_annontated_interface_mapping().await.map_err(|e| {
       ConfigError::Message(format!(
         "Unable to collect interface mapping from RouterOS client: {e}"
       ))
