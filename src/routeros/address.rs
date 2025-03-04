@@ -2,6 +2,8 @@ use serde::Deserialize;
 use std::sync::LazyLock;
 use regex::Regex;
 
+use crate::utils::de_bool_from_str;
+
 const IP_NOMASK_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new("[^/]+").unwrap());
 
 #[derive(Deserialize, Debug)]
@@ -11,6 +13,8 @@ pub struct ROSIpAddress {
   #[serde(deserialize_with = "de_ip_address_nomask")]
   address: String,
   interface: String,
+  #[serde(deserialize_with = "de_bool_from_str")]
+  disabled: bool
 }
 
 impl ROSIpAddress {
@@ -19,6 +23,9 @@ impl ROSIpAddress {
   }
   pub fn interface(&self) -> &str {
     &self.interface
+  }
+  pub fn enabled(&self) -> bool {
+    !self.disabled
   }
 }
 

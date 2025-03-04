@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
-use std::fmt::{Display, Formatter};
+use std::fmt::{format, Display, Formatter};
 use std::ops::Deref;
 use std::sync::Arc;
 use surrealdb::{Connection, Surreal};
@@ -19,7 +19,7 @@ pub mod cli;
 use crate::parser::{parse_interface_mapping, DomainParser};
 
 /// CLI > Annotation > File > Env
-#[derive(Serialize, Deserialize, Debug, Clone, Eq, Hash, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]
 pub enum Source {
   Annotation,
   CLI,
@@ -30,10 +30,10 @@ pub enum Source {
 impl std::fmt::Display for Source {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     match *self {
-      Source::Annotation => write!(f, "ANNOTATION"),
+      Source::Annotation => write!(f, "Annontation"),
       Source::CLI => write!(f, "CLI"),
-      Source::File => write!(f, "FILE"),
-      Source::Env => write!(f, "ENV"),
+      Source::File => write!(f, "File"),
+      Source::Env => write!(f, "Env"),
     }
   }
 }
@@ -51,7 +51,7 @@ impl Ord for Source {
         if other == &Source::Annotation {
           Ordering::Equal
         } else {
-          Ordering::Less
+          Ordering::Greater
         }
       }
       Source::CLI => match other {
@@ -71,6 +71,8 @@ impl Ord for Source {
     }
   }
 }
+
+
 
 /// Parses configuration and mappings from CLI
 fn from_cli(
@@ -180,11 +182,15 @@ pub async fn init<C: Connection>(
     .ok()
     .or(cli_config.get_string("config_file").ok());
 
-  let with_annotations =
-    !(cli_config.get_bool("ignore_annotations")? || !env_config.get_bool("ignore_annotations")?);
+  let mut interface_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> = HashMap::new();
+  
+  let with_annotations = !(cli_config.get_bool("ignore_annotations").unwrap() || env_config.get_bool("ignore_annotations").unwrap_or_default());
   log::info!("With annotations? {}", with_annotations);
-
-  // TODO: read interfaces annotations before returning the config. When should the RouterOS client be built? How to build it before returning the configuratio??
+  
+  interface_mapping.insert(Source::CLI, cli_mapping);
+  interface_mapping.insert(Source::Env, env_mapping);
+  
+  
 
   let mut config = Config::builder()
     .set_default("routeros_authentication.routeros_username", "admin")
@@ -204,67 +210,70 @@ pub async fn init<C: Connection>(
   let ros_auth = ROSAuth::try_from(&cloned_config)?;
   let ros_client = ROSClient::new(ros_auth, Arc::clone(&db)).map_err(|e| {
     ConfigError::Message(format!(
-      "Unable to build a RouterOS client from provided authentication: {e}"
-    ))
-  })?;
-  // .map_err(|e| ConfigError::Message(format!("Unable to build a RouterOS client with provided authentication data: {e}")))?;
-
-  let router_annotations_mapping = ros_client.get_interface_mapping().await.map_err(|e| {
-    ConfigError::Message(format!(
-      "Unable to collect interface mapping from RouterOS client: {e}"
-    ))
-  })?;
-  let router_interfaces: Vec<String> = ros_client.get_all_interface_names().await.map_err(|e| {
-    ConfigError::Message(format!(
-      "Unable to collect interface names from RouterOS client: {e}"
+      "Unable to build a RouterOS client from provided authentication data: {e}"
     ))
   })?;
   
-  let router_interfaces_str: Vec<&str> = router_interfaces
-      .iter()
-      .map(|i| i.as_str()).collect();
+  if with_annotations {
+    let router_annotations_mapping = ros_client.get_interface_mapping().await.map_err(|e| {
+      ConfigError::Message(format!(
+        "Unable to collect interface mapping from RouterOS client: {e}"
+      ))
+    })?;
+    interface_mapping.insert(Source::Annotation, router_annotations_mapping);
+  }
 
-  // lowest priority first
-  for (mut interface, mut subdomains) in env_mapping {
-    if !router_interfaces_str.contains(&interface.name()) {
-      log::error!("Interface `{interface}` declared in ENV is not (yet?) present on the router, not including it. The mapping will not be effective until the interface shows up and acquires an IP address.");
-      interface.disable();
-      subdomains.iter_mut().for_each(|s| s.disable())
-    }
-    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::Env)
-      .await
-      .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from ENV in DB: {e}")))?;
-  }
-  for (mut interface, mut subdomains) in cli_mapping {
-    if !router_interfaces_str.contains(&interface.name()) {
-      log::error!("Interface `{interface}` declared in CLI is not (yet?) present on the router, not including it. The mapping will not be effective until the interface shows up and acquires an IP address.");
-      interface.disable();
-      subdomains.iter_mut().for_each(|s| s.disable())
-    }
-    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::CLI)
-      .await
-      .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from CLI in DB: {e}")))?;
-  }
-  for (mut interface, mut subdomains) in router_annotations_mapping {
-    if !router_interfaces_str.contains(&interface.name()) {
-      log::error!("Interface `{interface}` declared in an ANNOTATION is not (yet?) present on the router, storing it as disabled. The mapping will not be effective until the interface shows up and acquires an IP address.");
-      interface.disable();
-      subdomains.iter_mut().for_each(|s| s.disable())
-    }
-    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::Annotation)
-      .await
-      .map_err(|e| {
-        ConfigError::Message(format!(
-          "Unable to insert mapping from annotations in DB: {e}"
-        ))
-      })?;
-  }
+
   
-  ros_client.insert_address_mapping().await.map_err(|e| {
-    ConfigError::Message(format!(
-      "Unable to store address mapping in the database: {e}"
-    ))
-  })?;
+db::sync_db(Arc::clone(&db), &ros_client, interface_mapping).await
+    .map_err(|e| ConfigError::Message(format!("Failed to sync db for the first time: {e}")))?;
+  
+  
+  // 
+  // 
+  // // lowest priority first
+  // for (mut interface, mut subdomains) in env_mapping {
+  //   if !router_interfaces_str.contains(&interface.name()) {
+  //     log::error!("Interface `{interface}` declared in {} is not (yet?) present on the router, not including it. The mapping will not be effective until the interface shows up and acquires an IP address.", interface.source());
+  //     interface.disable();
+  //     subdomains.iter_mut().for_each(|s| s.disable())
+  //   }
+  //   db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::Env)
+  //     .await
+  //     .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from ENV in DB: {e}")))?;
+  // }
+  // for (mut interface, mut subdomains) in cli_mapping {
+  //   if !router_interfaces_str.contains(&interface.name()) {
+  //     log::error!("Interface `{interface}` declared in {} is not (yet?) present on the router, not including it. The mapping will not be effective until the interface shows up and acquires an IP address.", interface.source());
+  //     interface.disable();
+  //     subdomains.iter_mut().for_each(|s| s.disable())
+  //   }
+  //   db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::CLI)
+  //     .await
+  //     .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from CLI in DB: {e}")))?;
+  // }
+  // for (mut interface, mut subdomains) in router_annotations_mapping {
+  //   if !router_interfaces_str.contains(&interface.name()) {
+  //     log::error!("Interface `{interface}` declared in an {} is not (yet?) present on the router, storing it as disabled. The mapping will not be effective until the interface shows up and acquires an IP address.", interface.source());
+  //     interface.disable();
+  //     subdomains.iter_mut().for_each(|s| s.disable())
+  //   }
+  //   db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::Annotation)
+  //     .await
+  //     .map_err(|e| {
+  //       ConfigError::Message(format!(
+  //         "Unable to insert mapping from annotations in DB: {e}"
+  //       ))
+  //     })?;
+  // }
+  // 
+  // ros_client.insert_address_mapping().await.map_err(|e| {
+  //   ConfigError::Message(format!(
+  //     "Unable to store address mapping in the database: {e}"
+  //   ))
+  // })?;
+  
+  
 
   let config = config.build()?;
   check_config(&config)?;

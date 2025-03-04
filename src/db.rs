@@ -1,17 +1,64 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
-use std::fmt::{write, Display, Formatter};
+use std::collections::HashMap;
+use std::fmt::{write, Debug, Display, Formatter};
 use std::sync::Arc;
 use surrealdb::{Connection, RecordId, Response, Surreal};
-
+use surrealdb::rpc::Method::Query;
 use crate::configuration::Source;
-
-use crate::ddns::{CanResolveTo, Handles, HasIp, IPAddress, Interface, ResolvesTo, Subdomain};
+use crate::db;
+use crate::ddns::{Handles, HasIp, IPAddress, Interface, ResolvesTo, Subdomain};
+use crate::routeros::{ROSClient, Error as ROSError};
 
 pub trait SurrealId {
   const TABLE_NAME: &'static str;
   fn id(&self) -> &RecordId;
 }
+
+
+pub async fn sync_db<C: Connection>(db: Arc<Surreal<C>>, ros_client: &ROSClient<C>, mut mappings: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>) -> Result<(), Error> {
+
+  // Here we're calling ros_client.check_interface_mapping() as many times as the sources
+  // because merging sources first and then calling it would cause the loss of fine-grained logging
+  // (for example signaling when a domain is being specified more than once using a different source with a different priority) 
+  for source in [ Source::Env, Source::File, Source::CLI, Source::Annotation ] {
+    let mapping = mappings.get_mut(&source);
+    if mapping.is_none() { continue }
+    
+    let mut original_mapping = mapping.unwrap();
+    let final_mapping = ros_client.check_interface_mapping(&mut original_mapping).await?;
+    println!("{final_mapping:?}");
+    // lowest priority first
+    for (interface, subdomains) in final_mapping {
+      db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, source)
+          .await?;
+    }
+
+  }
+  // ros_client.insert_address_mapping().await?;
+
+  let new_interfaces = mappings.values()
+      .map(|h| h.keys().collect::<Vec<&Interface>>())
+      .flatten()
+      .collect::<Vec<&Interface>>();
+
+  let db_interfaces: Vec<Interface> = db.select(Interface::TABLE_NAME).await?;
+
+  // Cleanup
+  for interface in db_interfaces {
+    if !new_interfaces.contains(&&interface) {
+      // cleanup_interface(Arc::clone(&db), interface.name().to_string())
+      //     .await?;
+      db.delete::<Option<Interface>>(interface.id()).await?;
+    }
+  }
+
+  // These also validate previous mappings
+  ros_client.insert_interface_mapping().await?;
+  ros_client.insert_address_mapping().await?;
+
+  Ok(())
+}
+
 
 pub async fn upsert_handles_mapping<C: Connection>(
   db: Arc<Surreal<C>>,
@@ -57,6 +104,21 @@ pub async fn upsert_handles_mapping<C: Connection>(
       .join(", ")
   );
 
+  // Delete no longer needed domains
+  for fetched_subdomain in fetched_subdomains_for_if {
+    if !subdomains.contains(&fetched_subdomain) {
+      log::info!("Deleting subdomain {fetched_subdomain} since no longer needed");
+      db.delete::<Option<Subdomain>>(fetched_subdomain.id())
+          .await?;
+      log::info!("Deleting handles {interface} -> handles -> {} since no longer needed", fetched_subdomain.name());
+      db.delete::<Option<Handles>>((Handles::TABLE_NAME, fetched_subdomain.name()))
+          .await?;
+      log::info!("Deleting handles {interface} -> resolves_to -> {} since no longer needed", fetched_subdomain.name());
+      db.delete::<Option<ResolvesTo>>((ResolvesTo::TABLE_NAME, fetched_subdomain.name()))
+          .await?;
+    }
+  }
+
   let existing_if: Option<Interface> = db.select((Interface::TABLE_NAME, interface.name())).await?;
   if existing_if.is_some() {
     let existing = existing_if.unwrap();
@@ -66,24 +128,30 @@ pub async fn upsert_handles_mapping<C: Connection>(
     match interface.source().cmp(existing.source()) {
       Ordering::Greater => {
         log::warn!("Replacing existing interface `{}` (declared via {}) with one from a higher priority source ({})", existing.name(), existing.source(), interface.source());
+        db.upsert::<Vec<Interface>>(Interface::TABLE_NAME)
+            .content(interface.clone())
+            .await?;
       }
       Ordering::Equal => {
         if interface.eq(&existing) {
           log::debug!("No update needed for interface `{interface}` in the database")
         } else {
           log::debug!("Updating interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
+          db.upsert::<Vec<Interface>>(Interface::TABLE_NAME)
+              .content(interface.clone())
+              .await?;
         }
       }
       Ordering::Less => {
-        log::error!("Refusing to update interface `{existing}` (declared via {}) in database with one from a higher priority source ({})", existing.source(), interface.source());
-        return Ok(());
+        log::error!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
+        // Do nothing with the interface, but see if domains declared via lower priority source are to be inserted/updated
       }
     }
+  } else {
+    db.create::<Option<Interface>>(interface.id())
+        .content(interface.clone())
+        .await?;
   }
-
-  db.upsert::<Vec<Interface>>(Interface::TABLE_NAME)
-    .content(interface.clone())
-    .await?;
 
   for subdomain in subdomains {
     let all_subdomains: HashMap<String, Subdomain> = db
@@ -97,26 +165,34 @@ pub async fn upsert_handles_mapping<C: Connection>(
     if existing.is_some() {
       let existing = existing.unwrap();
       match subdomain.source().cmp(existing.source()) {
-        Ordering::Greater => {
+        Ordering::Less => {
           log::warn!("Replacing existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a higher priority source ({})", existing.name(), existing.source(), interface.source());
+          db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
+              .content(subdomain.clone())
+              .await?;
         }
         Ordering::Equal => {
           if subdomain.eq(&existing) {
             log::debug!("No update needed for subdomain `{subdomain}` in the database");
           } else {
             log::debug!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
+            db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
+                .content(subdomain.clone())
+                .await?;
           }
         }
-        Ordering::Less => {
+        Ordering::Greater => {
           log::error!("Refusing to update subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a higher priority source ({})", existing.source(), subdomain.source());
           continue;
         }
       }
+    } else {
+      db.create::<Option<Subdomain>>(subdomain.id())
+          .content(subdomain.clone())
+          .await?;
     }
 
-    db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
-      .content(subdomain.clone())
-      .await?;
+    
 
     let existing_handles: Option<Handles> =
       db.select((Handles::TABLE_NAME, subdomain.name())).await?;
@@ -157,11 +233,12 @@ pub async fn upsert_handles_mapping<C: Connection>(
   //             .await?;
   //     }
   // }
-  
+
   Ok(())
 }
 
 /// Maps interfaces and subdomains to IP addresses
+// TODO: replace with event, the IPAddress must contain the interface name
 pub async fn upsert_ip_mapping<C: Connection>(
   db: Arc<Surreal<C>>,
   interface: &Interface,
@@ -173,23 +250,23 @@ pub async fn upsert_ip_mapping<C: Connection>(
     .unwrap(); // The interface has to exist, it's a bug otherwise
 
   let existing_address: Option<IPAddress> = db
-    .select((IPAddress::TABLE_NAME, address.content()))
+    .select(address.id())
     .await?;
   if existing_address.is_some() {
     if existing_address.unwrap().eq(address) {
       log::trace!(
-        "IP address with content `{}` already exists, no need to update.",
+        "IP address with content `{}` on interface `{interface}` already exists, no need to update.",
         address.content()
       )
     } else {
-      log::trace!("Updating IP address with content `{}`", address.content());
-      db.update::<Option<IPAddress>>((IPAddress::TABLE_NAME, address.content()))
+      log::debug!("Updating IP address with content `{}` on interface `{interface}`", address.content());
+      db.update::<Option<IPAddress>>(address.id())
         .content(address.clone())
         .await?;
     }
   } else {
-    log::debug!("Creating IP Address with content `{}`", address.content());
-    db.create::<Option<IPAddress>>((IPAddress::TABLE_NAME, address.content()))
+    log::debug!("Creating IP Address with content `{}` on interface `{interface}`", address.content());
+    db.create::<Option<IPAddress>>(IPAddress::TABLE_NAME)
       .content(address.clone())
       .await?;
   }
@@ -243,6 +320,38 @@ pub async fn upsert_ip_mapping<C: Connection>(
   Ok(())
 }
 
+// let's insert a @ddns(test2.mydomain.com<ttl=99;proxied=false>,    tetetetetetest.mydomain.com)
+// TODO: replace with event
+async fn cleanup_interface<C: Connection>(db: Arc<Surreal<C>>, interface: String) -> surrealdb::Result<()> {
+  log::debug!("Deleting interface `{interface}`, its subdomains, ip addresses and relations from database since no longer required");
+  // Safe unwrap since the interface has just been fetched from the DB
+  let interface = db.select::<Option<Interface>>((Interface::TABLE_NAME, &interface)).await?.unwrap();
+    // Delete Handles, Subdomains, HasIP, IPAddress, ResolvesTo, CFRecord that resolves to
+    // TODO: Find a way to avoid hardcoding the interfaces table!
+    let mut resp = db
+        .query("BEGIN TRANSACTION")
+        .query("DELETE type::table($s_table) WHERE $if_name IN (<-handles<-interfaces.name) RETURN BEFORE")
+        .query("DELETE type::table($ip_table) WHERE $if_name IN (<-has_ip<-interfaces.name) RETURN BEFORE")
+        .query("DELETE type::thing($if_table, $if_name) RETURN BEFORE")
+        .query("COMMIT TRANSACTION")
+        .bind(("s_table", Subdomain::TABLE_NAME))
+        .bind(("ip_table", IPAddress::TABLE_NAME))
+        .bind(("if_table", Interface::TABLE_NAME))
+        .bind(("if_name", interface.name().to_string()))
+        .await?;
+
+  dbg!(&resp);
+  let errors = resp.take_errors();
+  if !errors.is_empty() {
+    errors.into_iter()
+        .for_each(|(_, e)| log::error!("Interface removal error: {e}"))
+  }
+
+  Ok(())
+}
+
+
+
 pub async fn init<C: Connection>(db: Arc<Surreal<C>>) -> surrealdb::Result<Response>{
   db
       .query("BEGIN TRANSACTION")
@@ -269,9 +378,10 @@ pub async fn init<C: Connection>(db: Arc<Surreal<C>>) -> surrealdb::Result<Respo
       .query("DEFINE FIELD OVERWRITE key ON TABLE handles VALUE <string>[in, out].sort()")
       .query("DEFINE INDEX OVERWRITE unique_handles ON TABLE handles FIELDS key UNIQUE")
       
-      // IP Addresse
+      // IP Addresses
       .query("DEFINE TABLE OVERWRITE ip_addresses SCHEMAFULL")
       .query("DEFINE FIELD OVERWRITE content ON TABLE ip_addresses TYPE string ASSERT $value.is_ip()")
+      .query("DEFINE FIELD OVERWRITE enabled ON TABLE ip_addresses TYPE bool")
       .query("DEFINE FIELD OVERWRITE version ON TABLE ip_addresses VALUE IF content.is_ipv4() THEN { 4 } ELSE { 6 } END")
       
       // HasIP
@@ -283,6 +393,47 @@ pub async fn init<C: Connection>(db: Arc<Surreal<C>>) -> surrealdb::Result<Respo
       .query("DEFINE TABLE OVERWRITE resolves_to TYPE RELATION FROM records | subdomains TO ip_addresses")
       .query("DEFINE FIELD OVERWRITE key ON TABLE resolves_to VALUE <string>[in, out].sort()")
       .query("DEFINE INDEX OVERWRITE unique_resolves_to ON TABLE resolves_to FIELDS key UNIQUE")
+      .query(r#"
+      DEFINE EVENT OVERWRITE cleanup_interface ON TABLE interfaces WHEN $event == "DELETE" THEN {
+        LET $if_name = $before.id.id(); -- NOT .id (only returns the interface name, escaped if necessary)
+        LET $address = type::thing("ip_addresses", $if_name);
+        LET $subdomains = SELECT id FROM subdomains WHERE interface == $if_name;
+
+        INSERT INTO dellog { interface: $before.id, deletion: { address: $address, subdomains: $subdomains } };
+
+        DELETE $address RETURN NONE;
+        FOR $sub in $subdomains { DELETE $sub; };
+      };
+      "#)
       .query("COMMIT TRANSACTION")
       .await
 }
+
+#[derive(Debug)]
+pub enum Error {
+  DBError(surrealdb::Error),
+  ROSClientError(ROSError)
+}
+
+impl From<ROSError> for Error {
+  fn from(value: ROSError) -> Self {
+    Self::ROSClientError(value)
+  }
+}
+
+impl From<surrealdb::Error> for Error {
+  fn from(value: surrealdb::Error) -> Self {
+    Self::DBError(value)
+  }
+}
+
+impl Display for Error {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    match &self {
+      Error::DBError(e) => write!(f, "Database error: {e}"),
+      Error::ROSClientError(e) => write!(f, "RouterOS client error: {e}")
+    }
+  }
+}
+
+impl std::error::Error for Error {}
