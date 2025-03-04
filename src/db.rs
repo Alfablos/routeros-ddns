@@ -1,13 +1,19 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::{write, Debug, Display, Formatter};
+use std::net::ToSocketAddrs;
 use std::sync::Arc;
+use clap::{Args, ValueEnum};
+use config::{Config, ConfigError};
 use surrealdb::{Connection, RecordId, Response, Surreal};
+use surrealdb::error::Api;
 use surrealdb::rpc::Method::Query;
 use crate::configuration::Source;
-use crate::db;
 use crate::ddns::{Handles, HasIp, IPAddress, Interface, ResolvesTo, Subdomain};
 use crate::routeros::{ROSClient, Error as ROSError};
+use surrealdb::opt::auth as SurrealAuth;
+use surrealdb::opt::auth::{Database, Jwt, Namespace, Root};
+use surrealdb::syn::token::Keyword::Return;
 
 pub trait SurrealId {
   const TABLE_NAME: &'static str;
@@ -15,11 +21,111 @@ pub trait SurrealId {
 }
 
 
+#[derive(Clone, ValueEnum)]
+pub enum DBLocation {
+  External,
+  Internal
+}
+
+impl DBLocation {
+  pub fn to_string(&self) -> String {
+    match &self {
+      DBLocation::External => "external".to_string(),
+      DBLocation::Internal => "internal".to_string()
+    }
+  }
+}
+
+
+impl std::fmt::Display for DBLocation {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    match &self {
+      DBLocation::External => write!(f, "external"),
+      DBLocation::Internal => write!(f, "internal")
+    }
+  }
+}
+
+#[derive(Clone)]
+pub enum DBAuthType<'a> {
+  Root(Root<'a>),
+  Database(Database<'a>),
+  Namespace(Namespace<'a>),
+}
+
+
+
+impl<'a> DBAuthType<'a> {
+
+  pub fn from_raw(database: &Option<&'a String>, namespace: &Option<&'a String>, username: &Option<&'a String>, password: &Option<&'a String>) -> Result<DBAuthType<'a>, ConfigError> {
+    let username = username
+        .ok_or(ConfigError::NotFound("A username is required when external database authentication is selected".to_string()))?;
+    let password = password
+        .ok_or(ConfigError::NotFound("A password is required when external database authentication is selected".to_string()))?;
+
+    let db_auth = if let Some(database) = database {
+      log::info!("Using database authentication with an external database");
+      let namespace = namespace
+          .ok_or(ConfigError::NotFound("A namespace is required when database authentication is selected".to_string()))?;
+      Some(DBAuthType::Database(Database {
+        namespace,
+        database,
+        username,
+        password,
+      }))
+    } else { None };
+
+    let ns_auth = namespace.and_then(|namespace| Some(DBAuthType::Namespace(Namespace {
+      namespace,
+      username,
+      password,
+    })));
+
+    let root_auth = Some(DBAuthType::Root(Root { username, password }));
+
+    for auth  in [db_auth, ns_auth, root_auth] {
+      if auth.is_some() {
+        return Ok(auth.unwrap())
+      }
+    }
+
+    unreachable!()
+  }
+  pub fn to_string(&self) -> String {
+    match &self {
+      DBAuthType::Root(_) => "root".to_string(),
+      DBAuthType::Database(_) => "database".to_string(),
+      DBAuthType::Namespace(_) => "namespace".to_string()
+    }
+  }
+}
+
+#[derive(Args)]
+pub struct DBConfig {
+  #[arg(long, visible_aliases = ["database-type"], default_value_t = DBLocation::Internal)]
+  pub db_type: DBLocation,
+  #[arg(long, visible_aliases = ["database-user", "db-username", "database-username"])]
+  pub db_user : Option<String>,
+  #[arg(long, visible_aliases = ["database-endpoint"])]
+  pub db_endpoint: Option<String>,
+  #[arg(long, visible_aliases = ["database-passord", "db-password", "database-password"])]
+  pub db_pass: Option<String>,
+  #[arg(long, visible_aliases = ["db"])]
+  pub database: Option<String>,
+  #[arg(long, visible_aliases = ["database-namespace", "ns"])]
+  pub db_namespace: Option<String>,
+}
+
+
+
+
 pub async fn sync_db<C: Connection>(db: Arc<Surreal<C>>, ros_client: &ROSClient<C>, mut mappings: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>) -> Result<(), Error> {
+  use Source::*;
   // Here we're calling ros_client.check_interface_mapping() as many times as the sources
   // because merging sources first and then calling it would cause the loss of fine-grained logging
   // (for example signaling when a domain is being specified more than once using a different source with a different priority) 
-  for source in [ Source::Env, Source::File, Source::CLI, Source::Annotation ] {
+  // for source in [ Source::Env, Source::File, Source::CLI, Source::Annotation ] {
+  for source in [ Annotation, CLI, File, Env ] {
     let mapping = mappings.remove(&source);
     if mapping.is_none() { continue }
     
@@ -27,37 +133,35 @@ pub async fn sync_db<C: Connection>(db: Arc<Surreal<C>>, ros_client: &ROSClient<
     let final_mapping = ros_client.check_interface_mapping(original_mapping).await?;
     
     // lowest priority first
-    for (interface, subdomains) in final_mapping {
-      db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, source)
+    for (interface, subdomains) in &final_mapping {
+      upsert_handles_mapping(Arc::clone(&db), interface, subdomains, source)
           .await?;
     }
 
-  }
+    let db_interfaces: Vec<Interface> =  db.query(r#"SELECT * FROM type::table($t) WHERE source == $s"#)
+        .bind(("t", Interface::TABLE_NAME))
+        .bind(("s", source.to_string()))
+        .await?
+        .take(0)?;
+    dbg!(&db_interfaces);
+    let new_interfaces_names_for_source = final_mapping.keys()
+        .map(|i| i.name())
+        .collect::<Vec<&str>>();
+    dbg!((&source, &new_interfaces_names_for_source));
 
-  let new_interfaces_names = mappings.values()
-      .map(|h| h.keys().collect::<Vec<&Interface>>())
-      .flatten()
-      .map(|i| i.name())
-      .collect::<Vec<&str>>();
-
-  
-  let db_interfaces: Vec<Interface> = db.select(Interface::TABLE_NAME).await?;
-
-  // Cleanup: we're only interested if they need to be kept or not.
-  // We can't use the whole &Interface since PartialEq would consider as different a
-  // disabled interface with the same name
-  for interface in db_interfaces {
-    if !new_interfaces_names.contains(&interface.name()) {
-      // cleanup_interface(Arc::clone(&db), interface.name().to_string())
-      //     .await?;
-      log::warn!(target: "db::sync_db", "Removing interface {} because it's not in `db::sync_db -> new_interfaces`", interface.name());
-      db.delete::<Option<Interface>>(interface.id()).await?;
+    // Cleanup: we're only interested if they need to be kept or not.
+    // We can't use the whole &Interface since PartialEq would consider as different a
+    // disabled interface with the same name
+    for interface in db_interfaces {
+      if !new_interfaces_names_for_source.contains(&interface.name()) {
+        // cleanup_interface(Arc::clone(&db), interface.name().to_string())
+        //     .await?;
+        log::warn!(target: "db::sync_db", "Removing interface {} because it's not in `db::sync_db -> new_interfaces`", interface.name());
+        db.delete::<Option<Interface>>(interface.id()).await?;
+      }
     }
   }
 
-  // These also validate previous mappings
-  ros_client.insert_interface_mapping().await?;
-  ros_client.insert_address_mapping().await?;
 
   Ok(())
 }
@@ -86,7 +190,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
   // let fetched_domains_hs: HashSet<&Subdomain> = fetched_domains_for_if.into_iter().collect();
   if !fetched_subdomains_for_if.is_empty() {
     log::debug!(
-      "Found the following domains for interface `{}` in database while inserting new ones: {}",
+      "Found the following domains for interface `{}` in database while inserting new ones (source: {source}): {}",
       &if_name,
       &fetched_subdomains_for_if
         .iter()
@@ -98,7 +202,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
 
   // let new_domains_hs: HashSet<&Subdomain> = subdomains.into_iter().collect();
   log::debug!(
-    "Received new domains to insert for interface `{}`: {}",
+    "Received new domains to insert for interface `{}` (source: {source}): {}",
     &if_name,
     subdomains
       .iter()
@@ -355,13 +459,33 @@ async fn cleanup_interface<C: Connection>(db: Arc<Surreal<C>>, interface: String
 
 
 
-pub async fn init<C: Connection>(db: Arc<Surreal<C>>) -> surrealdb::Result<Response>{
-  db
-      .query("BEGIN TRANSACTION")
-      .query("DEFINE NAMESPACE IF NOT EXISTS ddns2")
-      .query("USE NAMESPACE ddns2")
-      .query("DEFINE DATABASE IF NOT EXISTS ddns2")
-      .query("USE DATABASE ddns2")
+pub async fn init<'a, C: Connection>(db: Arc<Surreal<C>>, auth: DBAuthType<'a>) -> (surrealdb::Result<Response>, Jwt){
+  let jwt = (match auth.clone() {
+    DBAuthType::Root(root) => db.signin(root),
+    DBAuthType::Database(database) => db.signin(database),
+    DBAuthType::Namespace(namespace) => db.signin(namespace)
+  }).await
+      .unwrap_or(Jwt::from(""));
+
+
+
+  let mut q = db.query("BEGIN TRANSACTION");
+
+  match auth {
+    DBAuthType::Root(_) => q = q
+        .query("DEFINE NAMESPACE IF NOT EXISTS ddns")
+        .query("DEFINE DATABASE IF NOT EXISTS ddns")
+        .query("USE NAMESPACE ddns2 DATABASE ddns"),
+    DBAuthType::Namespace(n) => q = q
+        .query("DEFINE DATABASE IF NOT EXISTS ddns")
+        .query("USE NAMESPACE $ns DATABASE ddns")
+        .bind(("ns", n.namespace.to_string())),
+    DBAuthType::Database(d) => q = q
+        // Bind not working for some reason
+          .query(format!("USE NAMESPACE {} DATABASE {}", d.namespace, d.database)),
+  }
+
+  (q
       // Records
       .query(r#"DEFINE TABLE OVERWRITE records SCHEMAFULL"#)
       .query(r#"DEFINE FIELD OVERWRITE cf_id ON TABLE records TYPE string"#)
@@ -407,7 +531,8 @@ pub async fn init<C: Connection>(db: Arc<Surreal<C>>) -> surrealdb::Result<Respo
       };
       "#)
       .query("COMMIT TRANSACTION")
-      .await
+      .await,
+   jwt)
 }
 
 #[derive(Debug)]

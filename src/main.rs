@@ -3,8 +3,11 @@ use mikrotik_cloudflare::{configuration, db, routeros, CLIConfig, CloudFlareClie
 use simple_logger::SimpleLogger;
 use std::str::FromStr;
 use std::sync::Arc;
-use surrealdb::opt::auth::Root;
-use surrealdb::Surreal;
+use surrealdb::{
+  Surreal,
+  opt::auth::{Root, Database},
+  engine::local::Mem
+};
 use mikrotik_cloudflare::configuration::Source;
 use routeros::{ROSAuth, ROSClient};
 
@@ -20,18 +23,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .unwrap();
 
   let db = surrealdb::engine::any::connect("ws://10.0.100.10:8000").await?;
-  db.signin(Root {
-    username: "root",
-    password: "password",
-  })
-  .await?;
+  // db.signin(Root {
+  //   username: "root",
+  //   password: "password",
+  // })
+  // .await?;
+
+  // let db = Surreal::new::<Mem>(()).await?;
 
   db.use_ns("ddns2").use_db("ddns2").await?;
+
+  let db_auth = db::DBAuthType::Database(Database {
+    namespace: "ddns2",
+    database: "ddns2",
+    username: "ddns",
+    password: "passsword",
+  });
+
   let db = Arc::new(db);
 
+let (init, jwt) = db::init(Arc::clone(&db), db_auth).await;
 
-  let init_errors = db::init(Arc::clone(&db))
-      .await?
+  
+  let init_errors = init.unwrap()
       .take_errors();
   if !init_errors.is_empty() {
     init_errors

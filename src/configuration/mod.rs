@@ -7,13 +7,16 @@ use crate::{db, validators};
 use config::{Config, ConfigError, Value};
 use config::{File, FileFormat, Map};
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::cmp::Ordering;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::fmt::{format, Display, Formatter};
 use std::ops::Deref;
 use std::sync::Arc;
+use clap::ValueEnum;
 use surrealdb::{Connection, Surreal};
+use surrealdb::opt::auth::{Database, Namespace, Root};
+use crate::db::{DBAuthType, DBLocation};
 
 pub mod cli;
 use crate::parser::{parse_interface_mapping, DomainParser};
@@ -30,7 +33,7 @@ pub enum Source {
 impl std::fmt::Display for Source {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     match *self {
-      Source::Annotation => write!(f, "Annontation"),
+      Source::Annotation => write!(f, "Annotation"),
       Source::CLI => write!(f, "CLI"),
       Source::File => write!(f, "File"),
       Source::Env => write!(f, "Env"),
@@ -74,6 +77,7 @@ impl Ord for Source {
 
 
 
+
 /// Parses configuration and mappings from CLI
 fn from_cli(
   cli: &cli::CLIConfig,
@@ -87,13 +91,27 @@ fn from_cli(
   };
 
   let routeros_auth = IndexMap::from(&cli.ros_config);
+  let db_auth_type = match cli.db_config.db_type {
+    DBLocation::External => Some(DBAuthType::from_raw(
+      &cli.db_config.database.as_ref(), &cli.db_config.db_namespace.as_ref(), &cli.db_config.db_user.as_ref(), &cli.db_config.db_pass.as_ref()
+    )?.to_string()),
+    DBLocation::Internal => None
+  }
 
   let config = config::Config::builder()
     .set_override_option("routeros_authentication", Some(routeros_auth))?
     .set_override_option("cloudflare_authentication", cloudflare_auth)?
     .set_override("ignore_annotations", cli.ros_config.ignore_annotations)?
     .set_override_option("config_file", cli.config_file.clone())?
-    .set_override("log_level", cli.log_level.as_str())?;
+    .set_override("log_level", cli.log_level.as_str())?
+      .set_override("database.type", cli.db_config.db_type.to_string())?
+      .set_override_option("database.user", cli.db_config.db_user.clone())?
+      .set_override_option("database.endpoint", cli.db_config.db_endpoint.clone())?
+      .set_override_option("database.password", cli.db_config.db_pass.clone())?
+      .set_override_option("database.namespace", cli.db_config.db_namespace.clone())?
+      .set_override_option("database.db", cli.db_config.database.clone())?
+      .set_override_option("database.auth_type", db_auth_type)?
+      ;
   // .set_override("interface_mapping", mappings)?;
 
   Ok((config.build()?, mapping))
@@ -143,6 +161,26 @@ fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigErro
     HashMap::new()
   };
 
+  let database_endpoint = std::env::var("DATABASE_ENDPOINT").ok();
+  let database_user = std::env::var("DATABASE_USER").ok();
+  let database_password = std::env::var("DATABASE_PASSWORD").ok();
+  let database_namespace = std::env::var("DATABASE_NAMESPACE").ok();
+  let database_name = std::env::var("DATABASE_NAME").ok();
+  let database_type = if database_endpoint.is_some()
+  || database_user.is_some()
+  || database_password.is_some()
+  || database_namespace.is_some()
+      || database_name.is_some()
+  {
+    "external".to_string()
+  } else {
+    "internal".to_string()
+  };
+  
+  let database_auth_type = if database_type == "external" {
+    Some(DBAuthType::from_raw(&database_name.as_ref(), &database_namespace.as_ref(), &database_user.as_ref(), &database_password.as_ref())?.to_string())
+  } else { None };
+
   let config = Config::builder()
     .set_override_option("log_level", std::env::var("LOG_LEVEL").ok())?
     .set_override_option(
@@ -165,8 +203,15 @@ fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigErro
       "ignore_annotations",
       std::env::var("IGNORE_ANNOTATIONS").map_or_else(|_| false, |v| v.parse().unwrap()),
     )?
-    // .set_override("interface_mapping", mapping?)?
+      .set_override("database.type", database_type)?
+      .set_override_option("database.user", database_user)?
+      .set_override_option("database.endpoint", database_endpoint)?
+      .set_override_option("database.password", database_password)?
+      .set_override_option("database.namespace", database_namespace)?
+      .set_override_option("database.db", database_name)?
+      .set_override_option("database.auth_type", database_auth_type)?
     .set_override_option("config_file", std::env::var("CONFIG_FILE").ok())?;
+  
 
   Ok((config.build()?, mapping))
 }
@@ -291,6 +336,29 @@ fn check_config(config: &Config) -> Result<(), ConfigError> {
     return Err(ConfigError::NotFound(
       "cloudflare_authentication".to_string(),
     ));
+  }
+  
+  // Database settings
+  let db_config: Map<String, String> = config.get_table("database").unwrap()
+      .into_iter()
+      .map(|(k, v)| (k, v.to_string()))
+      .collect();
+  
+  // database : { type, endpoint, user, password, namespace, db, auth_type }
+  match db_config.get("type").unwrap().as_str() {
+    "internal" => if let Some(_credentials) = db_config.get("user").or(db_config.get("password").or(db_config.get("endpoint"))) {
+      log::warn!("Database credentials/endpoint were supplied but an internal database is being used, so the former are being ignored. Run with `--db-type external` if you want to use an external database.")
+    },
+    "external" => {
+      let (db_user, db_password) = (db_config.get("user"), db_config.get("password"));
+      if db_user.is_none() || db_password.is_none() {
+        return Err(ConfigError::Message("An external database was selected but credentials are missing".to_string()));
+      }
+      if let None = db_config.get("endpoint") {
+        return Err(ConfigError::Message("An external database was selected but an endpoint is missing".to_string()));
+      }
+    }
+    _ => unreachable!("Invalid database type not allowed by Clap"),
   }
 
   Ok(())
