@@ -1,7 +1,7 @@
 use crate::cloudflare::CloudflareCliCconfig;
+use crate::db;
 use crate::routeros::RouterOSCliConfig;
 use clap::{Args, Parser};
-use crate::db;
 
 #[derive(Parser)]
 pub struct CLIConfig {
@@ -28,5 +28,5 @@ pub struct CLIConfig {
   // TODO: exclude interfaces?
   // TODO: exclude ip ranges?
   #[command(flatten)]
-  pub db_config: db::DBConfig
+  pub db_config: db::DBConfig,
 }

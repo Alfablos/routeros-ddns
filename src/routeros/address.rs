@@ -1,6 +1,6 @@
+use regex::Regex;
 use serde::Deserialize;
 use std::sync::LazyLock;
-use regex::Regex;
 
 use crate::utils::de_bool_from_str;
 
@@ -14,7 +14,7 @@ pub struct ROSIpAddress {
   address: String,
   interface: String,
   #[serde(deserialize_with = "de_bool_from_str")]
-  disabled: bool
+  disabled: bool,
 }
 
 impl ROSIpAddress {
@@ -35,11 +35,14 @@ where
 {
   let s = String::deserialize(deserializer)?;
   let captures = IP_NOMASK_REGEX
-      .captures(&s)
-      .ok_or(serde::de::Error::custom(format!("IP address {s} didn't match regex `[^/]+`")))?;
-  
-  let m = captures.get(0)
-      .ok_or(serde::de::Error::custom(format!("IP address {s} didn't match regex `[^/]+`")))?;
-  
+    .captures(&s)
+    .ok_or(serde::de::Error::custom(format!(
+      "IP address {s} didn't match regex `[^/]+`"
+    )))?;
+
+  let m = captures.get(0).ok_or(serde::de::Error::custom(format!(
+    "IP address {s} didn't match regex `[^/]+`"
+  )))?;
+
   Ok(m.as_str().to_string())
 }

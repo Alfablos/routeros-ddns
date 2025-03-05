@@ -49,7 +49,12 @@ impl Subdomain {
       config: None,
     }
   }
-  pub fn with_config(name: String, interface: String, config: SubdomainConfig, source: Source) -> Self {
+  pub fn with_config(
+    name: String,
+    interface: String,
+    config: SubdomainConfig,
+    source: Source,
+  ) -> Self {
     let SubdomainConfig {
       ttl,
       proxied,
@@ -104,8 +109,8 @@ impl Display for Subdomain {
 impl PartialEq for Subdomain {
   fn eq(&self, other: &Self) -> bool {
     self.name == other.name
-        && self.config == other.config
-        && self.interface == other.interface
+      && self.config == other.config
+      && self.interface == other.interface
       && self.enabled == other.enabled
   }
 }
@@ -269,9 +274,9 @@ impl Eq for Handles {}
 impl PartialEq<Self> for Handles {
   fn eq(&self, other: &Self) -> bool {
     self.id == other.id
-    && self.subdomain == other.subdomain
-    && self.interface == other.interface
-    && self.source == other.source
+      && self.subdomain == other.subdomain
+      && self.interface == other.interface
+      && self.source == other.source
   }
 }
 
@@ -336,10 +341,10 @@ impl IPAddress {
   }
 }
 
-impl PartialEq for IPAddress {    // Excludes the `version` field
+impl PartialEq for IPAddress {
+  // Excludes the `version` field
   fn eq(&self, other: &Self) -> bool {
-    self.id == other.id
-    && self.content == other.content
+    self.id == other.id && self.content == other.content
   }
 }
 
@@ -383,11 +388,10 @@ impl HasIp {
   }
 }
 
-impl PartialEq<Self> for HasIp {      // Excludes the `key` field
+impl PartialEq<Self> for HasIp {
+  // Excludes the `key` field
   fn eq(&self, other: &Self) -> bool {
-    self.id == other.id
-    && self.ip_address == other.ip_address
-    && self.interface == other.interface
+    self.id == other.id && self.ip_address == other.ip_address && self.interface == other.interface
   }
 }
 
@@ -434,7 +438,6 @@ impl SurrealId for ResolvesTo {
   }
 }
 
-
 impl ResolvesTo {
   pub fn new<R: CanResolveTo>(entity: &R, address: &IPAddress) -> Result<Self, String> {
     let entity_table = entity.table();
@@ -452,7 +455,8 @@ impl ResolvesTo {
   }
 }
 
-impl PartialEq for ResolvesTo {   // Excludes the `key` field
+impl PartialEq for ResolvesTo {
+  // Excludes the `key` field
   fn eq(&self, other: &Self) -> bool {
     self.id == other.id && self.entity == other.entity && self.ip_address == other.ip_address
   }
@@ -470,5 +474,3 @@ impl std::fmt::Display for ResolvesTo {
     )
   }
 }
-
-

@@ -42,7 +42,6 @@ pub struct CloudflareCliCconfig {
 impl TryFrom<CloudflareCliCconfig> for IndexMap<String, String> {
   type Error = validators::Error;
   fn try_from(value: CloudflareCliCconfig) -> Result<Self, Self::Error> {
-    let mut map: IndexMap<String, String> = IndexMap::new();
     let api_token =
       CloudflareCliCconfig::api_token_from_list(&value.cloudflare_api_token_credentials);
     let global_api_key = if let Some(s) = value.cloudflare_global_api_key_credentials {

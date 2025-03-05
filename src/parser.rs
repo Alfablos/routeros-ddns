@@ -20,7 +20,10 @@ const COMMENT_PARSE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@ddns
 pub struct DomainParser {}
 
 impl DomainParser {
-  pub fn parse_comment(comment: &str, interface: String) -> Result<Vec<Subdomain>, DomainParserError> {
+  pub fn parse_comment(
+    comment: &str,
+    interface: String,
+  ) -> Result<Vec<Subdomain>, DomainParserError> {
     let r = COMMENT_PARSE_REGEX;
     let mut domains: Vec<Subdomain> = vec![];
     let comment_directives = r
@@ -35,10 +38,11 @@ impl DomainParser {
         .trim_end_matches(DDNS_ANNOTATION_TAG_END_STR)
         .split(',')
         .filter(|s| s.ne(&""))
-          .map(|s| s.trim())
+        .map(|s| s.trim())
         .collect();
       for domain_config in domain_configs {
-        let parsed_domain = Self::parse_domain_spec(domain_config, interface.clone(), Source::Annotation)?;
+        let parsed_domain =
+          Self::parse_domain_spec(domain_config, interface.clone(), Source::Annotation)?;
         domains.push(parsed_domain)
       }
     }
@@ -54,10 +58,10 @@ impl DomainParser {
     // or
     // othersub.domain.com
     let domain_config = domain_config
-        .trim_start_matches('"')
-        .trim_end_matches('"')
-        .trim_start_matches("'")
-        .trim_end_matches("'");
+      .trim_start_matches('"')
+      .trim_end_matches('"')
+      .trim_start_matches("'")
+      .trim_end_matches("'");
     let captures = DOMAIN_CONFIG_PARSE_REGEX
       .captures(domain_config)
       .ok_or(DomainParserError {
@@ -198,8 +202,9 @@ pub fn parse_interface_mapping(
       )));
     }
     let (interface, domain_spec) = (split[0], split[1]);
-    let domain = DomainParser::parse_domain_spec(domain_spec, interface.to_string(), source.clone())
-      .map_err(|e| ConfigError::Message(e.to_string()))?;
+    let domain =
+      DomainParser::parse_domain_spec(domain_spec, interface.to_string(), source.clone())
+        .map_err(|e| ConfigError::Message(e.to_string()))?;
 
     let is_new = result_set.insert(interface);
     if !is_new {

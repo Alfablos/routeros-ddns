@@ -20,12 +20,11 @@ pub struct ROSInterface {
   // Interfaces can be disabled either because they don't exist (yet?)
   // or because they do but don't have an IP address
   #[serde(deserialize_with = "de_bool_from_str")]
-  disabled: bool
-  /*
-    Disabling the running check since I may want a DNS record even though no cable is attached to the interface
-  */
-  // #[serde(deserialize_with = "de_bool_from_str")]
-  // running: bool,
+  disabled: bool, /*
+                    Disabling the running check since I may want a DNS record even though no cable is attached to the interface
+                  */
+                  // #[serde(deserialize_with = "de_bool_from_str")]
+                  // running: bool,
 }
 
 impl ROSInterface {
@@ -54,7 +53,8 @@ impl ROSInterface {
       return Ok(None);
     }
 
-    let mut subdomains = DomainParser::parse_comment(&self.comment.as_ref().unwrap(), self.name.clone())?;
+    let mut subdomains =
+      DomainParser::parse_comment(&self.comment.as_ref().unwrap(), self.name.clone())?;
 
     if subdomains.is_empty() {
       log::trace!(
