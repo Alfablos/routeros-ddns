@@ -17,6 +17,8 @@ use std::ops::Deref;
 use std::sync::Arc;
 use surrealdb::opt::auth::{Database, Namespace, Root};
 use surrealdb::{Connection, Surreal};
+use surrealdb::engine::any::Any;
+use surrealdb::opt::IntoQuery;
 
 pub mod cli;
 use crate::parser::{parse_interface_mapping, DomainParser};
@@ -90,18 +92,13 @@ fn from_cli(
   let routeros_auth = IndexMap::from(&cli.ros_config);
 
 
-  let db_auth_type = cli.db_config.db_auth_type.clone().or(if cli.db_config.db_type.as_str() == "external" {
-    let auth = DBAuthType::from_raw(
-      &cli.db_config.database.as_ref(),
-      &cli.db_config.db_namespace.as_ref(),
-      &cli.db_config.db_user.as_ref(),
-      &cli.db_config.db_password.as_ref(),
-    )?;
-    log::info!("Database authentication data passed via CLI indicate a {} authentication although --db-auth-type is not set, the value will be inferred by the provided database authentication data. Set the environment variable o the CLI flag to the proper value if {} authentication is not what you want.", auth.as_str(), auth.as_str());
-    Some(auth.to_string())
-  } else {
-    Some("memory".to_string())
-  }).unwrap();
+  let db_type = cli.db_config.db_type.clone().to_string();
+  let db_endpoint= cli.db_config.db_endpoint.clone();
+  let db_user= cli.db_config.db_user.clone();
+  let db_password= cli.db_config.db_password.clone();
+  let db_namespace= cli.db_config.db_namespace.clone();
+  let db_name= cli.db_config.database.clone();
+  let db_auth_type= cli.db_config.db_auth_type.clone();
 
   let config = config::Config::builder()
     .set_override_option("routeros_authentication", Some(routeros_auth))?
@@ -109,13 +106,13 @@ fn from_cli(
     .set_override("annotations_support", !cli.ros_config.ignore_annotations)?
     .set_override_option("config_file", cli.config_file.clone())?
     .set_override("log_level", cli.log_level.as_str())?
-    .set_override("database.type", cli.db_config.db_type.to_string())?
-    .set_override_option("database.user", cli.db_config.db_user.clone())?
-    .set_override_option("database.endpoint", cli.db_config.db_endpoint.clone())?
-    .set_override_option("database.password", cli.db_config.db_password.clone())?
-    .set_override_option("database.namespace", cli.db_config.db_namespace.clone())?
-    .set_override_option("database.name", cli.db_config.database.clone())?
-    .set_override("database.auth_type", db_auth_type)?;
+    .set_override("database.type", db_type)?
+    .set_override_option("database.user", db_user)?
+    .set_override_option("database.endpoint", db_endpoint)?
+    .set_override_option("database.password", db_password)?
+    .set_override_option("database.namespace", db_namespace)?
+    .set_override_option("database.name", db_name)?
+    .set_override_option("database.auth_type", db_auth_type)?;
   // .set_override("interface_mapping", mappings)?;
 
   Ok((config.build()?, mapping))
@@ -179,30 +176,7 @@ fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigErro
   let database_namespace = std::env::var("DATABASE_NAMESPACE").ok();
   let database_name = std::env::var("DATABASE_NAME").ok();
   let database_auth_type = std::env::var("DATABASE_AUTH_TYPE").ok();
-  let database_type = if database_endpoint.is_some()
-    || database_user.is_some()
-    || database_password.is_some()
-    || database_namespace.is_some()
-    || database_name.is_some()
-      || database_auth_type.is_some()
-  {
-    "external".to_string()
-  } else {
-    "internal".to_string()
-  };
-
-  let database_auth_type = database_auth_type.or(if database_type == "external" {
-    let auth = DBAuthType::from_raw(
-        &database_name.as_ref(),
-        &database_namespace.as_ref(),
-        &database_user.as_ref(),
-        &database_password.as_ref(),
-      )?;
-    log::info!("Database authentication data passed through environment variables indicate a {} authentication although DATABASE_AUTH_TYPE is not set, the value will be inferred by the provided database authentication data. Set the environment variable or the CLI flag to the proper value if {} authentication is not what you want.", auth.as_str(), auth.as_str());
-    Some(auth.to_string())
-  } else {
-    Some("memory".to_string())
-  }).unwrap();
+  let database_type = std::env::var("DATABASE_TYPE").unwrap_or("internal-default".to_string());
   
   let ignore_annotations = std::env::var("IGNORE_ANNOTATIONS").ok();
   let annotations_support = if let Some(ia) = ignore_annotations {
@@ -231,11 +205,7 @@ fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigErro
     )
     .unwrap()
     .set_override_option("cloudflare_authentication", whatever_auth_config.ok())?
-    .set_override(
-      "annotations_support",
-      // TODO: I don't like this!
-      annotations_support,
-    )?
+    .set_override("annotations_support", annotations_support)?
     .set_override("database.type", database_type)?
     .set_override_option("database.user", database_user)?
     .set_override_option("database.endpoint", database_endpoint)?
@@ -250,6 +220,7 @@ fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigErro
 
 pub async fn init(
   cli: &cli::CLIConfig,
+  db: Arc<Surreal<Any>>
 ) -> Result<Config, ConfigError> {
   let (cli_config, cli_mapping) = from_cli(cli)?;
   let (env_config, env_mapping) = from_env()?;
@@ -286,39 +257,108 @@ pub async fn init(
   
   // CLI takes precedence
   config = config.add_source(cli_config);
+  
+  let cloned_config = config.build_cloned()?; // At this point CLI and Env config are merged
 
-  // let cloned_config = config.build_cloned()?;
 
-  // let ros_auth = ROSAuth::try_from(&cloned_config)?;
-  // let ros_client = ROSClient::new(ros_auth, Arc::clone(&db)).map_err(|e| {
-  //   ConfigError::Message(format!(
-  //     "Unable to build a RouterOS client from provided authentication data: {e}"
-  //   ))
-  // })?;
-  // 
-  // if with_annotations {
-  //   let router_annotations_mapping = ros_client
-  //     .get_annontated_interface_mapping()
-  //     .await
-  //     .map_err(|e| {
-  //       ConfigError::Message(format!(
-  //         "Unable to collect interface mapping from RouterOS client: {e}"
-  //       ))
-  //     })?;
-  //   interface_mapping.insert(Source::Annotation, router_annotations_mapping);
-  // } else {
-  //   db.query(r#"DELETE interfaces WHERE source == "Annotation" RETURN NONE"#)
-  //     .await
-  //     .map_err(|e| {
-  //       ConfigError::Message(format!(
-  //         "Unable to cleanup DB from previous interfaces defined via annotation: {e}"
-  //       ))
-  //     })?;
-  // }
-  // 
-  // db::sync_db(Arc::clone(&db), &ros_client, interface_mapping)
-  //   .await
-  //   .map_err(|e| ConfigError::Message(format!("Failed to sync db for the first time: {e}")))?;
+  // If db_type == default_internal AND auth data is provided => db_type becomes "external" and db data is used
+  // if db_type == internal (explicitly set) AND auth data is provided => auth data is discarded
+
+  let db_type = cloned_config.get_string("database.type").as_ref().unwrap();  // Clap defaults to "internal-default"
+  let db_endpoint = cloned_config.get_string("database.endpoint").ok();
+  let db_user = cloned_config.get_string("database.user").ok();
+  let db_password = cloned_config.get_string("database.password").ok();
+  let db_name = cloned_config.get_string("database.name").ok();
+  let db_namespace = cloned_config.get_string("database.namespace").ok();
+  
+  // If any of this is true the user should be requesting an external DB config
+  let auth_type_external_based_on_data = db_endpoint.is_some()
+        || db_user.is_some()
+        || db_password.is_some()
+        || db_name.is_some()
+        || db_namespace.is_some();
+  if auth_type_external_based_on_data {
+    match db_type.as_str() {
+      "internal-default" => { /* The user set options for external authentication without specifying database type to be external. Ok. */ }
+      "internal" => return Err(ConfigError::Message("Database type was EXPLICITLY set to internal (embedded) but parameters for external database authentication were passed in. This is not allowed.".to_string()));
+      "external" => { /* Consistent, ok */ }
+      _ => return Err(ConfigError::Message("Bad value for the --db-type option or the DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]".to_string()))
+    }
+  }
+  
+  // Now db_type can be considered reliable
+
+
+  let mut db_type = cli.db_config.db_type.as_str();
+  log::info!("Database type from CLI: {}", db_type);
+
+  let discard_auth_data = if db_type == "internal" && auth_type_based_on_data.as_str() != "internal" {
+    log::warn!("Database authentication was EXPLICITLY set as `internal` via CLI but additional authentication data was provided. An internal database will be used and auth data discarded.");
+    true
+  } else {
+    false
+  };
+
+
+  let mut db_endpoint = cli.db_config.db_endpoint.clone();
+  let mut db_user = cli.db_config.db_user.clone();
+  let mut db_password = cli.db_config.db_password.clone();
+  let mut db_namespace = cli.db_config.db_namespace.clone();
+  let mut db_name = cli.db_config.database.clone();
+
+  // We only want auth data if
+  // 1. Authentication is internal-default (the user didn't explicitly set --db-type=internal) and auth data is provided
+  // 2. db_type is set to "external" by the user
+  let db_auth_type = if ((db_type == "internal-default" && auth_type_based_on_data == "external") || db_type == "external") && !discard_auth_data {
+    let auth = DBAuthType::from_raw(
+      &db_name.as_ref(),
+      &db_namespace.as_ref(),
+      &db_user.as_ref(),
+      &db_password.as_ref(),
+    )?;
+    log::info!("Database authentication data passed via CLI indicate a {} authentication although --db-auth-type is not set, the value will be inferred by the provided database authentication data. Set the environment variable o the CLI flag to the proper value if {} authentication is not what you want.", auth.as_str(), auth.as_str());
+    Some(auth.to_string())
+  } else {
+    db_endpoint = None;
+    db_user = None;
+    db_password = None;
+    db_namespace = None;
+    db_name = None;
+    None
+  };
+
+  let db_type = if db_type == "internal-default" { "internal" } else { db_type };
+  
+  let ros_auth = ROSAuth::try_from(&cloned_config)?;
+  let ros_client = ROSClient::new(ros_auth, Arc::clone(&db)).map_err(|e| {
+    ConfigError::Message(format!(
+      "Unable to build a RouterOS client from provided authentication data: {e}"
+    ))
+  })?;
+  
+  if with_annotations {
+    let router_annotations_mapping = ros_client
+      .get_annontated_interface_mapping()
+      .await
+      .map_err(|e| {
+        ConfigError::Message(format!(
+          "Unable to collect interface mapping from RouterOS client: {e}"
+        ))
+      })?;
+    interface_mapping.insert(Source::Annotation, router_annotations_mapping);
+  } else {
+    db.query(r#"DELETE interfaces WHERE source == "Annotation" RETURN NONE"#)
+      .await
+      .map_err(|e| {
+        ConfigError::Message(format!(
+          "Unable to cleanup DB from previous interfaces defined via annotation: {e}"
+        ))
+      })?;
+  }
+  
+  db::sync_db(Arc::clone(&db), &ros_client, interface_mapping)
+    .await
+    .map_err(|e| ConfigError::Message(format!("Failed to sync db for the first time: {e}")))?;
 
   let config = config.build()?;
   check_config(&config)?;

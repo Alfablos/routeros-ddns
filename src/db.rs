@@ -29,7 +29,10 @@ pub trait SurrealId {
 #[derive(Clone, ValueEnum)]
 pub enum DBLocation {
   External,
+  // The user passed "internal" as a parameter
   Internal,
+  // The user did not pass a parameter, so we use the default value
+  InternalDefault
 }
 
 impl DBLocation {
@@ -39,7 +42,8 @@ impl DBLocation {
   pub fn as_str(&self) -> &str {
     match &self {
       DBLocation::External => "external",
-      DBLocation::Internal => "internal"
+      DBLocation::Internal => "internal",
+      DBLocation::InternalDefault => "internal-default",
     }
   }
 }
@@ -49,6 +53,7 @@ impl std::fmt::Display for DBLocation {
     match &self {
       DBLocation::External => write!(f, "external"),
       DBLocation::Internal => write!(f, "internal"),
+      DBLocation::InternalDefault => write!(f, "internal-default")
     }
   }
 }
@@ -136,7 +141,7 @@ impl<'a> DBAuthType<'a> {
 
 #[derive(Args)]
 pub struct DBConfig {
-  #[arg(long, visible_aliases = ["database-type"], default_value_t = DBLocation::Internal)]
+  #[arg(long, visible_aliases = ["database-type"], default_value_t = DBLocation::InternalDefault)]
   pub db_type: DBLocation,
   #[arg(long, visible_aliases = ["database-user", "db-username", "database-username"])]
   pub db_user: Option<String>,
@@ -525,37 +530,51 @@ pub async fn init<'a, C: Connection>(
   let database = database.unwrap_or(DEFAULT_DATABASE);
 
 
-  let mut q = db.query("BEGIN TRANSACTION");
+  let mut  q = db.query("BEGIN TRANSACTION");
 
    
   match auth {
     DBAuthType::Memory => {
+      log::info!("Using an in-memory database");
+      log::debug!("Using namespace {namespace}");
+      log::debug!("Using database {database}");
       q = q
           .query(format!("DEFINE NAMESPACE IF NOT EXISTS {namespace}"))
+          .query(format!("USE NAMESPACE {namespace}"))
           .query(format!("DEFINE DATABASE IF NOT EXISTS {database}"))
-          .query(format!("USE NAMESPACE {namespace} DATABASE {database}"))
-          .query(format!("DEFINE DATABASE IF NOT EXISTS {database}"))
-          .query(format!("USE NAMESPACE {namespace} DATABASE {database}"))
+          .query(format!("USE DATABASE {database}"));
     }
     DBAuthType::Root(_) => {
+      log::info!("Using Root authentication for the external database.");
+      log::debug!("Using namespace {namespace}");
+      log::debug!("Using database {database}");
       q = q
         .query(format!("DEFINE NAMESPACE IF NOT EXISTS {namespace}"))
+        .query(format!("USE NAMESPACE {namespace}"))
         .query(format!("DEFINE DATABASE IF NOT EXISTS {database}"))
-        .query(format!("USE NAMESPACE {namespace} DATABASE {database}"))
+        .query(format!("USE DATABASE {database}"));
     }
     DBAuthType::Namespace(n) => {
+      log::info!("Using Namespace authentication for the external database.");
       let namespace = n.namespace;  // Shadows namespace
+      log::info!("Using namespace {namespace}");
+      log::info!("Using database {database}");
       q = q
+          .query(format!("USE NAMESPACE {namespace}"))
         .query(format!("DEFINE DATABASE IF NOT EXISTS {database}"))
-        .query(format!("USE NAMESPACE {namespace} DATABASE {database}"))
+          .query(format!("USE DATABASE {database}"));
     }
     DBAuthType::Database(d) => {
+      log::info!("Using Database authentication for the external database.");
       let namespace = d.namespace;
       let database = d.database;
+      log::info!("Using namespace {namespace}");
+      log::info!("Using database {database}");
       q = q
-        .query(format!("USE NAMESPACE {namespace} DATABASE {database}", ))
+          .query(format!("USE NAMESPACE {namespace}"))
+          .query(format!("USE DATABASE {database}"));
     }
-  }
+  };
 
   let mut q = q
       // Records
@@ -564,11 +583,10 @@ pub async fn init<'a, C: Connection>(
       .query(r#"DEFINE FIELD OVERWRITE content ON TABLE records TYPE string ASSERT $value.is_ip()"#)
       .query(r#"DEFINE FIELD OVERWRITE name ON TABLE records TYPE string"#)
       .query(r#"DEFINE FIELD OVERWRITE proxied ON TABLE records TYPE bool"#)
-      // .query(r#"DEFINE FIELD OVERWRITE tags ON TABLE records TYPE array<string>"#)
       .query(r#"DEFINE FIELD OVERWRITE ttl ON TABLE records TYPE number ASSERT ($value == 1 || $value in 60..=86400)"#)
       .query(r#"DEFINE FIELD OVERWRITE comment ON TABLE records TYPE string"#)
       .query(r#"DEFINE FIELD OVERWRITE type ON TABLE records TYPE string"#)
-
+  
       .query("DEFINE TABLE OVERWRITE interfaces")
       .query("DEFINE TABLE OVERWRITE subdomains")
       
@@ -592,23 +610,22 @@ pub async fn init<'a, C: Connection>(
       .query("DEFINE TABLE OVERWRITE resolves_to TYPE RELATION FROM records | subdomains TO ip_addresses")
       .query("DEFINE FIELD OVERWRITE key ON TABLE resolves_to VALUE <string>[in, out].sort()")
       .query("DEFINE INDEX OVERWRITE unique_resolves_to ON TABLE resolves_to FIELDS key UNIQUE")
-
-      // Events
-
+  
+      // Events //
       // On delete Interface => delete subdomains
       .query(r#"
       DEFINE EVENT OVERWRITE cleanup_interface ON TABLE interfaces WHEN $event == "DELETE" THEN {
         LET $if_name = $before.id.id(); -- NOT .id (only returns the interface name, escaped if necessary)
         LET $address = type::thing("ip_addresses", $if_name);
         LET $subdomains = SELECT id FROM subdomains WHERE interface == $if_name;
-
+  
         DELETE $address RETURN NONE;
         FOR $sub in $subdomains { DELETE $sub RETURN NONE; };
       };
       "#)
       // On delete subdomain => delete CFRecord
       // TODO
-
+  
       .query("COMMIT TRANSACTION")
       .await?;
 
@@ -617,9 +634,10 @@ pub async fn init<'a, C: Connection>(
   if !init_errors.is_empty() {
     init_errors
         .into_iter()
-        .for_each(|(_, e)| log::error!("Database initialization error: {e}"));
+        .for_each(|(n, e)| log::error!("Database initialization error on query {}: {e}", n + 1));
     std::process::exit(2)
   }
+  log::info!("Successfully initialized DB");
 
   db.use_ns(namespace).use_db(database).await?;
   

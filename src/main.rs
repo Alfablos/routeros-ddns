@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::process::exit(3);
   }
   let config = config?;
-
+  
   let cloudflare_auth = CloudflareAuth::try_from(&config)?;
 
   let ros_auth = ROSAuth::try_from(&config).unwrap();
