@@ -117,7 +117,6 @@ impl<'a> DBAuthType<'a> {
   pub fn to_string(&self) -> String {
     self.as_str().to_string()
   }
-
   pub fn as_str(&self) -> &str {
     match &self {
       DBAuthType::Memory => "memory",
@@ -126,13 +125,56 @@ impl<'a> DBAuthType<'a> {
       DBAuthType::Namespace(_) => "namespace"
     }
   }
-
   pub async fn authenticate<C: Connection>(self, db: Arc<Surreal<C>>) -> surrealdb::Result<Jwt> {
     match self {
       DBAuthType::Memory => Ok(Jwt::from("".to_string())),
       DBAuthType::Root(a) => db.signin(a).await,
       DBAuthType::Database(a) => db.signin(a).await,
       DBAuthType::Namespace(a) => db.signin(a).await
+    }
+  }
+  pub fn fake_from_str(s: &'a str) -> Result<DBAuthType<'a>, String> {
+    match s {
+      "memory" => Ok(Self::Memory),
+      "root" => Ok(Self::Root(Root { username: "", password: "" })),
+      "namespace" => Ok(Self::Namespace(Namespace {
+        namespace: "",
+        username: "",
+        password: "",
+      })),
+      "database" => Ok(Self::Database(Database {
+        namespace: "",
+        database: "",
+        username: "",
+        password: "",
+      })),
+     _ => Err("There's no such a db auth type.".to_string()) 
+    }
+  }
+}
+
+impl DBAuthType<'_> {
+  pub fn cmp(&self, other: &Self) -> Ordering {
+    use DBAuthType::*;
+    match &self {
+      Memory => match other {
+        Memory => Ordering::Equal,
+        _ => Ordering::Greater
+      }
+      Root(_) => match other {
+        Memory => Ordering::Less,
+        Root(_) => Ordering::Equal,
+        _ => Ordering::Greater
+      }
+      Namespace(_) => match other {
+        Database(_) => Ordering::Greater,
+        Namespace(_) => Ordering::Equal,
+        _ => Ordering::Less
+      }
+      Database(_) => match other {
+        Database(_) => Ordering::Equal,
+        _ => Ordering::Less
+      }
     }
   }
 }
