@@ -17,7 +17,7 @@ cloudflare_global_api_key_mapping := env('CLOUDFLARE_GLOBAL_API_KEY_MAPPING')
 database_endpoint := env('DATABASE_ENDPOINT')
 database_user := "root"
 database_password := "password"
-database_name := "ddns"
+database_name := "ddns_alt"
 database_namespace := "ddns"
 database_auth_type := "root"
 

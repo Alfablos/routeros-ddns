@@ -1,25 +1,25 @@
-use clap::builder::PossibleValue;
-use std::any::Any;
 use crate::configuration::Source;
+use crate::db;
 use crate::ddns::{Handles, HasIp, IPAddress, Interface, ResolvesTo, Subdomain};
 use crate::routeros::{Error as ROSError, ROSClient};
+use clap::builder::PossibleValue;
 use clap::{Args, ValueEnum};
-use config::{Config, ConfigError};
+use config::{Config, ConfigError, Map};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::{write, Debug, Display, Formatter};
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
+use surrealdb::engine::any;
+use surrealdb::engine::any::Any;
 use surrealdb::error::Api;
-use surrealdb::opt::auth as SurrealAuth;
 use surrealdb::opt::auth::{Credentials, Database, Jwt, Namespace, Root, Signin};
+use surrealdb::opt::{auth as SurrealAuth, IntoQuery};
 use surrealdb::{Action, Connection, RecordId, Response, Surreal};
-use crate::db;
+use url::quirks::username;
 
 pub const DEFAULT_NAMESPACE: &str = "ddns";
 pub const DEFAULT_DATABASE: &str = "ddns";
-
-
 
 pub trait SurrealId {
   const TABLE_NAME: &'static str;
@@ -32,7 +32,7 @@ pub enum DBLocation {
   // The user passed "internal" as a parameter
   Internal,
   // The user did not pass a parameter, so we use the default value
-  InternalDefault
+  InternalDefault,
 }
 
 impl DBLocation {
@@ -53,7 +53,7 @@ impl std::fmt::Display for DBLocation {
     match &self {
       DBLocation::External => write!(f, "external"),
       DBLocation::Internal => write!(f, "internal"),
-      DBLocation::InternalDefault => write!(f, "internal-default")
+      DBLocation::InternalDefault => write!(f, "internal-default"),
     }
   }
 }
@@ -122,7 +122,7 @@ impl<'a> DBAuthType<'a> {
       DBAuthType::Memory => "memory",
       DBAuthType::Root(_) => "root",
       DBAuthType::Database(_) => "database",
-      DBAuthType::Namespace(_) => "namespace"
+      DBAuthType::Namespace(_) => "namespace",
     }
   }
   pub async fn authenticate<C: Connection>(self, db: Arc<Surreal<C>>) -> surrealdb::Result<Jwt> {
@@ -130,13 +130,16 @@ impl<'a> DBAuthType<'a> {
       DBAuthType::Memory => Ok(Jwt::from("".to_string())),
       DBAuthType::Root(a) => db.signin(a).await,
       DBAuthType::Database(a) => db.signin(a).await,
-      DBAuthType::Namespace(a) => db.signin(a).await
+      DBAuthType::Namespace(a) => db.signin(a).await,
     }
   }
   pub fn fake_from_str(s: &'a str) -> Result<DBAuthType<'a>, String> {
     match s {
       "memory" => Ok(Self::Memory),
-      "root" => Ok(Self::Root(Root { username: "", password: "" })),
+      "root" => Ok(Self::Root(Root {
+        username: "",
+        password: "",
+      })),
       "namespace" => Ok(Self::Namespace(Namespace {
         namespace: "",
         username: "",
@@ -148,7 +151,7 @@ impl<'a> DBAuthType<'a> {
         username: "",
         password: "",
       })),
-     _ => Err("There's no such a db auth type.".to_string()) 
+      _ => Err("There's no such a db auth type.".to_string()),
     }
   }
 }
@@ -159,27 +162,25 @@ impl DBAuthType<'_> {
     match &self {
       Memory => match other {
         Memory => Ordering::Equal,
-        _ => Ordering::Greater
-      }
+        _ => Ordering::Greater,
+      },
       Root(_) => match other {
         Memory => Ordering::Less,
         Root(_) => Ordering::Equal,
-        _ => Ordering::Greater
-      }
+        _ => Ordering::Greater,
+      },
       Namespace(_) => match other {
         Database(_) => Ordering::Greater,
         Namespace(_) => Ordering::Equal,
-        _ => Ordering::Less
-      }
+        _ => Ordering::Less,
+      },
       Database(_) => match other {
         Database(_) => Ordering::Equal,
-        _ => Ordering::Less
-      }
+        _ => Ordering::Less,
+      },
     }
   }
 }
-
-
 
 #[derive(Args)]
 pub struct DBConfig {
@@ -561,30 +562,25 @@ pub async fn init<'a, C: Connection>(
   db: Arc<Surreal<C>>,
   auth: DBAuthType<'a>,
   namespace: Option<&'a str>,
-  database: Option<&'a str>
+  database: Option<&'a str>,
 ) -> surrealdb::Result<Jwt> {
-
-  let jwt = auth.clone()
-      .authenticate(Arc::clone(&db))
-  .await?;
+  let jwt = auth.clone().authenticate(Arc::clone(&db)).await?;
 
   let namespace = namespace.unwrap_or(DEFAULT_NAMESPACE);
   let database = database.unwrap_or(DEFAULT_DATABASE);
 
+  let mut q = db.query("BEGIN TRANSACTION");
 
-  let mut  q = db.query("BEGIN TRANSACTION");
-
-   
   match auth {
     DBAuthType::Memory => {
       log::info!("Using an in-memory database");
       log::debug!("Using namespace {namespace}");
       log::debug!("Using database {database}");
       q = q
-          .query(format!("DEFINE NAMESPACE IF NOT EXISTS {namespace}"))
-          .query(format!("USE NAMESPACE {namespace}"))
-          .query(format!("DEFINE DATABASE IF NOT EXISTS {database}"))
-          .query(format!("USE DATABASE {database}"));
+        .query(format!("DEFINE NAMESPACE IF NOT EXISTS {namespace}"))
+        .query(format!("USE NAMESPACE {namespace}"))
+        .query(format!("DEFINE DATABASE IF NOT EXISTS {database}"))
+        .query(format!("USE DATABASE {database}"));
     }
     DBAuthType::Root(_) => {
       log::info!("Using Root authentication for the external database.");
@@ -598,13 +594,13 @@ pub async fn init<'a, C: Connection>(
     }
     DBAuthType::Namespace(n) => {
       log::info!("Using Namespace authentication for the external database.");
-      let namespace = n.namespace;  // Shadows namespace
+      let namespace = n.namespace; // Shadows namespace
       log::info!("Using namespace {namespace}");
       log::info!("Using database {database}");
       q = q
-          .query(format!("USE NAMESPACE {namespace}"))
+        .query(format!("USE NAMESPACE {namespace}"))
         .query(format!("DEFINE DATABASE IF NOT EXISTS {database}"))
-          .query(format!("USE DATABASE {database}"));
+        .query(format!("USE DATABASE {database}"));
     }
     DBAuthType::Database(d) => {
       log::info!("Using Database authentication for the external database.");
@@ -613,8 +609,8 @@ pub async fn init<'a, C: Connection>(
       log::info!("Using namespace {namespace}");
       log::info!("Using database {database}");
       q = q
-          .query(format!("USE NAMESPACE {namespace}"))
-          .query(format!("USE DATABASE {database}"));
+        .query(format!("USE NAMESPACE {namespace}"))
+        .query(format!("USE DATABASE {database}"));
     }
   };
 
@@ -671,25 +667,121 @@ pub async fn init<'a, C: Connection>(
       .query("COMMIT TRANSACTION")
       .await?;
 
-
   let init_errors = q.take_errors();
   if !init_errors.is_empty() {
     init_errors
-        .into_iter()
-        .for_each(|(n, e)| log::error!("Database initialization error on query {}: {e}", n + 1));
+      .into_iter()
+      .for_each(|(n, e)| log::error!("Database initialization error on query {}: {e}", n + 1));
     std::process::exit(2)
   }
   log::info!("Successfully initialized DB");
 
   db.use_ns(namespace).use_db(database).await?;
-  
+
   Ok(jwt)
+}
+
+pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surreal<Any>>, Error> {
+  let db_type = db_config.get("type").expect(
+    "No database type in config while initializing the connection. This shouldn't have happened!",
+  );
+  
+  dbg!(&db_config);
+
+  let db: Arc<Surreal<Any>>= match db_type.as_str() {
+    "internal" => {
+      let db = Arc::new(any::connect("memory".to_owned()).await?);
+      let jwt = db::init(Arc::clone(&db), DBAuthType::Memory, None, None).await?;
+      db
+    },
+    "external" => {
+      let auth_type = db_config.get("auth_type").expect("database.auth_type should be present anyway!");
+      log::info!("Inferred auth type for external DB: {auth_type}");
+
+      let endpoint = db_config.get("endpoint")
+          .ok_or(ConfigError::NotFound("An external database is being used but no endpoint was specified".to_string()))?;
+
+      let auth = DBAuthType::from_raw(
+        &db_config.get("name"),
+        &db_config.get("namespace"),
+        &db_config.get("user"),
+        &db_config.get("password")
+      )?;
+
+      if auth_type.ne(auth.as_str()) {
+        // The user provided a level of authentication in --db-auth-type or DATABASE_AUTH_TYPE
+        // that REQUIRES LESS INFO than those actually provided
+        // It is OK because configuration::parse_db_config() makes sure that requested authentication
+        // is proper compared to the data passed in
+        /*
+          The user runs with --db-auth-type=root but also provides --db-name and --db-namespace;
+          We'll perform Root authentication and create the namespace and the database the user provided.
+        */
+        let final_auth = match auth_type.as_str() {
+          "root" => {
+            let username = db_config.get("user").unwrap().as_str();  // safe
+            let password = db_config.get("password").unwrap().as_str();  // safe
+            DBAuthType::Root(Root { username, password })
+          }
+          "namespace" => {
+            let username = db_config.get("user").unwrap().as_str();  // safe
+            let password = db_config.get("password").unwrap().as_str();  // safe
+            let namespace = db_config.get("namespace").unwrap().as_str();  // safe
+            DBAuthType::Namespace(Namespace {
+              namespace,
+              username,
+              password,
+            })
+          }
+          
+          "database" => {
+            let username = db_config.get("user").unwrap().as_str();  // safe
+            let password = db_config.get("password").unwrap().as_str();  // safe
+            let namespace = db_config.get("namespace").unwrap().as_str();  // safe
+            let database = db_config.get("name").unwrap().as_str();  // safe
+            DBAuthType::Database(Database {
+              namespace,
+              database,
+              username,
+              password,
+            })
+          }
+          _ => unreachable!("Reached an impossible authentication type during authentication build. Not possible.")
+        };
+        let db = Arc::new(any::connect(endpoint).await?);
+        let jwt = db::init(
+          Arc::clone(&db),
+          final_auth,
+          db_config.get("namespace").and_then(|s| Some(s.as_str())),
+          db_config.get("name").and_then(|s| Some(s.as_str()))
+        ).await?;
+        db
+      } else {
+        // The authentication level computed is coherent with what the user asked (or with the default given, but that's for sure)
+        // We're sure that auth contains all the data required
+        let db = Arc::new(any::connect(endpoint).await?);
+        let jwt = db::init(
+          Arc::clone(&db),
+          auth,
+          None, // config.get_string("database.name").ok().and_then(|s| Some(s.as_str())),
+          None  // config.get_string("database.namespace").ok().and_then(|s| Some(s.as_str()))
+        ).await?;
+        db
+      }
+    }
+    v => {
+      log::error!("It should be impossible to have values other than `internal` or `external` for database.type, found {v}");
+      unreachable!()
+    }
+  };
+  Ok(db)
 }
 
 #[derive(Debug)]
 pub enum Error {
   DBError(surrealdb::Error),
   ROSClientError(ROSError),
+  ConfigError(config::ConfigError),
 }
 
 impl From<ROSError> for Error {
@@ -709,7 +801,14 @@ impl Display for Error {
     match &self {
       Error::DBError(e) => write!(f, "Database error: {e}"),
       Error::ROSClientError(e) => write!(f, "RouterOS client error: {e}"),
+      Error::ConfigError(e) => write!(f, "Configuration error for the database: {e}"),
     }
+  }
+}
+
+impl From<ConfigError> for Error {
+  fn from(value: ConfigError) -> Self {
+    Self::ConfigError(value)
   }
 }
 
