@@ -81,15 +81,16 @@ impl<'a> DBAuthType<'a> {
     ))?;
 
     let db_auth = if let Some(database) = database {
-      let namespace = namespace.ok_or(ConfigError::NotFound(
-        "A namespace is required when database authentication is selected".to_string(),
-      ))?;
-      Some(DBAuthType::Database(Database {
-        namespace,
-        database,
-        username,
-        password,
-      }))
+      if let None = namespace {
+        None
+      } else {
+        Some(DBAuthType::Database(Database {
+          namespace: namespace.unwrap(),
+          database,
+          username,
+          password,
+        }))
+      }
     } else {
       None
     };
@@ -689,7 +690,7 @@ pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surre
       db
     },
     "external" => {
-      let auth_type = db_config.get("auth_type").expect("database.auth_type should be present anyway!");
+      let auth_type = db_config.get("auth_type").expect("database.auth_type should be present anyway at this point!");
       log::info!("User requested {auth_type} auth type for external DB.");
 
       let endpoint = db_config.get("endpoint")
@@ -760,8 +761,10 @@ pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surre
         let jwt = db::init(
           Arc::clone(&db),
           auth,
-          None, // config.get_string("database.name").ok().and_then(|s| Some(s.as_str())),
-          None  // config.get_string("database.namespace").ok().and_then(|s| Some(s.as_str()))
+          // Fixes: when requested and computed auth methods are the same it's not possible to leverage
+          // additional auth data as config
+          db_config.get("namespace").and_then(|s| Some(s.as_str())),
+          db_config.get("name").and_then(|s| Some(s.as_str()))
         ).await?;
         db
       }

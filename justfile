@@ -3,11 +3,12 @@ export ROUTEROS_ENDPOINT := env('ROUTEROS_ENDPOINT')
 export ROUTEROS_USER := env('ROUTEROS_USER')
 export ROUTEROS_PASSWORD := env('ROUTEROS_PASSWORD')
 export CLOUDFLARE_GLOBAL_API_KEY_MAPPING := env('CLOUDFLARE_GLOBAL_API_KEY_MAPPING')
+# export DATABASE_TYPE := "internal"
 export DATABASE_ENDPOINT := env('DATABASE_ENDPOINT')
 export DATABASE_USER := "root"
 export DATABASE_PASSWORD := "password"
-export DATABASE_NAME := "ddns"
-export DATABASE_NAMESPACE := "ddns"
+export DATABASE_NAME := "mydns"
+# export DATABASE_NAMESPACE := "ddns"
 export DATABASE_AUTH_TYPE := "root"
 export IGNORE_ANNOTATIONS := "true"    # <===
 
@@ -72,9 +73,7 @@ run-cli:
 run-env:
   #!{{ bash }}
   export IGNORE_ANNOTATIONS=true
-  unset DATABASE_TYPE
-  DATABASE_AUTH_TYPE=namespace
-  {{ run }} -- --db-user mynamespaceuser --db-password mypassword
+  {{ run }}
   
 
 

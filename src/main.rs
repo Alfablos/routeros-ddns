@@ -40,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   SimpleLogger::new()
       .with_colors(true)
       .with_level(LevelFilter::from_str(log_level.as_str()).unwrap_or_else(|e|{
-        eprintln!("Failed to parse log level from value {log_level}.");
+        eprintln!("Failed to parse log level from value `{log_level}`: {e}");
         std::process::exit(2)
       }))
       .with_utc_timestamps()
@@ -60,6 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       .map(|(k, v)| (k, v.to_string()))   // None values?
       .collect();
   let db_config = configuration::parse_db_config(db_config)?;
+  dbg!(&db_config);
   let db = db::from_config(db_config)
     .await?;
 

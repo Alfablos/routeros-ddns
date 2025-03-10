@@ -164,12 +164,13 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
     "CONFIG_FILE",
     "INTERFACE_MAPPING"
   ];
-  log::debug!(
+  println!(
     "Found environment variables {:#?}",
     all_vars
       .into_iter()
       .filter(|(k, _)| config_vars.contains(&k.as_str()))
-      .map(|(k, _)| format!("Found {k} environment variable."))
+      // .map(|(k, _)| format!("Found {k} environment variable."))
+        .map(|(k, v)| format!("{k} -> {v}"))
       .collect::<Vec<String>>()
     .join(", ")
   );
@@ -224,13 +225,13 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
   let database_auth_type = std::env::var("DATABASE_AUTH_TYPE").ok();
   let database_type = std::env::var("DATABASE_TYPE").ok();
 
-  let ignore_annotations = std::env::var("IGNORE_ANNOTATIONS").ok();
-  let annotations_support = if let Some(ia) = ignore_annotations {
+  let annotations_support = if let Some(ia) = std::env::var("IGNORE_ANNOTATIONS").ok() {
     let parsed = ia.parse::<bool>().map_err(|e| {
       validators::Error::StringValidationError(format!(
         "Cannot parse {ia} as bool for environment variable IGNORE_ANNOTATIONS"
       ))
     })?;
+    // Negating!!
     Some(!parsed)
   } else {
     None
@@ -269,7 +270,11 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
 /// Parses the database configuration in input and ouptuts the computed on after applying some logics
 /// 1. The user can only input "internal" or "external" as database_type (internal-default is allowed as default value)
 /// 2. Checks if the input database_type is consistent with the provided data (data has precedence over database_type: if the user didn't set database_type but provided external auth data database_type becomes "external"
-/// 3. If the user explicitly set database_type as internal then no auth data must be provided
+/// 3. Makes sure that if the user explicitly set database_type to internal, then no auth data is provided
+/// 4. If the user provided a database_auth_type, it tries to build a DBAuthType independently. If the constructed one is < than the one the user requested, it fails because there's not enough information to perform it
+/// 5. If the user didn't provide any hint about the authentication type, the computed one will be used
+/// It is possible for the user to specify to specify more data than requested by the auth method, additional data will be used as configuration:
+/// If the user specifies `root` as an auth type (which only needs user and password), but also provides a database, then a namespace with a default name will be created and, inside it, a database with the name provided by the user.
 pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap<String, String>, ConfigError> {
   let mut db_type = db_config.get("type").as_ref().unwrap().to_string(); // Clap defaults to "internal-default"
   if ![ "internal", "internal-default", "external" ].contains(&db_type.as_str()) {
@@ -281,7 +286,7 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
   let db_password = db_config.get("password");
   let db_name = db_config.get("name");
   let db_namespace = db_config.get("namespace");
-  let db_auth_type = db_config.get("namespace");
+  let db_auth_type = db_config.get("auth_type");
 
   // If any of this is true the user should be requesting an external DB config
   let auth_type_external_based_on_data = db_endpoint.is_some()
@@ -289,7 +294,7 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
     || db_password.is_some()
     || db_name.is_some()
     || db_namespace.is_some();
-  
+
   if auth_type_external_based_on_data {
     match db_type.as_str() {
       "internal-default" => {
@@ -315,7 +320,7 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
   // Must clone because the original has immutable reference (.get()) pending that cannot be dropped
   let mut db_config_cloned = db_config.clone();
   db_config_cloned.insert("type".to_string(), db_type);
-  
+
 
   // db_auth_type
   let db_auth_type: Option<String> = if db_config_cloned.get("type").unwrap().eq("external") {
@@ -326,14 +331,16 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
         return Err(ConfigError::Message(format!("Wrong value for database authentication type, found `{r}`, expected one of [ root, namespace, database ]")));
       }
 
+      // If equiavlent proceed with the user request else ...
       if !(computed.to_string().eq(r)) {
         let fake_as_requested = DBAuthType::fake_from_str(r.as_str()).unwrap();
+        // If there's not enough data to use the requested method return an error
         if fake_as_requested.cmp(&computed).is_lt() {
           return Err(ConfigError::Message(
             format!("Provided DB authentication data is not enough to perform {r} authentication type. It only allows for {}", computed.as_str())
           ));
         } else {
-          // more info than required
+          // more info than required so ok
           Some(r.to_string())
         }
       } else {
@@ -343,9 +350,9 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
       Some(computed.to_string())
     }
   } else {
-    None
+    None  // Only if db_type is internal (internal-default was converted to internal)
   };
-  
+
   if let Some(db_auth_type) = db_auth_type {
     db_config_cloned.insert("auth_type".to_string(), db_auth_type);
   }
