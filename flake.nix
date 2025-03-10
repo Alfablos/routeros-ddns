@@ -37,7 +37,7 @@
           buildRustCrateForPkgs = pkgs: pkgs.buildRustCrate.override {
             defaultCrateOverrides = pkgs.defaultCrateOverrides // {
               mikrotik-cloudflare-ddns = attrs: {
-                nativeBuildInputs = with pkgs; [ protobuf ];
+                # nativeBuildInputs = with pkgs; [ protobuf ];
               };
             };
           };
@@ -46,6 +46,8 @@
       {
         packages.default = buildRust { };
         packages.debug = buildRust { release = false; };
+
+        apps.default = { type = "app"; program = "${self.packages.${system}.default}"; };
 
         devShells =
           let

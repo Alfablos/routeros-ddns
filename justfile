@@ -21,8 +21,8 @@ cloudflare_global_api_key_mapping := env('CLOUDFLARE_GLOBAL_API_KEY_MAPPING')
 database_endpoint := env('DATABASE_ENDPOINT')
 database_user := "root"
 database_password := "password"
-database_name := "ddns_alt"
-database_namespace := "ddns"
+database_name := "mydns"
+# database_namespace := "ddns"
 database_auth_type := "root"
 
 bash := `which bash`
@@ -72,7 +72,21 @@ run-cli:
     
 run-env:
   {{ run }}
-  
 
+
+run-flake:
+    nix run -- --ros-endpoint {{ routeros_endpoint }} \
+      --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
+      --cf-global-credentials {{ cloudflare_global_api_key_mapping }} \
+      --db-endpoint {{ database_endpoint }} \
+      --database-auth-type root \
+      --database-user {{ database_user }} \
+      --database-password {{ database_password }} \
+      --database-namespace {{ database_namespace }} \
+      --database-name {{ database_name }} \
+      --log-level {{ log_level }} \
+      -m "ether2:test.mydomanin.com<ttl=4000;comment=from CLI>" \
+      -m ether1:test.otherdomain.com \
+      -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>"
 
 
