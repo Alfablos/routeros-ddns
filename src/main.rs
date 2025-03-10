@@ -60,7 +60,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       .map(|(k, v)| (k, v.to_string()))   // None values?
       .collect();
   let db_config = configuration::parse_db_config(db_config)?;
-  dbg!(&db_config);
   let db = db::from_config(db_config)
     .await?;
 
@@ -98,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect::<Vec<String>>()
                 .join(", ");
             let i = i.name();
-            format!("{i} -> {s_str}")
+            format!("{i} -> [ {s_str} ]")
           }).collect();
       if ! str_map.is_empty() {
         log::info!("| {source} | {}", str_map.join(" | "));
@@ -120,7 +119,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   // let zones = cf_client.consolidate().await;
 
-  // println!("{config:#?}");
 
   Ok(())
 }

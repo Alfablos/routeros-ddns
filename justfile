@@ -8,9 +8,9 @@ export DATABASE_ENDPOINT := env('DATABASE_ENDPOINT')
 export DATABASE_USER := "root"
 export DATABASE_PASSWORD := "password"
 export DATABASE_NAME := "mydns"
-# export DATABASE_NAMESPACE := "ddns"
+# export DATABASE_NAMESPACE := "ddns"   # uses the default
 export DATABASE_AUTH_TYPE := "root"
-export IGNORE_ANNOTATIONS := "true"    # <===
+export IGNORE_ANNOTATIONS := "false"    # <===
 
 
 log_level := "debug"
@@ -71,8 +71,6 @@ run-cli:
     -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>"
     
 run-env:
-  #!{{ bash }}
-  export IGNORE_ANNOTATIONS=true
   {{ run }}
   
 
