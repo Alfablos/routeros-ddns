@@ -80,17 +80,33 @@ impl Ord for Source {
 
 pub fn defaults() -> ConfigBuilder<DefaultState> {
   Config::builder()
-    .set_default("routeros_authentication.routeros_username", "admin")
+    .set_default("routeros_authentication.routeros_user", "admin")
     .unwrap()
     .set_default("routeros_authentication.routeros_password", "")
     .unwrap()
+      .set_default("annotations_support", "true")
+      .unwrap()
+      .set_default("log_level", "INFO")
+      .unwrap()
+      .set_default("database.type", "internal-default")
+      .unwrap()
 }
 
 /// Parses configuration and mappings from CLI
 pub fn from_cli(
   cli: &cli::CLIConfig,
 ) -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigError> {
-  let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)?;
+  // let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)?;
+  let split_mapping: Vec<String> = cli.interface_mapping
+      .iter()
+      .map(|s| s.to_string())
+      .map(
+        |s| s.split(',').map(String::from).collect::<Vec<String>>()
+      )
+      .flatten()
+      .collect();
+  let mapping = parse_interface_mapping(&split_mapping, Source::Env)
+      .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from CLI with content '{split_mapping:?}': {e}", )))?;
 
   let cloudflare_auth = if let Some(cf_auth) = cli.cloudflare_auth.clone() {
     Some(IndexMap::try_from(cf_auth)?)
@@ -100,7 +116,7 @@ pub fn from_cli(
 
   let routeros_auth = IndexMap::from(&cli.ros_config);
 
-  let db_type = cli.db_config.db_type.clone().to_string();
+  let db_type = cli.db_config.db_type.clone();
   let db_endpoint = cli.db_config.db_endpoint.clone();
   let db_user = cli.db_config.db_user.clone();
   let db_password = cli.db_config.db_password.clone();
@@ -109,12 +125,14 @@ pub fn from_cli(
   let db_auth_type = cli.db_config.db_auth_type.clone();
 
   let config = config::Config::builder()
-    .set_override_option("routeros_authentication", Some(routeros_auth))?
+      // No set_override_option here because the From<ROSCLIConfig> for IndexMap<String,String> trait is
+      // implemented in such a way that None values are never written (no empty string of course)
+    .set_override("routeros_authentication", routeros_auth)?
     .set_override_option("cloudflare_authentication", cloudflare_auth)?
-    .set_override("annotations_support", !cli.ros_config.ignore_annotations)?
+    .set_override_option("annotations_support", cli.ros_config.ignore_annotations.and_then(|b| Some(!b)))?
     .set_override_option("config_file", cli.config_file.clone())?
-    .set_override("log_level", cli.log_level.as_str())?
-    .set_override("database.type", db_type)?
+    .set_override_option("log_level", cli.log_level.and_then(|l| Some(l.as_str())))?
+    .set_override_option("database.type", db_type.and_then(|l| Some(l.to_string())))?
     .set_override_option("database.user", db_user)?
     .set_override_option("database.endpoint", db_endpoint)?
     .set_override_option("database.password", db_password)?
@@ -127,13 +145,33 @@ pub fn from_cli(
 }
 
 pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigError> {
+  let mut all_vars = std::env::vars();
+  let config_vars: [&str; 16] = [
+    "CLOUDFLARE_GLOBAL_API_KEY_MAPPING",
+    "CLOUDFLARE_API_TOKEN_MAPPING",
+    "ROUTEROS_ENDPOINT",
+    "ROUTEROS_USER",
+    "ROUTEROS_PASSWORD",
+    "DATABASE_ENDPOINT",
+    "DATABASE_USER",
+    "DATABASE_PASSWORD",
+    "DATABASE_NAMESPACE",
+    "DATABASE_NAME",
+    "DATABASE_AUTH_TYPE",
+    "DATABASE_TYPE",
+    "IGNORE_ANNOTATIONS",
+    "LOG_LEVEL",
+    "CONFIG_FILE",
+    "INTERFACE_MAPPING"
+  ];
   log::debug!(
-    "{:#?}",
-    std::env::vars()
+    "Found environment variables {:#?}",
+    all_vars
       .into_iter()
-      .filter(|(k, _)| k.starts_with("ROUTEROS") || k.starts_with("CLOUDFLARE"))
-      .map(|(k, v)| format!("{k} -> {v}"))
+      .filter(|(k, _)| config_vars.contains(&k.as_str()))
+      .map(|(k, _)| format!("Found {k} environment variable."))
       .collect::<Vec<String>>()
+    .join(", ")
   );
   // CLOUDFLARE_GLOBAL_API_KEY_MAPPING: email:key
   // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
@@ -184,7 +222,7 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
   let database_namespace = std::env::var("DATABASE_NAMESPACE").ok();
   let database_name = std::env::var("DATABASE_NAME").ok();
   let database_auth_type = std::env::var("DATABASE_AUTH_TYPE").ok();
-  let database_type = std::env::var("DATABASE_TYPE").unwrap_or("internal-default".to_string());
+  let database_type = std::env::var("DATABASE_TYPE").ok();
 
   let ignore_annotations = std::env::var("IGNORE_ANNOTATIONS").ok();
   let annotations_support = if let Some(ia) = ignore_annotations {
@@ -193,9 +231,9 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
         "Cannot parse {ia} as bool for environment variable IGNORE_ANNOTATIONS"
       ))
     })?;
-    !parsed
+    Some(!parsed)
   } else {
-    true
+    None
   };
 
   let config = Config::builder()
@@ -206,8 +244,8 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
     )
     .unwrap()
     .set_override_option(
-      "routeros_authentication.routeros_username",
-      std::env::var("ROUTEROS_USERNAME").ok(),
+      "routeros_authentication.routeros_user",
+      std::env::var("ROUTEROS_USER").ok(),
     )
     .unwrap()
     .set_override_option(
@@ -216,14 +254,14 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
     )
     .unwrap()
     .set_override_option("cloudflare_authentication", whatever_auth_config.ok())?
-    .set_override("annotations_support", annotations_support)?
-    .set_override("database.type", database_type)?
+    .set_override_option("annotations_support", annotations_support)?
+    .set_override_option("database.type", database_type)?
     .set_override_option("database.user", database_user)?
     .set_override_option("database.endpoint", database_endpoint)?
     .set_override_option("database.password", database_password)?
     .set_override_option("database.namespace", database_namespace)?
     .set_override_option("database.name", database_name)?
-    .set_override("database.auth_type", database_auth_type)?
+    .set_override_option("database.auth_type", database_auth_type)?
     .set_override_option("config_file", std::env::var("CONFIG_FILE").ok())?;
 
   Ok((config.build()?, mapping))
@@ -252,14 +290,14 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
       }
       "internal" => return Err(ConfigError::Message("Database type was EXPLICITLY set to internal (embedded) but parameters for external database authentication were passed in. This is not allowed.".to_string())),
       "external" => { /* Consistent, ok */ }
-      _ => return Err(ConfigError::Message("Bad value for the --db-type option or the DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]".to_string()))
+      v => return Err(ConfigError::Message(format!("Bad value `{v}` for the --db-type option or the DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]")))
     }
   } else {
     db_type = "internal".to_string();
   }
 
   // No benefits from having a third option from now on
-  if db_type == "internal-default" {
+  if db_type == "internal-default" {  // auth_type_external_based_on_data  is false
     db_type = "internal".to_string();
   }
 
@@ -269,7 +307,6 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
   db_config_cloned.insert("type".to_string(), db_type);
 
   
-  // Now db_type can be considered reliable
 
   // db_auth_type
   let db_auth_type: Option<String> = if db_config_cloned.get("type").unwrap().eq("external") {

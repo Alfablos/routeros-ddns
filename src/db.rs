@@ -184,8 +184,8 @@ impl DBAuthType<'_> {
 
 #[derive(Args)]
 pub struct DBConfig {
-  #[arg(long, visible_aliases = ["database-type"], default_value_t = DBLocation::InternalDefault)]
-  pub db_type: DBLocation,
+  #[arg(long, visible_aliases = ["database-type"])]
+  pub db_type: Option<DBLocation>,
   #[arg(long, visible_aliases = ["database-user", "db-username", "database-username"])]
   pub db_user: Option<String>,
   /// Only if you want to use an external database. Possible values are "root", "namespace", "database"
@@ -503,8 +503,6 @@ pub async fn upsert_ip_mapping<C: Connection>(
     let resolves_to = subdomain.make_resolve_to(address).unwrap(); // Safe unwrap
     if let Some(existing) = db.select::<Option<ResolvesTo>>(resolves_to.id()).await? {
       if !resolves_to.eq(&existing) {
-        dbg!(&resolves_to);
-        dbg!(&existing);
         db.delete::<Option<ResolvesTo>>(existing.id()).await?;
         log::info!("Deleted mapping {existing} from database");
       }
@@ -547,7 +545,6 @@ async fn cleanup_interface<C: Connection>(
     .bind(("if_name", interface.name().to_string()))
     .await?;
 
-  dbg!(&resp);
   let errors = resp.take_errors();
   if !errors.is_empty() {
     errors
@@ -686,8 +683,6 @@ pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surre
     "No database type in config while initializing the connection. This shouldn't have happened!",
   );
   
-  dbg!(&db_config);
-
   let db: Arc<Surreal<Any>>= match db_type.as_str() {
     "internal" => {
       let db = Arc::new(any::connect("memory".to_owned()).await?);

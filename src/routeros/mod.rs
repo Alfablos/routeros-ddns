@@ -23,12 +23,12 @@ pub use client::ROSClient;
 pub struct RouterOSCliConfig {
   #[arg(long, value_name = "ADDRESS:PORT", aliases = ["ros-endpoint"])]
   pub routeros_endpoint: Option<String>,
-  #[arg(long, value_name = "STRING", aliases = ["routeros-user", "ros-user", "ros-username"])]
-  pub routeros_username: Option<String>,
+  #[arg(long, value_name = "STRING", aliases = ["routeros-username", "ros-user", "ros-username"])]
+  pub routeros_user: Option<String>,
   #[arg(long, value_name = "STRING", aliases = ["routeros-pass", "ros-pass", "ros-password"])]
   pub routeros_password: Option<String>,
-  #[arg(long, value_name = "BOOL", aliases = ["no-annotations"], default_value = "false")]
-  pub ignore_annotations: bool,
+  #[arg(long, value_name = "BOOL", aliases = ["no-annotations"])]
+  pub ignore_annotations: Option<bool>,
 }
 
 impl From<&RouterOSCliConfig> for IndexMap<String, String> {
@@ -38,8 +38,8 @@ impl From<&RouterOSCliConfig> for IndexMap<String, String> {
     if let Some(endpoint) = value.routeros_endpoint.clone() {
       map.insert("routeros_endpoint".to_string(), endpoint);
     }
-    if let Some(username) = value.routeros_username.clone() {
-      map.insert("routeros_username".to_string(), username);
+    if let Some(username) = value.routeros_user.clone() {
+      map.insert("routeros_user".to_string(), username);
     }
     if let Some(password) = value.routeros_password.clone() {
       map.insert("routeros_password".to_string(), password);

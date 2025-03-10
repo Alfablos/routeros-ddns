@@ -31,7 +31,7 @@ impl TryFrom<&Config> for ROSAuth {
 
   fn try_from(config: &Config) -> Result<Self, Self::Error> {
     let endpoint = config.get::<String>("routeros_authentication.routeros_endpoint")?;
-    let username = config.get::<String>("routeros_authentication.routeros_username")?;
+    let username = config.get::<String>("routeros_authentication.routeros_user")?;
     let password = config.get::<String>("routeros_authentication.routeros_password")?;
 
     Ok(ROSAuth {

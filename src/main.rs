@@ -8,7 +8,10 @@ use mikrotik_cloudflare::{
 use routeros::{ROSAuth, ROSClient};
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
+use std::fmt::Debug;
+use std::str::FromStr;
 use std::sync::Arc;
+use log::LevelFilter;
 use surrealdb::{
   engine::any::{self, Any},
   engine::local::Mem,
@@ -20,12 +23,6 @@ use surrealdb::{
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
 
-  SimpleLogger::new()
-    .with_colors(true)
-    .with_level(cli.log_level)
-    .with_utc_timestamps()
-    .init()
-    .unwrap();
 
   let (env_config, env_mapping) = configuration::from_env()?;
   let (cli_config, cli_mapping) = configuration::from_cli(&cli)?;
@@ -39,6 +36,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   config = config.add_source(cli_config);
   let config = config.build()?;
 
+  let log_level = &config.get_string("log_level").unwrap();
+  SimpleLogger::new()
+      .with_colors(true)
+      .with_level(LevelFilter::from_str(log_level.as_str()).unwrap_or_else(|e|{
+        eprintln!("Failed to parse log level from value {log_level}.");
+        std::process::exit(2)
+      }))
+      .with_utc_timestamps()
+      .init()
+      .unwrap();
+  
   let with_annotations = config.get_bool("annotations_support").unwrap();
   log::info!(
     "Annotation support? {}",
@@ -71,6 +79,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       })?;
     interface_mapping.insert(Source::Annotation, router_annotations_mapping);
   } else {
+    log::info!("Making sure interfaces defined via annotation are not present since support for those is disabled.");
     db.query(r#"DELETE interfaces WHERE source == "Annotation" RETURN NONE"#)
       .await
       .map_err(|e| {
@@ -80,6 +89,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       })?;
   }
   
+  if ! interface_mapping.is_empty() {
+    log::info!("Received the following interface mapping:");
+    for (source, map) in &interface_mapping {
+      let str_map: Vec<String> = map.iter()
+          .map(|(i, s)| {
+            let s_str = s.iter().map(|s| s.to_string())
+                .collect::<Vec<String>>()
+                .join(", ");
+            let i = i.name();
+            format!("{i} -> {s_str}")
+          }).collect();
+      log::info!("| {source} | {}", str_map.join(" | "));
+    }
+  }
+
   ros_client.insert_address_mapping().await?;
 
   db::sync_db(Arc::clone(&db), &ros_client, interface_mapping)
