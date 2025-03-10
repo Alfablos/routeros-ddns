@@ -13,7 +13,7 @@ run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint ht
 ----
 # RouterOS
 --routeros-endpoint | --ros-endpoint | $ROUTEROS_ENDPOINT
---routeros-username | --routeros-user | --ros-username | --ros-user | $ROUTEROS_USERNAME
+--routeros-username | --routeros-user | --ros-username | --ros-user | $ROUTEROS_USER
 --routeros-password | --routeros-pass | --ros-password | --ros-pass | $ROUTEROS_PASSWORD
 --ignore-annotations | --no-annotations | $IGNORE_ANNOTATIONS
 

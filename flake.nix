@@ -64,7 +64,7 @@
             default = pkgs.mkShell {
               # inputsFrom = [ self.packages.${system}.default ];
               RUST_SRC_PATH = "${oxalica-override}/lib/rustlib/src/rust";
-              buildInputs = with pkgs; [
+              packages = with pkgs; [
                 llvmPackages.bintools
                 pkg-config
                 # rustMixed
@@ -75,7 +75,6 @@
                 (writeShellScriptBin "rustrover" "tmux new -d '$HOME/.local/share/JetBrains/Toolbox/apps/rustrover/bin/rustrover .'")
               ];
               shellHook = ''
-                # alias rustrover="tmux new -d '$HOME/.local/share/JetBrains/Toolbox/apps/rustrover/bin/rustrover .'";
                 alias v=nvim;
 
                 echo "Rust version: $(rustc --version)"

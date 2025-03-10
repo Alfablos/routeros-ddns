@@ -20,9 +20,11 @@ pub struct ROSInterface {
   // Interfaces can be disabled either because they don't exist (yet?)
   // or because they do but don't have an IP address
   #[serde(deserialize_with = "de_bool_from_str")]
-  disabled: bool,
-  #[serde(deserialize_with = "de_bool_from_str")]
-  running: bool,
+  disabled: bool, /*
+                    Disabling the running check since I may want a DNS record even though no cable is attached to the interface
+                  */
+                  // #[serde(deserialize_with = "de_bool_from_str")]
+                  // running: bool,
 }
 
 impl ROSInterface {
@@ -33,8 +35,8 @@ impl ROSInterface {
     self.comment.as_deref()
   }
   // pub fn domains_mut(&mut self) -> &mut Vec<String> { &mut self.domains }
-  fn is_available(&self) -> bool {
-    !self.disabled && self.running
+  pub(crate) fn enabled(&self) -> bool {
+    !self.disabled
   }
   pub fn parse_domains(
     self,
@@ -51,7 +53,8 @@ impl ROSInterface {
       return Ok(None);
     }
 
-    let mut subdomains = DomainParser::parse_comment(&self.comment.as_ref().unwrap())?;
+    let mut subdomains =
+      DomainParser::parse_comment(&self.comment.as_ref().unwrap(), self.name.clone())?;
 
     if subdomains.is_empty() {
       log::trace!(
@@ -65,9 +68,9 @@ impl ROSInterface {
       .iter()
       .for_each(|s| log::trace!("Found subdomain `{}` on interface `{}`", s, interface));
 
-    if !self.is_available() {
+    if !self.enabled() {
       log::warn!(
-        "An annotation was set for domains [{}] on interface `{}`, but the interface is disabled or not running. DNS records will not be created until an IP address is assigned.",
+        "An annotation was set for subdomains [{}] on interface `{}`, but the interface is disabled. DNS records will not be created until an IP address is assigned.",
         subdomains.iter().map(|d| d.name()).collect::<Vec<&str>>().join(", "),
         self.name
       );

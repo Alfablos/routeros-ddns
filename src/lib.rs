@@ -6,7 +6,7 @@ use std::str::FromStr;
 mod cloudflare;
 pub mod configuration;
 pub mod db;
-mod ddns;
+pub mod ddns;
 mod http;
 mod parser;
 pub mod routeros;

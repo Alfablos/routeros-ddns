@@ -1,4 +1,5 @@
 use crate::cloudflare::CloudflareCliCconfig;
+use crate::db;
 use crate::routeros::RouterOSCliConfig;
 use clap::{Args, Parser};
 
@@ -14,9 +15,8 @@ pub struct CLIConfig {
     short = 'v',
     value_name = "LEVEL",
     alias = "verbosity",
-    default_value = "info"
   )]
-  pub log_level: log::LevelFilter,
+  pub log_level: Option<log::LevelFilter>,
 
   /// Repeatable. Mapping between interface and DNS record. ONLY RECORDS of type A are supported. INTERFACE:DNS_RECORD(S)
   /// Example: pppoe1:my.domain.com pppoe1:first.domain.com,second.domain.com pppoe1:*.domain.com
@@ -26,4 +26,6 @@ pub struct CLIConfig {
   pub config_file: Option<String>,
   // TODO: exclude interfaces?
   // TODO: exclude ip ranges?
+  #[command(flatten)]
+  pub db_config: db::DBConfig,
 }

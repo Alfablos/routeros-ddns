@@ -1,25 +1,31 @@
 use crate::cloudflare::auth::{CloudflareAuth, CloudflareAuthType};
 use crate::cloudflare::{auth::NoZones, CloudflareCliCconfig};
 use crate::configuration::cli::CLIConfig;
+use crate::db::{DBAuthType, DBLocation};
 use crate::ddns::{Interface, Subdomain};
 use crate::routeros::{ROSAuth, ROSClient};
 use crate::{db, validators};
-use config::{Config, ConfigError, Value};
+use clap::ValueEnum;
+use config::builder::DefaultState;
+use config::{Config, ConfigBuilder, ConfigError, Value};
 use config::{File, FileFormat, Map};
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::cmp::Ordering;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
-use std::fmt::{Display, Formatter};
+use std::fmt::{format, Display, Formatter};
 use std::ops::Deref;
 use std::sync::Arc;
+use surrealdb::engine::any::Any;
+use surrealdb::opt::auth::{Database, Namespace, Root};
+use surrealdb::opt::IntoQuery;
 use surrealdb::{Connection, Surreal};
 
 pub mod cli;
 use crate::parser::{parse_interface_mapping, DomainParser};
 
 /// CLI > Annotation > File > Env
-#[derive(Serialize, Deserialize, Debug, Clone, Eq, Hash, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]
 pub enum Source {
   Annotation,
   CLI,
@@ -30,10 +36,10 @@ pub enum Source {
 impl std::fmt::Display for Source {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     match *self {
-      Source::Annotation => write!(f, "ANNOTATION"),
+      Source::Annotation => write!(f, "Annotation"),
       Source::CLI => write!(f, "CLI"),
-      Source::File => write!(f, "FILE"),
-      Source::Env => write!(f, "ENV"),
+      Source::File => write!(f, "File"),
+      Source::Env => write!(f, "Env"),
     }
   }
 }
@@ -51,7 +57,7 @@ impl Ord for Source {
         if other == &Source::Annotation {
           Ordering::Equal
         } else {
-          Ordering::Less
+          Ordering::Greater
         }
       }
       Source::CLI => match other {
@@ -72,11 +78,35 @@ impl Ord for Source {
   }
 }
 
+pub fn defaults() -> ConfigBuilder<DefaultState> {
+  Config::builder()
+    .set_default("routeros_authentication.routeros_user", "admin")
+    .unwrap()
+    .set_default("routeros_authentication.routeros_password", "")
+    .unwrap()
+      .set_default("annotations_support", "true")
+      .unwrap()
+      .set_default("log_level", "INFO")
+      .unwrap()
+      .set_default("database.type", "internal-default")
+      .unwrap()
+}
+
 /// Parses configuration and mappings from CLI
-fn from_cli(
+pub fn from_cli(
   cli: &cli::CLIConfig,
 ) -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigError> {
-  let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)?;
+  // let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)?;
+  let split_mapping: Vec<String> = cli.interface_mapping
+      .iter()
+      .map(|s| s.to_string())
+      .map(
+        |s| s.split(',').map(String::from).collect::<Vec<String>>()
+      )
+      .flatten()
+      .collect();
+  let mapping = parse_interface_mapping(&split_mapping, Source::Env)
+      .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from CLI with content '{split_mapping:?}': {e}", )))?;
 
   let cloudflare_auth = if let Some(cf_auth) = cli.cloudflare_auth.clone() {
     Some(IndexMap::try_from(cf_auth)?)
@@ -86,24 +116,70 @@ fn from_cli(
 
   let routeros_auth = IndexMap::from(&cli.ros_config);
 
+  let db_type = cli.db_config.db_type.clone();
+  let db_endpoint = cli.db_config.db_endpoint.clone();
+  let db_user = cli.db_config.db_user.clone();
+  let db_password = cli.db_config.db_password.clone();
+  let db_namespace = cli.db_config.db_namespace.clone();
+  let db_name = cli.db_config.database.clone();
+  let db_auth_type = cli.db_config.db_auth_type.clone();
+
   let config = config::Config::builder()
-    .set_override_option("routeros_authentication", Some(routeros_auth))?
+      // No set_override_option here because the From<ROSCLIConfig> for IndexMap<String,String> trait is
+      // implemented in such a way that None values are never written (no empty string of course)
+    .set_override("routeros_authentication", routeros_auth)?
     .set_override_option("cloudflare_authentication", cloudflare_auth)?
-    .set_override("ignore_annotations", cli.ros_config.ignore_annotations)?
+    .set_override_option("annotations_support", cli.ros_config.ignore_annotations.and_then(|b| Some(!b)))?
     .set_override_option("config_file", cli.config_file.clone())?
-    .set_override("log_level", cli.log_level.as_str())?;
+    .set_override_option("log_level", cli.log_level.and_then(|l| Some(l.as_str())))?
+    .set_override_option("database.type", db_type.and_then(|l| Some(l.to_string())))?
+    .set_override_option("database.user", db_user)?
+    .set_override_option("database.endpoint", db_endpoint)?
+    .set_override_option("database.password", db_password)?
+    .set_override_option("database.namespace", db_namespace)?
+    .set_override_option("database.name", db_name)?
+    .set_override_option("database.auth_type", db_auth_type)?;
   // .set_override("interface_mapping", mappings)?;
 
   Ok((config.build()?, mapping))
 }
 
-fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigError> {
+pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigError> {
+  let mut all_vars = std::env::vars();
+  let config_vars: [&str; 16] = [
+    "CLOUDFLARE_GLOBAL_API_KEY_MAPPING",
+    "CLOUDFLARE_API_TOKEN_MAPPING",
+    "ROUTEROS_ENDPOINT",
+    "ROUTEROS_USER",
+    "ROUTEROS_PASSWORD",
+    "DATABASE_ENDPOINT",
+    "DATABASE_USER",
+    "DATABASE_PASSWORD",
+    "DATABASE_NAMESPACE",
+    "DATABASE_NAME",
+    "DATABASE_AUTH_TYPE",
+    "DATABASE_TYPE",
+    "IGNORE_ANNOTATIONS",
+    "LOG_LEVEL",
+    "CONFIG_FILE",
+    "INTERFACE_MAPPING"
+  ];
+  println!(
+    "Found environment variables {:#?}",
+    all_vars
+      .into_iter()
+      .filter(|(k, _)| config_vars.contains(&k.as_str()))
+      // .map(|(k, _)| format!("Found {k} environment variable."))
+        .map(|(k, v)| format!("{k} -> {v}"))
+      .collect::<Vec<String>>()
+    .join(", ")
+  );
   // CLOUDFLARE_GLOBAL_API_KEY_MAPPING: email:key
   // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
   let cloudflare_global_api_key_mapping = std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING");
   let cloudflare_global_api_key_mapping = if cloudflare_global_api_key_mapping.is_ok() {
     let mapping = cloudflare_global_api_key_mapping.unwrap();
-    let mut map = CloudflareCliCconfig::global_from_str(&mapping).map_err(|e| {
+    let mut map = CloudflareCliCconfig::global_from_str(&mapping).map_err(|_| {
       ConfigError::Message("No Cloudflare Global API Key authentication provided. May be ok".into())
     })?;
     map.insert("type".into(), "global_api_key".into());
@@ -136,9 +212,29 @@ fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigErro
     let env_domain_mappings = env_domain_mappings.unwrap();
     let split: Vec<String> = env_domain_mappings.split(',').map(String::from).collect();
     parse_interface_mapping(&split, Source::Env)
-            .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from INTERFACE_MAPPINGS environment value with content '{env_domain_mappings}': {e}", )))?
+            .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from INTERFACE_MAPPINGS environment variable with content '{env_domain_mappings}': {e}", )))?
   } else {
     HashMap::new()
+  };
+
+  let database_endpoint = std::env::var("DATABASE_ENDPOINT").ok();
+  let database_user = std::env::var("DATABASE_USER").ok();
+  let database_password = std::env::var("DATABASE_PASSWORD").ok();
+  let database_namespace = std::env::var("DATABASE_NAMESPACE").ok();
+  let database_name = std::env::var("DATABASE_NAME").ok();
+  let database_auth_type = std::env::var("DATABASE_AUTH_TYPE").ok();
+  let database_type = std::env::var("DATABASE_TYPE").ok();
+
+  let annotations_support = if let Some(ia) = std::env::var("IGNORE_ANNOTATIONS").ok() {
+    let parsed = ia.parse::<bool>().map_err(|e| {
+      validators::Error::StringValidationError(format!(
+        "Cannot parse {ia} as bool for environment variable IGNORE_ANNOTATIONS"
+      ))
+    })?;
+    // Negating!!
+    Some(!parsed)
+  } else {
+    None
   };
 
   let config = Config::builder()
@@ -149,8 +245,8 @@ fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigErro
     )
     .unwrap()
     .set_override_option(
-      "routeros_authentication.routeros_username",
-      std::env::var("ROUTEROS_USERNAME").ok(),
+      "routeros_authentication.routeros_user",
+      std::env::var("ROUTEROS_USER").ok(),
     )
     .unwrap()
     .set_override_option(
@@ -159,119 +255,112 @@ fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigErro
     )
     .unwrap()
     .set_override_option("cloudflare_authentication", whatever_auth_config.ok())?
-    .set_override(
-      "ignore_annotations",
-      std::env::var("IGNORE_ANNOTATIONS").map_or_else(|_| false, |v| v.parse().unwrap()),
-    )?
-    // .set_override("interface_mapping", mapping?)?
+    .set_override_option("annotations_support", annotations_support)?
+    .set_override_option("database.type", database_type)?
+    .set_override_option("database.user", database_user)?
+    .set_override_option("database.endpoint", database_endpoint)?
+    .set_override_option("database.password", database_password)?
+    .set_override_option("database.namespace", database_namespace)?
+    .set_override_option("database.name", database_name)?
+    .set_override_option("database.auth_type", database_auth_type)?
     .set_override_option("config_file", std::env::var("CONFIG_FILE").ok())?;
 
   Ok((config.build()?, mapping))
 }
-
-pub async fn init<C: Connection>(
-  cli: &cli::CLIConfig,
-  db: Arc<Surreal<C>>,
-) -> Result<Config, ConfigError> {
-  let (cli_config, cli_mapping) = from_cli(cli)?;
-  let (env_config, env_mapping) = from_env()?;
-  let file_path = env_config
-    .get_string("config_file")
-    .ok()
-    .or(cli_config.get_string("config_file").ok());
-
-  let with_annotations =
-    !(cli_config.get_bool("ignore_annotations")? || !env_config.get_bool("ignore_annotations")?);
-  log::info!("With annotations? {}", with_annotations);
-
-  // TODO: read interfaces annotations before returning the config. When should the RouterOS client be built? How to build it before returning the configuratio??
-
-  let mut config = Config::builder()
-    .set_default("routeros_authentication.routeros_username", "admin")
-    .unwrap()
-    .set_default("routeros_authentication.routeros_password", "")
-    .unwrap()
-    .add_source(env_config);
-
-  if let Some(path) = file_path {
-    config = config.add_source(File::new(path.as_str(), FileFormat::Json).required(true));
+/// Parses the database configuration in input and ouptuts the computed on after applying some logics
+/// 1. The user can only input "internal" or "external" as database_type (internal-default is allowed as default value)
+/// 2. Checks if the input database_type is consistent with the provided data (data has precedence over database_type: if the user didn't set database_type but provided external auth data database_type becomes "external"
+/// 3. Makes sure that if the user explicitly set database_type to internal, then no auth data is provided
+/// 4. If the user provided a database_auth_type, it tries to build a DBAuthType independently. If the constructed one is < than the one the user requested, it fails because there's not enough information to perform it
+/// 5. If the user didn't provide any hint about the authentication type, the computed one will be used
+/// It is possible for the user to specify to specify more data than requested by the auth method, additional data will be used as configuration:
+/// If the user specifies `root` as an auth type (which only needs user and password), but also provides a database, then a namespace with a default name will be created and, inside it, a database with the name provided by the user.
+pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap<String, String>, ConfigError> {
+  let mut db_type = db_config.get("type").as_ref().unwrap().to_string(); // Clap defaults to "internal-default"
+  if ![ "internal", "internal-default", "external" ].contains(&db_type.as_str()) {
+    return Err(ConfigError::Message(format!("Bad value `{db_type}` for the --db-type option or the DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]")));
   }
-  // CLI takes precedence
-  config = config.add_source(cli_config);
+  // We need to clone because I wouldn't be able to use db_config as mutable otherwise
+  let db_endpoint = db_config.get("endpoint");
+  let db_user = db_config.get("user");
+  let db_password = db_config.get("password");
+  let db_name = db_config.get("name");
+  let db_namespace = db_config.get("namespace");
+  let db_auth_type = db_config.get("auth_type");
 
-  let cloned_config = config.build_cloned()?;
+  // If any of this is true the user should be requesting an external DB config
+  let auth_type_external_based_on_data = db_endpoint.is_some()
+    || db_user.is_some()
+    || db_password.is_some()
+    || db_name.is_some()
+    || db_namespace.is_some();
 
-  let ros_auth = ROSAuth::try_from(&cloned_config)?;
-  let ros_client = ROSClient::new(ros_auth, Arc::clone(&db)).map_err(|e| {
-    ConfigError::Message(format!(
-      "Unable to build a RouterOS client from provided authentication: {e}"
-    ))
-  })?;
-  // .map_err(|e| ConfigError::Message(format!("Unable to build a RouterOS client with provided authentication data: {e}")))?;
-
-  let router_annotations_mapping = ros_client.get_interface_mapping().await.map_err(|e| {
-    ConfigError::Message(format!(
-      "Unable to collect interface mapping from RouterOS client: {e}"
-    ))
-  })?;
-  let router_interfaces: Vec<String> = ros_client.get_all_interface_names().await.map_err(|e| {
-    ConfigError::Message(format!(
-      "Unable to collect interface names from RouterOS client: {e}"
-    ))
-  })?;
-  
-  let router_interfaces_str: Vec<&str> = router_interfaces
-      .iter()
-      .map(|i| i.as_str()).collect();
-
-  // lowest priority first
-  for (mut interface, mut subdomains) in env_mapping {
-    if !router_interfaces_str.contains(&interface.name()) {
-      log::error!("Interface `{interface}` declared in ENV is not (yet?) present on the router, not including it. The mapping will not be effective until the interface shows up and acquires an IP address.");
-      interface.disable();
-      subdomains.iter_mut().for_each(|s| s.disable())
+  if auth_type_external_based_on_data {
+    match db_type.as_str() {
+      "internal-default" => {
+        /* The user set options for external authentication without specifying database type to be external. Ok. */
+        db_type = "external".to_string();
+      }
+      "internal" => return Err(ConfigError::Message("Database type was EXPLICITLY set to internal (embedded) but parameters for external database authentication were passed in. This is not allowed.".to_string())),
+      "external" => { /* Consistent, ok */ }
+      _ => unreachable!("There's a check at the beginning of this function!")
     }
-    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::Env)
-      .await
-      .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from ENV in DB: {e}")))?;
-  }
-  for (mut interface, mut subdomains) in cli_mapping {
-    if !router_interfaces_str.contains(&interface.name()) {
-      log::error!("Interface `{interface}` declared in CLI is not (yet?) present on the router, not including it. The mapping will not be effective until the interface shows up and acquires an IP address.");
-      interface.disable();
-      subdomains.iter_mut().for_each(|s| s.disable())
+  } else {
+    if ![ "internal", "internal-default" ].contains(&db_type.as_str()) {
+      return Err(ConfigError::Message("External database type is set to `external` but no auth data was provided.".to_string()));
     }
-    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::CLI)
-      .await
-      .map_err(|e| ConfigError::Message(format!("Unable to insert mapping from CLI in DB: {e}")))?;
   }
-  for (mut interface, mut subdomains) in router_annotations_mapping {
-    if !router_interfaces_str.contains(&interface.name()) {
-      log::error!("Interface `{interface}` declared in an ANNOTATION is not (yet?) present on the router, storing it as disabled. The mapping will not be effective until the interface shows up and acquires an IP address.");
-      interface.disable();
-      subdomains.iter_mut().for_each(|s| s.disable())
-    }
-    db::upsert_handles_mapping(Arc::clone(&db), &interface, &subdomains, Source::Annotation)
-      .await
-      .map_err(|e| {
-        ConfigError::Message(format!(
-          "Unable to insert mapping from annotations in DB: {e}"
-        ))
-      })?;
-  }
-  
-  ros_client.insert_address_mapping().await.map_err(|e| {
-    ConfigError::Message(format!(
-      "Unable to store address mapping in the database: {e}"
-    ))
-  })?;
 
-  let config = config.build()?;
-  check_config(&config)?;
-  Ok(config)
+  // No benefits from having a third option from now on
+  if db_type == "internal-default" {  // auth_type_external_based_on_data  is false
+    db_type = "internal".to_string();
+  }
+
+  // Update db type
+  // Must clone because the original has immutable reference (.get()) pending that cannot be dropped
+  let mut db_config_cloned = db_config.clone();
+  db_config_cloned.insert("type".to_string(), db_type);
+
+
+  // db_auth_type
+  let db_auth_type: Option<String> = if db_config_cloned.get("type").unwrap().eq("external") {
+    let requested = db_config_cloned.get("auth_type");
+    let computed = DBAuthType::from_raw(&db_name, &db_namespace, &db_user, &db_password)?;
+    if let Some(r) = requested {
+      if !["root", "database", "namespace"].contains(&r.as_str()) {
+        return Err(ConfigError::Message(format!("Wrong value for database authentication type, found `{r}`, expected one of [ root, namespace, database ]")));
+      }
+
+      // If equiavlent proceed with the user request else ...
+      if !(computed.to_string().eq(r)) {
+        let fake_as_requested = DBAuthType::fake_from_str(r.as_str()).unwrap();
+        // If there's not enough data to use the requested method return an error
+        if fake_as_requested.cmp(&computed).is_lt() {
+          return Err(ConfigError::Message(
+            format!("Provided DB authentication data is not enough to perform {r} authentication type. It only allows for {}", computed.as_str())
+          ));
+        } else {
+          // more info than required so ok
+          Some(r.to_string())
+        }
+      } else {
+        Some(r.to_string())
+      }
+    } else {
+      Some(computed.to_string())
+    }
+  } else {
+    None  // Only if db_type is internal (internal-default was converted to internal)
+  };
+
+  if let Some(db_auth_type) = db_auth_type {
+    db_config_cloned.insert("auth_type".to_string(), db_auth_type);
+  }
+  Ok(db_config_cloned)
 }
 
-fn check_config(config: &Config) -> Result<(), ConfigError> {
+
+pub fn check_config(config: &Config) -> Result<(), ConfigError> {
   if config.get_table("routeros_authentication").is_err() {
     log::error!("Unable to get table for routeros_authentication");
     return Err(ConfigError::NotFound("routeros_authentication".to_string()));

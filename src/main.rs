@@ -1,72 +1,124 @@
 use clap::Parser;
-use mikrotik_cloudflare::{configuration, db, routeros, CLIConfig, CloudFlareClient, CloudflareAuth, HTTPClient};
+use config::ConfigError;
+use mikrotik_cloudflare::configuration::Source;
+use mikrotik_cloudflare::ddns::{Interface, Subdomain};
+use mikrotik_cloudflare::{
+  configuration, db, routeros, CLIConfig, CloudFlareClient, CloudflareAuth, HTTPClient,
+};
+use routeros::{ROSAuth, ROSClient};
 use simple_logger::SimpleLogger;
+use std::collections::HashMap;
+use std::fmt::Debug;
 use std::str::FromStr;
 use std::sync::Arc;
-use surrealdb::opt::auth::Root;
-use surrealdb::Surreal;
-
-use routeros::{ROSAuth, ROSClient};
+use log::LevelFilter;
+use surrealdb::{
+  engine::any::{self, Any},
+  engine::local::Mem,
+  opt::auth::{Database, Root},
+  Surreal,
+};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
 
+
+  let (env_config, env_mapping) = configuration::from_env()?;
+  let (cli_config, cli_mapping) = configuration::from_cli(&cli)?;
+  let mut interface_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> = HashMap::new();
+  interface_mapping.insert(Source::CLI, cli_mapping);
+  interface_mapping.insert(Source::Env, env_mapping);
+
+  // TODO: file config + mappings!
+  let mut config = configuration::defaults();
+  config = config.add_source(env_config);
+  config = config.add_source(cli_config);
+  let config = config.build()?;
+
+  let log_level = &config.get_string("log_level").unwrap();
   SimpleLogger::new()
-    .with_colors(true)
-    .with_level(cli.log_level)
-    .with_utc_timestamps()
-    .init()
-    .unwrap();
+      .with_colors(true)
+      .with_level(LevelFilter::from_str(log_level.as_str()).unwrap_or_else(|e|{
+        eprintln!("Failed to parse log level from value `{log_level}`: {e}");
+        std::process::exit(2)
+      }))
+      .with_utc_timestamps()
+      .init()
+      .unwrap();
+  
+  let with_annotations = config.get_bool("annotations_support").unwrap();
+  log::info!(
+    "Annotation support? {}",
+    with_annotations.then_some("yes").unwrap_or("no")
+  );
 
-  let db = surrealdb::engine::any::connect("ws://10.0.100.10:8000").await?;
-  db.signin(Root {
-    username: "root",
-    password: "password",
-  })
-  .await?;
+  configuration::check_config(&config)?;
+  
+  let db_config: HashMap<String, String> = config.get_table("database").unwrap()
+      .into_iter()
+      .map(|(k, v)| (k, v.to_string()))   // None values?
+      .collect();
+  let db_config = configuration::parse_db_config(db_config)?;
+  let db = db::from_config(db_config)
+    .await?;
 
-  db.use_ns("ddns2").use_db("ddns2").await?;
-  let db = Arc::new(db);
+  // ROS Client
+  let ros_auth = ROSAuth::try_from(&config)?;
+  let ros_client = ROSClient::new(ros_auth, Arc::clone(&db))?;
 
-
-  let init_errors = db::init(Arc::clone(&db))
-      .await?
-      .take_errors();
-  if !init_errors.is_empty() {
-    init_errors
-        .into_iter()
-        .for_each(|(_, e)| log::error!("Database initialization error: {e}"));
-    std::process::exit(2)
+  if with_annotations {
+    let router_annotations_mapping = ros_client
+      .get_annontated_interface_mapping()
+      .await
+      .map_err(|e| {
+        ConfigError::Message(format!(
+          "Unable to collect interface mapping from RouterOS client: {e}"
+        ))
+      })?;
+    interface_mapping.insert(Source::Annotation, router_annotations_mapping);
+  } else {
+    log::info!("Making sure interfaces defined via annotation are not present since support for those is disabled.");
+    db.query(r#"DELETE interfaces WHERE source == "Annotation" RETURN NONE"#)
+      .await
+      .map_err(|e| {
+        ConfigError::Message(format!(
+          "Unable to cleanup DB from previous interfaces defined via annotation: {e}"
+        ))
+      })?;
+  }
+  
+  if ! interface_mapping.is_empty() {
+    log::info!("Received the following interface mapping:");
+    for (source, map) in &interface_mapping {
+      let str_map: Vec<String> = map.iter()
+          .map(|(i, s)| {
+            let s_str = s.iter().map(|s| s.to_string())
+                .collect::<Vec<String>>()
+                .join(", ");
+            let i = i.name();
+            format!("{i} -> [ {s_str} ]")
+          }).collect();
+      if ! str_map.is_empty() {
+        log::info!("| {source} | {}", str_map.join(" | "));
+      }
+    }
   }
 
+  ros_client.insert_address_mapping().await?;
 
-  let config = configuration::init(&cli, Arc::clone(&db)).await;
-  if config.is_err() {
-    log::error!("Configuration error: {}", config.err().unwrap());
-    std::process::exit(3);
-  }
-  let config = config?;
+  db::sync_db(Arc::clone(&db), &ros_client, interface_mapping)
+    .await
+    .map_err(|e| ConfigError::Message(format!("Failed to sync db for the first time: {e}")))?;
 
   let cloudflare_auth = CloudflareAuth::try_from(&config)?;
 
-  let ros_auth = ROSAuth::try_from(&config).unwrap();
 
   let mut cf_client =
     CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
 
-  let zones = cf_client.consolidate().await;
+  // let zones = cf_client.consolidate().await;
 
-  let ros_client = ROSClient::new(ros_auth, Arc::clone(&db))?;
-  
-  
-
-  // match &ros_client.get_ip_mapping(Arc::clone(&db), &config).await {
-  //     Ok(map) => println!("{:#?}", map),
-  //     Err(e) => eprintln!("{}", e)
-  // }
-
-  // println!("{:#?}", config);
 
   Ok(())
 }

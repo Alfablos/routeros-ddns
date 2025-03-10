@@ -16,6 +16,7 @@ use crate::db::SurrealId;
 pub struct Subdomain {
   id: RecordId,
   name: String,
+  interface: String,
   enabled: bool,
   source: Source,
   config: Option<SubdomainConfig>,
@@ -38,16 +39,22 @@ impl CanResolveTo for Subdomain {
 }
 
 impl Subdomain {
-  pub fn new<S: ToString + Clone>(name: &S, source: Source) -> Self {
+  pub fn new(name: String, interface: String, source: Source) -> Self {
     Self {
       id: RecordId::from(("subdomains", name.clone().to_string())),
       name: name.to_string(),
+      interface: interface.to_string(),
       enabled: true,
       source,
       config: None,
     }
   }
-  pub fn with_config<S: ToString>(name: &S, config: SubdomainConfig, source: Source) -> Self {
+  pub fn with_config(
+    name: String,
+    interface: String,
+    config: SubdomainConfig,
+    source: Source,
+  ) -> Self {
     let SubdomainConfig {
       ttl,
       proxied,
@@ -55,7 +62,8 @@ impl Subdomain {
     } = config;
     Self {
       id: RecordId::from(("subdomains", name.to_string().clone())),
-      name: name.to_string(),
+      name,
+      interface,
       enabled: true,
       source,
       config: Some(SubdomainConfig {
@@ -100,7 +108,10 @@ impl Display for Subdomain {
 
 impl PartialEq for Subdomain {
   fn eq(&self, other: &Self) -> bool {
-    self.name == other.name && self.config == other.config
+    self.name == other.name
+      && self.config == other.config
+      && self.interface == other.interface
+      && self.enabled == other.enabled
   }
 }
 
@@ -204,6 +215,7 @@ impl PartialEq<Self> for Interface {
     self.name == other.name
         // && self.id == other.id       // Not needed since it only depends on name and table (which is a const)
         && self.source == other.source
+        && self.enabled == other.enabled
   }
 }
 
@@ -262,9 +274,9 @@ impl Eq for Handles {}
 impl PartialEq<Self> for Handles {
   fn eq(&self, other: &Self) -> bool {
     self.id == other.id
-    && self.subdomain == other.subdomain
-    && self.interface == other.interface
-    && self.source == other.source
+      && self.subdomain == other.subdomain
+      && self.interface == other.interface
+      && self.source == other.source
   }
 }
 
@@ -294,7 +306,10 @@ impl std::fmt::Display for Handles {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct IPAddress {
   id: RecordId,
+  #[serde(skip_serializing, skip_deserializing)]
+  name: String,
   content: String,
+  enabled: bool,
   // The IP version will be assigned by the database in insert
   #[serde(skip_serializing)]
   version: u8,
@@ -308,23 +323,28 @@ impl SurrealId for IPAddress {
 }
 
 impl IPAddress {
-  pub fn new(content: String) -> Self {
-    let id = RecordId::from((IPAddress::TABLE_NAME, &content));
+  pub fn new(content: String, interface: &str, enabled: bool) -> Self {
+    let id = RecordId::from((IPAddress::TABLE_NAME, interface));
     Self {
       id,
+      name: interface.to_string(),
       content,
+      enabled,
       version: 0,
     }
   }
   pub fn content(&self) -> &str {
     &self.content
   }
+  pub fn name(&self) -> &str {
+    &self.name
+  }
 }
 
-impl PartialEq for IPAddress {    // Excludes the `version` field
+impl PartialEq for IPAddress {
+  // Excludes the `version` field
   fn eq(&self, other: &Self) -> bool {
-    self.id == other.id
-    && self.content == other.content
+    self.id == other.id && self.content == other.content
   }
 }
 
@@ -368,11 +388,10 @@ impl HasIp {
   }
 }
 
-impl PartialEq<Self> for HasIp {      // Excludes the `key` field
+impl PartialEq<Self> for HasIp {
+  // Excludes the `key` field
   fn eq(&self, other: &Self) -> bool {
-    self.id == other.id
-    && self.ip_address == other.ip_address
-    && self.interface == other.interface
+    self.id == other.id && self.ip_address == other.ip_address && self.interface == other.interface
   }
 }
 
@@ -419,7 +438,6 @@ impl SurrealId for ResolvesTo {
   }
 }
 
-
 impl ResolvesTo {
   pub fn new<R: CanResolveTo>(entity: &R, address: &IPAddress) -> Result<Self, String> {
     let entity_table = entity.table();
@@ -437,7 +455,8 @@ impl ResolvesTo {
   }
 }
 
-impl PartialEq for ResolvesTo {   // Excludes the `key` field
+impl PartialEq for ResolvesTo {
+  // Excludes the `key` field
   fn eq(&self, other: &Self) -> bool {
     self.id == other.id && self.entity == other.entity && self.ip_address == other.ip_address
   }
@@ -455,5 +474,3 @@ impl std::fmt::Display for ResolvesTo {
     )
   }
 }
-
-
