@@ -81,7 +81,6 @@ impl<'a> DBAuthType<'a> {
     ))?;
 
     let db_auth = if let Some(database) = database {
-      log::info!("Using database authentication with an external database");
       let namespace = namespace.ok_or(ConfigError::NotFound(
         "A namespace is required when database authentication is selected".to_string(),
       ))?;
@@ -691,7 +690,7 @@ pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surre
     },
     "external" => {
       let auth_type = db_config.get("auth_type").expect("database.auth_type should be present anyway!");
-      log::info!("Inferred auth type for external DB: {auth_type}");
+      log::info!("User requested {auth_type} auth type for external DB.");
 
       let endpoint = db_config.get("endpoint")
           .ok_or(ConfigError::NotFound("An external database is being used but no endpoint was specified".to_string()))?;
@@ -713,15 +712,17 @@ pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surre
           We'll perform Root authentication and create the namespace and the database the user provided.
         */
         let final_auth = match auth_type.as_str() {
-          "root" => {
+          a @ "root" => {
             let username = db_config.get("user").unwrap().as_str();  // safe
             let password = db_config.get("password").unwrap().as_str();  // safe
+            log::debug!("Trying to perform {} authentication agains external DB.", a);
             DBAuthType::Root(Root { username, password })
           }
-          "namespace" => {
+          a @ "namespace" => {
             let username = db_config.get("user").unwrap().as_str();  // safe
             let password = db_config.get("password").unwrap().as_str();  // safe
             let namespace = db_config.get("namespace").unwrap().as_str();  // safe
+            log::debug!("Trying to perform {} authentication agains external DB.", a);
             DBAuthType::Namespace(Namespace {
               namespace,
               username,
@@ -729,11 +730,12 @@ pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surre
             })
           }
           
-          "database" => {
+          a @ "database" => {
             let username = db_config.get("user").unwrap().as_str();  // safe
             let password = db_config.get("password").unwrap().as_str();  // safe
             let namespace = db_config.get("namespace").unwrap().as_str();  // safe
             let database = db_config.get("name").unwrap().as_str();  // safe
+            log::debug!("Trying to perform {} authentication agains external DB.", a);
             DBAuthType::Database(Database {
               namespace,
               database,

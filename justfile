@@ -11,6 +11,7 @@ export DATABASE_NAMESPACE := "ddns"
 export DATABASE_AUTH_TYPE := "root"
 export IGNORE_ANNOTATIONS := "true"    # <===
 
+
 log_level := "debug"
 routeros_endpoint := env('ROUTEROS_ENDPOINT')
 routeros_user := env('ROUTEROS_USER')
@@ -71,7 +72,9 @@ run-cli:
 run-env:
   #!{{ bash }}
   export IGNORE_ANNOTATIONS=true
-  {{ run }}
+  unset DATABASE_TYPE
+  DATABASE_AUTH_TYPE=namespace
+  {{ run }} -- --db-user mynamespaceuser --db-password mypassword
   
 
 

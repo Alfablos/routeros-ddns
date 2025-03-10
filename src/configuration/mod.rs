@@ -266,15 +266,22 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
 
   Ok((config.build()?, mapping))
 }
-
+/// Parses the database configuration in input and ouptuts the computed on after applying some logics
+/// 1. The user can only input "internal" or "external" as database_type (internal-default is allowed as default value)
+/// 2. Checks if the input database_type is consistent with the provided data (data has precedence over database_type: if the user didn't set database_type but provided external auth data database_type becomes "external"
+/// 3. If the user explicitly set database_type as internal then no auth data must be provided
 pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap<String, String>, ConfigError> {
   let mut db_type = db_config.get("type").as_ref().unwrap().to_string(); // Clap defaults to "internal-default"
+  if ![ "internal", "internal-default", "external" ].contains(&db_type.as_str()) {
+    return Err(ConfigError::Message(format!("Bad value `{db_type}` for the --db-type option or the DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]")));
+  }
   // We need to clone because I wouldn't be able to use db_config as mutable otherwise
   let db_endpoint = db_config.get("endpoint");
   let db_user = db_config.get("user");
   let db_password = db_config.get("password");
   let db_name = db_config.get("name");
   let db_namespace = db_config.get("namespace");
+  let db_auth_type = db_config.get("namespace");
 
   // If any of this is true the user should be requesting an external DB config
   let auth_type_external_based_on_data = db_endpoint.is_some()
@@ -282,6 +289,7 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
     || db_password.is_some()
     || db_name.is_some()
     || db_namespace.is_some();
+  
   if auth_type_external_based_on_data {
     match db_type.as_str() {
       "internal-default" => {
@@ -290,10 +298,12 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
       }
       "internal" => return Err(ConfigError::Message("Database type was EXPLICITLY set to internal (embedded) but parameters for external database authentication were passed in. This is not allowed.".to_string())),
       "external" => { /* Consistent, ok */ }
-      v => return Err(ConfigError::Message(format!("Bad value `{v}` for the --db-type option or the DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]")))
+      _ => unreachable!("There's a check at the beginning of this function!")
     }
   } else {
-    db_type = "internal".to_string();
+    if ![ "internal", "internal-default" ].contains(&db_type.as_str()) {
+      return Err(ConfigError::Message("External database type is set to `external` but no auth data was provided.".to_string()));
+    }
   }
 
   // No benefits from having a third option from now on
@@ -305,7 +315,6 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
   // Must clone because the original has immutable reference (.get()) pending that cannot be dropped
   let mut db_config_cloned = db_config.clone();
   db_config_cloned.insert("type".to_string(), db_type);
-
   
 
   // db_auth_type
@@ -336,11 +345,10 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
   } else {
     None
   };
-
+  
   if let Some(db_auth_type) = db_auth_type {
-    db_config.insert("auth_type".to_string(), db_auth_type);
+    db_config_cloned.insert("auth_type".to_string(), db_auth_type);
   }
-
   Ok(db_config_cloned)
 }
 

@@ -59,10 +59,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       .into_iter()
       .map(|(k, v)| (k, v.to_string()))   // None values?
       .collect();
-  let db = db::from_config(
-    configuration::parse_db_config(db_config)?
-  )
-  .await?;
+  let db_config = configuration::parse_db_config(db_config)?;
+  let db = db::from_config(db_config)
+    .await?;
 
   // ROS Client
   let ros_auth = ROSAuth::try_from(&config)?;
@@ -100,7 +99,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let i = i.name();
             format!("{i} -> {s_str}")
           }).collect();
-      log::info!("| {source} | {}", str_map.join(" | "));
+      if ! str_map.is_empty() {
+        log::info!("| {source} | {}", str_map.join(" | "));
+      }
     }
   }
 
@@ -118,7 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   // let zones = cf_client.consolidate().await;
 
-  println!("{config:#?}");
+  // println!("{config:#?}");
 
   Ok(())
 }
