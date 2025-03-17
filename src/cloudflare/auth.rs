@@ -227,7 +227,6 @@ impl CloudflareAuth<NoZones> {
       CloudflareAuthType::ApiToken => {
         let mut map: IndexMap<String, ZoneAuth> = IndexMap::new();
         for (name, auth) in self.zone_mapping {
-          println!("Zone name: {name}\nZone auth: {auth:?}");
           let headers: HashMap<String, String> = HashMap::from([("Authorization".to_string(), "Bearer ".to_string() + &auth.api_token)]);
           let query: HashMap<String, String> = HashMap::from([("name.equal".to_string(), name.clone())]);
           let resp = http_client
@@ -254,9 +253,21 @@ impl CloudflareAuth<WithZones> {
   pub fn zone_mapping(&self) -> &IndexMap<String, ZoneAuth> {
     &self.zone_mapping
   }
-  // pub fn zones(&self) -> &[&ZoneAuth] {
-  //   self.zone_mapping.values()
-  // }
+  pub fn auth_for(&self, domain: &str) -> Option<&ZoneAuth> {
+    let mut possible: IndexMap<&String, &ZoneAuth> = self.zone_mapping
+        .iter()
+        .filter(|(name, auth)| domain.ends_with(name.as_str()))
+        .collect();
+    match possible.len() {
+      0 => None,
+      1 => Some(possible.get_index(0).unwrap().1),
+      n => {
+        // Return the most specific match
+        possible.sort_by(|k1, _, k2, _| k1.chars().count().cmp(&k2.chars().count()));
+        Some(possible.first().unwrap().1)
+      }
+    }
+  }
 }
 
 
