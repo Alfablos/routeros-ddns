@@ -24,53 +24,57 @@
       oxalica-rust,
       flake-utils
     }:
-    flake-utils.lib.eachDefaultSystem (
-      system:
-      let
-        overlays = [ (import oxalica-rust) ];
-        pkgs = import nixpkgs { inherit system overlays; };
-        buildRust = cargoNixOverrides:
+    let
+      rustVersion = "1.84.0";
+      forAllSystems = f:
+        nixpkgs.lib.genAttrs
+        [
+          "x86_64-linux"
+          "aarch64-linux"
+        ]
+        (system:
+          f (import nixpkgs { inherit system; overlays = [ oxalica-rust.overlays.default ]; })
+        );
+    in
+      {
+        packages = forAllSystems (pkgs:
         let
-          cargoNix = pkgs.callPackage ./Cargo.nix {
-            inherit buildRustCrateForPkgs;
-          } // cargoNixOverrides;
-          buildRustCrateForPkgs = pkgs: pkgs.buildRustCrate.override {
-            defaultCrateOverrides = pkgs.defaultCrateOverrides // {
-              mikrotik-cloudflare-ddns = attrs: {
-                # nativeBuildInputs = with pkgs; [ protobuf ];
+          buildRust = cargoNixOverrides:
+          let
+            cargoNix = pkgs.callPackage ./Cargo.nix {
+              inherit buildRustCrateForPkgs;
+            } // cargoNixOverrides;
+            buildRustCrateForPkgs = pkgs: pkgs.buildRustCrate.override {
+              defaultCrateOverrides = pkgs.defaultCrateOverrides // {
+                mikrotik-cloudflare-ddns = attrs: {
+                  # nativeBuildInputs = with pkgs; [ protobuf ];
+                };
               };
             };
+          in cargoNix.rootCrate.build;
+        in
+        {
+          default = buildRust { };
+          debug = buildRust { release = false; };
+        });
+
+        apps = forAllSystems (pkgs: {
+          default = { type = "app"; program = "${self.packages.${pkgs.system}.default}"; };
+          debug = { type = "app"; program = "${self.packages.${pkgs.system}.debug}"; };
+        });
+        devShells = forAllSystems (pkgs:
+        let
+          rustOverridden = pkgs.rust-bin.stable.${rustVersion}.default.override {
+            extensions = [ "rust-src" "clippy" "rust-analyzer" "rustfmt" ];
           };
-        in cargoNix.rootCrate.build;
-      in
-      {
-        packages.default = buildRust { };
-        packages.debug = buildRust { release = false; };
-
-        apps.default = { type = "app"; program = "${self.packages.${system}.default}"; };
-
-        devShells =
-          let
-              # rustMixed = with pkgs; symlinkJoin {
-              #   name = "rust-mixed";
-              #   # Do NOT include rustup. Rustrover will go nuts trying to call cargo with rustup flags.
-              #   paths = [ rustc cargo rust-analyzer clippy cargo-watch rustfmt rustPlatform.rustcSrc ];
-              #   # paths = [ fenix-toolchain rustPlatform.rustcSrc ];
-              # };
-              # fenix-toolchain = fenix.packages.${system}.default.toolchain;
-              oxalica-override = pkgs.rust-bin.stable."1.84.0".default.override {
-                extensions = [ "rust-src" "clippy" "rust-analyzer" "rustfmt" ];
-              };
-          in
+        in
           {
             default = pkgs.mkShell {
-              # inputsFrom = [ self.packages.${system}.default ];
-              RUST_SRC_PATH = "${oxalica-override}/lib/rustlib/src/rust";
+              RUST_SRC_PATH = "${rustOverridden}/lib/rustlib/src/rust";
               packages = with pkgs; [
                 llvmPackages.bintools
                 pkg-config
-                # rustMixed
-                oxalica-override
+                rustOverridden
                 nodejs-slim   # For Tabby
 
                 # Since aliases don't work
@@ -81,10 +85,10 @@
 
                 echo "Rust version: $(rustc --version)"
                 echo "Cargo version: $(cargo --version)"
+                echo "Rust toolchain location: ${rustOverridden}/bin"
                 echo "RUST_SRC_PATH (stdlib location): $RUST_SRC_PATH"
               '';
             };
-          };
-      }
-    );
+          });
+      };
 }

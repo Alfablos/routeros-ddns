@@ -21,7 +21,7 @@ pub use client::ROSClient;
 #[derive(Args)]
 #[group(multiple = true)]
 pub struct RouterOSCliConfig {
-  #[arg(long, value_name = "ADDRESS:PORT", aliases = ["ros-endpoint"])]
+  #[arg(long, value_name = "PROTOCOL://ADDRESS:PORT", aliases = ["ros-endpoint"])]
   pub routeros_endpoint: Option<String>,
   #[arg(long, value_name = "STRING", aliases = ["routeros-username", "ros-user", "ros-username"])]
   pub routeros_user: Option<String>,

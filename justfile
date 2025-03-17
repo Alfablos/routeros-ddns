@@ -3,6 +3,7 @@ export ROUTEROS_ENDPOINT := env('ROUTEROS_ENDPOINT')
 export ROUTEROS_USER := env('ROUTEROS_USER')
 export ROUTEROS_PASSWORD := env('ROUTEROS_PASSWORD')
 export CLOUDFLARE_GLOBAL_API_KEY_MAPPING := env('CLOUDFLARE_GLOBAL_API_KEY_MAPPING')
+export CLOUDFLARE_API_TOKEN_MAPPING := env('CLOUDFLARE_API_TOKEN_MAPPING')
 # export DATABASE_TYPE := "internal"
 export DATABASE_ENDPOINT := env('DATABASE_ENDPOINT')
 export DATABASE_USER := "root"
@@ -18,14 +19,14 @@ routeros_endpoint := env('ROUTEROS_ENDPOINT')
 routeros_user := env('ROUTEROS_USER')
 routeros_password := env('ROUTEROS_PASSWORD')
 cloudflare_global_api_key_mapping := env('CLOUDFLARE_GLOBAL_API_KEY_MAPPING')
+cloudflare_api_token_mapping := env('CLOUDFLARE_API_TOKEN_MAPPING')
 database_endpoint := env('DATABASE_ENDPOINT')
 database_user := "root"
 database_password := "password"
 database_name := "mydns"
-# database_namespace := "ddns"
+database_namespace := "ddns"
 database_auth_type := "root"
 
-bash := `which bash`
 run := "cargo run --package mikrotik-cloudflare --bin mikrotik-cloudflare"
 
 default:
@@ -36,8 +37,9 @@ build:
   cargo build
 
 # Run with parameters from CLI
+# --cf-global-credentials {{ cloudflare_global_api_key_mapping }} \
 run-cli:
-  #!{{ bash }}
+  #!/usr/bin/env bash
   set -euxo pipefail
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
@@ -58,7 +60,7 @@ run-cli:
   
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
-    --cf-global-credentials {{ cloudflare_global_api_key_mapping }} \
+    --cloudflare-api-token-credentials {{ cloudflare_api_token_mapping }} \
     --db-endpoint {{ database_endpoint }} \
     --database-auth-type root \
     --database-user {{ database_user }} \

@@ -1,10 +1,11 @@
 use crate::validators;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Error, IntoUrl, Method, Response, StatusCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
+use serde::de::DeserializeOwned;
 
 pub trait HClientError: std::error::Error {}
 
@@ -18,8 +19,10 @@ pub trait HClient {
     headers: HashMap<String, String>,
     data: Option<&T>,
   ) -> Result<Vec<serde_json::Value>, Self::E>;
+  
 }
 
+#[derive(Debug)]
 pub struct HTTPClient {
   inner: reqwest::Client,
 }
@@ -27,7 +30,7 @@ pub struct HTTPClient {
 impl HClient for HTTPClient {
   type E = HTTPClientError;
 
-  async fn paginate<T: serde::Serialize, S: AsRef<str>>(
+    async fn paginate<T: serde::Serialize, S: AsRef<str>>(
     &self,
     url: S,
     method: S,
@@ -102,19 +105,52 @@ impl HTTPClient {
     Ok(self.call_to_value(url, method, headers, data).await?)
   }
 
-  async fn call_to_value<T: serde::Serialize>(
+  pub async fn with_params_to<T, U, R>(
+    &self,
+    url: U,
+    method: &reqwest::Method,
+    params: &HashMap<String, String>,
+    headers: &HashMap<String, String>,
+    data: Option<&T>,
+  ) -> Result<R, HTTPClientError>
+  where
+      T: serde::Serialize,
+      U: AsRef<str>,
+      R: DeserializeOwned
+  {
+    let url = reqwest::Url::parse_with_params(url.as_ref(), params)?;
+    Ok(self.call_to::<T, R>(url, method, headers, data).await?)
+  }
+
+  pub async fn call_to<T: serde::Serialize, R: DeserializeOwned>(
+    &self,
+    url: impl IntoUrl,
+    method: &Method,
+    headers: &HashMap<String, String>,
+    data: Option<&T>,
+  ) -> Result<R, HTTPClientError> {
+    self
+        .call(url, method, &headers, data)
+        .await?
+        .json::<R>()
+        .await
+        .map_err(|e| e.into())
+  }
+  
+  pub async fn call_to_value<T: serde::Serialize>(
     &self,
     url: impl IntoUrl,
     method: &Method,
     headers: &HashMap<String, String>,
     data: Option<&T>,
   ) -> Result<serde_json::Value, HTTPClientError> {
-    let response = self
+    self
       .call(url, method, &headers, data)
       .await?
       .json::<serde_json::Value>()
-      .await?;
-    serde_json::to_value(&response).map_err(|e| e.into())
+      .await
+        .map_err(|e| e.into())
+    // serde_json::to_value(&response).map_err(|e| e.into())
   }
 
   async fn call<T: serde::Serialize>(
@@ -165,6 +201,7 @@ pub enum HTTPClientError {
   UrlParseError(String),
   SerdeError(serde_json::Error),
   PaginationError(Vec<String>),
+  ErrorsInResponse(Vec<String>)
 }
 
 impl HClientError for HTTPClientError {}
@@ -228,6 +265,7 @@ impl Display for HTTPClientError {
         }
         write!(f, "")
       }
+      HTTPClientError::ErrorsInResponse(v) => write!(f, "Response succeded but the following errors were returned: {}", v.join(", "))
     }
   }
 }

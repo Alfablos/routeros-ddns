@@ -117,8 +117,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let mut cf_client =
     CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
 
-  // let zones = cf_client.consolidate().await;
+  let cf_client = cf_client.consolidate().await?;
 
-
+  
   Ok(())
 }

@@ -6,6 +6,7 @@ use crate::cloudflare::api::CFRecord;
 use crate::http::HTTPClient;
 use auth::{CloudflareAuth, NoZones, WithZones, Zone};
 
+#[derive(Debug)]
 pub struct CloudFlareClient<Z: Zone> {
   inner: HTTPClient,
   auth: CloudflareAuth<Z>,
@@ -21,13 +22,13 @@ impl CloudFlareClient<NoZones> {
     }
   }
 
-  pub async fn consolidate(mut self) -> CloudFlareClient<WithZones> {
-    let auth_with_zones = self.auth.clone().build_zones(&self.inner).await.unwrap();
-    CloudFlareClient {
+  pub async fn consolidate(mut self) -> Result<CloudFlareClient<WithZones>, crate::Error> {
+    let auth_with_zones = self.auth.clone().build_zones(&self.inner).await?;
+    Ok(CloudFlareClient {
       auth: auth_with_zones,
       inner: self.inner,
       phantom_data: Default::default(),
-    }
+    })
   }
 
   // pub async fn list_records() ->

@@ -64,6 +64,7 @@ pub struct CFZonesResponse {
   name: String,
 }
 
+
 impl CFZonesResponse {
   pub fn id(&self) -> &str {
     &self.id

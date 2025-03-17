@@ -1,4 +1,4 @@
-use super::CloudFlareClient;
+use super::{CloudFlareClient, CLOUDFLARE_ZONES_BASEURL};
 use crate::cloudflare::api::{CFResponse, CFZonesResponse, CloudflareResult};
 use config::{Config, ConfigError, Map, Value, ValueKind};
 use indexmap::IndexMap;
@@ -9,7 +9,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::marker::PhantomData;
+use std::ops::Deref;
 use std::str::FromStr;
+use surrealdb::rpc::format::cbor::res;
 use surrealdb::sql::value;
 
 use crate::{HClient, HTTPClient, HTTPClientError};
@@ -17,8 +19,11 @@ use crate::{HClient, HTTPClient, HTTPClientError};
 /* AUTH */
 
 pub trait Zone {}
+
+#[derive(Debug)]
 pub struct WithZones {}
 impl Zone for WithZones {}
+
 #[derive(Debug, Clone)]
 pub struct NoZones {}
 impl Zone for NoZones {}
@@ -150,12 +155,8 @@ impl TryFrom<&Config> for CloudflareAuth<NoZones> {
       }
       "api_token" => {
         let mut zone_mapping: IndexMap<String, ZoneAuth> = IndexMap::new();
-        for (zone_name, zone_auth) in auth.get_range(1..).unwrap() {
-          let zone_auth: ZoneAuth = zone_auth.clone().try_deserialize().map_err(|e| {
-            ConfigError::Message(format!(
-              "Unable to deserialize zone authentication for {zone_name}: '{e}'"
-            ))
-          })?;
+        for (zone_name, token) in auth.get_range(1..).unwrap() {
+          let zone_auth: ZoneAuth = ZoneAuth::new(None, token.to_string());
           let _ = zone_mapping.insert(zone_name.into(), zone_auth);
         }
         Ok(CloudflareAuth {
@@ -176,7 +177,7 @@ impl CloudflareAuth<NoZones> {
     api_token: impl AsRef<str>,
   ) -> Result<(), Error> {
     if self.zone_mapping.get(zone_name.as_ref()).is_some() {
-      return Err(Error::DuplicatedZone);
+      return Err(Error::DuplicatedZone(zone_name.as_ref().to_string()));
     }
 
     self.zone_mapping.insert(
@@ -193,11 +194,10 @@ impl CloudflareAuth<NoZones> {
   pub async fn build_zones(
     mut self,
     http_client: &HTTPClient,
-  ) -> Result<CloudflareAuth<WithZones>, HTTPClientError> {
-    let url = "https://api.cloudflare.com/client/v4/zones";
-    let mut headers: HashMap<String, String> = HashMap::with_capacity(2);
+  ) -> Result<CloudflareAuth<WithZones>, crate::Error> {
     match self.auth_type {
       CloudflareAuthType::GlobalApiKey => {
+        let mut headers: HashMap<String, String> = HashMap::with_capacity(2);
         let auth = self.zone_mapping.get("global_api_key").unwrap(); // Actually the global_api_key
         headers.insert(
           "X-Auth-Key".to_string(),
@@ -205,33 +205,47 @@ impl CloudflareAuth<NoZones> {
         );
         headers.insert("X-Auth-Email".to_string(), auth.id.clone().unwrap());
         let resp_pages = http_client
-          .paginate::<(), &str>(url, "GET", HashMap::new(), headers, None as Option<&()>)
+          .paginate::<(), &str>(CLOUDFLARE_ZONES_BASEURL, "GET", HashMap::new(), headers, None as Option<&()>)
           .await;
-        let resp_pages = resp_pages.unwrap();
+        let resp_pages = resp_pages?;
         let mut map: IndexMap<String, ZoneAuth> = IndexMap::new();
         for page in resp_pages {
-          let zones: CFResponse<CFZonesResponse> = serde_json::from_value(page).unwrap();
+          let zones: CFResponse<CFZonesResponse> = serde_json::from_value(page)
+              .map_err(|e| Error::DeserializationError(e))?;
           for zone in zones.result() {
-            map.extend(IndexMap::<String, ZoneAuth>::from(zone))
+            let name = zone.name();
+            let id = zone.id();
+            map.insert(name.to_string(), ZoneAuth::new(Some(id.to_string()), auth.api_token.clone()));
           }
         }
-        return Ok(CloudflareAuth {
+        Ok(CloudflareAuth {
           auth_type: self.auth_type,
           zone_mapping: map,
           phantom_data_zone: Default::default(),
-        });
+        })
       }
       CloudflareAuthType::ApiToken => {
-        // TODO: unimplemented
-        unimplemented!()
+        let mut map: IndexMap<String, ZoneAuth> = IndexMap::new();
+        for (name, auth) in self.zone_mapping {
+          println!("Zone name: {name}\nZone auth: {auth:?}");
+          let headers: HashMap<String, String> = HashMap::from([("Authorization".to_string(), "Bearer ".to_string() + &auth.api_token)]);
+          let query: HashMap<String, String> = HashMap::from([("name.equal".to_string(), name.clone())]);
+          let resp = http_client
+              .with_params_to::<(), &str, CFResponse<CFZonesResponse>>(CLOUDFLARE_ZONES_BASEURL, &Method::GET, &query.into(), &headers, None as Option<&()>)
+              .await?;
+          if ! resp.success() { return Err(HTTPClientError::ErrorsInResponse(resp.errors().to_vec()).into()) }
+          if resp.result().is_empty() { return Err(Error::ZoneNotFound(name).into()) }
+          let id = resp.result().get(0).unwrap().id();
+          map.insert(name, ZoneAuth::new(Some(id.to_string()), auth.api_token));
+        }
+        Ok(CloudflareAuth {
+          auth_type: self.auth_type,
+          zone_mapping: map,
+          phantom_data_zone: Default::default(),
+        })
+
       }
     }
-
-    // for (zone, auth) in &self.zone_mapping {
-    //
-    // }
-    //
-    // Ok(())
   }
   // pub fn finalize
 }
@@ -245,29 +259,24 @@ impl CloudflareAuth<WithZones> {
   // }
 }
 
-impl From<&CFZonesResponse> for IndexMap<String, ZoneAuth> {
-  fn from(value: &CFZonesResponse) -> Self {
-    let mut zones: IndexMap<String, ZoneAuth> = IndexMap::new();
-    let id = value.id().to_string();
-    let name = value.name().to_string();
-    zones.insert(name.clone(), ZoneAuth::new(Some(id), name));
-    zones
-  }
-}
+
 
 #[derive(Debug)]
 pub enum Error {
-  ZoneNotFound,
-  DuplicatedZone,
-  ParseError,
+  ZoneNotFound(String),
+  DuplicatedZone(String),
+  ParseError(String),
+  DeserializationError(serde_json::Error)
 }
+
 
 impl Display for Error {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     match self {
-      Error::ZoneNotFound => write!(f, "No auth for zone found"),
-      Error::DuplicatedZone => write!(f, "Zone already exists in mappings"),
-      Error::ParseError => write!(f, "Error parsing authentication data from given structure."),
+      Error::ZoneNotFound(s) => write!(f, "Zone `{s}` was not found."),
+      Error::DuplicatedZone(s) => write!(f, "Zone `{s}` already exists in mappings"),
+      Error::ParseError(s) => write!(f, "Error parsing authentication data from given structure: {s}"),
+      Error::DeserializationError(e) => write!(f, "Unable to deserialize reponse: {e}")
     }
   }
 }
