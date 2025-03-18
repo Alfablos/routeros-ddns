@@ -1,7 +1,7 @@
 use clap::Parser;
 use config::ConfigError;
 use mikrotik_cloudflare::configuration::Source;
-use mikrotik_cloudflare::ddns::{Interface, Subdomain};
+use mikrotik_cloudflare::ddns::{DDNSClient, Interface, Subdomain};
 use mikrotik_cloudflare::{
   configuration, db, routeros, CLIConfig, CloudFlareClient, CloudflareAuth, HTTPClient,
 };
@@ -26,9 +26,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   let (env_config, env_mapping) = configuration::from_env()?;
   let (cli_config, cli_mapping) = configuration::from_cli(&cli)?;
-  let mut interface_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> = HashMap::new();
-  interface_mapping.insert(Source::CLI, cli_mapping);
-  interface_mapping.insert(Source::Env, env_mapping);
+  let mut source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> = HashMap::new();
+  source_mapping.insert(Source::CLI, cli_mapping);
+  source_mapping.insert(Source::Env, env_mapping);
 
   // TODO: file config + mappings!
   let mut config = configuration::defaults();
@@ -63,62 +63,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let db = db::from_config(db_config)
     .await?;
 
+  let cloudflare_auth = CloudflareAuth::try_from(&config)?;
+  let mut cf_client =
+      CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
   // ROS Client
   let ros_auth = ROSAuth::try_from(&config)?;
-  let ros_client = ROSClient::new(ros_auth, Arc::clone(&db))?;
+  let ros_client = ROSClient::new(ros_auth)?;
 
-  if with_annotations {
-    let router_annotations_mapping = ros_client
-      .get_annontated_interface_mapping()
-      .await
-      .map_err(|e| {
-        ConfigError::Message(format!(
-          "Unable to collect interface mapping from RouterOS client: {e}"
-        ))
-      })?;
-    interface_mapping.insert(Source::Annotation, router_annotations_mapping);
-  } else {
-    log::info!("Making sure interfaces defined via annotation are not present since support for those is disabled.");
-    db.query(r#"DELETE interfaces WHERE source == "Annotation" RETURN NONE"#)
-      .await
-      .map_err(|e| {
-        ConfigError::Message(format!(
-          "Unable to cleanup DB from previous interfaces defined via annotation: {e}"
-        ))
-      })?;
-  }
-  
-  if ! interface_mapping.is_empty() {
-    log::info!("Received the following interface mapping:");
-    for (source, map) in &interface_mapping {
-      let str_map: Vec<String> = map.iter()
-          .map(|(i, s)| {
-            let s_str = s.iter().map(|s| s.to_string())
-                .collect::<Vec<String>>()
-                .join(", ");
-            let i = i.name();
-            format!("{i} -> [ {s_str} ]")
-          }).collect();
-      if ! str_map.is_empty() {
-        log::info!("| {source} | {}", str_map.join(" | "));
-      }
-    }
-  }
-
-  ros_client.insert_address_mapping().await?;
-
-  db::sync_db(Arc::clone(&db), &ros_client, interface_mapping)
-    .await
-    .map_err(|e| ConfigError::Message(format!("Failed to sync db for the first time: {e}")))?;
-
-  let cloudflare_auth = CloudflareAuth::try_from(&config)?;
+  let ddns_client = DDNSClient::new(
+    &db,
+    ros_client,
+    cf_client,
+    with_annotations
+  ).await?;
+  ddns_client.sync(source_mapping).await?;
 
 
-  let mut cf_client =
-    CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
 
-  let cf_client = cf_client.consolidate().await?;
-
-  
+  // println!("{config:#?}");
   Ok(())
 }

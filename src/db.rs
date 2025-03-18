@@ -203,7 +203,6 @@ pub struct DBConfig {
 
 pub async fn sync_db<C: Connection>(
   db: Arc<Surreal<C>>,
-  ros_client: &ROSClient<C>,
   mut mappings: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
 ) -> Result<(), Error> {
   use Source::*;
@@ -212,18 +211,17 @@ pub async fn sync_db<C: Connection>(
   // (for example signaling when a domain is being specified more than once using a different source with a different priority)
   // for source in [ Source::Env, Source::File, Source::CLI, Source::Annotation ] {
   for source in [Annotation, CLI, File, Env] {
-    let mapping = mappings.remove(&source);
-    if mapping.is_none() {
+    let interface_mapping = mappings.remove(&source);
+    if interface_mapping.is_none() {
       continue;
     }
-
-    let original_mapping = mapping.unwrap().clone();
-    let final_mapping = ros_client.check_interface_mapping(original_mapping).await?;
+    let interface_mapping = interface_mapping.unwrap();
 
     // lowest priority first
-    for (interface, subdomains) in &final_mapping {
+    for (interface, subdomains) in &interface_mapping {
       upsert_handles_mapping(Arc::clone(&db), interface, subdomains, source).await?;
     }
+    
 
     let db_interfaces: Vec<Interface> = db
       .query(r#"SELECT * FROM type::table($t) WHERE source == $s"#)
@@ -231,7 +229,7 @@ pub async fn sync_db<C: Connection>(
       .bind(("s", source.to_string()))
       .await?
       .take(0)?;
-    let new_interfaces_names_for_source = final_mapping
+    let new_interfaces_names_for_source = interface_mapping
       .keys()
       .map(|i| i.name())
       .collect::<Vec<&str>>();
@@ -301,13 +299,13 @@ pub async fn upsert_handles_mapping<C: Connection>(
       db.delete::<Option<Subdomain>>(fetched_subdomain.id())
         .await?;
       log::info!(
-        "Deleting handles {interface} -> handles -> {} since no longer needed",
+        "Deleting relation {interface} -> handles -> {} since no longer needed",
         fetched_subdomain.name()
       );
       db.delete::<Option<Handles>>((Handles::TABLE_NAME, fetched_subdomain.name()))
         .await?;
       log::info!(
-        "Deleting handles {interface} -> resolves_to -> {} since no longer needed",
+        "Deleting relation {interface} -> resolves_to -> {} since no longer needed",
         fetched_subdomain.name()
       );
       db.delete::<Option<ResolvesTo>>((ResolvesTo::TABLE_NAME, fetched_subdomain.name()))
@@ -362,7 +360,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
       let existing = existing.unwrap();
       match subdomain.source().cmp(existing.source()) {
         Ordering::Less => {
-          log::warn!("Replacing existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a higher priority source ({})", existing.name(), existing.source(), interface.source());
+          log::warn!("Refusing to replace existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a lower priority source ({})", existing.name(), existing.source(), subdomain.source());
           db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
             .content(subdomain.clone())
             .await?;
@@ -371,14 +369,14 @@ pub async fn upsert_handles_mapping<C: Connection>(
           if subdomain.eq(&existing) {
             log::debug!("No update needed for subdomain `{subdomain}` in the database");
           } else {
-            log::debug!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
+            log::debug!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", subdomain.source());
             db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
               .content(subdomain.clone())
               .await?;
           }
         }
         Ordering::Greater => {
-          log::error!("Refusing to update subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a higher priority source ({})", existing.source(), subdomain.source());
+          log::error!("Replacing subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a higher priority source ({})", existing.source(), subdomain.source());
           continue;
         }
       }
