@@ -95,10 +95,40 @@ pub struct CFRecordResponse {
   r#type: String,
 }
 
+#[derive(Serialize)]
+pub struct CFRecordRequest {
+  id: String,
+  content: String,
+  comment: Option<String>,
+  name: String,
+  proxied: bool,
+  #[serde(default)]
+  tags: Vec<String>,
+  #[serde(default)]
+  ttl: u32,
+  r#type: String,
+}
+
+impl From<CFRecord> for CFRecordRequest {
+  fn from(record: CFRecord) -> Self {
+    let CFRecord { id, cf_id, content, comment, name, proxied, tags, ttl, r#type } = record;
+    Self {
+      id: cf_id,
+      content,
+      comment,
+      name,
+      proxied,
+      tags,
+      ttl,
+      r#type,
+    }
+  }
+}
+
 // TODO: Treat CFRecord as CFRecordResponse? Do I need the response fields?
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct CFRecord {
-  // #[serde(deserialize_with = "string_or_thing_to_record_id_cfrecord")]  // No way: you can't deserialize from two types to one without using untagged enums
+  // #[serde(deserialize_with = "string_or_thing_to_record_id_cfrecord")]  // No way: you can't deserialize from two types to one without using untagged enums (which surreal can't use due to a serde issue)
   id: RecordId,
   cf_id: String,
   content: String,

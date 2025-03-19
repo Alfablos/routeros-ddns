@@ -14,13 +14,14 @@ use crate::{db, CloudFlareClient};
 use crate::configuration::Source;
 use crate::configuration::Source::{Annotation, Env, File, CLI};
 use crate::db::SurrealId;
+use crate::ddns::DDNSClientError::DNSClientError;
 
 pub struct DDNSClient<C: Connection> {
   annotations_support: bool,
 
   db: Arc<Surreal<C>>,
   ros_client: ROSClient,
-  cf_client: CloudFlareClient<WithZones>,
+  cf_client: Option<CloudFlareClient<WithZones>>,
   env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>
 }
 
@@ -32,7 +33,7 @@ impl<C: Connection> DDNSClient<C> {
     annotations_support: bool,
     env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>
   ) -> Result<DDNSClient<C>, crate::Error> {
-    let cf_client = cf_client.consolidate().await?;
+    let cf_client = Some(cf_client.consolidate().await?);
     
     Ok(DDNSClient {
       annotations_support,
@@ -97,7 +98,6 @@ impl<C: Connection> DDNSClient<C> {
     db::sync_db(Arc::clone(&self.db), &annotations_mapping)
         .await?;
 
-
     Ok(())
   }
   
@@ -105,6 +105,10 @@ impl<C: Connection> DDNSClient<C> {
     use tokio::{
       time::{ self, Duration }
     };
+    let cf_client = self.cf_client.take().unwrap();
+    let db = Arc::clone(&self.db);
+    tokio::spawn(async move { cf_client.listen(db).await });
+        
     loop {
       self.sync().await?;
       time::sleep(Duration::from_secs(5)).await
@@ -140,7 +144,8 @@ impl<C: Connection> DDNSClient<C> {
 pub enum DDNSClientError {
   RouterOSError(crate::routeros::Error),
   DBModuleError(db::Error),
-  DatabaseError(surrealdb::Error)
+  DatabaseError(surrealdb::Error),
+  DNSClientError(String)
 }
 
 impl Display for DDNSClientError {
@@ -148,7 +153,8 @@ impl Display for DDNSClientError {
     match &self {
       DDNSClientError::RouterOSError(e) => write!(f, "RouterOS error: {e}"),
       DDNSClientError::DBModuleError(e) => write!(f, "The database module returned an error: {e}"),
-      DDNSClientError::DatabaseError(e) => write!(f, "Database error: {e}")
+      DDNSClientError::DatabaseError(e) => write!(f, "Database error: {e}"),
+      DDNSClientError::DNSClientError(s) => write!(f, "The DNS client returned an error: {s}")
     }
   }
 }
