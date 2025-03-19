@@ -8,7 +8,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client as HttpClient, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fmt::format;
+use std::fmt::{Write, format};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use surrealdb::opt::IntoQuery;
@@ -92,44 +92,78 @@ impl ROSClient {
     addresses: &HashMap<String, ROSIpAddress>,
     mut mapping: HashMap<Interface, Vec<Subdomain>>,
   ) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
-
+    let mut final_mapping: HashMap<Interface, Vec<Subdomain>> = HashMap::with_capacity(mapping.len());
     let router_interfaces: HashMap<String, ROSInterface> = self.get_interfaces().await?;
-    let mut final_mapping: HashMap<Interface, Vec<Subdomain>> =
-      HashMap::with_capacity(mapping.len());
+    
+    let keys: Vec<Interface>  = mapping.keys().map(|i| i.clone()).collect();
+    for mut interface in keys {
 
     // Is the interface in the router?
     // Is the interface enabled?
     //   If so, does it have an IP address?
-    for (interface, subdomains) in mapping.iter_mut() {
-      let mut interface = interface.clone();
-      let in_router = router_interfaces.get(interface.name());
-      if in_router.is_none() {
-        log::warn!("Interface `{interface}` declared in {} is not (yet?) present on the router, storing it as disabled. The mapping will not be effective until the interface shows up and acquires an IP address.", interface.source());
+      let mut subdomains = mapping.remove(&interface).unwrap();
+      
+      let disabled = ! interface.enabled();
+      
+      let interface_in_router = router_interfaces.get(interface.name());
+      let interface_ip = addresses.get(interface.name());
+
+      let mut msg = String::new();
+      
+      if interface_in_router.is_none() {
+        log::warn!("Interface `{interface}` declared in {} is not (yet?) present on the router, storing it as disabled. The mapping will not be effective until the interface shows up and has an IP address.", interface.source());
         interface.disable();
-        subdomains.iter_mut().for_each(|s| s.disable())
-      } else {
-        let in_router = in_router.unwrap();
-        if !in_router.enabled() {
-          log::warn!(
-            "Storing interface {interface} as disabled since it is disabled on the router"
-          );
-          interface.disable();
-          subdomains.iter_mut().for_each(Subdomain::disable)
-        }
+        subdomains.iter_mut().for_each(|s| s.disable());
+        final_mapping.insert(interface, subdomains);
+        continue
       }
 
-      if let Some(address) = addresses.get(interface.name()) {
-        if !address.enabled() {
-          log::warn!("Storing interface {interface} as disabled since its IP address is disabled");
-          interface.disable();
-          subdomains.iter_mut().for_each(Subdomain::disable)
+      if !interface_in_router.unwrap().enabled() {
+        if disabled {
+          write!(msg, "Keeping mappings disabled for interface {interface}").unwrap();
+        } else {
+          write!(msg, "Disabling mappings for interface {interface}").unwrap()
         }
-      } else {
-        log::warn!("Storing interface {interface} as disabled since it has no IP address");
+        log::warn!("{msg} since it is disabled on the router. The mapping will not be effective until the interface is enabled and has an IP address.");
         interface.disable();
-        subdomains.iter_mut().for_each(Subdomain::disable)
+        subdomains.iter_mut().for_each(Subdomain::disable);
+        final_mapping.insert(interface, subdomains);
+        continue
       }
-      final_mapping.insert(interface, subdomains.clone());
+
+      if interface_ip.is_none() {
+        if disabled {
+          write!(msg, "Keeping mappings disabled for interface {interface}").unwrap();
+        } else {
+          write!(msg, "Disabling mappings for interface {interface}").unwrap()
+        }
+        log::warn!("{msg} since it has no IP address. The mapping will not be effective until the acquires an IP address.");
+        interface.disable();
+        subdomains.iter_mut().for_each(Subdomain::disable);
+        final_mapping.insert(interface, subdomains);
+        continue
+      }
+
+      if !interface_ip.unwrap().enabled() {
+        if disabled {
+          write!(msg, "Keeping mappings disabled for interface {interface}").unwrap();
+        } else {
+          write!(msg, "Disabling mappings for interface {interface}").unwrap()
+        }
+        log::warn!("{msg} since its IP address is disabled on the router");
+        interface.disable();
+        subdomains.iter_mut().for_each(Subdomain::disable);
+        final_mapping.insert(interface, subdomains);
+        continue
+      }
+
+      // If we reach this we can enable the interface and its subdomains
+      if disabled {
+        log::info!("Enabling interface {interface} since it is now enabled on the router and has an active IP address.")
+      }
+      interface.enable();
+      subdomains.iter_mut().for_each(|s| s.enable());
+      final_mapping.insert(interface, subdomains);
     }
 
     Ok(final_mapping)

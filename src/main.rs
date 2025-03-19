@@ -9,6 +9,7 @@ use routeros::{ROSAuth, ROSClient};
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::process;
 use std::str::FromStr;
 use std::sync::Arc;
 use log::LevelFilter;
@@ -69,20 +70,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let ros_auth = ROSAuth::try_from(&config)?;
   let ros_client = ROSClient::new(ros_auth)?;
 
-  let ddns_client = DDNSClient::new(
+  let mut ddns_client = DDNSClient::new(
     &db,
     ros_client,
     cf_client,
-    with_annotations
+    with_annotations,
+    source_mapping
   ).await?;
-  ddns_client.sync(source_mapping).await?;
+  ddns_client.sync().await?;
 
   let with_loop = config.get_bool("loop").unwrap();
   
   if with_loop {
-    println!("looping...")
+    ddns_client.r#loop().await?
   } else {
-    println!("exiting.")
+    ddns_client.sync().await?
   }
 
   // println!("{config:#?}");

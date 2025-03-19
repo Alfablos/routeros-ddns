@@ -20,7 +20,8 @@ pub struct DDNSClient<C: Connection> {
 
   db: Arc<Surreal<C>>,
   ros_client: ROSClient,
-  cf_client: CloudFlareClient<WithZones>
+  cf_client: CloudFlareClient<WithZones>,
+  env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>
 }
 
 impl<C: Connection> DDNSClient<C> {
@@ -28,28 +29,39 @@ impl<C: Connection> DDNSClient<C> {
     db: &Arc<Surreal<C>>,
     ros_client: ROSClient,
     mut cf_client: CloudFlareClient<NoZones>,
-    annotations_support: bool
+    annotations_support: bool,
+    env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>
   ) -> Result<DDNSClient<C>, crate::Error> {
     let cf_client = cf_client.consolidate().await?;
-
+    
     Ok(DDNSClient {
       annotations_support,
       db: Arc::clone(db),
       ros_client,
       cf_client,
+      env_cli_mapping
     })
   }
 
-  pub async fn sync(&self, mut source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>) -> Result<(), DDNSClientError> {
+  pub async fn sync(&mut self) -> Result<(), DDNSClientError> {
     let router_addresses = self.ros_client.get_addresses()
         .await?
         .into_iter()
         .map(|a| (a.interface().to_string(), a))
         .collect();
 
+    for source in [CLI, File, Env] {
+      let mapping = self.env_cli_mapping.remove(&source);
+      if mapping.is_none() { continue }
+      let _ = self.env_cli_mapping.insert(source, self.ros_client.check_interface_mapping(&router_addresses, mapping.unwrap()).await?);
+    }
+
+    let mut annotations_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> = HashMap::new();
     if self.annotations_support {
-      if let Some(_) = source_mapping.insert(Source::Annotation, self.ros_client.get_annontated_interface_mapping().await?) {
-        panic!("No data from annotations should have been inserted yet.")
+      let mapping = self.ros_client.get_annontated_interface_mapping().await?;
+      let mapping = self.ros_client.check_interface_mapping(&router_addresses, mapping).await?;
+      if let Some(_) = annotations_mapping.insert(Source::Annotation, mapping) {
+        panic!("No data from annotations should have been inserted yet, annotations are treated as ephemeral.")
       };
     } else {
       log::info!("Making sure interfaces defined via annotation are not present since support for those is disabled.");
@@ -57,22 +69,13 @@ impl<C: Connection> DDNSClient<C> {
           .await?;
     }
 
-    for source in [Annotation, CLI, File, Env] {
-      let interface_mapping = source_mapping.remove(&source);
-      if interface_mapping.is_none() {
-        continue;
-      }
-      log::info!("Preparing {source} for sync...");
-      let interface_mapping = interface_mapping.unwrap();
-      if let Some(_) = source_mapping.insert(source, self.ros_client.check_interface_mapping(&router_addresses, interface_mapping).await?) {
-        panic!("Those values should have been removed!");
-      };
-      // source_mapping.extend(HashMap::from([(source.clone(), self.ros_client.check_interface_mapping(&router_addresses, interface_mapping).await?)]).into_iter());
-    }
 
-    if ! source_mapping.is_empty() {
+    if ! self.env_cli_mapping.is_empty() {
       log::info!("Received the following interface mapping:");
-      for (source, map) in &source_mapping {
+      let mut total_mappings: HashMap<&Source, &HashMap<Interface, Vec<Subdomain>>> = HashMap::new();
+      total_mappings.extend(self.env_cli_mapping.iter());
+      total_mappings.extend(annotations_mapping.iter());
+      for (source, map) in total_mappings.iter() {
         let str_map: Vec<String> = map.iter()
             .map(|(i, s)| {
               let s_str = s.iter().map(|s| s.to_string())
@@ -87,12 +90,24 @@ impl<C: Connection> DDNSClient<C> {
       }
     }
 
-    db::sync_db(Arc::clone(&self.db), source_mapping)
+    db::sync_db(Arc::clone(&self.db), &self.env_cli_mapping)
+        .await?;
+    db::sync_db(Arc::clone(&self.db), &annotations_mapping)
         .await?;
 
     self.sync_address_mapping().await?;
 
     Ok(())
+  }
+  
+  pub async fn r#loop(&mut self) -> Result<(), DDNSClientError> {
+    use tokio::{
+      time::{ self, Duration }
+    };
+    loop {
+      self.sync().await?;
+      time::sleep(Duration::from_secs(5)).await
+    }
   }
 
   pub async fn sync_address_mapping(&self) -> Result<(), crate::routeros::Error> {

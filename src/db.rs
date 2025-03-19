@@ -203,7 +203,7 @@ pub struct DBConfig {
 
 pub async fn sync_db<C: Connection>(
   db: Arc<Surreal<C>>,
-  mut mappings: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
+  mappings: &HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
 ) -> Result<(), Error> {
   use Source::*;
   // Here we're calling ros_client.check_interface_mapping() as many times as the sources
@@ -211,18 +211,17 @@ pub async fn sync_db<C: Connection>(
   // (for example signaling when a domain is being specified more than once using a different source with a different priority)
   // for source in [ Source::Env, Source::File, Source::CLI, Source::Annotation ] {
   for source in [Annotation, CLI, File, Env] {
-    let interface_mapping = mappings.remove(&source);
+    let interface_mapping = mappings.get(&source);
     if interface_mapping.is_none() {
       continue;
     }
     let interface_mapping = interface_mapping.unwrap();
 
     // lowest priority first
-    for (interface, subdomains) in &interface_mapping {
+    for (interface, subdomains) in interface_mapping.iter() {
       upsert_handles_mapping(Arc::clone(&db), interface, subdomains, source).await?;
     }
     
-
     let db_interfaces: Vec<Interface> = db
       .query(r#"SELECT * FROM type::table($t) WHERE source == $s"#)
       .bind(("t", Interface::TABLE_NAME))
@@ -337,7 +336,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
         }
       }
       Ordering::Less => {
-        log::error!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
+        log::warn!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
         // Do nothing with the interface, but see if domains declared via lower priority source are to be inserted/updated
       }
     }
@@ -360,7 +359,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
       let existing = existing.unwrap();
       match subdomain.source().cmp(existing.source()) {
         Ordering::Less => {
-          log::error!("Refusing to replace existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a lower priority source ({})", existing.name(), existing.source(), subdomain.source());
+          log::warn!("Refusing to replace existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a lower priority source ({})", existing.name(), existing.source(), subdomain.source());
           db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
             .content(subdomain.clone())
             .await?;
@@ -376,7 +375,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
           }
         }
         Ordering::Greater => {
-          log::error!("Replacing subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a higher priority source ({})", existing.source(), subdomain.source());
+          log::warn!("Replacing subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a higher priority source ({})", existing.source(), subdomain.source());
           continue;
         }
       }

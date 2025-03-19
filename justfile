@@ -14,7 +14,7 @@ export DATABASE_AUTH_TYPE := "root"
 export IGNORE_ANNOTATIONS := "false"    # <===
 
 
-log_level := "debug"
+log_level := "info"
 routeros_endpoint := env('ROUTEROS_ENDPOINT')
 routeros_user := env('ROUTEROS_USER')
 routeros_password := env('ROUTEROS_PASSWORD')
