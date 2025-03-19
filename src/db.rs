@@ -201,7 +201,7 @@ pub struct DBConfig {
   pub db_namespace: Option<String>,
 }
 
-pub async fn sync_db<C: Connection>(
+pub async fn sync_interface_mapping<C: Connection>(
   db: Arc<Surreal<C>>,
   mappings: &HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
 ) -> Result<(), Error> {
@@ -240,7 +240,7 @@ pub async fn sync_db<C: Connection>(
       if !new_interfaces_names_for_source.contains(&interface.name()) {
         // cleanup_interface(Arc::clone(&db), interface.name().to_string())
         //     .await?;
-        log::warn!(target: "db::sync_db", "Removing interface {} because it's not in `db::sync_db -> new_interfaces`", interface.name());
+        log::warn!(target: "db::sync_db", "Removing interface {} because it's no longer needed.", interface.name());
         db.delete::<Option<Interface>>(interface.id()).await?;
       }
     }
@@ -248,6 +248,32 @@ pub async fn sync_db<C: Connection>(
 
   Ok(())
 }
+
+pub async fn sync_address_mapping<C: Connection>(db: Arc<Surreal<C>>, mapping: HashMap<Interface, IPAddress>) -> Result<(), Error> {
+
+  let db_addresses: Vec<IPAddress> = db.select(IPAddress::TABLE_NAME)
+      .await?;
+  
+  for (interface, address) in &mapping {
+    upsert_ip_mapping(Arc::clone(&db), interface, address).await?
+  }
+
+  let db_addresses: Vec<IPAddress> = db.select(IPAddress::TABLE_NAME)
+      .await?;
+  
+  let device_addresses: Vec<&IPAddress> = mapping.values().collect();
+  
+  for address in db_addresses {
+    if ! device_addresses.contains(&&address) {
+      log::info!("Deleting address for interface {} because it's no longer needed", address.id().key().to_string());
+      db.delete::<Option<IPAddress>>(address.id()).await?;
+    }
+  }
+  
+  
+  Ok(())
+}
+
 
 pub async fn upsert_handles_mapping<C: Connection>(
   db: Arc<Surreal<C>>,

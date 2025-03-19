@@ -93,15 +93,21 @@ impl<C: Connection> DDNSClient<C> {
       }
     }
 
-    db::sync_db(Arc::clone(&self.db), &self.env_cli_mapping)
+    db::sync_interface_mapping(Arc::clone(&self.db), &self.env_cli_mapping)
         .await?;
-    db::sync_db(Arc::clone(&self.db), &annotations_mapping)
+    db::sync_interface_mapping(Arc::clone(&self.db), &annotations_mapping)
         .await?;
 
     Ok(())
   }
   
   pub async fn r#loop(&mut self) -> Result<(), DDNSClientError> {
+    /*
+      Listens for changes in:
+        - Subdomains (enabled only): on new Subdomains it  fetches the related IP and creates the DNS record via the DNS client (and the db). On subdomain deletion it deletes the records via the client (and in the db)
+        - IPAddresses (enabled only): On ip address change it updates records.
+    */
+    
     use tokio::{
       time::{ self, Duration }
     };
@@ -116,28 +122,17 @@ impl<C: Connection> DDNSClient<C> {
   }
 
   // TODO: Here or in "sync"?
-  pub async fn sync_address_mapping(&self) -> Result<(), crate::routeros::Error> {
+  pub async fn sync_address_mapping(&self) -> Result<(), DDNSClientError> {
     let interfaces: Vec<Interface> = self.db.select(Interface::TABLE_NAME).await?;
 
-    for (interface, address) in self.ros_client.get_address_mapping(interfaces).await? {
-      db::upsert_ip_mapping(Arc::clone(&self.db), &interface, &address).await?;
-    }
+    db::sync_address_mapping(Arc::clone(&self.db), self.ros_client.get_address_mapping(interfaces).await?).await?;
+    
+    // for (interface, address) in self.ros_client.get_address_mapping(interfaces).await? {
+    //   db::upsert_ip_mapping(Arc::clone(&self.db), &interface, &address).await?;
+    // }
     Ok(())
   }
 
-  /// Inserts interface mappings into the database
-  pub async fn insert_interface_mapping(&self, mapping: HashMap<Interface, Vec<Subdomain>>) -> Result<(), crate::routeros::Error> {
-    for (interface, subdomains) in mapping {
-      db::upsert_handles_mapping(
-        Arc::clone(&self.db),
-        &interface,
-        &subdomains,
-        Source::Annotation,
-      )
-          .await?
-    }
-    Ok(())
-  }
 }
 
 #[derive(Debug)]
