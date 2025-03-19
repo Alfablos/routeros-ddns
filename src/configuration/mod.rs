@@ -80,16 +80,12 @@ impl Ord for Source {
 
 pub fn defaults() -> ConfigBuilder<DefaultState> {
   Config::builder()
-    .set_default("routeros_authentication.routeros_user", "admin")
-    .unwrap()
-    .set_default("routeros_authentication.routeros_password", "")
-    .unwrap()
-      .set_default("annotations_support", "true")
-      .unwrap()
-      .set_default("log_level", "INFO")
-      .unwrap()
-      .set_default("database.type", "internal-default")
-      .unwrap()
+    .set_default("routeros_authentication.routeros_user", "admin").unwrap()
+    .set_default("routeros_authentication.routeros_password", "").unwrap()
+      .set_default("annotations_support", "true").unwrap()
+      .set_default("log_level", "INFO").unwrap()
+      .set_default("database.type", "internal-default").unwrap()
+      .set_default("loop", true).unwrap()
 }
 
 /// Parses configuration and mappings from CLI
@@ -105,7 +101,7 @@ pub fn from_cli(
       )
       .flatten()
       .collect();
-  let mapping = parse_interface_mapping(&split_mapping, Source::Env)
+  let mapping = parse_interface_mapping(&split_mapping, Source::CLI)
       .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from CLI with content '{split_mapping:?}': {e}", )))?;
 
   let cloudflare_auth = if let Some(cf_auth) = cli.cloudflare_auth.clone() {
@@ -130,7 +126,8 @@ pub fn from_cli(
     .set_override("routeros_authentication", routeros_auth)?
     .set_override_option("cloudflare_authentication", cloudflare_auth)?
     .set_override_option("annotations_support", cli.ros_config.ignore_annotations.and_then(|b| Some(!b)))?
-    .set_override_option("config_file", cli.config_file.clone())?
+      .set_override_option("loop", cli.r#loop)?
+    // .set_override_option("config_file", cli.config_file.clone())?
     .set_override_option("log_level", cli.log_level.and_then(|l| Some(l.as_str())))?
     .set_override_option("database.type", db_type.and_then(|l| Some(l.to_string())))?
     .set_override_option("database.user", db_user)?
@@ -170,7 +167,7 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
       .into_iter()
       .filter(|(k, _)| config_vars.contains(&k.as_str()))
       // .map(|(k, _)| format!("Found {k} environment variable."))
-        .map(|(k, v)| format!("{k} -> {v}"))
+        .map(|(k, _)| format!("{k}"))
       .collect::<Vec<String>>()
     .join(", ")
   );
@@ -225,18 +222,11 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
   let database_auth_type = std::env::var("DATABASE_AUTH_TYPE").ok();
   let database_type = std::env::var("DATABASE_TYPE").ok();
 
-  let annotations_support = if let Some(ia) = std::env::var("IGNORE_ANNOTATIONS").ok() {
-    let parsed = ia.parse::<bool>().map_err(|e| {
-      validators::Error::StringValidationError(format!(
-        "Cannot parse {ia} as bool for environment variable IGNORE_ANNOTATIONS"
-      ))
-    })?;
-    // Negating!!
-    Some(!parsed)
-  } else {
-    None
-  };
-
+  
+  let annotations_support = parse_boolean_env("IGNORE_ANNOTATIONS")?
+      .and_then(|v| Some(!v));  // Negate for adding support
+  let r#loop = parse_boolean_env("LOOP")?;
+  
   let config = Config::builder()
     .set_override_option("log_level", std::env::var("LOG_LEVEL").ok())?
     .set_override_option(
@@ -256,14 +246,15 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
     .unwrap()
     .set_override_option("cloudflare_authentication", whatever_auth_config.ok())?
     .set_override_option("annotations_support", annotations_support)?
+    .set_override_option("loop", r#loop)?
     .set_override_option("database.type", database_type)?
     .set_override_option("database.user", database_user)?
     .set_override_option("database.endpoint", database_endpoint)?
     .set_override_option("database.password", database_password)?
     .set_override_option("database.namespace", database_namespace)?
     .set_override_option("database.name", database_name)?
-    .set_override_option("database.auth_type", database_auth_type)?
-    .set_override_option("config_file", std::env::var("CONFIG_FILE").ok())?;
+    .set_override_option("database.auth_type", database_auth_type)?;
+    //.set_override_option("config_file", std::env::var("CONFIG_FILE").ok())?;
 
   Ok((config.build()?, mapping))
 }
@@ -375,6 +366,21 @@ pub fn check_config(config: &Config) -> Result<(), ConfigError> {
 
   Ok(())
 }
+
+fn parse_boolean_env(key: &str) -> Result<Option<bool>, crate::validators::Error> {
+  if let Some(val) = std::env::var("key").ok() {
+    let parsed = val.parse::<bool>().map_err(|e| {
+      validators::Error::StringValidationError(format!(
+        "Cannot parse {val} as bool for environment variable {key}"
+      ))
+    })?;
+    // Negating!!
+    Ok(Some(parsed))
+  } else {
+    Ok(None)
+  }
+}
+
 
 #[derive(Debug)]
 pub enum Error {

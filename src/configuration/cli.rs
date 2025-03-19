@@ -22,10 +22,13 @@ pub struct CLIConfig {
   /// Example: pppoe1:my.domain.com pppoe1:first.domain.com,second.domain.com pppoe1:*.domain.com
   #[arg(long, short = 'm', value_name = "INTERFACE:DNS_RECORD(S)", aliases = ["iface-mapping", "mapping", "map"])]
   pub interface_mapping: Vec<String>,
-  #[arg(long, short = 'c', value_name = "PATH", aliases = ["config"])]
-  pub config_file: Option<String>,
+  // #[arg(long, short = 'c', value_name = "PATH", aliases = ["config"])]
+  // pub config_file: Option<String>,
   // TODO: exclude interfaces?
   // TODO: exclude ip ranges?
   #[command(flatten)]
   pub db_config: db::DBConfig,
+  /// Keep running and update records as IP addresses change. Set to `false` for a one-time sync.
+  #[arg(long, value_name = "BOOLEAN")]
+  pub r#loop: Option<bool>
 }

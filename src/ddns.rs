@@ -1,16 +1,177 @@
 use crate::routeros::{ROSAuth, ROSClient};
-use config::{Map, Value};
+use config::{ConfigError, Map, Value};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::fmt::{Display, Formatter};
-use std::net::ToSocketAddrs;
+use std::collections::HashMap;
+use std::fmt::{write, Display, Formatter};
 use std::sync::Arc;
-use surrealdb::kvs::Val;
-use surrealdb::{RecordId, Surreal};
-
+use log::error;
+use surrealdb::{Connection, Error, RecordId, Surreal};
+use surrealdb::engine::any::Any;
+use crate::cloudflare::auth::{NoZones, WithZones};
 use crate::cloudflare::CFRecord;
+use crate::{db, CloudFlareClient};
 use crate::configuration::Source;
+use crate::configuration::Source::{Annotation, Env, File, CLI};
 use crate::db::SurrealId;
+
+pub struct DDNSClient<C: Connection> {
+  annotations_support: bool,
+
+  db: Arc<Surreal<C>>,
+  ros_client: ROSClient,
+  cf_client: CloudFlareClient<WithZones>,
+  env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>
+}
+
+impl<C: Connection> DDNSClient<C> {
+  pub async fn new(
+    db: &Arc<Surreal<C>>,
+    ros_client: ROSClient,
+    mut cf_client: CloudFlareClient<NoZones>,
+    annotations_support: bool,
+    env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>
+  ) -> Result<DDNSClient<C>, crate::Error> {
+    let cf_client = cf_client.consolidate().await?;
+    
+    Ok(DDNSClient {
+      annotations_support,
+      db: Arc::clone(db),
+      ros_client,
+      cf_client,
+      env_cli_mapping
+    })
+  }
+
+  pub async fn sync(&mut self) -> Result<(), DDNSClientError> {
+    let router_addresses = self.ros_client.get_addresses()
+        .await?
+        .into_iter()
+        .map(|a| (a.interface().to_string(), a))
+        .collect();
+    
+    self.sync_address_mapping().await?;
+
+    for source in [CLI, File, Env] {
+      let mapping = self.env_cli_mapping.remove(&source);
+      if mapping.is_none() { continue }
+      let _ = self.env_cli_mapping.insert(source, self.ros_client.check_interface_mapping(&router_addresses, mapping.unwrap()).await?);
+    }
+
+    let mut annotations_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> = HashMap::new();
+    if self.annotations_support {
+      let mapping = self.ros_client.get_annontated_interface_mapping().await?;
+      let mapping = self.ros_client.check_interface_mapping(&router_addresses, mapping).await?;
+      if let Some(_) = annotations_mapping.insert(Source::Annotation, mapping) {
+        panic!("No data from annotations should have been inserted yet, annotations are treated as ephemeral.")
+      };
+    } else {
+      log::info!("Making sure interfaces defined via annotation are not present since support for those is disabled.");
+      self.db.query(r#"DELETE interfaces WHERE source == "Annotation" RETURN NONE"#)
+          .await?;
+    }
+
+
+    if ! self.env_cli_mapping.is_empty() {
+      log::info!("Current interface interface mapping:");
+      let mut total_mappings: HashMap<&Source, &HashMap<Interface, Vec<Subdomain>>> = HashMap::new();
+      total_mappings.extend(self.env_cli_mapping.iter());
+      total_mappings.extend(annotations_mapping.iter());
+      for (source, map) in total_mappings.iter() {
+        let str_map: Vec<String> = map.iter()
+            .map(|(i, s)| {
+              let s_str = s.iter().map(|s| s.to_string())
+                  .collect::<Vec<String>>()
+                  .join(", ");
+              let i = i.name();
+              format!("{i} -> [ {s_str} ]")
+            }).collect();
+        if ! str_map.is_empty() {
+          log::info!("| {source} | {}", str_map.join(" | "));
+        }
+      }
+    }
+
+    db::sync_db(Arc::clone(&self.db), &self.env_cli_mapping)
+        .await?;
+    db::sync_db(Arc::clone(&self.db), &annotations_mapping)
+        .await?;
+
+
+    Ok(())
+  }
+  
+  pub async fn r#loop(&mut self) -> Result<(), DDNSClientError> {
+    use tokio::{
+      time::{ self, Duration }
+    };
+    loop {
+      self.sync().await?;
+      time::sleep(Duration::from_secs(5)).await
+    }
+  }
+
+  // TODO: Here or in "sync"?
+  pub async fn sync_address_mapping(&self) -> Result<(), crate::routeros::Error> {
+    let interfaces: Vec<Interface> = self.db.select(Interface::TABLE_NAME).await?;
+
+    for (interface, address) in self.ros_client.get_address_mapping(interfaces).await? {
+      db::upsert_ip_mapping(Arc::clone(&self.db), &interface, &address).await?;
+    }
+    Ok(())
+  }
+
+  /// Inserts interface mappings into the database
+  pub async fn insert_interface_mapping(&self, mapping: HashMap<Interface, Vec<Subdomain>>) -> Result<(), crate::routeros::Error> {
+    for (interface, subdomains) in mapping {
+      db::upsert_handles_mapping(
+        Arc::clone(&self.db),
+        &interface,
+        &subdomains,
+        Source::Annotation,
+      )
+          .await?
+    }
+    Ok(())
+  }
+}
+
+#[derive(Debug)]
+pub enum DDNSClientError {
+  RouterOSError(crate::routeros::Error),
+  DBModuleError(db::Error),
+  DatabaseError(surrealdb::Error)
+}
+
+impl Display for DDNSClientError {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    match &self {
+      DDNSClientError::RouterOSError(e) => write!(f, "RouterOS error: {e}"),
+      DDNSClientError::DBModuleError(e) => write!(f, "The database module returned an error: {e}"),
+      DDNSClientError::DatabaseError(e) => write!(f, "Database error: {e}")
+    }
+  }
+}
+
+impl std::error::Error for DDNSClientError {}
+
+impl From<db::Error> for DDNSClientError {
+  fn from(value: db::Error) -> Self {
+    Self::DBModuleError(value)
+  }
+}
+impl From<crate::routeros::Error> for DDNSClientError {
+  fn from(value: crate::routeros::Error) -> Self {
+    Self::RouterOSError(value)
+  }
+}
+impl From<surrealdb::Error> for DDNSClientError {
+  fn from(value: Error) -> Self {
+    Self::DatabaseError(value)
+  }
+}
+
+
 
 #[derive(serde::Serialize, Deserialize, Debug, Clone, Eq, Hash)]
 pub struct Subdomain {

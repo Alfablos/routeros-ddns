@@ -86,22 +86,23 @@ pub struct CFRecordResponse {
   // record: CFRecord
   id: String,
   content: String,
+  comment: Option<String>,
   name: String,
   proxied: bool,
   #[serde(default)]
   tags: Vec<String>,
   ttl: u32,
-  // #[serde(rename = "type")]
   r#type: String,
 }
 
+// TODO: Treat CFRecord as CFRecordResponse? Do I need the response fields?
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct CFRecord {
-  // Vedere cosa è optional
   // #[serde(deserialize_with = "string_or_thing_to_record_id_cfrecord")]  // No way: you can't deserialize from two types to one without using untagged enums
   id: RecordId,
   cf_id: String,
   content: String,
+  comment: Option<String>,
   name: String,
   proxied: bool,
   #[serde(default)]
@@ -141,6 +142,7 @@ impl From<CFRecordResponse> for CFRecord {
     let CFRecordResponse {
       id,
       content,
+      comment,
       name,
       proxied,
       tags,
@@ -153,6 +155,7 @@ impl From<CFRecordResponse> for CFRecord {
       id: RecordId::from((CFRecord::TABLE_NAME, &name)),
       cf_id: id,
       content,
+      comment,
       name,
       proxied,
       tags,

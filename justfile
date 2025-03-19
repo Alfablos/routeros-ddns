@@ -14,7 +14,7 @@ export DATABASE_AUTH_TYPE := "root"
 export IGNORE_ANNOTATIONS := "false"    # <===
 
 
-log_level := "debug"
+log_level := "info"
 routeros_endpoint := env('ROUTEROS_ENDPOINT')
 routeros_user := env('ROUTEROS_USER')
 routeros_password := env('ROUTEROS_PASSWORD')
@@ -71,7 +71,7 @@ run-cli:
     -m "ether2:test.mydomanin.com<ttl=4000;comment=from CLI>" \
     -m ether1:test.otherdomain.com \
     -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>"
-    
+
 run-env:
   {{ run }}
 
