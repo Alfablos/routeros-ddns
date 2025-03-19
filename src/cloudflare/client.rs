@@ -38,14 +38,11 @@ impl CloudFlareClient<NoZones> {
 
 impl CloudFlareClient<WithZones> {
   pub async fn listen<C: Connection>(&self, db: Arc<Surreal<C>>) -> Result<(), CloudflareClientError> {
-    
-    
-    
     use tokio::time::{self, Duration};
     loop {
-      let subdomains = self.get_enabled_subdomains(Arc::clone(&db)).await?;
-      subdomains.into_iter()
-          .for_each(|s| println!("{s}"));
+      // let subdomains = self.get_enabled_subdomains(Arc::clone(&db)).await?;
+      // subdomains.into_iter()
+      //     .for_each(|s| println!("{s}"));
       
       time::sleep(Duration::from_secs(1)).await
     }

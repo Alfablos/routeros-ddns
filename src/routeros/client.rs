@@ -197,15 +197,6 @@ impl ROSClient {
         ));
       }
     }
-
-    // for interface in selected_interfaces {
-    //   self
-    //     .db
-    //     .update::<Option<Interface>>(interface.id().clone())
-    //     .content(interface)
-    //     .await?;
-    // }
-
     Ok(address_mapping)
   }
 

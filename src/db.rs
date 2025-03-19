@@ -250,11 +250,10 @@ pub async fn sync_interface_mapping<C: Connection>(
 }
 
 pub async fn sync_address_mapping<C: Connection>(db: Arc<Surreal<C>>, mapping: HashMap<Interface, IPAddress>) -> Result<(), Error> {
-
-  let db_addresses: Vec<IPAddress> = db.select(IPAddress::TABLE_NAME)
-      .await?;
-  
   for (interface, address) in &mapping {
+    println!("Interface: {interface}");
+    println!("Address: {}, enabled: {}", address.content(), address.enabled());
+    
     upsert_ip_mapping(Arc::clone(&db), interface, address).await?
   }
 
@@ -469,7 +468,8 @@ pub async fn upsert_ip_mapping<C: Connection>(
 
   let existing_address: Option<IPAddress> = db.select(address.id()).await?;
   if existing_address.is_some() {
-    if existing_address.unwrap().eq(address) {
+    let existing_address = existing_address.unwrap();
+    if existing_address.eq(address) && existing_address.enabled() == address.enabled() {
       log::trace!(
         "IP address with content `{}` on interface `{interface}` already exists, no need to update.",
         address.content()

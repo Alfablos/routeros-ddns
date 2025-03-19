@@ -125,11 +125,8 @@ impl<C: Connection> DDNSClient<C> {
   pub async fn sync_address_mapping(&self) -> Result<(), DDNSClientError> {
     let interfaces: Vec<Interface> = self.db.select(Interface::TABLE_NAME).await?;
 
+    println!("Getting address mapping for interfaces: {}", interfaces.iter().map(|i| i.name()).collect::<Vec<&str>>().join(", "));
     db::sync_address_mapping(Arc::clone(&self.db), self.ros_client.get_address_mapping(interfaces).await?).await?;
-    
-    // for (interface, address) in self.ros_client.get_address_mapping(interfaces).await? {
-    //   db::upsert_ip_mapping(Arc::clone(&self.db), &interface, &address).await?;
-    // }
     Ok(())
   }
 
@@ -501,6 +498,7 @@ impl IPAddress {
   pub fn name(&self) -> &str {
     &self.name
   }
+  pub fn enabled(&self) -> bool { self.enabled }
 }
 
 impl PartialEq for IPAddress {
