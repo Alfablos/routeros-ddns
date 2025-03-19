@@ -105,7 +105,7 @@ pub fn from_cli(
       )
       .flatten()
       .collect();
-  let mapping = parse_interface_mapping(&split_mapping, Source::Env)
+  let mapping = parse_interface_mapping(&split_mapping, Source::CLI)
       .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from CLI with content '{split_mapping:?}': {e}", )))?;
 
   let cloudflare_auth = if let Some(cf_auth) = cli.cloudflare_auth.clone() {

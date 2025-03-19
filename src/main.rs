@@ -23,7 +23,6 @@ use surrealdb::{
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
 
-
   let (env_config, env_mapping) = configuration::from_env()?;
   let (cli_config, cli_mapping) = configuration::from_cli(&cli)?;
   let mut source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> = HashMap::new();

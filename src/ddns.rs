@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::{write, Display, Formatter};
 use std::sync::Arc;
+use log::error;
 use surrealdb::{Connection, Error, RecordId, Surreal};
 use surrealdb::engine::any::Any;
 use crate::cloudflare::auth::{NoZones, WithZones};
@@ -61,6 +62,7 @@ impl<C: Connection> DDNSClient<C> {
       if interface_mapping.is_none() {
         continue;
       }
+      log::info!("Preparing {source} for sync...");
       let interface_mapping = interface_mapping.unwrap();
       if let Some(_) = source_mapping.insert(source, self.ros_client.check_interface_mapping(&router_addresses, interface_mapping).await?) {
         panic!("Those values should have been removed!");
@@ -85,7 +87,6 @@ impl<C: Connection> DDNSClient<C> {
       }
     }
 
-    dbg!(&source_mapping);
     db::sync_db(Arc::clone(&self.db), source_mapping)
         .await?;
 

@@ -258,7 +258,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
 ) -> surrealdb::Result<()> {
   let if_name = interface.to_string().clone();
 
-  let query = r#"SELECT VALUE ->handles->subdomains.* FROM type::thing(interfaces, $interface)"#;
+  let query = format!("SELECT VALUE ->handles->subdomains.* FROM type::thing({}, $interface)", Interface::TABLE_NAME);
   let fetched_subdomains_for_if: Vec<Subdomain> = db
     .query(query)
     .bind((Interface::TABLE_NAME, if_name.clone()))
@@ -360,7 +360,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
       let existing = existing.unwrap();
       match subdomain.source().cmp(existing.source()) {
         Ordering::Less => {
-          log::warn!("Refusing to replace existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a lower priority source ({})", existing.name(), existing.source(), subdomain.source());
+          log::error!("Refusing to replace existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a lower priority source ({})", existing.name(), existing.source(), subdomain.source());
           db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
             .content(subdomain.clone())
             .await?;
