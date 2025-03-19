@@ -49,6 +49,8 @@ impl<C: Connection> DDNSClient<C> {
         .into_iter()
         .map(|a| (a.interface().to_string(), a))
         .collect();
+    
+    self.sync_address_mapping().await?;
 
     for source in [CLI, File, Env] {
       let mapping = self.env_cli_mapping.remove(&source);
@@ -71,7 +73,7 @@ impl<C: Connection> DDNSClient<C> {
 
 
     if ! self.env_cli_mapping.is_empty() {
-      log::info!("Received the following interface mapping:");
+      log::info!("Current interface interface mapping:");
       let mut total_mappings: HashMap<&Source, &HashMap<Interface, Vec<Subdomain>>> = HashMap::new();
       total_mappings.extend(self.env_cli_mapping.iter());
       total_mappings.extend(annotations_mapping.iter());
@@ -95,7 +97,6 @@ impl<C: Connection> DDNSClient<C> {
     db::sync_db(Arc::clone(&self.db), &annotations_mapping)
         .await?;
 
-    self.sync_address_mapping().await?;
 
     Ok(())
   }
@@ -110,6 +111,7 @@ impl<C: Connection> DDNSClient<C> {
     }
   }
 
+  // TODO: Here or in "sync"?
   pub async fn sync_address_mapping(&self) -> Result<(), crate::routeros::Error> {
     let interfaces: Vec<Interface> = self.db.select(Interface::TABLE_NAME).await?;
 
