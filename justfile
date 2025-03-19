@@ -1,4 +1,4 @@
-export LOG_LEVEL := "debug"
+export LOG_LEVEL := "info"
 export ROUTEROS_ENDPOINT := env('ROUTEROS_ENDPOINT')
 export ROUTEROS_USER := env('ROUTEROS_USER')
 export ROUTEROS_PASSWORD := env('ROUTEROS_PASSWORD')

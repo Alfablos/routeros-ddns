@@ -5,9 +5,12 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::{write, Display, Formatter};
 use std::sync::Arc;
+use futures::StreamExt;
 use log::error;
-use surrealdb::{Connection, Error, RecordId, Surreal};
+use surrealdb::{Action, Connection, Error, RecordId, Surreal};
 use surrealdb::engine::any::Any;
+use surrealdb::method::Stream;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::cloudflare::auth::{NoZones, WithZones};
 use crate::cloudflare::CFRecord;
 use crate::{db, CloudFlareClient};
@@ -102,21 +105,65 @@ impl<C: Connection> DDNSClient<C> {
   }
   
   pub async fn r#loop(&mut self) -> Result<(), DDNSClientError> {
+    use tokio::{
+      time::{ self, Duration },
+      sync::mpsc
+    };
     /*
       Listens for changes in:
         - Subdomains (enabled only): on new Subdomains it  fetches the related IP and creates the DNS record via the DNS client (and the db). On subdomain deletion it deletes the records via the client (and in the db)
-        - IPAddresses (enabled only): On ip address change it updates records.
+        - IPAddresses (enabled only): On ip address change it updates records. Create => create record, Update => Update record, Disable => do nothing, Enable => check db, update if necessary
     */
-    
-    use tokio::{
-      time::{ self, Duration }
-    };
+
     let cf_client = self.cf_client.take().unwrap();
     let db = Arc::clone(&self.db);
     tokio::spawn(async move { cf_client.listen(db).await });
-        
+
+
+    let db = Arc::clone(&self.db);
+    let (ip_tx, mut ip_rx): (UnboundedSender<(Action, IPAddress)>, UnboundedReceiver<(Action, IPAddress)>) = mpsc::unbounded_channel();
+    let ip_watcher = tokio::spawn(async move {
+      let mut stream: Stream<Vec<IPAddress>> = db.select(IPAddress::TABLE_NAME).live().await.unwrap();
+      while let Some(data) = stream.next().await {
+        if data.is_err() { log::error!(target: "DDNSClient::ip_watcher", "Unable to get updates from the DB.") }
+        let data = data.unwrap();
+        ip_tx.send((data.action, data.data)).unwrap();
+      }
+    });
+
+    let db = Arc::clone(&self.db);
+    tokio::spawn(async move {
+      use crate::parser;
+      while let Some(message) = ip_rx.recv().await {
+        let (action, ip_address): (Action, IPAddress) = message;
+        let interface_name = parser::trim_escape(ip_address.id().key().to_string());
+        let subdomains: Vec<Subdomain> = db.query(format!("SELECT VALUE ->handles->subdomains.* FROM type::thing({}, $interface)", Interface::TABLE_NAME))
+            .bind(("interface", interface_name))
+        .await.unwrap()
+        .take::<Vec<Vec<Subdomain>>>("subs").unwrap()
+            .into_iter()
+            .flatten()
+            .collect();
+
+        match action {
+          Action::Create => log::info!("Creating new records [{}] with address {}",subdomains.iter().map(|s| s.name()).collect::<Vec<&str>>().join(", ") , ip_address.content()),
+          Action::Update => log::info!("Updating IP address for records [{}]. New calue: {}",subdomains.iter().map(|s| s.name()).collect::<Vec<&str>>().join(", ") , ip_address.content()),
+          Action::Delete => {
+            let subdomains_str = subdomains.iter().map(|s| s.name()).collect::<Vec<&str>>().join("\", \"");
+            log::info!("Deleting records [{}] with old address {}",subdomains_str , ip_address.content());
+            // ...
+            db.query(format!(r#"DELETE {} WHERE name in [{}]"#, Subdomain::TABLE_NAME, subdomains_str)).await.unwrap();
+          },
+          _ => {}
+        }
+      }
+    });
+
     loop {
       self.sync().await?;
+      println!();
+      println!();
+      println!();
       time::sleep(Duration::from_secs(5)).await
     }
   }
@@ -125,7 +172,6 @@ impl<C: Connection> DDNSClient<C> {
   pub async fn sync_address_mapping(&self) -> Result<(), DDNSClientError> {
     let interfaces: Vec<Interface> = self.db.select(Interface::TABLE_NAME).await?;
 
-    println!("Getting address mapping for interfaces: {}", interfaces.iter().map(|i| i.name()).collect::<Vec<&str>>().join(", "));
     db::sync_address_mapping(Arc::clone(&self.db), self.ros_client.get_address_mapping(interfaces).await?).await?;
     Ok(())
   }
@@ -462,7 +508,7 @@ impl std::fmt::Display for Handles {
   }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct IPAddress {
   id: RecordId,
   #[serde(skip_serializing, skip_deserializing)]

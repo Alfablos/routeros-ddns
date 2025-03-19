@@ -251,8 +251,6 @@ pub async fn sync_interface_mapping<C: Connection>(
 
 pub async fn sync_address_mapping<C: Connection>(db: Arc<Surreal<C>>, mapping: HashMap<Interface, IPAddress>) -> Result<(), Error> {
   for (interface, address) in &mapping {
-    println!("Interface: {interface}");
-    println!("Address: {}, enabled: {}", address.content(), address.enabled());
     
     upsert_ip_mapping(Arc::clone(&db), interface, address).await?
   }
@@ -285,7 +283,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
   let query = format!("SELECT VALUE ->handles->subdomains.* FROM type::thing({}, $interface)", Interface::TABLE_NAME);
   let fetched_subdomains_for_if: Vec<Subdomain> = db
     .query(query)
-    .bind((Interface::TABLE_NAME, if_name.clone()))
+    .bind(("interface", if_name.clone()))
     .await?
     .take::<Vec<Vec<Subdomain>>>(0)?
     .into_iter()

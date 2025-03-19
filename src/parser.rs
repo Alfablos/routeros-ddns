@@ -228,3 +228,13 @@ pub fn parse_interface_mapping(
   }
   Ok(result)
 }
+
+pub fn trim_escape(s: String) -> String {
+  let open = '⟨';
+  let close = '⟩';
+  
+  s.trim_start_matches(open)
+      .trim_end_matches(close)
+      .to_string()
+}
+
