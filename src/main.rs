@@ -63,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
   let cloudflare_auth = CloudflareAuth::try_from(&config)?;
-  let mut cf_client =
+  let cf_client =
       CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
   // ROS Client
   let ros_auth = ROSAuth::try_from(&config)?;
@@ -77,7 +77,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   ).await?;
   ddns_client.sync(source_mapping).await?;
 
-
+  let with_loop = config.get_bool("loop").unwrap();
+  
+  if with_loop {
+    println!("looping...")
+  } else {
+    println!("exiting.")
+  }
 
   // println!("{config:#?}");
   Ok(())

@@ -71,7 +71,7 @@ run-cli:
     -m "ether2:test.mydomanin.com<ttl=4000;comment=from CLI>" \
     -m ether1:test.otherdomain.com \
     -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>"
-    
+
 run-env:
   {{ run }}
 

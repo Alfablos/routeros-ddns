@@ -27,7 +27,7 @@ pub struct RouterOSCliConfig {
   pub routeros_user: Option<String>,
   #[arg(long, value_name = "STRING", aliases = ["routeros-pass", "ros-pass", "ros-password"])]
   pub routeros_password: Option<String>,
-  #[arg(long, value_name = "BOOL", aliases = ["no-annotations"])]
+  #[arg(long, value_name = "BOOLEAN", aliases = ["no-annotations"])]
   pub ignore_annotations: Option<bool>,
 }
 
