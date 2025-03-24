@@ -1,7 +1,7 @@
 use clap::Parser;
 use config::ConfigError;
 use mikrotik_cloudflare::configuration::Source;
-use mikrotik_cloudflare::ddns::{DDNSClient, Interface, Subdomain};
+use mikrotik_cloudflare::ddns::{DDNSController, Interface, Subdomain};
 use mikrotik_cloudflare::{
   configuration, db, routeros, CLIConfig, CloudFlareClient, CloudflareAuth, HTTPClient,
 };
@@ -70,7 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let ros_auth = ROSAuth::try_from(&config)?;
   let ros_client = ROSClient::new(ros_auth)?;
 
-  let mut ddns_client = DDNSClient::new(
+  let mut ddns_client = DDNSController::new(
     &db,
     ros_client,
     cf_client,

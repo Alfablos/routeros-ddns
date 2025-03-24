@@ -15,7 +15,7 @@ use surrealdb::rpc::format::cbor::res;
 use surrealdb::sql::value;
 
 use crate::{HClient, HTTPClient, HTTPClientError};
-
+use crate::ddns::DNSClientError;
 /* AUTH */
 
 pub trait Zone {}
@@ -175,9 +175,9 @@ impl CloudflareAuth<NoZones> {
     &mut self,
     zone_name: impl AsRef<str>,
     api_token: impl AsRef<str>,
-  ) -> Result<(), Error> {
+  ) -> Result<(), DNSClientError> {
     if self.zone_mapping.get(zone_name.as_ref()).is_some() {
-      return Err(Error::DuplicatedZone(zone_name.as_ref().to_string()));
+      return Err(DNSClientError::DuplicatedZone(zone_name.as_ref().to_string()));
     }
 
     self.zone_mapping.insert(
@@ -194,7 +194,7 @@ impl CloudflareAuth<NoZones> {
   pub async fn build_zones(
     mut self,
     http_client: &HTTPClient,
-  ) -> Result<CloudflareAuth<WithZones>, crate::Error> {
+  ) -> Result<CloudflareAuth<WithZones>, DNSClientError> {
     match self.auth_type {
       CloudflareAuthType::GlobalApiKey => {
         let mut headers: HashMap<String, String> = HashMap::with_capacity(2);
@@ -211,7 +211,7 @@ impl CloudflareAuth<NoZones> {
         let mut map: IndexMap<String, ZoneAuth> = IndexMap::new();
         for page in resp_pages {
           let zones: CFResponse<CFZonesResponse> = serde_json::from_value(page)
-              .map_err(|e| Error::DeserializationError(e))?;
+              .map_err(|e| DNSClientError::DeserializationError(e))?;
           for zone in zones.result() {
             let name = zone.name();
             let id = zone.id();
@@ -233,7 +233,7 @@ impl CloudflareAuth<NoZones> {
               .with_params_to::<(), &str, CFResponse<CFZonesResponse>>(CLOUDFLARE_ZONES_BASEURL, &Method::GET, &query.into(), &headers, None as Option<&()>)
               .await?;
           if ! resp.success() { return Err(HTTPClientError::ErrorsInResponse(resp.errors().to_vec()).into()) }
-          if resp.result().is_empty() { return Err(Error::ZoneNotFound(name).into()) }
+          if resp.result().is_empty() { return Err(DNSClientError::ZoneNotFound(name).into()) }
           let id = resp.result().get(0).unwrap().id();
           map.insert(name, ZoneAuth::new(Some(id.to_string()), auth.api_token));
         }
@@ -270,26 +270,3 @@ impl CloudflareAuth<WithZones> {
   }
 }
 
-
-
-#[derive(Debug)]
-pub enum Error {
-  ZoneNotFound(String),
-  DuplicatedZone(String),
-  ParseError(String),
-  DeserializationError(serde_json::Error)
-}
-
-
-impl Display for Error {
-  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    match self {
-      Error::ZoneNotFound(s) => write!(f, "Zone `{s}` was not found."),
-      Error::DuplicatedZone(s) => write!(f, "Zone `{s}` already exists in mappings"),
-      Error::ParseError(s) => write!(f, "Error parsing authentication data from given structure: {s}"),
-      Error::DeserializationError(e) => write!(f, "Unable to deserialize reponse: {e}")
-    }
-  }
-}
-
-impl std::error::Error for Error {}

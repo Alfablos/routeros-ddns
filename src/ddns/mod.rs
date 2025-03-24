@@ -1,0 +1,275 @@
+use crate::routeros::{ROSAuth, ROSClient};
+use config::{ConfigError, Map, Value};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::fmt::{write, Display, Formatter};
+use std::sync::Arc;
+use futures::StreamExt;
+use log::error;
+use surrealdb::{Action, Connection, Error, RecordId, Surreal};
+use surrealdb::engine::any::Any;
+use surrealdb::method::Stream;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use crate::cloudflare::auth::{NoZones, WithZones};
+use crate::cloudflare::CFRecord;
+use crate::{db, CloudFlareClient, HTTPClientError};
+use crate::configuration::Source;
+use crate::configuration::Source::{Annotation, Env, File, CLI};
+use crate::db::SurrealId;
+pub use crate::ddns::model::{IPAddress, Interface, Subdomain, SubdomainConfig, HasIp, Handles, ResolvesTo, CanResolveTo};
+
+mod model;
+
+pub struct DDNSController<C: Connection> {
+    annotations_support: bool,
+
+    db: Arc<Surreal<C>>,
+    ros_client: ROSClient,
+    cf_client: Option<CloudFlareClient<WithZones>>,
+    env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>
+}
+
+impl<C: Connection> DDNSController<C> {
+    pub async fn new(
+        db: &Arc<Surreal<C>>,
+        ros_client: ROSClient,
+        mut cf_client: CloudFlareClient<NoZones>,
+        annotations_support: bool,
+        env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>
+    ) -> Result<DDNSController<C>, crate::Error> {
+        let cf_client = Some(cf_client.consolidate().await?);
+
+        Ok(DDNSController {
+            annotations_support,
+            db: Arc::clone(db),
+            ros_client,
+            cf_client,
+            env_cli_mapping
+        })
+    }
+
+    pub async fn sync(&mut self) -> Result<(), DDNSControllerError> {
+        let router_addresses = self.ros_client.get_addresses()
+            .await?
+            .into_iter()
+            .map(|a| (a.interface().to_string(), a))
+            .collect();
+
+        self.sync_address_mapping().await?;
+
+        for source in [CLI, File, Env] {
+            let mapping = self.env_cli_mapping.remove(&source);
+            if mapping.is_none() { continue }
+            let _ = self.env_cli_mapping.insert(source, self.ros_client.check_interface_mapping(&router_addresses, mapping.unwrap()).await?);
+        }
+
+        let mut annotations_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> = HashMap::new();
+        if self.annotations_support {
+            let mapping = self.ros_client.get_annontated_interface_mapping().await?;
+            let mapping = self.ros_client.check_interface_mapping(&router_addresses, mapping).await?;
+            if let Some(_) = annotations_mapping.insert(Source::Annotation, mapping) {
+                panic!("No data from annotations should have been inserted yet, annotations are treated as ephemeral.")
+            };
+        } else {
+            log::info!("Making sure interfaces defined via annotation are not present since support for those is disabled.");
+            self.db.query(r#"DELETE interfaces WHERE source == "Annotation" RETURN NONE"#)
+                .await?;
+        }
+
+
+        if ! self.env_cli_mapping.is_empty() {
+            log::info!("Current interface interface mapping:");
+            let mut total_mappings: HashMap<&Source, &HashMap<Interface, Vec<Subdomain>>> = HashMap::new();
+            total_mappings.extend(self.env_cli_mapping.iter());
+            total_mappings.extend(annotations_mapping.iter());
+            for (source, map) in total_mappings.iter() {
+                let str_map: Vec<String> = map.iter()
+                    .map(|(i, s)| {
+                        let s_str = s.iter().map(|s| s.to_string())
+                            .collect::<Vec<String>>()
+                            .join(", ");
+                        let i = i.name();
+                        format!("{i} -> [ {s_str} ]")
+                    }).collect();
+                if ! str_map.is_empty() {
+                    log::info!("| {source} | {}", str_map.join(" | "));
+                }
+            }
+        }
+
+        db::sync_interface_mapping(Arc::clone(&self.db), &self.env_cli_mapping)
+            .await?;
+        db::sync_interface_mapping(Arc::clone(&self.db), &annotations_mapping)
+            .await?;
+
+        Ok(())
+    }
+
+    pub async fn r#loop(&mut self) -> Result<(), DDNSControllerError> {
+        use tokio::{
+            time::{ self, Duration },
+            sync::mpsc
+        };
+        /*
+          Listens for changes in:
+            - Subdomains (enabled only): on new Subdomains it  fetches the related IP and creates the DNS record via the DNS client (and the db). On subdomain deletion it deletes the records via the client (and in the db)
+            - IPAddresses (enabled only): On ip address change it updates records. Create => create record, Update => Update record, Disable => do nothing, Enable => check db, update if necessary
+        */
+
+        let cf_client = self.cf_client.take().unwrap();
+        let db = Arc::clone(&self.db);
+        tokio::spawn(async move { cf_client.listen(db).await });
+
+
+        let db = Arc::clone(&self.db);
+        let (ip_tx, mut ip_rx): (UnboundedSender<(Action, IPAddress)>, UnboundedReceiver<(Action, IPAddress)>) = mpsc::unbounded_channel();
+        let ip_watcher = tokio::spawn(async move {
+            let mut stream: Stream<Vec<IPAddress>> = db.select(IPAddress::TABLE_NAME).live().await.unwrap();
+            while let Some(data) = stream.next().await {
+                if data.is_err() { log::error!(target: "DDNSClient::ip_watcher", "Unable to get updates from the DB.") }
+                let data = data.unwrap();
+                ip_tx.send((data.action, data.data)).unwrap();
+            }
+        });
+
+        let db = Arc::clone(&self.db);
+        tokio::spawn(async move {
+            use crate::parser;
+            while let Some(message) = ip_rx.recv().await {
+                let (action, ip_address): (Action, IPAddress) = message;
+                let interface_name = parser::trim_escape(ip_address.id().key().to_string());
+                let subdomains: Vec<Subdomain> = db.query(format!("SELECT VALUE ->handles->subdomains.* FROM type::thing({}, $interface)", Interface::TABLE_NAME))
+                    .bind(("interface", interface_name))
+                    .await.unwrap()
+                    .take::<Vec<Vec<Subdomain>>>("subs").unwrap()
+                    .into_iter()
+                    .flatten()
+                    .collect();
+
+                match action {
+                    Action::Create => log::info!("Creating new records [{}] with address {}",subdomains.iter().map(|s| s.name()).collect::<Vec<&str>>().join(", ") , ip_address.content()),
+                    Action::Update => log::info!("Updating IP address for records [{}]. New calue: {}",subdomains.iter().map(|s| s.name()).collect::<Vec<&str>>().join(", ") , ip_address.content()),
+                    Action::Delete => {
+                        let subdomains_str = subdomains.iter().map(|s| s.name()).collect::<Vec<&str>>().join("\", \"");
+                        log::info!("Deleting records [{}] with old address {}",subdomains_str , ip_address.content());
+                        // ...
+                        db.query(format!(r#"DELETE {} WHERE name in [{}]"#, Subdomain::TABLE_NAME, subdomains_str)).await.unwrap();
+                    },
+                    _ => {}
+                }
+            }
+        });
+
+        loop {
+            self.sync().await?;
+            println!();
+            println!();
+            println!();
+            time::sleep(Duration::from_secs(5)).await
+        }
+    }
+
+    // TODO: Here or in "sync"?
+    pub async fn sync_address_mapping(&self) -> Result<(), DDNSControllerError> {
+        let interfaces: Vec<Interface> = self.db.select(Interface::TABLE_NAME).await?;
+
+        db::sync_address_mapping(Arc::clone(&self.db), self.ros_client.get_address_mapping(interfaces).await?).await?;
+        Ok(())
+    }
+
+}
+
+#[derive(Debug)]
+pub enum DDNSControllerError {
+    RouterOSError(crate::routeros::Error),
+    DBModuleError(db::Error),
+    DatabaseError(surrealdb::Error),
+    DNSClientError(String)
+}
+
+impl Display for DDNSControllerError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match &self {
+            DDNSControllerError::RouterOSError(e) => write!(f, "RouterOS error: {e}"),
+            DDNSControllerError::DBModuleError(e) => write!(f, "The database module returned an error: {e}"),
+            DDNSControllerError::DatabaseError(e) => write!(f, "Database error: {e}"),
+            DDNSControllerError::DNSClientError(s) => write!(f, "The DNS client returned an error: {s}")
+        }
+    }
+}
+
+impl std::error::Error for DDNSControllerError {}
+
+impl From<db::Error> for DDNSControllerError {
+    fn from(value: db::Error) -> Self {
+        Self::DBModuleError(value)
+    }
+}
+impl From<crate::routeros::Error> for DDNSControllerError {
+    fn from(value: crate::routeros::Error) -> Self {
+        Self::RouterOSError(value)
+    }
+}
+impl From<surrealdb::Error> for DDNSControllerError {
+    fn from(value: Error) -> Self {
+        Self::DatabaseError(value)
+    }
+}
+
+// Generic, for DB
+#[derive(Serialize, Deserialize)]
+pub struct DNSRecord {
+    id: RecordId,
+    server_id: String,
+    content: String,
+    comment: Option<String>,
+    name: String,
+    // Not supported by all DNS servers
+    proxied: Option<bool>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    ttl: u32,
+    r#type: String,
+}
+
+pub trait DNSClient {
+    fn ensure(&self, subdomain: &Subdomain, address: &IPAddress) -> Result<(), Box<dyn std::error::Error>>;
+    fn ensure_list(&self, list: (&Subdomain, &IPAddress)) -> Result<(), Box<dyn std::error::Error>>;
+}
+
+
+#[derive(Debug)]
+pub enum DNSClientError {
+    AuthError(String),
+    ZoneNotFound(String),
+    DuplicatedZone(String),
+    ParseError(String),
+    DeserializationError(serde_json::Error),
+    HTTPError(HTTPClientError)
+}
+
+impl Display for DNSClientError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DNSClientError::AuthError(s) => write!(f, "DDNS Client - Auth error: {s}"),
+            DNSClientError::ZoneNotFound(s) => write!(f, "DDNS Client - Zone `{s}` was not found."),
+            DNSClientError::DuplicatedZone(s) => write!(f, "DDNS Client - Zone `{s}` already exists in mappings"),
+            DNSClientError::ParseError(s) => write!(f, "DDNS Client - Error parsing authentication data from given structure: {s}"),
+            DNSClientError::DeserializationError(e) => write!(f, "DDNS Client - Unable to deserialize reponse: {e}"),
+            DNSClientError::HTTPError(e) => write!(f, "DDNS Client - HTTP error: {e}")
+        }
+    }
+}
+
+impl std::error::Error for DNSClientError {}
+
+impl From<DNSClientError> for crate::Error {
+    fn from(value: DNSClientError) -> Self {
+        Self::DNSError(value)
+    }
+}
+
+
+

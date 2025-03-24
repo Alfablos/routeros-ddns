@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 use serde::de::DeserializeOwned;
+use crate::ddns::DNSClientError;
 
 pub trait HClientError: std::error::Error {}
 
@@ -302,5 +303,11 @@ impl From<serde_json::Error> for HTTPClientError {
 impl From<url::ParseError> for HTTPClientError {
   fn from(value: url::ParseError) -> Self {
     Self::UrlParseError(value.to_string())
+  }
+}
+
+impl From<HTTPClientError> for DNSClientError {
+  fn from(value: HTTPClientError) -> Self {
+    Self::HTTPError(value)
   }
 }

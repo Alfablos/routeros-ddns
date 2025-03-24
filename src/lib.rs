@@ -21,6 +21,7 @@ pub use cloudflare::{
 };
 pub use configuration::cli::CLIConfig;
 pub use http::{HClient, HTTPClient, HTTPClientError};
+use crate::ddns::DNSClientError;
 
 pub const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
 pub const CLOUDFLARE_AUTH_GLOBAL_API_KEY: &str = "global_api_key";
@@ -29,7 +30,7 @@ pub const CLOUDFLARE_AUTH_API_TOKEN: &str = "api_token";
 
 #[derive(Debug)]
 pub enum Error {
-  DNSError(String),
+  DNSError(DNSClientError),
   HTTPError(http::HTTPClientError)
 }
 
@@ -43,15 +44,3 @@ impl Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-impl From<HTTPClientError> for Error {
-  fn from(value: HTTPClientError) -> Self {
-    Self::HTTPError(value)
-  }
-}
-
-impl From<cloudflare::auth::Error> for Error {
-  fn from(value: cloudflare::auth::Error) -> Self {
-    Self::DNSError(value.to_string())
-  }
-}
