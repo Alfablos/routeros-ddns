@@ -314,7 +314,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
       .join(", ")
   );
 
-  // Delete no longer needed domains
+  // Delete no longer needed domains: those that are in the database but are not in this run
   for fetched_subdomain in fetched_subdomains_for_if {
     if !subdomains.contains(&fetched_subdomain) {
       log::info!("Deleting subdomain {fetched_subdomain} since no longer needed");
