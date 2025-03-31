@@ -23,6 +23,8 @@ pub use configuration::cli::CLIConfig;
 pub use http::{HClient, HTTPClient, HTTPClientError};
 use crate::ddns::DNSClientError;
 
+pub use ddns::model::DNSRecord;
+
 pub const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
 pub const CLOUDFLARE_AUTH_GLOBAL_API_KEY: &str = "global_api_key";
 pub const CLOUDFLARE_AUTH_API_TOKEN: &str = "api_token";

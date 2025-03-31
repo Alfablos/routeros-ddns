@@ -13,6 +13,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::cmp::Ordering;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::env;
 use std::fmt::{format, Display, Formatter};
 use std::ops::Deref;
 use std::sync::Arc;
@@ -142,7 +143,7 @@ pub fn from_cli(
 }
 
 pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigError> {
-  let mut all_vars = std::env::vars();
+  let all_vars = std::env::vars();
   let config_vars: [&str; 16] = [
     "CLOUDFLARE_GLOBAL_API_KEY_MAPPING",
     "CLOUDFLARE_API_TOKEN_MAPPING",
@@ -171,6 +172,7 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
       .collect::<Vec<String>>()
     .join(", ")
   );
+  
   // CLOUDFLARE_GLOBAL_API_KEY_MAPPING: email:key
   // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
   let cloudflare_global_api_key_mapping = std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING");

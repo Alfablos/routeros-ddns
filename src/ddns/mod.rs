@@ -7,19 +7,17 @@ use std::fmt::{write, Display, Formatter};
 use std::sync::Arc;
 use futures::StreamExt;
 use log::error;
-use surrealdb::{Action, Connection, Error, RecordId, Surreal};
-use surrealdb::engine::any::Any;
+use surrealdb::{Action, Connection, Error, Surreal};
 use surrealdb::method::Stream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::cloudflare::auth::{NoZones, WithZones};
-use crate::cloudflare::CFRecord;
-use crate::{db, CloudFlareClient, HTTPClientError};
+use crate::{db, CloudFlareClient, DNSRecord, HTTPClientError};
 use crate::configuration::Source;
-use crate::configuration::Source::{Annotation, Env, File, CLI};
+use crate::configuration::Source::{Env, File, CLI};
 use crate::db::SurrealId;
 pub use crate::ddns::model::{IPAddress, Interface, Subdomain, SubdomainConfig, HasIp, Handles, ResolvesTo, CanResolveTo};
 
-mod model;
+pub(crate) mod model;
 
 pub struct DDNSController<C: Connection> {
     annotations_support: bool,
@@ -34,7 +32,7 @@ impl<C: Connection> DDNSController<C> {
     pub async fn new(
         db: &Arc<Surreal<C>>,
         ros_client: ROSClient,
-        mut cf_client: CloudFlareClient<NoZones>,
+        cf_client: CloudFlareClient<NoZones>,
         annotations_support: bool,
         env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>
     ) -> Result<DDNSController<C>, crate::Error> {
@@ -116,13 +114,16 @@ impl<C: Connection> DDNSController<C> {
             - Subdomains (enabled only): on new Subdomains it  fetches the related IP and creates the DNS record via the DNS client (and the db). On subdomain deletion it deletes the records via the client (and in the db)
             - IPAddresses (enabled only): On ip address change it updates records. Create => create record, Update => Update record, Disable => do nothing, Enable => check db, update if necessary
         */
-
+        
         let cf_client = self.cf_client.take().unwrap();
+        let cf_client_arc = Arc::new(cf_client);
         let db = Arc::clone(&self.db);
-        tokio::spawn(async move { cf_client.listen(db).await });
-
-
+        let cclient = Arc::clone(&cf_client_arc);
+        // tokio::spawn(async move { cclient.listen(db).await });
+        
+        
         let db = Arc::clone(&self.db);
+        let cclient = Arc::clone(&cf_client_arc);
         let (ip_tx, mut ip_rx): (UnboundedSender<(Action, IPAddress)>, UnboundedReceiver<(Action, IPAddress)>) = mpsc::unbounded_channel();
         let ip_watcher = tokio::spawn(async move {
             let mut stream: Stream<Vec<IPAddress>> = db.select(IPAddress::TABLE_NAME).live().await.unwrap();
@@ -134,22 +135,27 @@ impl<C: Connection> DDNSController<C> {
         });
 
         let db = Arc::clone(&self.db);
+        let cclient = Arc::clone(&cf_client_arc);
         tokio::spawn(async move {
             use crate::parser;
             while let Some(message) = ip_rx.recv().await {
                 let (action, ip_address): (Action, IPAddress) = message;
+                log::error!("Address: {}", ip_address.content());
                 let interface_name = parser::trim_escape(ip_address.id().key().to_string());
+                log::error!("Interface: {}", interface_name);
                 let subdomains: Vec<Subdomain> = db.query(format!("SELECT VALUE ->handles->subdomains.* FROM type::thing({}, $interface)", Interface::TABLE_NAME))
                     .bind(("interface", interface_name))
                     .await.unwrap()
-                    .take::<Vec<Vec<Subdomain>>>("subs").unwrap()
+                    .take::<Vec<Vec<Subdomain>>>(0).unwrap()
                     .into_iter()
                     .flatten()
                     .collect();
+                log::error!("Subdomains: {:?}", subdomains);
 
                 match action {
                     Action::Create => log::info!("Creating new records [{}] with address {}",subdomains.iter().map(|s| s.name()).collect::<Vec<&str>>().join(", ") , ip_address.content()),
-                    Action::Update => log::info!("Updating IP address for records [{}]. New calue: {}",subdomains.iter().map(|s| s.name()).collect::<Vec<&str>>().join(", ") , ip_address.content()),
+                    // The UPDATE case MUST handle the DISABLED case: if an address is disabled it must not be updated
+                    Action::Update => log::info!("Updating IP address for records [ {} ]. New value: {}", subdomains.iter().map(|s| s.name()).collect::<Vec<&str>>().join(", ") , ip_address.content()),
                     Action::Delete => {
                         let subdomains_str = subdomains.iter().map(|s| s.name()).collect::<Vec<&str>>().join("\", \"");
                         log::info!("Deleting records [{}] with old address {}",subdomains_str , ip_address.content());
@@ -179,6 +185,8 @@ impl<C: Connection> DDNSController<C> {
     }
 
 }
+
+
 
 #[derive(Debug)]
 pub enum DDNSControllerError {
@@ -217,26 +225,11 @@ impl From<surrealdb::Error> for DDNSControllerError {
     }
 }
 
-// Generic, for DB
-#[derive(Serialize, Deserialize)]
-pub struct DNSRecord {
-    id: RecordId,
-    server_id: String,
-    content: String,
-    comment: Option<String>,
-    name: String,
-    // Not supported by all DNS servers
-    proxied: Option<bool>,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default)]
-    ttl: u32,
-    r#type: String,
-}
+
 
 pub trait DNSClient {
-    fn ensure(&self, subdomain: &Subdomain, address: &IPAddress) -> Result<(), Box<dyn std::error::Error>>;
-    fn ensure_list(&self, list: (&Subdomain, &IPAddress)) -> Result<(), Box<dyn std::error::Error>>;
+    fn ensure(&self, record: &DNSRecord) -> Result<(), DNSClientError>;
+    fn ensure_list(&self, list: &[DNSRecord]) -> Result<(), DNSClientError>;
 }
 
 

@@ -23,7 +23,7 @@ pub trait HClient {
   
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HTTPClient {
   inner: reqwest::Client,
 }

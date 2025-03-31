@@ -288,6 +288,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
     .take::<Vec<Vec<Subdomain>>>(0)?
     .into_iter()
     .flatten()
+      .filter(|s| s.source().eq(&source))   // Not filtering on DB query since interfaces might be declared via a different source
     .collect();
 
   // let fetched_domains_hs: HashSet<&Subdomain> = fetched_domains_for_if.into_iter().collect();
@@ -305,7 +306,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
 
   // let new_domains_hs: HashSet<&Subdomain> = subdomains.into_iter().collect();
   log::debug!(
-    "Received new domains to insert for interface `{}` (source: {source}): {}",
+    "The following domains are required for interface `{}` (source: {source}): {}",
     &if_name,
     subdomains
       .iter()
@@ -314,8 +315,10 @@ pub async fn upsert_handles_mapping<C: Connection>(
       .join(", ")
   );
 
-  // Delete no longer needed domains: those that are in the database but are not in this run
-  for fetched_subdomain in fetched_subdomains_for_if {
+  // Delete no longer needed domains: those that are in the database but are not in this run.
+  // Only looking in a specific source
+  for fetched_subdomain in fetched_subdomains_for_if.into_iter()
+      .filter(|s| s.source().eq(&source)){
     if !subdomains.contains(&fetched_subdomain) {
       log::info!("Deleting subdomain {fetched_subdomain} since no longer needed");
       db.delete::<Option<Subdomain>>(fetched_subdomain.id())
@@ -359,7 +362,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
         }
       }
       Ordering::Less => {
-        log::warn!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
+        // log::warn!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
         // Do nothing with the interface, but see if domains declared via lower priority source are to be inserted/updated
       }
     }
@@ -643,9 +646,19 @@ pub async fn init<'a, C: Connection>(
       .query(r#"DEFINE FIELD OVERWRITE comment ON TABLE records TYPE string"#)
       .query(r#"DEFINE FIELD OVERWRITE type ON TABLE records TYPE string"#)
   
+      // Interfaces
       .query("DEFINE TABLE OVERWRITE interfaces")
-      .query("DEFINE TABLE OVERWRITE subdomains")
+      .query("DEFINE FIELD OVERWRITE name ON TABLE interfaces TYPE string")
+      .query("DEFINE FIELD OVERWRITE enabled ON TABLE interfaces TYPE bool")
+      .query(r#"DEFINE FIELD OVERWRITE source ON TABLE interfaces TYPE string ASSERT $value in [ "Annotation", "CLI", "Env", "File" ]"#)
       
+      // Subdomains
+      .query("DEFINE TABLE OVERWRITE subdomains")
+      .query("DEFINE FIELD OVERWRITE name ON TABLE subdomains TYPE string ASSERT $value.is_domain()")
+      .query(r#"DEFINE FIELD OVERWRITE source ON TABLE subdomains TYPE string ASSERT $value in [ "Annotation", "CLI", "Env", "File" ]"#)
+      .query("DEFINE FIELD OVERWRITE enabled ON TABLE subdomains TYPE bool")
+      .query(r#"DEFINE FIELD OVERWRITE interface ON TABLE subdomains TYPE string"#)
+
       // Handle
       .query("DEFINE TABLE OVERWRITE handles TYPE RELATION FROM interfaces TO subdomains")
       .query("DEFINE FIELD OVERWRITE key ON TABLE handles VALUE <string>[in, out].sort()")
@@ -779,7 +792,7 @@ pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surre
         // The authentication level computed is coherent with what the user asked (or with the default given, but that's for sure)
         // We're sure that auth contains all the data required
         let db = Arc::new(any::connect(endpoint).await?);
-        let jwt = db::init(
+        let _jwt = db::init(
           Arc::clone(&db),
           auth,
           // Fixes: when requested and computed auth methods are the same it's not possible to leverage

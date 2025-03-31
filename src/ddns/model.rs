@@ -6,6 +6,26 @@ use crate::CFRecord;
 use crate::configuration::Source;
 use crate::db::SurrealId;
 
+
+// Generic, for DB
+#[derive(Serialize, Deserialize)]
+pub struct DNSRecord {
+    pub id: RecordId,
+    pub server_id: String,
+    pub content: String,
+    pub comment: Option<String>,
+    pub name: String,
+    // Not supported by all DNS servers
+    pub proxied: Option<bool>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub ttl: u32,
+    pub r#type: String,
+}
+
+
+
 #[derive(serde::Serialize, Deserialize, Debug, Clone, Eq, Hash)]
 pub struct Subdomain {
     id: RecordId,

@@ -7,7 +7,10 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use surrealdb::RecordId;
 
-use crate::ddns::CanResolveTo;
+use crate::ddns::{
+  CanResolveTo,
+  model::DNSRecord
+};
 
 pub trait CloudflareResult {}
 impl CloudflareResult for CFRecordResponse {}
@@ -95,35 +98,36 @@ pub struct CFRecordResponse {
   r#type: String,
 }
 
-#[derive(Serialize)]
-pub struct CFRecordRequest {
-  id: String,
-  content: String,
-  comment: Option<String>,
-  name: String,
-  proxied: bool,
-  #[serde(default)]
-  tags: Vec<String>,
-  #[serde(default)]
-  ttl: u32,
-  r#type: String,
-}
-
-impl From<CFRecord> for CFRecordRequest {
-  fn from(record: CFRecord) -> Self {
-    let CFRecord { id, cf_id, content, comment, name, proxied, tags, ttl, r#type } = record;
-    Self {
-      id: cf_id,
-      content,
-      comment,
-      name,
-      proxied,
-      tags,
-      ttl,
-      r#type,
-    }
-  }
-}
+// #[derive(Serialize)]
+// pub struct CFRecordRequest {
+//   id: String,
+//   content: String,
+//   comment: Option<String>,
+//   name: String,
+//   proxied: Option<bool>,
+//   #[serde(default)]
+//   tags: Vec<String>,
+//   #[serde(default)]
+//   ttl: u32,
+//   r#type: String,
+// }
+// 
+// // Records are read from the database and the Cloudflare client must know how to turn them (generic entities) into a proper
+// impl From<DNSRecord> for CFRecordRequest {
+//   fn from(record: DNSRecord) -> Self {
+//     let DNSRecord { id, server_id, content, comment, name, proxied, tags, ttl, r#type } = record;
+//     Self {
+//       id: server_id,
+//       content,
+//       comment,
+//       name,
+//       proxied,
+//       tags,
+//       ttl,
+//       r#type,
+//     }
+//   }
+// }
 
 // TODO: Treat CFRecord as CFRecordResponse? Do I need the response fields?
 #[derive(Deserialize, Serialize, Debug, Clone)]

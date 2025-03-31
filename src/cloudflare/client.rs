@@ -9,7 +9,7 @@ use auth::{CloudflareAuth, NoZones, WithZones, Zone};
 use crate::db::SurrealId;
 use crate::ddns::{DNSClientError, Subdomain};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CloudFlareClient<Z: Zone> {
   inner: HTTPClient,
   auth: CloudflareAuth<Z>,
@@ -37,16 +37,16 @@ impl CloudFlareClient<NoZones> {
 }
 
 impl CloudFlareClient<WithZones> {
-  pub async fn listen<C: Connection>(&self, db: Arc<Surreal<C>>) -> Result<(), DNSClientError> {
-    use tokio::time::{self, Duration};
-    loop {
-      // let subdomains = self.get_enabled_subdomains(Arc::clone(&db)).await?;
-      // subdomains.into_iter()
-      //     .for_each(|s| println!("{s}"));
-      
-      time::sleep(Duration::from_secs(1)).await
-    }
-  }
+  // pub async fn listen<C: Connection>(&self, db: Arc<Surreal<C>>) -> Result<(), DNSClientError> {
+  //   use tokio::time::{self, Duration};
+  //   loop {
+  //     // let subdomains = self.get_enabled_subdomains(Arc::clone(&db)).await?;
+  //     // subdomains.into_iter()
+  //     //     .for_each(|s| println!("{s}"));
+  //     
+  //     time::sleep(Duration::from_secs(1)).await
+  //   }
+  // }
   
   // pub async fn get_enabled_subdomains<C: Connection>(&self, db: Arc<Surreal<C>>) -> Result<Vec<Subdomain>, CloudflareClientError> {
   //   db.query(r#"SELECT * FROM type::table($t) WHERE enabled == true"#) // Just 'enabled' means "the field exists", but not for booleans. Using this syntax in case they change the impl.
