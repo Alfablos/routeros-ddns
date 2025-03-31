@@ -647,13 +647,13 @@ pub async fn init<'a, C: Connection>(
       .query(r#"DEFINE FIELD OVERWRITE type ON TABLE records TYPE string"#)
   
       // Interfaces
-      .query("DEFINE TABLE OVERWRITE interfaces")
+      .query("DEFINE TABLE OVERWRITE interfaces SCHEMAFULL")
       .query("DEFINE FIELD OVERWRITE name ON TABLE interfaces TYPE string")
       .query("DEFINE FIELD OVERWRITE enabled ON TABLE interfaces TYPE bool")
       .query(r#"DEFINE FIELD OVERWRITE source ON TABLE interfaces TYPE string ASSERT $value in [ "Annotation", "CLI", "Env", "File" ]"#)
       
       // Subdomains
-      .query("DEFINE TABLE OVERWRITE subdomains")
+      .query("DEFINE TABLE OVERWRITE subdomains SCHEMAFULL")
       .query("DEFINE FIELD OVERWRITE name ON TABLE subdomains TYPE string ASSERT $value.is_domain()")
       .query(r#"DEFINE FIELD OVERWRITE source ON TABLE subdomains TYPE string ASSERT $value in [ "Annotation", "CLI", "Env", "File" ]"#)
       .query("DEFINE FIELD OVERWRITE enabled ON TABLE subdomains TYPE bool")
