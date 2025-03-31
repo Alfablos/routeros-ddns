@@ -386,9 +386,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
       match subdomain.source().cmp(existing.source()) {
         Ordering::Less => {
           log::warn!("Refusing to replace existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a lower priority source ({})", existing.name(), existing.source(), subdomain.source());
-          db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
-            .content(subdomain.clone())
-            .await?;
+          continue
         }
         Ordering::Equal => {
           if subdomain.eq(&existing) {
@@ -402,7 +400,9 @@ pub async fn upsert_handles_mapping<C: Connection>(
         }
         Ordering::Greater => {
           log::warn!("Replacing subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a higher priority source ({})", existing.source(), subdomain.source());
-          continue;
+          db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
+              .content(subdomain.clone())
+              .await?;
         }
       }
     } else {
@@ -636,14 +636,15 @@ pub async fn init<'a, C: Connection>(
   };
 
   let mut q = q
-      // Records
+      // Records: pairs with DNSRecord
       .query(r#"DEFINE TABLE OVERWRITE records SCHEMAFULL"#)
       .query(r#"DEFINE FIELD OVERWRITE cf_id ON TABLE records TYPE string"#)
       .query(r#"DEFINE FIELD OVERWRITE content ON TABLE records TYPE string ASSERT $value.is_ip()"#)
-      .query(r#"DEFINE FIELD OVERWRITE name ON TABLE records TYPE string"#)
+      .query(r#"DEFINE FIELD OVERWRITE name ON TABLE records TYPE string ASSERT $value.is_domain()"#)
       .query(r#"DEFINE FIELD OVERWRITE proxied ON TABLE records TYPE bool"#)
+      // TTL not optional since the code will provide a default depending on the registrar defaults
       .query(r#"DEFINE FIELD OVERWRITE ttl ON TABLE records TYPE number ASSERT ($value == 1 || $value in 60..=86400)"#)
-      .query(r#"DEFINE FIELD OVERWRITE comment ON TABLE records TYPE string"#)
+      .query(r#"DEFINE FIELD OVERWRITE comment ON TABLE records TYPE option<string>"#)
       .query(r#"DEFINE FIELD OVERWRITE type ON TABLE records TYPE string"#)
   
       // Interfaces
@@ -658,6 +659,11 @@ pub async fn init<'a, C: Connection>(
       .query(r#"DEFINE FIELD OVERWRITE source ON TABLE subdomains TYPE string ASSERT $value in [ "Annotation", "CLI", "Env", "File" ]"#)
       .query("DEFINE FIELD OVERWRITE enabled ON TABLE subdomains TYPE bool")
       .query(r#"DEFINE FIELD OVERWRITE interface ON TABLE subdomains TYPE string"#)
+      .query(r#"DEFINE FIELD OVERWRITE config ON TABLE subdomains TYPE option<object>"#)
+      .query(r#"DEFINE FIELD OVERWRITE config.comment ON TABLE subdomains TYPE option<string>"#)
+      // Cannot set default TTL since different registrars may have different defaults
+      .query(r#"DEFINE FIELD OVERWRITE config.ttl ON TABLE subdomains TYPE option<int>"#)
+      .query(r#"DEFINE FIELD OVERWRITE config.proxied ON TABLE subdomains TYPE option<bool>"#)
 
       // Handle
       .query("DEFINE TABLE OVERWRITE handles TYPE RELATION FROM interfaces TO subdomains")
@@ -692,8 +698,7 @@ pub async fn init<'a, C: Connection>(
         FOR $sub in $subdomains { DELETE $sub RETURN NONE; };
       };
       "#)
-      // On delete subdomain => delete CFRecord
-      // TODO
+      // TODO: On delete subdomain => delete CFRecord
   
       .query("COMMIT TRANSACTION")
       .await?;
