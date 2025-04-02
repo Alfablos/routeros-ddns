@@ -10,12 +10,7 @@ pub struct CLIConfig {
   #[command(flatten)]
   pub cloudflare_auth: Option<CloudflareCliCconfig>,
 
-  #[arg(
-    long,
-    short = 'v',
-    value_name = "LEVEL",
-    alias = "verbosity",
-  )]
+  #[arg(long, short = 'v', value_name = "LEVEL", alias = "verbosity")]
   pub log_level: Option<log::LevelFilter>,
 
   /// Repeatable. Mapping between interface and DNS record. ONLY RECORDS of type A are supported. INTERFACE:DNS_RECORD(S)
@@ -30,5 +25,5 @@ pub struct CLIConfig {
   pub db_config: db::DBConfig,
   /// Keep running and update records as IP addresses change. Set to `false` for a one-time sync.
   #[arg(long, value_name = "BOOLEAN")]
-  pub r#loop: Option<bool>
+  pub r#loop: Option<bool>,
 }

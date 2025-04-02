@@ -7,10 +7,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use surrealdb::RecordId;
 
-use crate::ddns::{
-  CanResolveTo,
-  model::DNSRecord
-};
+use crate::ddns::{model::DNSRecord, CanResolveTo};
 
 pub trait CloudflareResult {}
 impl CloudflareResult for CFRecordResponse {}
@@ -67,7 +64,6 @@ pub struct CFZonesResponse {
   name: String,
 }
 
-
 impl CFZonesResponse {
   pub fn id(&self) -> &str {
     &self.id
@@ -91,11 +87,49 @@ pub struct CFRecordResponse {
   content: String,
   comment: Option<String>,
   name: String,
-  proxied: bool,
+  proxied: Option<bool>,
   #[serde(default)]
   tags: Vec<String>,
   ttl: u32,
   r#type: String,
+}
+
+impl CFRecordResponse {
+  pub fn r#type(&self) -> &str {
+    &self.r#type
+  }
+}
+
+impl From<CFRecordResponse> for DNSRecord {
+  fn from(resp: CFRecordResponse) -> Self {
+    let CFRecordResponse {
+      created_on,
+      meta,
+      modified_on,
+      proxiable,
+      comment_modified_on,
+      tags_modified_on,
+      id,
+      content,
+      comment,
+      name,
+      proxied,
+      tags,
+      ttl,
+      r#type,
+    } = resp;
+    DNSRecord {
+      id: RecordId::from((DNSRecord::TABLE_NAME, name.as_str())),
+      server_id: id,
+      content,
+      comment,
+      name,
+      proxied,
+      tags,
+      ttl,
+      r#type,
+    }
+  }
 }
 
 // #[derive(Serialize)]
@@ -111,7 +145,7 @@ pub struct CFRecordResponse {
 //   ttl: u32,
 //   r#type: String,
 // }
-// 
+//
 // // Records are read from the database and the Cloudflare client must know how to turn them (generic entities) into a proper
 // impl From<DNSRecord> for CFRecordRequest {
 //   fn from(record: DNSRecord) -> Self {
@@ -138,7 +172,7 @@ pub struct CFRecord {
   content: String,
   comment: Option<String>,
   name: String,
-  proxied: bool,
+  proxied: Option<bool>,
   #[serde(default)]
   tags: Vec<String>,
   #[serde(default)]

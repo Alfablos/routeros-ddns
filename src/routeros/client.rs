@@ -8,7 +8,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client as HttpClient, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fmt::{Write, format};
+use std::fmt::{format, Write};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use surrealdb::opt::IntoQuery;
@@ -72,10 +72,7 @@ impl ROSClient {
       .build()
       .map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
 
-    Ok(Self {
-      endpoint,
-      client
-    })
+    Ok(Self { endpoint, client })
   }
 
   /// Syncs new annotation-sourced subdomains with existing ones, deleting those which are no longer needed
@@ -92,30 +89,30 @@ impl ROSClient {
     addresses: &HashMap<String, ROSIpAddress>,
     mut mapping: HashMap<Interface, Vec<Subdomain>>,
   ) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
-    let mut final_mapping: HashMap<Interface, Vec<Subdomain>> = HashMap::with_capacity(mapping.len());
+    let mut final_mapping: HashMap<Interface, Vec<Subdomain>> =
+      HashMap::with_capacity(mapping.len());
     let router_interfaces: HashMap<String, ROSInterface> = self.get_interfaces().await?;
-    
-    let keys: Vec<Interface>  = mapping.keys().map(|i| i.clone()).collect();
-    for mut interface in keys {
 
-    // Is the interface in the router?
-    // Is the interface enabled?
-    //   If so, does it have an IP address?
+    let keys: Vec<Interface> = mapping.keys().map(|i| i.clone()).collect();
+    for mut interface in keys {
+      // Is the interface in the router?
+      // Is the interface enabled?
+      //   If so, does it have an IP address?
       let mut subdomains = mapping.remove(&interface).unwrap();
-      
-      let disabled = ! interface.enabled();
-      
+
+      let disabled = !interface.enabled();
+
       let interface_in_router = router_interfaces.get(interface.name());
       let interface_ip = addresses.get(interface.name());
 
       let mut msg = String::new();
-      
+
       if interface_in_router.is_none() {
         log::warn!("Interface `{interface}` declared in {} is not (yet?) present on the router, storing it as disabled. The mapping will not be effective until the interface shows up and has an IP address.", interface.source());
         interface.disable();
         subdomains.iter_mut().for_each(|s| s.disable());
         final_mapping.insert(interface, subdomains);
-        continue
+        continue;
       }
 
       if !interface_in_router.unwrap().enabled() {
@@ -128,7 +125,7 @@ impl ROSClient {
         interface.disable();
         subdomains.iter_mut().for_each(Subdomain::disable);
         final_mapping.insert(interface, subdomains);
-        continue
+        continue;
       }
 
       if interface_ip.is_none() {
@@ -141,7 +138,7 @@ impl ROSClient {
         interface.disable();
         subdomains.iter_mut().for_each(Subdomain::disable);
         final_mapping.insert(interface, subdomains);
-        continue
+        continue;
       }
 
       if !interface_ip.unwrap().enabled() {
@@ -154,7 +151,7 @@ impl ROSClient {
         interface.disable();
         subdomains.iter_mut().for_each(Subdomain::disable);
         final_mapping.insert(interface, subdomains);
-        continue
+        continue;
       }
 
       // If we reach this we can enable the interface and its subdomains
@@ -169,9 +166,11 @@ impl ROSClient {
     Ok(final_mapping)
   }
 
-
   /// Maps interfaces to their respective IP addresses, only if they have one
-  pub async fn get_address_mapping(&self, selected_interfaces: Vec<Interface>) -> Result<HashMap<Interface, IPAddress>, Error> {
+  pub async fn get_address_mapping(
+    &self,
+    selected_interfaces: Vec<Interface>,
+  ) -> Result<HashMap<Interface, IPAddress>, Error> {
     let mut address_mapping: HashMap<Interface, IPAddress> = HashMap::new();
 
     for address in self.get_addresses().await?.into_iter() {
@@ -249,7 +248,6 @@ impl ROSClient {
         .collect::<Vec<String>>(),
     )
   }
-
 
   async fn get_interfaces(&self) -> Result<HashMap<String, ROSInterface>, Error> {
     let resp = self

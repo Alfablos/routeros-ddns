@@ -1,7 +1,8 @@
 {
   description = "RouterOS Cloudflare DDNS client";
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs?rev=041c867bad68dfe34b78b2813028a2e2ea70a23c";
+    # nixpkgs.url = "github:nixos/nixpkgs?rev=041c867bad68dfe34b78b2813028a2e2ea70a23c";
+    nixpkgs.url = "github:nixos/nixpkgs?rev=6c5963357f3c1c840201eda129a99d455074db04";
     crate2nix = {
       url = "github:nix-community/crate2nix";
       inputs.nixpkgs.follows = "nixpkgs";

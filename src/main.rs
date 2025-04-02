@@ -1,5 +1,6 @@
 use clap::Parser;
 use config::ConfigError;
+use log::LevelFilter;
 use mikrotik_cloudflare::configuration::Source;
 use mikrotik_cloudflare::ddns::{DDNSController, Interface, Subdomain};
 use mikrotik_cloudflare::{
@@ -12,7 +13,6 @@ use std::fmt::Debug;
 use std::process;
 use std::str::FromStr;
 use std::sync::Arc;
-use log::LevelFilter;
 use surrealdb::{
   engine::any::{self, Any},
   engine::local::Mem,
@@ -38,15 +38,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   let log_level = &config.get_string("log_level").unwrap();
   SimpleLogger::new()
-      .with_colors(true)
-      .with_level(LevelFilter::from_str(log_level.as_str()).unwrap_or_else(|e|{
+    .with_colors(true)
+    .with_level(
+      LevelFilter::from_str(log_level.as_str()).unwrap_or_else(|e| {
         eprintln!("Failed to parse log level from value `{log_level}`: {e}");
         std::process::exit(2)
-      }))
-      .with_utc_timestamps()
-      .init()
-      .unwrap();
-  
+      }),
+    )
+    .with_utc_timestamps()
+    .init()
+    .unwrap();
+
   let with_annotations = config.get_bool("annotations_support").unwrap();
   log::info!(
     "Annotation support? {}",
@@ -54,37 +56,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   );
 
   configuration::check_config(&config)?;
-  
-  let db_config: HashMap<String, String> = config.get_table("database").unwrap()
-      .into_iter()
-      .map(|(k, v)| (k, v.to_string()))   // None values?
-      .collect();
+
+  let db_config: HashMap<String, String> = config
+    .get_table("database")
+    .unwrap()
+    .into_iter()
+    .map(|(k, v)| (k, v.to_string())) // None values?
+    .collect();
   let db_config = configuration::parse_db_config(db_config)?;
-  let db = db::from_config(db_config)
-    .await?;
+  let db = db::from_config(db_config).await?;
 
   let cloudflare_auth = CloudflareAuth::try_from(&config)?;
-  let cf_client =
-      CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
+  let cf_client = CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
   // ROS Client
   let ros_auth = ROSAuth::try_from(&config)?;
   let ros_client = ROSClient::new(ros_auth)?;
 
-  let mut ddns_client = DDNSController::new(
-    &db,
-    ros_client,
-    cf_client,
-    with_annotations,
-    source_mapping
-  ).await?;
+  let mut ddns_client =
+    DDNSController::new(&db, ros_client, cf_client, with_annotations, source_mapping).await?;
   ddns_client.sync().await?;
 
   let with_loop = config.get_bool("loop").unwrap();
-  
+
   if with_loop {
-    ddns_client.r#loop().await?
+    ddns_client
+      .r#loop()
+      .await
+      .map_err(|e| format!("Error iterating routine: {e}."))?
   } else {
-    ddns_client.sync().await?
+    ddns_client.sync().await?;
+    // And then update cloudflare
   }
 
   // println!("{config:#?}");

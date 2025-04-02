@@ -72,6 +72,38 @@ run-cli:
     -m ether1:test.otherdomain.com \
     -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>"
 
+run-cli-simple:
+  #!/usr/bin/env bash
+  set -euxo pipefail
+  unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
+  unset CLOUDFLARE_API_TOKEN_MAPPING
+  unset ROUTEROS_USER
+  unset ROUTEROS_PASSWORD
+  unset ROUTEROS_ENDPOINT
+  unset DATABASE_ENDPOINT
+  unset DATABASE_USER
+  unset DATABASE_PASSWORD
+  unset DATABASE_NAMESPACE
+  unset DATABASE_NAME
+  unset DATABASE_AUTH_TYPE
+  unset DATABASE_TYPE
+  unset IGNORE_ANNOTATIONS
+  unset LOG_LEVEL
+  unset CONFIG_FILE
+  unset INTERFACE_MAPPING
+
+  {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
+    --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
+    --cloudflare-api-token-credentials {{ cloudflare_api_token_mapping }} \
+    --db-endpoint {{ database_endpoint }} \
+    --database-auth-type root \
+    --database-user {{ database_user }} \
+    --database-password {{ database_password }} \
+    --database-namespace {{ database_namespace }} \
+    --database-name {{ database_name }} \
+    --log-level debug
+
+
 run-env:
   {{ run }}
 
