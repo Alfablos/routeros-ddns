@@ -1,3 +1,4 @@
+use std::any::Any;
 use crate::cloudflare::auth::{NoZones, WithZones};
 use crate::configuration::Source;
 use crate::configuration::Source::{Env, File, CLI};
@@ -16,28 +17,49 @@ use std::collections::HashMap;
 use std::fmt::{write, Display, Formatter};
 use std::sync::Arc;
 use surrealdb::method::Stream;
-use surrealdb::{Action, Connection, Error, Surreal};
+use surrealdb::{Action, Connection, Error, RecordId, Surreal};
+use surrealdb::error::Db;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub(crate) mod model;
 
-pub struct DDNSController<C: Connection> {
+pub trait DNSClientNoInit {
+  type Output: DNSClient;
+  async fn consolidate(&self) -> Result<Self::Output, DNSClientError>;
+}
+
+pub trait DNSClient {
+  type RecordOutput: ToDNSRecord;
+  // fn ensure(&self, record: &DNSRecord) -> Result<(), DNSClientError>;
+  // fn ensure_list(&self, list: &[DNSRecord]) -> Result<(), DNSClientError>;
+  async fn to_records(&self, subdomains: &[Subdomain]) -> Result<Vec<Self::RecordOutput>, DNSClientError>;
+}
+
+pub trait ToDNSRecord {
+  fn id(&self) -> &str;
+  fn name(&self) -> &str;
+  fn tags(&self) -> &Vec<String>;
+  fn ttl(&self) -> u32;
+}
+
+
+pub struct DDNSController<C: Connection, D: DNSClient> {
   annotations_support: bool,
 
   db: Arc<Surreal<C>>,
   ros_client: ROSClient,
-  dns_client: Arc<CloudFlareClient<WithZones>>,
+  dns_client: Arc<D>,
   env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
 }
 
-impl<C: Connection> DDNSController<C> {
-  pub async fn new(
+impl<C: Connection, D: DNSClient> DDNSController<C, D> {
+  pub async fn new<N: DNSClientNoInit>(
     db: &Arc<Surreal<C>>,
     ros_client: ROSClient,
-    dns_client: CloudFlareClient<NoZones>,
+    mut dns_client: N,
     annotations_support: bool,
     env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
-  ) -> Result<DDNSController<C>, crate::Error> {
+  ) -> Result<DDNSController<C, D>, crate::Error> {
     let dns_client = Arc::new(dns_client.consolidate().await?);
     Ok(DDNSController {
       annotations_support,
@@ -48,7 +70,7 @@ impl<C: Connection> DDNSController<C> {
     })
   }
 
-  pub async fn sync(&mut self) -> Result<(), DDNSControllerError> {
+  pub async fn sync<T: ToDNSRecord>(&mut self) -> Result<(), DDNSControllerError> {
     let router_addresses = self
       .ros_client
       .get_addresses()
@@ -120,27 +142,36 @@ impl<C: Connection> DDNSController<C> {
     db::sync_interface_mapping(Arc::clone(&self.db), &self.env_cli_mapping).await?;
     db::sync_interface_mapping(Arc::clone(&self.db), &annotations_mapping).await?;
 
-    let subdomains: Vec<Subdomain> = self.db.select(Subdomain::TABLE_NAME).await?;
-      
+    let enabled_subdomains: Vec<Subdomain> = self.db
+        .query(r#"SELECT * from type::table($st) WHERE enabled == true"#)
+        .bind(("st", Subdomain::TABLE_NAME))
+        .await?
+        .take(0)?;
+
+    // Fetch existing records from Cloudflare
       log::debug!("Fetching records for subdomains");
-    let records = (&self.dns_client)
-      .to_records(&subdomains)
+    let existing: Vec<T> =  (&self.dns_client)
+      .to_records(&enabled_subdomains)
       .await
       .map_err(|e| DDNSControllerError::DNSClientError(e.to_string()))?;
+    // And try to insert it. It's ok if it already exists!
 
-    for record in records {
-        log::info!("inserting {} into the database", record.name);
-      self
-        .db
-        .upsert::<Vec<DNSRecord>>(DNSRecord::TABLE_NAME)
-        .content(record)
-        .await?;
+    let existing_to_records = self.build_records(existing, &enabled_subdomains).await?;
+    for r in existing_to_records {
+      dbg!(&r);
+      let res = self.db.insert::<Option<DNSRecord>>(r.id())
+          .content(r)
+          .await;
+      if res.is_err() {
+        eprintln!("{}", res.unwrap_err().to_string())
+      }
     }
+
 
     Ok(())
   }
 
-  pub async fn r#loop(&mut self) -> Result<(), DDNSControllerError> {
+  pub async fn r#loop<T: ToDNSRecord>(&mut self) -> Result<(), DDNSControllerError> {
     use tokio::{
       sync::mpsc,
       time::{self, Duration},
@@ -262,7 +293,7 @@ impl<C: Connection> DDNSController<C> {
     });
 
     loop {
-      self.sync().await?;
+      self.sync::<T>().await?;
       println!();
       println!();
       println!();
@@ -280,6 +311,41 @@ impl<C: Connection> DDNSController<C> {
     )
     .await?;
     Ok(())
+  }
+
+  async fn build_records<L: ToDNSRecord>(&self, srv_records: Vec<L>, subdomains: &[Subdomain]) -> surrealdb::Result<Vec<DNSRecord>> {
+    let mut records: Vec<DNSRecord> = Vec::with_capacity(srv_records.len());
+    let mut subs_map: HashMap<&str, Subdomain> = subdomains
+        .iter()
+        .map(|s| (s.name(), s.clone()))
+        .collect();
+
+
+    for srv_record in srv_records {
+      let subdomain = subs_map.remove(srv_record.name()).unwrap();  // Must exist
+      let subdomain_cfg = &subdomain.config();
+      let name = subdomain.name().to_string();
+      let address: Vec<IPAddress> = self.db.query(r#"SELECT VALUE ->resolves_to->ip_addresses.* FROM ONLY type::thing("subdomains", $s)"#)
+          .bind(("s", name))
+          .await?
+          .take(0)?;
+      let address = address.get(0).unwrap();
+      records.push(
+        DNSRecord {
+          id: RecordId::from((DNSRecord::TABLE_NAME, subdomain.name())),
+          server_id: srv_record.id().to_string(),
+          content: address.content().to_string(),
+          comment: subdomain_cfg.and_then(|c| c.comment().and_then(|c| Some(c.to_string()))),
+          name: subdomain.name().to_string(),
+          proxied: subdomain_cfg.and_then(|c| *c.proxied()),
+          tags: srv_record.tags().clone(),
+          ttl: subdomain_cfg.and_then(|c| *c.ttl()).unwrap_or(srv_record.ttl()),
+          r#type: if address.version() == 4 { "A".to_string() } else { "AAAA".to_string() },
+          no_delete: !subdomain.delete_ok(),
+        }
+      )
+    }
+    Ok(records)
   }
 }
 
@@ -322,10 +388,6 @@ impl From<surrealdb::Error> for DDNSControllerError {
   }
 }
 
-pub trait DNSClient {
-  fn ensure(&self, record: &DNSRecord) -> Result<(), DNSClientError>;
-  fn ensure_list(&self, list: &[DNSRecord]) -> Result<(), DNSClientError>;
-}
 
 #[derive(Debug)]
 pub enum DNSClientError {

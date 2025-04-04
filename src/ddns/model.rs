@@ -8,7 +8,7 @@ use std::fmt::{Display, Formatter};
 use surrealdb::RecordId;
 
 // Generic, for DB
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct DNSRecord {
   pub id: RecordId,
   pub server_id: String,
@@ -22,7 +22,15 @@ pub struct DNSRecord {
   #[serde(default)]
   pub ttl: u32,
   pub r#type: String,
+  pub no_delete: bool
 }
+
+impl DNSRecord {
+  pub fn set_server_id(&mut self, server_id: String) {
+    self.server_id = server_id;
+  }
+}
+
 
 impl SurrealId for DNSRecord {
   const TABLE_NAME: &'static str = "records";
@@ -110,6 +118,7 @@ impl Subdomain {
   pub fn enable(&mut self) {
     self.enabled = true;
   }
+  /// Returns whether the program is allowed to delete DNS records on IP removal
   pub fn delete_ok(&self) -> bool {
     if let Some(config) = self.config.as_ref() {
       !config.no_delete
@@ -382,6 +391,7 @@ impl IPAddress {
   pub fn enabled(&self) -> bool {
     self.enabled
   }
+  pub fn version(&self) -> u8 { self.version }
 }
 
 impl PartialEq for IPAddress {

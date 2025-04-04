@@ -19,6 +19,7 @@ use crate::ddns::DNSClientError;
 pub use cloudflare::{
   auth::{CloudflareAuth, CloudflareAuthType},
   CFRecord, CloudFlareClient, CloudflareCliCconfig,
+  api
 };
 pub use configuration::cli::CLIConfig;
 pub use http::{HClient, HTTPClient, HTTPClientError};

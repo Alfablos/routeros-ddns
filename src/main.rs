@@ -1,7 +1,7 @@
 use clap::Parser;
 use config::ConfigError;
 use log::LevelFilter;
-use mikrotik_cloudflare::configuration::Source;
+use mikrotik_cloudflare::configuration::{Registrar, Source};
 use mikrotik_cloudflare::ddns::{DDNSController, Interface, Subdomain};
 use mikrotik_cloudflare::{
   configuration, db, routeros, CLIConfig, CloudFlareClient, CloudflareAuth, HTTPClient,
@@ -19,6 +19,8 @@ use surrealdb::{
   opt::auth::{Database, Root},
   Surreal,
 };
+use mikrotik_cloudflare::api::CFRecordResponse;
+
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -74,17 +76,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   let mut ddns_client =
     DDNSController::new(&db, ros_client, cf_client, with_annotations, source_mapping).await?;
-  ddns_client.sync().await?;
 
   let with_loop = config.get_bool("loop").unwrap();
+  let registrar = config.get::<Registrar>("registrar").unwrap();
+  
+  let sync = match registrar {
+    Registrar::CloudFlare => ddns_client.sync::<CFRecordResponse>()
+  };
+  
+  let r#loop = match registrar {
+    Registrar::CloudFlare => ddns_client.r#loop::<CFRecordResponse>()
+  };
 
-  if with_loop {
-    ddns_client
-      .r#loop()
+  if with_loop { 
+    r#loop
       .await
       .map_err(|e| format!("Error iterating routine: {e}."))?
   } else {
-    ddns_client.sync().await?;
+    sync.await?;
     // And then update cloudflare
   }
 

@@ -591,13 +591,14 @@ pub async fn init<'a, C: Connection>(
   let mut q = q
       // Records: pairs with DNSRecord
       .query(r#"DEFINE TABLE OVERWRITE records SCHEMAFULL"#)
-      .query(r#"DEFINE FIELD OVERWRITE cf_id ON TABLE records TYPE string"#)
+      .query(r#"DEFINE FIELD OVERWRITE server_id ON TABLE records TYPE string"#)
       .query(r#"DEFINE FIELD OVERWRITE content ON TABLE records TYPE string ASSERT $value.is_ip()"#)
       .query(r#"DEFINE FIELD OVERWRITE name ON TABLE records TYPE string ASSERT $value.is_domain()"#)
-      .query(r#"DEFINE FIELD OVERWRITE proxied ON TABLE records TYPE bool"#)
+      .query(r#"DEFINE FIELD OVERWRITE proxied ON TABLE records TYPE option<bool>"#)
       // TTL not optional since the code will provide a default depending on the registrar defaults
       .query(r#"DEFINE FIELD OVERWRITE ttl ON TABLE records TYPE number ASSERT ($value == 1 || $value in 60..=86400)"#) // TODO: this values are specific to Cloudflare, manage this though the client
       .query(r#"DEFINE FIELD OVERWRITE comment ON TABLE records TYPE option<string>"#)
+      .query(r#"DEFINE FIELD OVERWRITE tags ON TABLE records TYPE array<string>"#)
       .query(r#"DEFINE FIELD OVERWRITE type ON TABLE records TYPE string"#)
       .query(r#"DEFINE FIELD OVERWRITE no_delete ON TABLE records TYPE bool"#)
       
@@ -638,7 +639,7 @@ pub async fn init<'a, C: Connection>(
       .query("DEFINE INDEX OVERWRITE unique_has_ip ON TABLE has_ip FIELDS key UNIQUE")
       
       // ResolvesTo
-      .query("DEFINE TABLE OVERWRITE resolves_to TYPE RELATION FROM records | subdomains TO ip_addresses")
+      .query("DEFINE TABLE OVERWRITE resolves_to TYPE RELATION FROM subdomains TO ip_addresses")
       .query("DEFINE FIELD OVERWRITE key ON TABLE resolves_to VALUE <string>[in, out].sort()")
       .query("DEFINE INDEX OVERWRITE unique_resolves_to ON TABLE resolves_to FIELDS key UNIQUE")
   

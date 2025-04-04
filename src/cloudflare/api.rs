@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use surrealdb::RecordId;
 
-use crate::ddns::{model::DNSRecord, CanResolveTo};
+use crate::ddns::{model::DNSRecord, CanResolveTo, ToDNSRecord};
 
 pub trait CloudflareResult {}
 impl CloudflareResult for CFRecordResponse {}
@@ -95,8 +95,32 @@ pub struct CFRecordResponse {
 }
 
 impl CFRecordResponse {
+  pub fn id(&self) -> &str {
+    &self.id
+  }
   pub fn r#type(&self) -> &str {
     &self.r#type
+  }
+  pub fn name(&self) -> &str { &self.name }
+  pub fn tags(&self) -> &Vec<String> { &self.tags }
+  pub fn ttl(&self) -> u32 { self.ttl }
+}
+
+impl ToDNSRecord for CFRecordResponse {
+  fn id(&self) -> &str {
+    &self.id
+  }
+
+  fn name(&self) -> &str {
+    &self.name
+  }
+
+  fn tags(&self) -> &Vec<String> {
+    &self.tags
+  }
+
+  fn ttl(&self) -> u32 {
+    self.ttl
   }
 }
 
@@ -128,6 +152,7 @@ impl From<CFRecordResponse> for DNSRecord {
       tags,
       ttl,
       r#type,
+      no_delete: true
     }
   }
 }

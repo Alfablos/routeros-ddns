@@ -8,7 +8,7 @@ use indexmap::IndexMap;
 use std::fmt::Display;
 use std::str::FromStr;
 
-mod api;
+pub mod api;
 pub mod auth;
 mod client;
 

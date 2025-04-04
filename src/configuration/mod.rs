@@ -25,6 +25,11 @@ use surrealdb::{Connection, Surreal};
 pub mod cli;
 use crate::parser::{parse_interface_mapping, DomainParser};
 
+#[derive(Deserialize)]
+pub enum Registrar {
+  CloudFlare
+}
+
 /// CLI > Annotation > File > Env
 #[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]
 pub enum Source {
@@ -133,6 +138,7 @@ pub fn from_cli(
     // No set_override_option here because the From<ROSCLIConfig> for IndexMap<String,String> trait is
     // implemented in such a way that None values are never written (no empty string of course)
     .set_override("routeros_authentication", routeros_auth)?
+      .set_override_option("registrar", cloudflare_auth.as_ref().and_then(|_| Some("Cloudflare")))? // Will change on adding more!
     .set_override_option("cloudflare_authentication", cloudflare_auth)?
     .set_override_option(
       "annotations_support",
@@ -148,7 +154,6 @@ pub fn from_cli(
     .set_override_option("database.namespace", db_namespace)?
     .set_override_option("database.name", db_name)?
     .set_override_option("database.auth_type", db_auth_type)?;
-  // .set_override("interface_mapping", mappings)?;
 
   Ok((config.build()?, mapping))
 }
@@ -215,7 +220,7 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
   };
 
   // API Token authentication will be preferred
-  let whatever_auth_config = cloudflare_api_token_mapping.or(cloudflare_global_api_key_mapping);
+  let whatever_cloudflare_auth_config = cloudflare_api_token_mapping.or(cloudflare_global_api_key_mapping);
 
   let env_domain_mappings = std::env::var("INTERFACE_MAPPING").ok();
   let mapping = if env_domain_mappings.is_some() {
@@ -255,7 +260,8 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
       std::env::var("ROUTEROS_PASSWORD").ok(),
     )
     .unwrap()
-    .set_override_option("cloudflare_authentication", whatever_auth_config.ok())?
+    .set_override_option("registrar", whatever_cloudflare_auth_config.as_ref().and_then(|_| Ok(Some("Cloudflare"))).ok())? // Will change on adding more!
+    .set_override_option("cloudflare_authentication", whatever_cloudflare_auth_config.ok())?
     .set_override_option("annotations_support", annotations_support)?
     .set_override_option("loop", r#loop)?
     .set_override_option("database.type", database_type)?
@@ -371,6 +377,9 @@ pub fn check_config(config: &Config) -> Result<(), ConfigError> {
     return Err(ConfigError::NotFound("routeros_authentication".to_string()));
   }
 
+  /*
+    THIS will change if new registrars are added!
+  */
   if config.get_table("cloudflare_authentication").is_err() {
     log::error!("Unable to get table for cloudflare_authentication");
     return Err(ConfigError::NotFound(
