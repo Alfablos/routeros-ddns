@@ -23,16 +23,11 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub(crate) mod model;
 
-pub trait DNSClientNoInit {
-  type Output: DNSClient;
-  async fn consolidate(&self) -> Result<Self::Output, DNSClientError>;
-}
 
-pub trait DNSClient {
-  type RecordOutput: ToDNSRecord;
+pub trait DNSClient<R: ToDNSRecord> {
   // fn ensure(&self, record: &DNSRecord) -> Result<(), DNSClientError>;
   // fn ensure_list(&self, list: &[DNSRecord]) -> Result<(), DNSClientError>;
-  async fn to_records(&self, subdomains: &[Subdomain]) -> Result<Vec<Self::RecordOutput>, DNSClientError>;
+  async fn to_records(&self, subdomains: &[Subdomain]) -> Result<Vec<R>, DNSClientError>;
 }
 
 pub trait ToDNSRecord {
@@ -43,30 +38,36 @@ pub trait ToDNSRecord {
 }
 
 
-pub struct DDNSController<C: Connection, D: DNSClient> {
+pub struct DDNSController<C, R, D>
+where
+    C: Connection,
+    D: DNSClient<R>,
+    R: ToDNSRecord
+{
   annotations_support: bool,
 
   db: Arc<Surreal<C>>,
   ros_client: ROSClient,
   dns_client: Arc<D>,
   env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
+  phantom_r: R
 }
 
-impl<C: Connection, D: DNSClient> DDNSController<C, D> {
-  pub async fn new<N: DNSClientNoInit>(
+impl<C: Connection, R: ToDNSRecord, D: DNSClient<R>> DDNSController<C, R, D> {
+  pub async fn new(
     db: &Arc<Surreal<C>>,
     ros_client: ROSClient,
-    mut dns_client: N,
+    dns_client: Arc<D<R>>,
     annotations_support: bool,
     env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
-  ) -> Result<DDNSController<C, D>, crate::Error> {
-    let dns_client = Arc::new(dns_client.consolidate().await?);
+  ) -> Result<DDNSController<C, D, R>, crate::Error> {
     Ok(DDNSController {
       annotations_support,
       db: Arc::clone(db),
       ros_client,
       dns_client,
       env_cli_mapping,
+      phantom_r: Default::default()
     })
   }
 

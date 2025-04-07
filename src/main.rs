@@ -2,7 +2,7 @@ use clap::Parser;
 use config::ConfigError;
 use log::LevelFilter;
 use mikrotik_cloudflare::configuration::{Registrar, Source};
-use mikrotik_cloudflare::ddns::{DDNSController, Interface, Subdomain};
+use mikrotik_cloudflare::ddns::{DDNSController, DNSClient, DNSClientNoInit, Interface, Subdomain};
 use mikrotik_cloudflare::{
   configuration, db, routeros, CLIConfig, CloudFlareClient, CloudflareAuth, HTTPClient,
 };
@@ -68,24 +68,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let db_config = configuration::parse_db_config(db_config)?;
   let db = db::from_config(db_config).await?;
 
-  let cloudflare_auth = CloudflareAuth::try_from(&config)?;
-  let cf_client = CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
   // ROS Client
   let ros_auth = ROSAuth::try_from(&config)?;
   let ros_client = ROSClient::new(ros_auth)?;
 
-  let mut ddns_client =
+
+  let registrar = config.get::<Registrar>("registrar").unwrap();
+  
+  let dns_client: Arc<dyn DNSClient> = match &registrar {
+    Registrar::CloudFlare => {
+      let cloudflare_auth = CloudflareAuth::try_from(&config)?;
+      let uninit_client = CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
+      Arc::new(uninit_client.consolidate().await?)
+    }
+  };
+  
+  let mut ddns_controller =
     DDNSController::new(&db, ros_client, cf_client, with_annotations, source_mapping).await?;
 
   let with_loop = config.get_bool("loop").unwrap();
-  let registrar = config.get::<Registrar>("registrar").unwrap();
   
   let sync = match registrar {
-    Registrar::CloudFlare => ddns_client.sync::<CFRecordResponse>()
+    Registrar::CloudFlare => ddns_controller.sync::<CFRecordResponse>()
   };
   
   let r#loop = match registrar {
-    Registrar::CloudFlare => ddns_client.r#loop::<CFRecordResponse>()
+    Registrar::CloudFlare => ddns_controller.r#loop::<CFRecordResponse>()
   };
 
   if with_loop { 

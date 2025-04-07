@@ -1,7 +1,7 @@
 use crate::cloudflare::api::{CFRecord, CFRecordResponse, CFResponse};
 use crate::cloudflare::{auth, CLOUDFLARE_ZONES_BASEURL};
 use crate::db::SurrealId;
-use crate::ddns::{DNSClient, DNSClientError, DNSClientNoInit, Subdomain};
+use crate::ddns::{DNSClient, DNSClientError, Subdomain, ToDNSRecord};
 use crate::http::HTTPClient;
 use crate::{DNSRecord, HClient};
 use auth::{CloudflareAuth, NoZones, WithZones, Zone};
@@ -29,15 +29,7 @@ impl CloudFlareClient<NoZones> {
       phantom_data: Default::default(),
     }
   }
-
-
-  // pub async fn list_records() ->
-}
-
-impl DNSClientNoInit for CloudFlareClient<NoZones> {
-  type Output = CloudFlareClient<WithZones>;
-
-  async fn consolidate(&self) -> Result<Self::Output, DNSClientError> {
+  pub async fn consolidate(&self) -> Result<CloudFlareClient<WithZones>, DNSClientError> {
     Ok(CloudFlareClient {
       auth: self.auth.clone().build_zones(&self.inner).await?,
       inner: self.inner.clone(),
@@ -47,12 +39,11 @@ impl DNSClientNoInit for CloudFlareClient<NoZones> {
 }
 
 impl DNSClient for CloudFlareClient<WithZones> {
-  type Output = Vec<CFRecordResponse>;
 
-  async fn to_records(
+  async fn to_records<R: ToDNSRecord>(
     &self,
     subdomains: &[Subdomain],
-  ) -> Result<Vec<CFRecordResponse>, DNSClientError> {
+  ) -> Result<Vec<R>, DNSClientError> {
     let mut sz_mapping: HashMap<String, Vec<String>> = HashMap::new();
     let mut records: Vec<CFRecordResponse> = Vec::with_capacity(subdomains.len());
 
