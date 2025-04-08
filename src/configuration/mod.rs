@@ -25,20 +25,20 @@ use surrealdb::opt::IntoQuery;
 use surrealdb::{Connection, Surreal};
 
 pub mod cli;
-use crate::parser::{parse_interface_mapping, DomainParser};
+use crate::parser::parse_interface_mapping;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[serde(try_from = "String")]
 pub enum Registrar {
   CloudFlare
 }
 
-impl FromStr for Registrar {
-  type Err = RegistrarError;
+impl TryFrom<String> for Registrar {
+  type Error = RegistrarError;
 
-  fn from_str(s: &str) -> Result<Self, Self::Err> {
-    let registrar_lower = s.to_lowercase();
-    match registrar_lower.as_str() {
+  fn try_from(value: String) -> Result<Self, Self::Error> {
+    match value.to_ascii_lowercase().as_str() {
       "cloudflare" => Ok(Self::CloudFlare),
       s => Err(RegistrarError::NoSuchRegistrar(s.to_string()))
     }
@@ -53,13 +53,13 @@ pub enum RegistrarError {
 impl Display for RegistrarError {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     match &self {
-      RegistrarError::NoSuchRegistrar(s) => write!(f, "No such registrar: {s}")
-    }    
+      RegistrarError::NoSuchRegistrar(s) => write!(f, "Unsupported registrar: {s}")
+    }
   }
 }
 
 impl std::error::Error for RegistrarError {
-  
+
 }
 
 /// CLI > Annotation > File > Env

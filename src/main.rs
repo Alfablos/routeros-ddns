@@ -72,10 +72,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let ros_auth = ROSAuth::try_from(&config)?;
   let ros_client = ROSClient::new(ros_auth)?;
 
-
-  let registrar: Registrar = Registrar::from_str(&config.get_string("registrar").unwrap()).unwrap();
+  let registrar: &Registrar = &config.get::<Registrar>("registrar").unwrap();
   
-  let dns_client: Arc<dyn DNSClient> = match &registrar {
+  let dns_client: Arc<dyn DNSClient> = match registrar {
     Registrar::CloudFlare => {
       let cloudflare_auth = CloudflareAuth::try_from(&config)?;
       let uninit_client = CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
