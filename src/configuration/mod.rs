@@ -1,3 +1,4 @@
+use std::ascii::AsciiExt;
 use crate::cloudflare::auth::{CloudflareAuth, CloudflareAuthType};
 use crate::cloudflare::{auth::NoZones, CloudflareCliCconfig};
 use crate::configuration::cli::CLIConfig;
@@ -16,6 +17,7 @@ use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::env;
 use std::fmt::{format, Display, Formatter};
 use std::ops::Deref;
+use std::str::FromStr;
 use std::sync::Arc;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::auth::{Database, Namespace, Root};
@@ -26,8 +28,38 @@ pub mod cli;
 use crate::parser::{parse_interface_mapping, DomainParser};
 
 #[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Registrar {
   CloudFlare
+}
+
+impl FromStr for Registrar {
+  type Err = RegistrarError;
+
+  fn from_str(s: &str) -> Result<Self, Self::Err> {
+    let registrar_lower = s.to_lowercase();
+    match registrar_lower.as_str() {
+      "cloudflare" => Ok(Self::CloudFlare),
+      s => Err(RegistrarError::NoSuchRegistrar(s.to_string()))
+    }
+  }
+}
+
+#[derive(Debug)]
+pub enum RegistrarError {
+  NoSuchRegistrar(String)
+}
+
+impl Display for RegistrarError {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    match &self {
+      RegistrarError::NoSuchRegistrar(s) => write!(f, "No such registrar: {s}")
+    }    
+  }
+}
+
+impl std::error::Error for RegistrarError {
+  
 }
 
 /// CLI > Annotation > File > Env

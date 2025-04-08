@@ -22,5 +22,6 @@ ipnetwork = { version = "0.21", default-features = false }
 lazy_static = { version = "1", default-features = false }
 surrealdb = { version = "2", default-features = false, features = ["kv-mem", "protocol-ws"] }
 futures = { version = "0.3", default-features = false }
+async-trait = "0.1"
 
 

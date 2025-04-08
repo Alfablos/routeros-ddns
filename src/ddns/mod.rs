@@ -18,16 +18,16 @@ use std::fmt::{write, Display, Formatter};
 use std::sync::Arc;
 use surrealdb::method::Stream;
 use surrealdb::{Action, Connection, Error, RecordId, Surreal};
-use surrealdb::error::Db;
+use async_trait::async_trait;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub(crate) mod model;
 
-
-pub trait DNSClient<R: ToDNSRecord> {
+#[async_trait]
+pub trait DNSClient {
   // fn ensure(&self, record: &DNSRecord) -> Result<(), DNSClientError>;
   // fn ensure_list(&self, list: &[DNSRecord]) -> Result<(), DNSClientError>;
-  async fn to_records(&self, subdomains: &[Subdomain]) -> Result<Vec<R>, DNSClientError>;
+  async fn to_records(&self, subdomains: &[Subdomain]) -> Result<Vec<Box<dyn ToDNSRecord + Send>>, DNSClientError>;
 }
 
 pub trait ToDNSRecord {
@@ -38,40 +38,33 @@ pub trait ToDNSRecord {
 }
 
 
-pub struct DDNSController<C, R, D>
-where
-    C: Connection,
-    D: DNSClient<R>,
-    R: ToDNSRecord
-{
+pub struct DDNSController<C: Connection, D: DNSClient + ?Sized> {
   annotations_support: bool,
 
   db: Arc<Surreal<C>>,
   ros_client: ROSClient,
   dns_client: Arc<D>,
   env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
-  phantom_r: R
 }
 
-impl<C: Connection, R: ToDNSRecord, D: DNSClient<R>> DDNSController<C, R, D> {
-  pub async fn new(
+impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
+  pub fn new(
     db: &Arc<Surreal<C>>,
     ros_client: ROSClient,
-    dns_client: Arc<D<R>>,
+    dns_client: Arc<D>,
     annotations_support: bool,
     env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
-  ) -> Result<DDNSController<C, D, R>, crate::Error> {
-    Ok(DDNSController {
+  ) -> DDNSController<C, D> {
+    DDNSController {
       annotations_support,
       db: Arc::clone(db),
       ros_client,
       dns_client,
       env_cli_mapping,
-      phantom_r: Default::default()
-    })
+    }
   }
 
-  pub async fn sync<T: ToDNSRecord>(&mut self) -> Result<(), DDNSControllerError> {
+  pub async fn sync(&mut self) -> Result<(), DDNSControllerError> {
     let router_addresses = self
       .ros_client
       .get_addresses()
@@ -151,12 +144,14 @@ impl<C: Connection, R: ToDNSRecord, D: DNSClient<R>> DDNSController<C, R, D> {
 
     // Fetch existing records from Cloudflare
       log::debug!("Fetching records for subdomains");
-    let existing: Vec<T> =  (&self.dns_client)
+    let existing: Vec<Box<dyn ToDNSRecord + Send>> =  (&self.dns_client)
       .to_records(&enabled_subdomains)
       .await
       .map_err(|e| DDNSControllerError::DNSClientError(e.to_string()))?;
     // And try to insert it. It's ok if it already exists!
 
+    
+    
     let existing_to_records = self.build_records(existing, &enabled_subdomains).await?;
     for r in existing_to_records {
       dbg!(&r);
@@ -172,7 +167,7 @@ impl<C: Connection, R: ToDNSRecord, D: DNSClient<R>> DDNSController<C, R, D> {
     Ok(())
   }
 
-  pub async fn r#loop<T: ToDNSRecord>(&mut self) -> Result<(), DDNSControllerError> {
+  pub async fn r#loop(&mut self) -> Result<(), DDNSControllerError> {
     use tokio::{
       sync::mpsc,
       time::{self, Duration},
@@ -294,7 +289,7 @@ impl<C: Connection, R: ToDNSRecord, D: DNSClient<R>> DDNSController<C, R, D> {
     });
 
     loop {
-      self.sync::<T>().await?;
+      self.sync().await?;
       println!();
       println!();
       println!();
@@ -314,7 +309,7 @@ impl<C: Connection, R: ToDNSRecord, D: DNSClient<R>> DDNSController<C, R, D> {
     Ok(())
   }
 
-  async fn build_records<L: ToDNSRecord>(&self, srv_records: Vec<L>, subdomains: &[Subdomain]) -> surrealdb::Result<Vec<DNSRecord>> {
+  async fn build_records<L: ToDNSRecord + Send + ?Sized>(&self, srv_records: Vec<Box<L>>, subdomains: &[Subdomain]) -> surrealdb::Result<Vec<DNSRecord>> {
     let mut records: Vec<DNSRecord> = Vec::with_capacity(srv_records.len());
     let mut subs_map: HashMap<&str, Subdomain> = subdomains
         .iter()

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::marker::PhantomData;
 use std::sync::Arc;
+use async_trait::async_trait;
 use surrealdb::rpc::format::cbor::res;
 use surrealdb::{Connection, Error, RecordId, Surreal};
 
@@ -38,14 +39,15 @@ impl CloudFlareClient<NoZones> {
   }
 }
 
-impl DNSClient for CloudFlareClient<WithZones> {
 
-  async fn to_records<R: ToDNSRecord>(
+#[async_trait]
+impl DNSClient for CloudFlareClient<WithZones> {
+  async fn to_records(
     &self,
     subdomains: &[Subdomain],
-  ) -> Result<Vec<R>, DNSClientError> {
+  ) -> Result<Vec<Box<dyn ToDNSRecord + Send>>, DNSClientError> {
     let mut sz_mapping: HashMap<String, Vec<String>> = HashMap::new();
-    let mut records: Vec<CFRecordResponse> = Vec::with_capacity(subdomains.len());
+    let mut records: Vec<Box<dyn ToDNSRecord + Send>> = Vec::with_capacity(subdomains.len());
 
     for sub in subdomains {
       // First check if we have credentials
@@ -93,8 +95,8 @@ impl DNSClient for CloudFlareClient<WithZones> {
         records.extend(cf_records
             .into_iter()
             .filter(|r| ["A", "AAAA"].contains(&r.r#type()))
-            .map(|r| r.clone())
-            .collect::<Vec<CFRecordResponse>>());
+            .map(|r| Box::new(r.clone()) as Box<dyn ToDNSRecord + Send>)
+            .collect::<Vec<Box<dyn ToDNSRecord + Send>>>());
 
       }
     }
