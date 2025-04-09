@@ -1,4 +1,3 @@
-use std::any::Any;
 use crate::cloudflare::auth::{NoZones, WithZones};
 use crate::configuration::Source;
 use crate::configuration::Source::{Env, File, CLI};
@@ -8,17 +7,18 @@ pub use crate::ddns::model::{
 };
 use crate::routeros::{ROSAuth, ROSClient};
 use crate::{db, CloudFlareClient, DNSRecord, HTTPClientError};
+use async_trait::async_trait;
 use config::{ConfigError, Map, Value};
 use futures::StreamExt;
 use log::error;
 use serde::{Deserialize, Serialize};
+use std::any::Any;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{write, Display, Formatter};
 use std::sync::Arc;
 use surrealdb::method::Stream;
 use surrealdb::{Action, Connection, Error, RecordId, Surreal};
-use async_trait::async_trait;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub(crate) mod model;
@@ -27,20 +27,27 @@ pub(crate) mod model;
 pub trait DNSClient {
   // fn ensure(&self, record: &DNSRecord) -> Result<(), DNSClientError>;
   // fn ensure_list(&self, list: &[DNSRecord]) -> Result<(), DNSClientError>;
-  async fn to_records(&self, subdomains: &[Subdomain]) -> Result<Vec<Box<dyn ToDNSRecord + Send>>, DNSClientError>;
+  async fn to_records(
+    &self,
+    subdomains: &[Subdomain],
+  ) -> Result<Vec<Box<dyn ToDNSRecord + Send>>, DNSClientError>;
+  async fn create(&self, subdomains: &[(Subdomain, IPAddress)]) -> Result<Vec<Box<dyn ToDNSRecord + Send>>, DNSClientError>;
 }
 
 pub trait ToDNSRecord {
   fn id(&self) -> &str;
   fn name(&self) -> &str;
+  fn content(&self) -> &str;
   fn tags(&self) -> &Vec<String>;
   fn ttl(&self) -> u32;
+  fn proxied(&self) -> &Option<bool>;
+  fn r#type(&self) -> &String;
+  fn comment(&self) -> Option<&String>;
 }
-
 
 pub struct DDNSController<C: Connection, D: DNSClient + ?Sized> {
   annotations_support: bool,
-
+  // rate_limiter:
   db: Arc<Surreal<C>>,
   ros_client: ROSClient,
   dns_client: Arc<D>,
@@ -136,33 +143,73 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
     db::sync_interface_mapping(Arc::clone(&self.db), &self.env_cli_mapping).await?;
     db::sync_interface_mapping(Arc::clone(&self.db), &annotations_mapping).await?;
 
-    let enabled_subdomains: Vec<Subdomain> = self.db
-        .query(r#"SELECT * from type::table($st) WHERE enabled == true"#)
-        .bind(("st", Subdomain::TABLE_NAME))
-        .await?
-        .take(0)?;
+    let enabled_subdomains: Vec<Subdomain> = self
+      .db
+      .query(r#"SELECT * from type::table($st) WHERE enabled == true"#)
+      .bind(("st", Subdomain::TABLE_NAME))
+      .await?
+      .take(0)?;
 
-    // Fetch existing records from Cloudflare
-      log::debug!("Fetching records for subdomains");
-    let existing: Vec<Box<dyn ToDNSRecord + Send>> =  (&self.dns_client)
+    // Fetch existing records from Cloudflare and convert them to DB records
+    log::debug!("Fetching records for subdomains");
+    let existing: Vec<Box<dyn ToDNSRecord + Send>> = (&self.dns_client)
       .to_records(&enabled_subdomains)
       .await
       .map_err(|e| DDNSControllerError::DNSClientError(e.to_string()))?;
     // And try to insert it. It's ok if it already exists!
 
-    
-    
-    let existing_to_records = self.build_records(existing, &enabled_subdomains).await?;
+
+    let existing_to_records = self.reconcile_records(existing, &enabled_subdomains).await?;
+
+    let existing_string: HashSet<String> = existing_to_records.iter()
+        .map(|r| r.name.clone())
+        .collect();
+
     for r in existing_to_records {
       dbg!(&r);
-      let res = self.db.insert::<Option<DNSRecord>>(r.id())
-          .content(r)
-          .await;
+      let res = self.db.insert::<Option<DNSRecord>>(r.id()).content(r).await;
       if res.is_err() {
         eprintln!("{}", res.unwrap_err().to_string())
       }
     }
 
+
+    // Have the DNS client create non-existing records
+    let subs_to_create: Vec<&Subdomain> = enabled_subdomains.iter()
+        .filter(|s| ! ! existing_string.contains(s.name()))
+        .collect();
+
+    let mut to_create: Vec<(Subdomain, IPAddress)> = Vec::with_capacity(subs_to_create.len());
+    
+    for sub in subs_to_create {
+      let address: Option<IPAddress> = (&self.db).query(format!(r#"SELECT ->resolves_to->ip_addresses.* as address FROM ONLY type::thing("{}", "{}")"#, Subdomain::TABLE_NAME, sub.name()))
+          .await?
+          .take("address")?;
+      if address.is_none() {
+        log::error!("Could not find address for domain {}. This shouldn't have happened.", sub.name());
+        continue
+      }
+      to_create.push((sub.clone(), address.unwrap()));
+    }
+
+    let created = self.dns_client.create(&to_create).await
+        .map_err(|e| DDNSControllerError::DNSClientError(e.to_string()))?
+        .into_iter()
+        .map(DNSRecord::from);
+    
+    // write on db
+    for record in created {
+      let name = record.id().key().to_string();
+      if let Err(e) = (&self.db).create::<Option<DNSRecord>>(record.id())
+          .content(record)
+          .await {
+        log::error!("Error inserting record in DB after creation on server: {e}");
+        continue
+      }
+      log::debug!("Created Record for {} in the database.", name)
+    }
+
+    
 
     Ok(())
   }
@@ -309,37 +356,49 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
     Ok(())
   }
 
-  async fn build_records<L: ToDNSRecord + Send + ?Sized>(&self, srv_records: Vec<Box<L>>, subdomains: &[Subdomain]) -> surrealdb::Result<Vec<DNSRecord>> {
+  /// Builds DNSRecords starting from a response from the server.
+  /// It cannot blindly create a DNSRecord, it has to compare what's
+  /// already present with our desired configuration for that subdomain
+  async fn reconcile_records<R: ToDNSRecord + Send + ?Sized>(
+    &self,
+    srv_records: Vec<Box<R>>,
+    subdomains: &[Subdomain],
+  ) -> surrealdb::Result<Vec<DNSRecord>> {
     let mut records: Vec<DNSRecord> = Vec::with_capacity(srv_records.len());
-    let mut subs_map: HashMap<&str, Subdomain> = subdomains
-        .iter()
-        .map(|s| (s.name(), s.clone()))
-        .collect();
-
+    let mut subs_map: HashMap<&str, Subdomain> =
+      subdomains.iter().map(|s| (s.name(), s.clone())).collect();
 
     for srv_record in srv_records {
-      let subdomain = subs_map.remove(srv_record.name()).unwrap();  // Must exist
+      let subdomain = subs_map.remove(srv_record.name()).unwrap(); // Must exist
       let subdomain_cfg = &subdomain.config();
       let name = subdomain.name().to_string();
-      let address: Vec<IPAddress> = self.db.query(r#"SELECT VALUE ->resolves_to->ip_addresses.* FROM ONLY type::thing("subdomains", $s)"#)
-          .bind(("s", name))
-          .await?
-          .take(0)?;
+      let address: Vec<IPAddress> = self
+        .db
+        .query(
+          r#"SELECT VALUE ->resolves_to->ip_addresses.* FROM ONLY type::thing("subdomains", $s)"#,
+        )
+        .bind(("s", name))
+        .await?
+        .take(0)?;
       let address = address.get(0).unwrap();
-      records.push(
-        DNSRecord {
-          id: RecordId::from((DNSRecord::TABLE_NAME, subdomain.name())),
-          server_id: srv_record.id().to_string(),
-          content: address.content().to_string(),
-          comment: subdomain_cfg.and_then(|c| c.comment().and_then(|c| Some(c.to_string()))),
-          name: subdomain.name().to_string(),
-          proxied: subdomain_cfg.and_then(|c| *c.proxied()),
-          tags: srv_record.tags().clone(),
-          ttl: subdomain_cfg.and_then(|c| *c.ttl()).unwrap_or(srv_record.ttl()),
-          r#type: if address.version() == 4 { "A".to_string() } else { "AAAA".to_string() },
-          no_delete: !subdomain.delete_ok(),
-        }
-      )
+      records.push(DNSRecord {
+        id: RecordId::from((DNSRecord::TABLE_NAME, subdomain.name())),
+        server_id: srv_record.id().to_string(),
+        content: address.content().to_string(),
+        comment: subdomain_cfg.and_then(|c| c.comment().and_then(|c| Some(c.to_string()))),
+        name: subdomain.name().to_string(),
+        proxied: subdomain_cfg.and_then(|c| *c.proxied()),
+        tags: srv_record.tags().clone(),
+        ttl: subdomain_cfg
+          .and_then(|c| *c.ttl())
+          .unwrap_or(srv_record.ttl()),
+        r#type: if address.version() == 4 {
+          "A".to_string()
+        } else {
+          "AAAA".to_string()
+        },
+        no_delete: !subdomain.delete_ok(),
+      })
     }
     Ok(records)
   }
@@ -383,7 +442,6 @@ impl From<surrealdb::Error> for DDNSControllerError {
     Self::DatabaseError(value)
   }
 }
-
 
 #[derive(Debug)]
 pub enum DNSClientError {

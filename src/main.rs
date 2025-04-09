@@ -1,6 +1,7 @@
 use clap::Parser;
 use config::ConfigError;
 use log::LevelFilter;
+use mikrotik_cloudflare::api::CFRecordResponse;
 use mikrotik_cloudflare::configuration::{Registrar, Source};
 use mikrotik_cloudflare::ddns::{DDNSController, DNSClient, Interface, Subdomain};
 use mikrotik_cloudflare::{
@@ -19,8 +20,6 @@ use surrealdb::{
   opt::auth::{Database, Root},
   Surreal,
 };
-use mikrotik_cloudflare::api::CFRecordResponse;
-
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -73,24 +72,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let ros_client = ROSClient::new(ros_auth)?;
 
   let registrar: &Registrar = &config.get::<Registrar>("registrar").unwrap();
-  
+
   let dns_client: Arc<dyn DNSClient> = match registrar {
     Registrar::CloudFlare => {
       let cloudflare_auth = CloudflareAuth::try_from(&config)?;
-      let uninit_client = CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
+      let uninit_client =
+        CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
       Arc::new(uninit_client.consolidate().await?)
     }
   };
-  
-  let mut ddns_controller =
-    DDNSController::new(&db, ros_client, dns_client, with_annotations, source_mapping);
+
+  let mut ddns_controller = DDNSController::new(
+    &db,
+    ros_client,
+    dns_client,
+    with_annotations,
+    source_mapping,
+  );
 
   let with_loop = config.get_bool("loop").unwrap();
-  
 
-  if with_loop { 
+  if with_loop {
     ddns_controller
-        .r#loop()
+      .r#loop()
       .await
       .map_err(|e| format!("Error iterating routine: {e}."))?
   } else {

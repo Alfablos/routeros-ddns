@@ -1,11 +1,11 @@
 use crate::configuration::Source;
 use crate::db::SurrealId;
-use crate::CFRecord;
 use serde::{Deserialize, Serialize};
 use std::arch::x86_64::__get_cpuid_max;
 use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 use surrealdb::RecordId;
+use crate::ddns::ToDNSRecord;
 
 // Generic, for DB
 #[derive(Serialize, Deserialize, Debug)]
@@ -22,15 +22,17 @@ pub struct DNSRecord {
   #[serde(default)]
   pub ttl: u32,
   pub r#type: String,
-  pub no_delete: bool
+  pub no_delete: bool,
 }
 
 impl DNSRecord {
   pub fn set_server_id(&mut self, server_id: String) {
     self.server_id = server_id;
   }
+  pub fn set_no_delete(&mut self, no_delete: bool) {
+    self.no_delete = no_delete
+  }
 }
-
 
 impl SurrealId for DNSRecord {
   const TABLE_NAME: &'static str = "records";
@@ -39,6 +41,25 @@ impl SurrealId for DNSRecord {
     &self.id
   }
 }
+
+
+impl From<Box<dyn ToDNSRecord + Send>> for DNSRecord {
+  fn from(value: Box<dyn ToDNSRecord + Send>) -> Self {
+    Self {
+      id: RecordId::from((DNSRecord::TABLE_NAME, value.name())),
+      server_id: value.id().to_string(),
+      content: value.content().to_string(),
+      comment: value.comment().and_then(|c| Some(c.to_string())),
+      name: value.name().to_string(),
+      proxied: value.proxied().clone(),
+      tags: value.tags().clone(),
+      ttl: value.ttl(),
+      r#type: value.r#type().to_string(),
+      no_delete: true,  // Placeholder must be set manually according to the subdomain configuration
+    }
+  }
+}
+
 
 #[derive(serde::Serialize, Deserialize, Debug, Clone, Eq, Hash)]
 pub struct Subdomain {
@@ -391,7 +412,9 @@ impl IPAddress {
   pub fn enabled(&self) -> bool {
     self.enabled
   }
-  pub fn version(&self) -> u8 { self.version }
+  pub fn version(&self) -> u8 {
+    self.version
+  }
 }
 
 impl PartialEq for IPAddress {
@@ -494,9 +517,9 @@ impl SurrealId for ResolvesTo {
 impl ResolvesTo {
   pub fn new<R: CanResolveTo>(entity: &R, address: &IPAddress) -> Result<Self, String> {
     let entity_table = entity.table();
-    if ![CFRecord::TABLE_NAME, Subdomain::TABLE_NAME].contains(&entity_table) {
+    if ! Subdomain::TABLE_NAME.eq(entity_table) {
       return Err(format!(
-                "Cannot create relation `resolves_to` between IP addresses and {entity_table}, only CFRecords and Subdomains are allowed as IN"
+                "Cannot create relation `resolves_to` between IP addresses and {entity_table}, only Subdomains are allowed as IN"
             ));
     }
     Ok(Self {

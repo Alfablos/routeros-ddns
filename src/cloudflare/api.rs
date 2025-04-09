@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use surrealdb::RecordId;
 
-use crate::ddns::{model::DNSRecord, CanResolveTo, ToDNSRecord};
+use crate::ddns::{model::DNSRecord, CanResolveTo, Subdomain, ToDNSRecord};
 
 pub trait CloudflareResult {}
 impl CloudflareResult for CFRecordResponse {}
@@ -101,9 +101,15 @@ impl CFRecordResponse {
   pub fn r#type(&self) -> &str {
     &self.r#type
   }
-  pub fn name(&self) -> &str { &self.name }
-  pub fn tags(&self) -> &Vec<String> { &self.tags }
-  pub fn ttl(&self) -> u32 { self.ttl }
+  pub fn name(&self) -> &str {
+    &self.name
+  }
+  pub fn tags(&self) -> &Vec<String> {
+    &self.tags
+  }
+  pub fn ttl(&self) -> u32 {
+    self.ttl
+  }
 }
 
 impl ToDNSRecord for CFRecordResponse {
@@ -115,12 +121,28 @@ impl ToDNSRecord for CFRecordResponse {
     &self.name
   }
 
+  fn content(&self) -> &str {
+    &self.content
+  }
+
   fn tags(&self) -> &Vec<String> {
     &self.tags
   }
 
   fn ttl(&self) -> u32 {
     self.ttl
+  }
+
+  fn proxied(&self) -> &Option<bool> {
+    &self.proxied
+  }
+
+  fn r#type(&self) -> &String {
+    &self.r#type
+  }
+
+  fn comment(&self) -> Option<&String> {
+    self.comment.as_ref()
   }
 }
 
@@ -152,115 +174,24 @@ impl From<CFRecordResponse> for DNSRecord {
       tags,
       ttl,
       r#type,
-      no_delete: true
+      no_delete: true,
     }
   }
 }
 
-// #[derive(Serialize)]
-// pub struct CFRecordRequest {
-//   id: String,
-//   content: String,
-//   comment: Option<String>,
-//   name: String,
-//   proxied: Option<bool>,
-//   #[serde(default)]
-//   tags: Vec<String>,
-//   #[serde(default)]
-//   ttl: u32,
-//   r#type: String,
-// }
-//
-// // Records are read from the database and the Cloudflare client must know how to turn them (generic entities) into a proper
-// impl From<DNSRecord> for CFRecordRequest {
-//   fn from(record: DNSRecord) -> Self {
-//     let DNSRecord { id, server_id, content, comment, name, proxied, tags, ttl, r#type } = record;
-//     Self {
-//       id: server_id,
-//       content,
-//       comment,
-//       name,
-//       proxied,
-//       tags,
-//       ttl,
-//       r#type,
-//     }
-//   }
-// }
-
-// TODO: Treat CFRecord as CFRecordResponse? Do I need the response fields?
-#[derive(Deserialize, Serialize, Debug, Clone)]
-pub struct CFRecord {
-  // #[serde(deserialize_with = "string_or_thing_to_record_id_cfrecord")]  // No way: you can't deserialize from two types to one without using untagged enums (which surreal can't use due to a serde issue)
-  id: RecordId,
-  cf_id: String,
-  content: String,
-  comment: Option<String>,
-  name: String,
-  proxied: Option<bool>,
+// for both create and update
+#[derive(Serialize)]
+pub struct CFRecordRequest {
+  pub id: Option<String>,
+  pub content: String,
+  pub comment: Option<String>,
+  pub name: String,
+  pub proxied: Option<bool>,
   #[serde(default)]
-  tags: Vec<String>,
+  pub tags: Vec<String>,
   #[serde(default)]
-  ttl: u32,
-  r#type: String,
+  pub ttl: u32,
+  pub r#type: String,
 }
 
-impl CFRecord {
-  pub fn r#type(&self) -> &str {
-    &self.r#type
-  }
-  pub fn content(&self) -> &str {
-    &self.content
-  }
-  pub fn is_in_zone(&self, zone: &str) -> bool {
-    (&self.content).ends_with(zone)
-  }
-  pub fn zone_for_record<'z>(&self, zones: &'z [&str]) -> Option<&&'z str> {
-    zones.into_iter().find(|zone| self.is_in_zone(zone))
-  }
-}
 
-impl CanResolveTo for CFRecord {
-  fn enity_dns_name(&self) -> &str {
-    &self.name
-  }
-
-  fn table(&self) -> &str {
-    &self.id.table()
-  }
-}
-
-impl From<CFRecordResponse> for CFRecord {
-  fn from(value: CFRecordResponse) -> Self {
-    let CFRecordResponse {
-      id,
-      content,
-      comment,
-      name,
-      proxied,
-      tags,
-      ttl,
-      r#type,
-      ..
-    } = value;
-
-    CFRecord {
-      id: RecordId::from((CFRecord::TABLE_NAME, &name)),
-      cf_id: id,
-      content,
-      comment,
-      name,
-      proxied,
-      tags,
-      ttl,
-      r#type,
-    }
-  }
-}
-
-impl crate::db::SurrealId for CFRecord {
-  const TABLE_NAME: &'static str = "records";
-  fn id(&self) -> &RecordId {
-    &self.id
-  }
-}

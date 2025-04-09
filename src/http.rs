@@ -46,13 +46,13 @@ impl HClient for HTTPClient {
     let resp_v = self
       .with_params(url.as_ref(), &method, &params, &headers, data)
       .await?;
-    
+
     let success = resp_v["success"].as_bool().unwrap();
     let errors: Vec<Value> = serde_json::from_value(resp_v["errors"].clone())?;
-    if ! success {
+    if !success {
       return Err(HTTPClientError::PaginationError(
         errors.into_iter().map(|e| e.to_string()).collect(),
-      ))
+      ));
     }
 
     let mut page: u32 = serde_json::from_value(resp_v["result_info"]["page"].clone())?;

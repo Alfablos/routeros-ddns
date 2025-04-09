@@ -1,4 +1,3 @@
-use std::ascii::AsciiExt;
 use crate::cloudflare::auth::{CloudflareAuth, CloudflareAuthType};
 use crate::cloudflare::{auth::NoZones, CloudflareCliCconfig};
 use crate::configuration::cli::CLIConfig;
@@ -12,6 +11,7 @@ use config::{Config, ConfigBuilder, ConfigError, Value};
 use config::{File, FileFormat, Map};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::ascii::AsciiExt;
 use std::cmp::Ordering;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::env;
@@ -31,7 +31,7 @@ use crate::parser::parse_interface_mapping;
 #[serde(rename_all = "lowercase")]
 #[serde(try_from = "String")]
 pub enum Registrar {
-  CloudFlare
+  CloudFlare,
 }
 
 impl TryFrom<String> for Registrar {
@@ -40,27 +40,25 @@ impl TryFrom<String> for Registrar {
   fn try_from(value: String) -> Result<Self, Self::Error> {
     match value.to_ascii_lowercase().as_str() {
       "cloudflare" => Ok(Self::CloudFlare),
-      s => Err(RegistrarError::NoSuchRegistrar(s.to_string()))
+      s => Err(RegistrarError::NoSuchRegistrar(s.to_string())),
     }
   }
 }
 
 #[derive(Debug)]
 pub enum RegistrarError {
-  NoSuchRegistrar(String)
+  NoSuchRegistrar(String),
 }
 
 impl Display for RegistrarError {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     match &self {
-      RegistrarError::NoSuchRegistrar(s) => write!(f, "Unsupported registrar: {s}")
+      RegistrarError::NoSuchRegistrar(s) => write!(f, "Unsupported registrar: {s}"),
     }
   }
 }
 
-impl std::error::Error for RegistrarError {
-
-}
+impl std::error::Error for RegistrarError {}
 
 /// CLI > Annotation > File > Env
 #[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]
@@ -170,7 +168,10 @@ pub fn from_cli(
     // No set_override_option here because the From<ROSCLIConfig> for IndexMap<String,String> trait is
     // implemented in such a way that None values are never written (no empty string of course)
     .set_override("routeros_authentication", routeros_auth)?
-      .set_override_option("registrar", cloudflare_auth.as_ref().and_then(|_| Some("Cloudflare")))? // Will change on adding more!
+    .set_override_option(
+      "registrar",
+      cloudflare_auth.as_ref().and_then(|_| Some("Cloudflare")),
+    )? // Will change on adding more!
     .set_override_option("cloudflare_authentication", cloudflare_auth)?
     .set_override_option(
       "annotations_support",
@@ -252,7 +253,8 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
   };
 
   // API Token authentication will be preferred
-  let whatever_cloudflare_auth_config = cloudflare_api_token_mapping.or(cloudflare_global_api_key_mapping);
+  let whatever_cloudflare_auth_config =
+    cloudflare_api_token_mapping.or(cloudflare_global_api_key_mapping);
 
   let env_domain_mappings = std::env::var("INTERFACE_MAPPING").ok();
   let mapping = if env_domain_mappings.is_some() {
@@ -292,8 +294,17 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
       std::env::var("ROUTEROS_PASSWORD").ok(),
     )
     .unwrap()
-    .set_override_option("registrar", whatever_cloudflare_auth_config.as_ref().and_then(|_| Ok(Some("Cloudflare"))).ok())? // Will change on adding more!
-    .set_override_option("cloudflare_authentication", whatever_cloudflare_auth_config.ok())?
+    .set_override_option(
+      "registrar",
+      whatever_cloudflare_auth_config
+        .as_ref()
+        .and_then(|_| Ok(Some("Cloudflare")))
+        .ok(),
+    )? // Will change on adding more!
+    .set_override_option(
+      "cloudflare_authentication",
+      whatever_cloudflare_auth_config.ok(),
+    )?
     .set_override_option("annotations_support", annotations_support)?
     .set_override_option("loop", r#loop)?
     .set_override_option("database.type", database_type)?

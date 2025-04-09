@@ -12,11 +12,11 @@ pub mod api;
 pub mod auth;
 mod client;
 
-pub use api::CFRecord;
 use auth::{CloudflareAuth, CloudflareAuthType, NoZones, Zone, ZoneAuth};
 pub use client::CloudFlareClient;
 
 const CLOUDFLARE_ZONES_BASEURL: &str = "https://api.cloudflare.com/client/v4/zones";
+const CLOUDFLARE_DEFAULT_TTL: u32 = 1;
 
 /* CLI */
 
