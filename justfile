@@ -12,7 +12,7 @@ export DATABASE_NAME := "mydns"
 # export DATABASE_NAMESPACE := "ddns"   # uses the default
 export DATABASE_AUTH_TYPE := "root"
 export IGNORE_ANNOTATIONS := "false"    # <===
-
+export RUST_BACKTRACE := "1"
 
 log_level := "info"
 routeros_endpoint := env('ROUTEROS_ENDPOINT')

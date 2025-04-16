@@ -86,7 +86,6 @@ impl HClient for HTTPClient {
         page += 1;
       }
     }
-
     Ok(resps)
   }
 }
@@ -168,7 +167,7 @@ impl HTTPClient {
     // serde_json::to_value(&response).map_err(|e| e.into())
   }
 
-  async fn call<T: serde::Serialize>(
+  pub async fn call<T: serde::Serialize>(
     &self,
     url: impl IntoUrl,
     method: &Method,
@@ -195,7 +194,7 @@ impl HTTPClient {
     if let Some(d) = data {
       request = request.json(d);
     }
-
+    
     request.send().await
   }
 }

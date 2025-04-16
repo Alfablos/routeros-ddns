@@ -138,7 +138,14 @@ impl DomainParser {
     let comment = config
       .iter()
       .find(|s| s.starts_with("comment"))
-      .map(|s| s.to_string());
+      .map(|s| {
+        let split = s.split("=").collect::<Vec<&str>>();
+        if split.len() > 1 {
+          split[1].to_string()
+        } else {
+          "".to_string()
+        }
+      });
 
     let no_delete: Option<&str> = config.into_iter().find(|s| s.starts_with("NoDelete"));
 

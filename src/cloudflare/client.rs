@@ -1,20 +1,18 @@
 use crate::cloudflare::api::{CFRecordResponse, CFResponse};
 use crate::cloudflare::{auth, CLOUDFLARE_DEFAULT_TTL, CLOUDFLARE_ZONES_BASEURL};
-use crate::db::SurrealId;
 use crate::ddns::{DNSClient, DNSClientError, IPAddress, Subdomain, ToDNSRecord};
 use crate::http::HTTPClient;
-use crate::{DNSRecord, HClient};
+use crate::{DNSRecord, HClient, HTTPClientError};
 use async_trait::async_trait;
 use auth::{CloudflareAuth, NoZones, WithZones, Zone};
-use reqwest::Method;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::marker::PhantomData;
-use std::sync::Arc;
-use serde_json::json;
-use surrealdb::rpc::format::cbor::res;
+use std::str::FromStr;
+use reqwest::Method;
+use serde_json::{json, Value};
 use surrealdb::{Connection, Error, RecordId, Surreal};
-use crate::api::CFRecordRequest;
+use crate::api::{CFBatchResponse, CFRecordRequest, CloudflareResult};
 use crate::utils::ipversion_to_type;
 
 #[derive(Debug, Clone)]
@@ -47,25 +45,10 @@ impl DNSClient for CloudFlareClient<WithZones> {
     &self,
     subdomains: &[Subdomain],
   ) -> Result<Vec<Box<dyn ToDNSRecord + Send>>, DNSClientError> {
-    let mut sz_mapping: HashMap<String, Vec<String>> = HashMap::new();
     let mut records: Vec<Box<dyn ToDNSRecord + Send>> = Vec::with_capacity(subdomains.len());
+    let mapping = subdomains.iter().map(|s| s.name()).collect::<Vec<&str>>();
 
-    for sub in subdomains {
-      // First check if we have credentials
-      if let Some(auth) = self.auth.auth_for(sub.name()) {
-        sz_mapping
-          .entry(auth.zone_id().unwrap().to_string())
-          .and_modify(|domains| domains.push(sub.name().to_string()))
-          .or_insert(vec![sub.name().to_string()]);
-      } else {
-        return Err(DNSClientError::ZoneNotFound(format!(
-          "No zone found for record {}",
-          sub.name()
-        )));
-      }
-    }
-
-    for (zone_id, subdomains_vs) in sz_mapping {
+    for (zone_id, subdomains_vs) in self.map_subdomains(&mapping)? {
       let url = CLOUDFLARE_ZONES_BASEURL.to_string() + &format!("/{}/dns_records", zone_id);
       // This should allow for a single list operation
       let mut params: Vec<(&str, &str)> = subdomains_vs
@@ -107,28 +90,100 @@ impl DNSClient for CloudFlareClient<WithZones> {
   }
 
   async fn create(&self, subdomains: &[(Subdomain, IPAddress)]) -> Result<Vec<Box<dyn ToDNSRecord + Send>>, DNSClientError> {
-    let mut to_create: Vec<CFRecordRequest> = Vec::with_capacity(subdomains.len());
+    // Maps subdomains names to subdomain => address
+    let sub_mapping: HashMap<&str, (&Subdomain, &IPAddress)> = subdomains.iter()
+        .map(|(sub, ip)| (sub.name(), (sub, ip)))
+        .collect();
+
+    let mut records: Vec<Box<dyn ToDNSRecord + Send>> = Vec::with_capacity(subdomains.len());
+
+    // One request per zone
+    for (zone_id, subdomains_vs) in self.map_subdomains(sub_mapping.keys().map(|k| k.clone()).collect::<Vec<&str>>().as_ref())? {
+      let url = reqwest::Url::from_str((CLOUDFLARE_ZONES_BASEURL.to_string() + &format!("/{}/dns_records", zone_id)).as_str())
+          .map_err(|e| DNSClientError::ParseError(format!("Unable to build url with zone id `{zone_id}`: {e}")));
+
+      let requests: Vec<CFRecordRequest> = subdomains_vs
+          .iter()
+          .map(|s| (&sub_mapping).get(s.as_str()).unwrap())
+          .map(|(sub, address)| {
+            let s_config = sub.config();
+          CFRecordRequest {
+            id: None,
+            content: address.content().to_string(),
+            comment: s_config.and_then(|c| c.comment().and_then(|comm| Some(comm.to_string()))),
+            name: sub.name().to_string(),
+            proxied: s_config.and_then(|c| c.proxied().clone()),
+            tags: vec![], // No tags on newly created records
+            ttl: s_config.and_then(|c| c.ttl().clone()).unwrap_or(CLOUDFLARE_DEFAULT_TTL),
+            r#type: ipversion_to_type(address.version()).to_string(),
+          }
+    }).collect();
     
-    for (sub, address) in subdomains {
-      let config = sub.config();
-      to_create.push(CFRecordRequest {
-        id: None,
-        content: address.content().to_string(),
-        comment: config.and_then(|c| c.comment().and_then(|comm| Some(comm.to_string()))),
-        name: sub.name().to_string(),
-        proxied: config.and_then(|c| c.proxied().clone()),
-        tags: vec![],   // tags are supported on existing records but are not while creating new ones since it's a paid feature
-        ttl: config.and_then(|c| c.ttl().clone()).unwrap_or(CLOUDFLARE_DEFAULT_TTL),
-        r#type: ipversion_to_type(address.version()),
-      })
+      let req = json! ({
+        "posts": requests,
+      });
+
+      let url = CLOUDFLARE_ZONES_BASEURL.to_string() + &format!("/{}/dns_records/batch", zone_id);
+      let headers = self.auth.auth_headers(Some(
+        self.auth.auth_for(subdomains_vs.get(0).unwrap()).unwrap(),
+      ));
+      // let resp: CFBatchResponse<CFRecordResponse> = self.inner.with_params_to::<Value, String, CFBatchResponse<CFRecordResponse>>(
+      //   url,
+      //   &Method::POST,
+      //   &HashMap::new(),
+      //   &headers,
+      //   Some(&req)
+      // ).await?;
+      
+      let resp = self.inner.call(
+        url,
+        &Method::POST,
+        &headers,
+        Some(&req)
+      ).await.unwrap().text().await.unwrap();
+      
+    println!("{resp}");
+      
+      let resp: CFBatchResponse<CFRecordResponse> = serde_json::from_str(&resp).unwrap();
+      
+      let cf_records = if resp.success() {
+        resp.result().posts()
+      } else {
+        return Err(DNSClientError::HTTPError(HTTPClientError::ErrorsInResponse(resp.errors().to_vec())))
+      };
+      if let Some(cf_records) = cf_records {
+        records.extend(
+          cf_records.into_iter()
+              .map(|r| Box::new(r.clone()) as Box<dyn ToDNSRecord + Send>)
+              .collect::<Vec<Box<dyn ToDNSRecord + Send>>>()
+        )
+      }
     }
-    
-    let req = json! ({
-      "posts": to_create,
-    });
-    let url = CLOUDFLARE_ZONES_BASEURL.to_string() + &format!("/{}/dns_records", zone_id);
-    let resp = self.inner.paginate()
-    
-    todo!()
+    Ok(records)
   }
 }
+
+
+impl CloudFlareClient<WithZones> {
+  /// Returns a mapping subdomain => zone id from a list of subdomains
+  fn map_subdomains(&self, subdomains: &[&str]) -> Result<HashMap<String, Vec<String>>, DNSClientError> {
+    let mut sz_mapping: HashMap<String, Vec<String>> = HashMap::new();
+
+    for sub in subdomains {
+      // First check if we have credentials
+      if let Some(auth) = self.auth.auth_for(sub) {
+        sz_mapping
+            .entry(auth.zone_id().unwrap().to_string())
+            .and_modify(|domains| domains.push(sub.to_string()))
+            .or_insert(vec![sub.to_string()]);
+      } else {
+        return Err(DNSClientError::ZoneNotFound(format!(
+          "No zone auth found for record {}",
+          sub
+        )));
+      }
+    }
+    Ok(sz_mapping)
+  }
+}
+

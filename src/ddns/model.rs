@@ -20,7 +20,7 @@ pub struct DNSRecord {
   #[serde(default)]
   pub tags: Vec<String>,
   #[serde(default)]
-  pub ttl: u32,
+  pub ttl: Option<u32>,
   pub r#type: String,
   pub no_delete: bool,
 }

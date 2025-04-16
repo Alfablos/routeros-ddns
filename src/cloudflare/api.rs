@@ -13,6 +13,61 @@ pub trait CloudflareResult {}
 impl CloudflareResult for CFRecordResponse {}
 impl CloudflareResult for CFZonesResponse {}
 
+
+#[derive(Deserialize, Debug)]
+pub struct CFBatchResponse<R: CloudflareResult> {
+  #[serde(default)]
+  errors: Vec<String>,
+  #[serde(default)]
+  messages: Vec<String>,
+  success: bool,
+  result: CFBatchResponseFields<R>,
+}
+
+impl<R: CloudflareResult> CFBatchResponse<R> {
+  pub fn errors(&self) -> &[String] {
+    &self.errors
+  }
+  pub fn messages(&self) -> &[String] {
+    &self.messages
+  }
+  pub fn success(&self) -> bool {
+    self.success
+  }
+  pub fn result(&self) -> &CFBatchResponseFields<R> {
+    &self.result
+  }
+}
+
+
+
+
+#[derive(Deserialize, Debug)]
+// Need to use option here since serde(defalt) needs R to implement Default, which makes no sense in case of DNS records
+pub struct CFBatchResponseFields<R: CloudflareResult> {
+  deletes: Option<Vec<R>>,
+  patches: Option<Vec<R>>,
+  puts: Option<Vec<R>>,
+  posts: Option<Vec<R>>,
+}
+
+impl<R: CloudflareResult> CFBatchResponseFields<R> {
+  pub fn deletes(&self) -> Option<&Vec<R>> {
+    self.deletes.as_ref()
+  }
+  pub fn patches(&self) -> Option<&Vec<R>> {
+    self.patches.as_ref()
+  }
+  pub fn puts(&self) -> Option<&Vec<R>> {
+    self.puts.as_ref()
+  }
+  pub fn posts(&self) -> Option<&Vec<R>> {
+    self.posts.as_ref()
+  }
+}
+
+
+
 #[derive(Deserialize, Debug)]
 pub struct CFResponse<R: CloudflareResult> {
   errors: Vec<String>,
@@ -48,6 +103,7 @@ impl CFResponse<CFZonesResponse> {
     &self.result
   }
 }
+
 
 #[derive(Deserialize, Debug)]
 pub struct CFPaginationInfo {
@@ -90,7 +146,7 @@ pub struct CFRecordResponse {
   proxied: Option<bool>,
   #[serde(default)]
   tags: Vec<String>,
-  ttl: u32,
+  ttl: Option<u32>,
   r#type: String,
 }
 
@@ -107,7 +163,7 @@ impl CFRecordResponse {
   pub fn tags(&self) -> &Vec<String> {
     &self.tags
   }
-  pub fn ttl(&self) -> u32 {
+  pub fn ttl(&self) -> Option<u32> {
     self.ttl
   }
 }
@@ -129,7 +185,7 @@ impl ToDNSRecord for CFRecordResponse {
     &self.tags
   }
 
-  fn ttl(&self) -> u32 {
+  fn ttl(&self) -> Option<u32> {
     self.ttl
   }
 
