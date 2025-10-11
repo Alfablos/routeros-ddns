@@ -66,3 +66,8 @@ The datababse uses the following tablees:
 * Zones: contains the name, id, user id(optional) and token used to access the DNS server API.
 
 
+== TODOs
+
+1. Annotate method_calls()? that are guaranteed to succceed with a comment
+2. Config must be generic over DNS Server! No hardcoded Cloudflare!
+3. Use a data store pattern to make DB generic!
