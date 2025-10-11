@@ -6113,6 +6113,10 @@ rec {
         libName = "mikrotik_cloudflare";
         dependencies = [
           {
+            name = "async-trait";
+            packageId = "async-trait";
+          }
+          {
             name = "base64";
             packageId = "base64 0.22.1";
           }
