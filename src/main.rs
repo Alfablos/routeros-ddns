@@ -10,7 +10,6 @@ use mikrotik_cloudflare::{
 use routeros::{ROSAuth, ROSClient};
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
-use std::fmt::Debug;
 use std::process;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -37,7 +36,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   config = config.add_source(cli_config);
   let config = config.build()?;
 
-  let log_level = &config.get_string("log_level").unwrap();
+  // Safe unwrap due to defaults
+  let log_level = &config.get_string("log_level")?;
   SimpleLogger::new()
     .with_colors(true)
     .with_level(
@@ -47,10 +47,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       }),
     )
     .with_utc_timestamps()
-    .init()
-    .unwrap();
+    .init()?;
 
-  let with_annotations = config.get_bool("annotations_support").unwrap();
+  let with_annotations = config.get_bool("annotations_support")?;
   log::info!(
     "Annotation support? {}",
     with_annotations.then_some("yes").unwrap_or("no")
@@ -71,7 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let ros_auth = ROSAuth::try_from(&config)?;
   let ros_client = ROSClient::new(ros_auth)?;
 
-  let registrar: &Registrar = &config.get::<Registrar>("registrar").unwrap();
+  let registrar: &Registrar = &config.get::<Registrar>("registrar")?;
 
   let dns_client: Arc<dyn DNSClient> = match registrar {
     Registrar::CloudFlare => {
@@ -90,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     source_mapping,
   );
 
-  let with_loop = config.get_bool("loop").unwrap();
+  let with_loop = config.get_bool("loop")?;
 
   if with_loop {
     ddns_controller
