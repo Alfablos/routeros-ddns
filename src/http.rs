@@ -194,7 +194,7 @@ impl HTTPClient {
     if let Some(d) = data {
       request = request.json(d);
     }
-    
+
     request.send().await
   }
 }

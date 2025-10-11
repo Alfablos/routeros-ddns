@@ -13,7 +13,6 @@ pub trait CloudflareResult {}
 impl CloudflareResult for CFRecordResponse {}
 impl CloudflareResult for CFZonesResponse {}
 
-
 #[derive(Deserialize, Debug)]
 pub struct CFBatchResponse<R: CloudflareResult> {
   #[serde(default)]
@@ -39,9 +38,6 @@ impl<R: CloudflareResult> CFBatchResponse<R> {
   }
 }
 
-
-
-
 #[derive(Deserialize, Debug)]
 // Need to use option here since serde(defalt) needs R to implement Default, which makes no sense in case of DNS records
 pub struct CFBatchResponseFields<R: CloudflareResult> {
@@ -65,8 +61,6 @@ impl<R: CloudflareResult> CFBatchResponseFields<R> {
     self.posts.as_ref()
   }
 }
-
-
 
 #[derive(Deserialize, Debug)]
 pub struct CFResponse<R: CloudflareResult> {
@@ -103,7 +97,6 @@ impl CFResponse<CFZonesResponse> {
     &self.result
   }
 }
-
 
 #[derive(Deserialize, Debug)]
 pub struct CFPaginationInfo {
@@ -249,5 +242,3 @@ pub struct CFRecordRequest {
   pub ttl: u32,
   pub r#type: String,
 }
-
-

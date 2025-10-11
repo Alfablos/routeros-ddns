@@ -1,11 +1,11 @@
 use crate::configuration::Source;
 use crate::db::SurrealId;
+use crate::ddns::ToDNSRecord;
 use serde::{Deserialize, Serialize};
 use std::arch::x86_64::__get_cpuid_max;
 use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 use surrealdb::RecordId;
-use crate::ddns::ToDNSRecord;
 
 // Generic, for DB
 #[derive(Serialize, Deserialize, Debug)]
@@ -42,7 +42,6 @@ impl SurrealId for DNSRecord {
   }
 }
 
-
 impl From<Box<dyn ToDNSRecord + Send>> for DNSRecord {
   fn from(value: Box<dyn ToDNSRecord + Send>) -> Self {
     Self {
@@ -55,11 +54,10 @@ impl From<Box<dyn ToDNSRecord + Send>> for DNSRecord {
       tags: value.tags().clone(),
       ttl: value.ttl(),
       r#type: value.r#type().to_string(),
-      no_delete: true,  // Placeholder must be set manually according to the subdomain configuration
+      no_delete: true, // Placeholder must be set manually according to the subdomain configuration
     }
   }
 }
-
 
 #[derive(serde::Serialize, Deserialize, Debug, Clone, Eq, Hash)]
 pub struct Subdomain {
@@ -517,7 +515,7 @@ impl SurrealId for ResolvesTo {
 impl ResolvesTo {
   pub fn new<R: CanResolveTo>(entity: &R, address: &IPAddress) -> Result<Self, String> {
     let entity_table = entity.table();
-    if ! Subdomain::TABLE_NAME.eq(entity_table) {
+    if !Subdomain::TABLE_NAME.eq(entity_table) {
       return Err(format!(
                 "Cannot create relation `resolves_to` between IP addresses and {entity_table}, only Subdomains are allowed as IN"
             ));
