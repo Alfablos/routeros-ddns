@@ -201,10 +201,9 @@ pub struct DBConfig {
   pub db_namespace: Option<String>,
 }
 
-pub async fn sync_db<C: Connection>(
+pub async fn sync_interface_mapping<C: Connection>(
   db: Arc<Surreal<C>>,
-  ros_client: &ROSClient<C>,
-  mut mappings: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
+  mappings: &HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
 ) -> Result<(), Error> {
   use Source::*;
   // Here we're calling ros_client.check_interface_mapping() as many times as the sources
@@ -212,16 +211,14 @@ pub async fn sync_db<C: Connection>(
   // (for example signaling when a domain is being specified more than once using a different source with a different priority)
   // for source in [ Source::Env, Source::File, Source::CLI, Source::Annotation ] {
   for source in [Annotation, CLI, File, Env] {
-    let mapping = mappings.remove(&source);
-    if mapping.is_none() {
+    let interface_mapping = mappings.get(&source);
+    if interface_mapping.is_none() {
       continue;
     }
-
-    let original_mapping = mapping.unwrap().clone();
-    let final_mapping = ros_client.check_interface_mapping(original_mapping).await?;
+    let interface_mapping = interface_mapping.unwrap();
 
     // lowest priority first
-    for (interface, subdomains) in &final_mapping {
+    for (interface, subdomains) in interface_mapping.iter() {
       upsert_handles_mapping(Arc::clone(&db), interface, subdomains, source).await?;
     }
 
@@ -231,7 +228,7 @@ pub async fn sync_db<C: Connection>(
       .bind(("s", source.to_string()))
       .await?
       .take(0)?;
-    let new_interfaces_names_for_source = final_mapping
+    let new_interfaces_names_for_source = interface_mapping
       .keys()
       .map(|i| i.name())
       .collect::<Vec<&str>>();
@@ -243,9 +240,34 @@ pub async fn sync_db<C: Connection>(
       if !new_interfaces_names_for_source.contains(&interface.name()) {
         // cleanup_interface(Arc::clone(&db), interface.name().to_string())
         //     .await?;
-        log::warn!(target: "db::sync_db", "Removing interface {} because it's not in `db::sync_db -> new_interfaces`", interface.name());
+        log::warn!(target: "db::sync_db", "Removing interface {} because it's no longer needed.", interface.name());
         db.delete::<Option<Interface>>(interface.id()).await?;
       }
+    }
+  }
+
+  Ok(())
+}
+
+pub async fn sync_address_mapping<C: Connection>(
+  db: Arc<Surreal<C>>,
+  mapping: HashMap<Interface, IPAddress>,
+) -> Result<(), Error> {
+  for (interface, address) in &mapping {
+    upsert_ip_mapping(Arc::clone(&db), interface, address).await?
+  }
+
+  let db_addresses: Vec<IPAddress> = db.select(IPAddress::TABLE_NAME).await?;
+
+  let device_addresses: Vec<&IPAddress> = mapping.values().collect();
+
+  for address in db_addresses {
+    if !device_addresses.contains(&&address) {
+      log::info!(
+        "Deleting address for interface {} because it's no longer needed",
+        address.id().key().to_string()
+      );
+      db.delete::<Option<IPAddress>>(address.id()).await?;
     }
   }
 
@@ -260,14 +282,18 @@ pub async fn upsert_handles_mapping<C: Connection>(
 ) -> surrealdb::Result<()> {
   let if_name = interface.to_string().clone();
 
-  let query = r#"SELECT VALUE ->handles->subdomains.* FROM type::thing(interfaces, $interface)"#;
+  let query = format!(
+    "SELECT VALUE ->handles->subdomains.* FROM type::thing({}, $interface)",
+    Interface::TABLE_NAME
+  );
   let fetched_subdomains_for_if: Vec<Subdomain> = db
     .query(query)
-    .bind((Interface::TABLE_NAME, if_name.clone()))
+    .bind(("interface", if_name.clone()))
     .await?
     .take::<Vec<Vec<Subdomain>>>(0)?
     .into_iter()
     .flatten()
+    .filter(|s| s.source().eq(&source)) // Not filtering on DB query since interfaces might be declared via a different source
     .collect();
 
   // let fetched_domains_hs: HashSet<&Subdomain> = fetched_domains_for_if.into_iter().collect();
@@ -285,7 +311,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
 
   // let new_domains_hs: HashSet<&Subdomain> = subdomains.into_iter().collect();
   log::debug!(
-    "Received new domains to insert for interface `{}` (source: {source}): {}",
+    "The following domains are required for interface `{}` (source: {source}): {}",
     &if_name,
     subdomains
       .iter()
@@ -294,20 +320,24 @@ pub async fn upsert_handles_mapping<C: Connection>(
       .join(", ")
   );
 
-  // Delete no longer needed domains
-  for fetched_subdomain in fetched_subdomains_for_if {
+  // Delete no longer needed domains: those that are in the database but are not in this run.
+  // Only looking in a specific source
+  for fetched_subdomain in fetched_subdomains_for_if
+    .into_iter()
+    .filter(|s| s.source().eq(&source))
+  {
     if !subdomains.contains(&fetched_subdomain) {
       log::info!("Deleting subdomain {fetched_subdomain} since no longer needed");
       db.delete::<Option<Subdomain>>(fetched_subdomain.id())
         .await?;
       log::info!(
-        "Deleting handles {interface} -> handles -> {} since no longer needed",
+        "Deleting relation {interface} -> handles -> {} since no longer needed",
         fetched_subdomain.name()
       );
       db.delete::<Option<Handles>>((Handles::TABLE_NAME, fetched_subdomain.name()))
         .await?;
       log::info!(
-        "Deleting handles {interface} -> resolves_to -> {} since no longer needed",
+        "Deleting relation {interface} -> resolves_to -> {} since no longer needed",
         fetched_subdomain.name()
       );
       db.delete::<Option<ResolvesTo>>((ResolvesTo::TABLE_NAME, fetched_subdomain.name()))
@@ -339,7 +369,7 @@ pub async fn upsert_handles_mapping<C: Connection>(
         }
       }
       Ordering::Less => {
-        log::error!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
+        // log::warn!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
         // Do nothing with the interface, but see if domains declared via lower priority source are to be inserted/updated
       }
     }
@@ -362,24 +392,24 @@ pub async fn upsert_handles_mapping<C: Connection>(
       let existing = existing.unwrap();
       match subdomain.source().cmp(existing.source()) {
         Ordering::Less => {
-          log::warn!("Replacing existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a higher priority source ({})", existing.name(), existing.source(), interface.source());
-          db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
-            .content(subdomain.clone())
-            .await?;
+          log::warn!("Refusing to replace existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a lower priority source ({})", existing.name(), existing.source(), subdomain.source());
+          continue;
         }
         Ordering::Equal => {
           if subdomain.eq(&existing) {
             log::debug!("No update needed for subdomain `{subdomain}` in the database");
           } else {
-            log::debug!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
+            log::debug!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", subdomain.source());
             db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
               .content(subdomain.clone())
               .await?;
           }
         }
         Ordering::Greater => {
-          log::error!("Refusing to update subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a higher priority source ({})", existing.source(), subdomain.source());
-          continue;
+          log::warn!("Replacing subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a higher priority source ({})", existing.source(), subdomain.source());
+          db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
+            .content(subdomain.clone())
+            .await?;
         }
       }
     } else {
@@ -415,20 +445,6 @@ pub async fn upsert_handles_mapping<C: Connection>(
       .relation(vec![new_handles])
       .await?;
   }
-
-  // Uncomment this only if you want a single interface to be managed by a single source
-  // log::debug!("Previous domains on interface {}: {}", if_name, fetched_domains_str);
-  // log::debug!("New domains on interface {}: {}", if_name, new_domains_str);
-  // let subdomains_difference = fetched_domains_hs.difference(&new_domains_hs);
-  // dbg!(&subdomains_difference);
-  // for s in subdomains_difference {
-  //     if !new_domains_hs.contains(s) {
-  //         log::info!("Deleting {} [interface = `{}`]", s.name(), if_name);
-  //         db.delete::<Option<Subdomain>>(("subdomains", s.name()))
-  //             .await?;
-  //     }
-  // }
-
   Ok(())
 }
 
@@ -446,7 +462,8 @@ pub async fn upsert_ip_mapping<C: Connection>(
 
   let existing_address: Option<IPAddress> = db.select(address.id()).await?;
   if existing_address.is_some() {
-    if existing_address.unwrap().eq(address) {
+    let existing_address = existing_address.unwrap();
+    if existing_address.eq(address) && existing_address.enabled() == address.enabled() {
       log::trace!(
         "IP address with content `{}` on interface `{interface}` already exists, no need to update.",
         address.content()
@@ -515,46 +532,6 @@ pub async fn upsert_ip_mapping<C: Connection>(
   Ok(())
 }
 
-// let's insert a @ddns(test2.mydomain.com<ttl=99;proxied=false>,    tetetetetetest.mydomain.com)
-// TODO: replace with event
-async fn cleanup_interface<C: Connection>(
-  db: Arc<Surreal<C>>,
-  interface: String,
-) -> surrealdb::Result<()> {
-  log::debug!("Deleting interface `{interface}`, its subdomains, ip addresses and relations from database since no longer required");
-  // Safe unwrap since the interface has just been fetched from the DB
-  let interface = db
-    .select::<Option<Interface>>((Interface::TABLE_NAME, &interface))
-    .await?
-    .unwrap();
-  // Delete Handles, Subdomains, HasIP, IPAddress, ResolvesTo, CFRecord that resolves to
-  // TODO: Find a way to avoid hardcoding the interfaces table!
-  let mut resp = db
-    .query("BEGIN TRANSACTION")
-    .query(
-      "DELETE type::table($s_table) WHERE $if_name IN (<-handles<-interfaces.name) RETURN BEFORE",
-    )
-    .query(
-      "DELETE type::table($ip_table) WHERE $if_name IN (<-has_ip<-interfaces.name) RETURN BEFORE",
-    )
-    .query("DELETE type::thing($if_table, $if_name) RETURN BEFORE")
-    .query("COMMIT TRANSACTION")
-    .bind(("s_table", Subdomain::TABLE_NAME))
-    .bind(("ip_table", IPAddress::TABLE_NAME))
-    .bind(("if_table", Interface::TABLE_NAME))
-    .bind(("if_name", interface.name().to_string()))
-    .await?;
-
-  let errors = resp.take_errors();
-  if !errors.is_empty() {
-    errors
-      .into_iter()
-      .for_each(|(_, e)| log::error!("Interface removal error: {e}"))
-  }
-
-  Ok(())
-}
-
 pub async fn init<'a, C: Connection>(
   db: Arc<Surreal<C>>,
   auth: DBAuthType<'a>,
@@ -612,19 +589,39 @@ pub async fn init<'a, C: Connection>(
   };
 
   let mut q = q
-      // Records
+      // Records: pairs with DNSRecord
       .query(r#"DEFINE TABLE OVERWRITE records SCHEMAFULL"#)
-      .query(r#"DEFINE FIELD OVERWRITE cf_id ON TABLE records TYPE string"#)
+      .query(r#"DEFINE FIELD OVERWRITE server_id ON TABLE records TYPE string"#)
       .query(r#"DEFINE FIELD OVERWRITE content ON TABLE records TYPE string ASSERT $value.is_ip()"#)
-      .query(r#"DEFINE FIELD OVERWRITE name ON TABLE records TYPE string"#)
-      .query(r#"DEFINE FIELD OVERWRITE proxied ON TABLE records TYPE bool"#)
-      .query(r#"DEFINE FIELD OVERWRITE ttl ON TABLE records TYPE number ASSERT ($value == 1 || $value in 60..=86400)"#)
-      .query(r#"DEFINE FIELD OVERWRITE comment ON TABLE records TYPE string"#)
+      .query(r#"DEFINE FIELD OVERWRITE name ON TABLE records TYPE string ASSERT $value.is_domain()"#)
+      .query(r#"DEFINE FIELD OVERWRITE proxied ON TABLE records TYPE option<bool>"#)
+      // TTL not optional since the code will provide a default depending on the registrar defaults
+      .query(r#"DEFINE FIELD OVERWRITE ttl ON TABLE records TYPE number ASSERT ($value == 1 || $value in 60..=86400)"#) // TODO: this values are specific to Cloudflare, manage this though the client
+      .query(r#"DEFINE FIELD OVERWRITE comment ON TABLE records TYPE option<string>"#)
+      .query(r#"DEFINE FIELD OVERWRITE tags ON TABLE records TYPE array<string>"#)
       .query(r#"DEFINE FIELD OVERWRITE type ON TABLE records TYPE string"#)
-  
-      .query("DEFINE TABLE OVERWRITE interfaces")
-      .query("DEFINE TABLE OVERWRITE subdomains")
+      .query(r#"DEFINE FIELD OVERWRITE no_delete ON TABLE records TYPE bool"#)
       
+  
+      // Interfaces
+      .query("DEFINE TABLE OVERWRITE interfaces SCHEMAFULL")
+      .query("DEFINE FIELD OVERWRITE name ON TABLE interfaces TYPE string")
+      .query("DEFINE FIELD OVERWRITE enabled ON TABLE interfaces TYPE bool")
+      .query(r#"DEFINE FIELD OVERWRITE source ON TABLE interfaces TYPE string ASSERT $value in [ "Annotation", "CLI", "Env", "File" ]"#)
+      
+      // Subdomains
+      .query("DEFINE TABLE OVERWRITE subdomains SCHEMAFULL")
+      .query("DEFINE FIELD OVERWRITE name ON TABLE subdomains TYPE string ASSERT $value.is_domain()")
+      .query(r#"DEFINE FIELD OVERWRITE source ON TABLE subdomains TYPE string ASSERT $value in [ "Annotation", "CLI", "Env", "File" ]"#)
+      .query("DEFINE FIELD OVERWRITE enabled ON TABLE subdomains TYPE bool")
+      .query(r#"DEFINE FIELD OVERWRITE interface ON TABLE subdomains TYPE string"#)
+      .query(r#"DEFINE FIELD OVERWRITE config ON TABLE subdomains TYPE option<object>"#)
+      .query(r#"DEFINE FIELD OVERWRITE config.comment ON TABLE subdomains TYPE option<string>"#)
+      // Cannot set default TTL since different registrars may have different defaults
+      .query(r#"DEFINE FIELD OVERWRITE config.ttl ON TABLE subdomains TYPE option<int>"#)
+      .query(r#"DEFINE FIELD OVERWRITE config.proxied ON TABLE subdomains TYPE option<bool>"#)
+      .query(r#"DEFINE FIELD OVERWRITE config.no_delete ON TABLE subdomains TYPE option<bool>"#)
+
       // Handle
       .query("DEFINE TABLE OVERWRITE handles TYPE RELATION FROM interfaces TO subdomains")
       .query("DEFINE FIELD OVERWRITE key ON TABLE handles VALUE <string>[in, out].sort()")
@@ -642,7 +639,7 @@ pub async fn init<'a, C: Connection>(
       .query("DEFINE INDEX OVERWRITE unique_has_ip ON TABLE has_ip FIELDS key UNIQUE")
       
       // ResolvesTo
-      .query("DEFINE TABLE OVERWRITE resolves_to TYPE RELATION FROM records | subdomains TO ip_addresses")
+      .query("DEFINE TABLE OVERWRITE resolves_to TYPE RELATION FROM subdomains TO ip_addresses")
       .query("DEFINE FIELD OVERWRITE key ON TABLE resolves_to VALUE <string>[in, out].sort()")
       .query("DEFINE INDEX OVERWRITE unique_resolves_to ON TABLE resolves_to FIELDS key UNIQUE")
   
@@ -658,8 +655,7 @@ pub async fn init<'a, C: Connection>(
         FOR $sub in $subdomains { DELETE $sub RETURN NONE; };
       };
       "#)
-      // On delete subdomain => delete CFRecord
-      // TODO
+      // TODO: On delete subdomain => delete CFRecord
   
       .query("COMMIT TRANSACTION")
       .await?;
@@ -682,25 +678,28 @@ pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surre
   let db_type = db_config.get("type").expect(
     "No database type in config while initializing the connection. This shouldn't have happened!",
   );
-  
-  let db: Arc<Surreal<Any>>= match db_type.as_str() {
+
+  let db: Arc<Surreal<Any>> = match db_type.as_str() {
     "internal" => {
       let db = Arc::new(any::connect("memory".to_owned()).await?);
       let jwt = db::init(Arc::clone(&db), DBAuthType::Memory, None, None).await?;
       db
-    },
+    }
     "external" => {
-      let auth_type = db_config.get("auth_type").expect("database.auth_type should be present anyway at this point!");
+      let auth_type = db_config
+        .get("auth_type")
+        .expect("database.auth_type should be present anyway at this point!");
       log::info!("User requested {auth_type} auth type for external DB.");
 
-      let endpoint = db_config.get("endpoint")
-          .ok_or(ConfigError::NotFound("An external database is being used but no endpoint was specified".to_string()))?;
+      let endpoint = db_config.get("endpoint").ok_or(ConfigError::NotFound(
+        "An external database is being used but no endpoint was specified".to_string(),
+      ))?;
 
       let auth = DBAuthType::from_raw(
         &db_config.get("name"),
         &db_config.get("namespace"),
         &db_config.get("user"),
-        &db_config.get("password")
+        &db_config.get("password"),
       )?;
 
       if auth_type.ne(auth.as_str()) {
@@ -714,15 +713,15 @@ pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surre
         */
         let final_auth = match auth_type.as_str() {
           a @ "root" => {
-            let username = db_config.get("user").unwrap().as_str();  // safe
-            let password = db_config.get("password").unwrap().as_str();  // safe
+            let username = db_config.get("user").unwrap().as_str(); // safe
+            let password = db_config.get("password").unwrap().as_str(); // safe
             log::debug!("Trying to perform {} authentication agains external DB.", a);
             DBAuthType::Root(Root { username, password })
           }
           a @ "namespace" => {
-            let username = db_config.get("user").unwrap().as_str();  // safe
-            let password = db_config.get("password").unwrap().as_str();  // safe
-            let namespace = db_config.get("namespace").unwrap().as_str();  // safe
+            let username = db_config.get("user").unwrap().as_str(); // safe
+            let password = db_config.get("password").unwrap().as_str(); // safe
+            let namespace = db_config.get("namespace").unwrap().as_str(); // safe
             log::debug!("Trying to perform {} authentication agains external DB.", a);
             DBAuthType::Namespace(Namespace {
               namespace,
@@ -730,12 +729,12 @@ pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surre
               password,
             })
           }
-          
+
           a @ "database" => {
-            let username = db_config.get("user").unwrap().as_str();  // safe
-            let password = db_config.get("password").unwrap().as_str();  // safe
-            let namespace = db_config.get("namespace").unwrap().as_str();  // safe
-            let database = db_config.get("name").unwrap().as_str();  // safe
+            let username = db_config.get("user").unwrap().as_str(); // safe
+            let password = db_config.get("password").unwrap().as_str(); // safe
+            let namespace = db_config.get("namespace").unwrap().as_str(); // safe
+            let database = db_config.get("name").unwrap().as_str(); // safe
             log::debug!("Trying to perform {} authentication agains external DB.", a);
             DBAuthType::Database(Database {
               namespace,
@@ -744,28 +743,32 @@ pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surre
               password,
             })
           }
-          _ => unreachable!("Reached an impossible authentication type during authentication build. Not possible.")
+          _ => unreachable!(
+            "Reached an impossible authentication type during authentication build. Not possible."
+          ),
         };
         let db = Arc::new(any::connect(endpoint).await?);
         let jwt = db::init(
           Arc::clone(&db),
           final_auth,
           db_config.get("namespace").and_then(|s| Some(s.as_str())),
-          db_config.get("name").and_then(|s| Some(s.as_str()))
-        ).await?;
+          db_config.get("name").and_then(|s| Some(s.as_str())),
+        )
+        .await?;
         db
       } else {
         // The authentication level computed is coherent with what the user asked (or with the default given, but that's for sure)
         // We're sure that auth contains all the data required
         let db = Arc::new(any::connect(endpoint).await?);
-        let jwt = db::init(
+        let _jwt = db::init(
           Arc::clone(&db),
           auth,
           // Fixes: when requested and computed auth methods are the same it's not possible to leverage
           // additional auth data as config
           db_config.get("namespace").and_then(|s| Some(s.as_str())),
-          db_config.get("name").and_then(|s| Some(s.as_str()))
-        ).await?;
+          db_config.get("name").and_then(|s| Some(s.as_str())),
+        )
+        .await?;
         db
       }
     }

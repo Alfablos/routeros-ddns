@@ -55,3 +55,11 @@ pub fn report_err<E: std::error::Error>(error: E) -> String {
 
   s
 }
+
+pub fn ipversion_to_type(v: u8) -> String {
+  match v {
+    4 => "A".into(),
+    6 => "AAAA".into(),
+    _ => unreachable!("IP version cannot be other than 4 and 6!"),
+  }
+}

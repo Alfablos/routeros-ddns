@@ -135,12 +135,38 @@ impl DomainParser {
       None
     };
 
-    let comment = config
-      .iter()
-      .find(|s| s.starts_with("comment"))
-      .map(|s| s.to_string());
+    let comment = config.iter().find(|s| s.starts_with("comment")).map(|s| {
+      let split = s.split("=").collect::<Vec<&str>>();
+      if split.len() > 1 {
+        split[1].to_string()
+      } else {
+        "".to_string()
+      }
+    });
 
-    Ok(SubdomainConfig::new(ttl, proxied, comment))
+    let no_delete: Option<&str> = config.into_iter().find(|s| s.starts_with("NoDelete"));
+
+    let no_delete: Result<bool, DomainParserError> = if let Some(no_delete) = no_delete {
+      if no_delete.eq("NoDelete") {
+        Ok(true)
+      } else if !no_delete.contains('=') {
+        Err(DomainParserError {
+          domain: domain.to_string(),
+          reason: DomainParserErrorReason::InvalidNoDeleteValue(no_delete.to_string()),
+        })
+      } else {
+        let no_delete = no_delete.split('=').collect::<Vec<&str>>()[1];
+        no_delete.parse::<bool>().map_err(|_| DomainParserError {
+          domain: domain.to_string(),
+          reason: DomainParserErrorReason::InvalidProxiedValue(no_delete.to_string()),
+        })
+      }
+    } else {
+      // Defaulting to not deleting subdomains
+      Ok(true)
+    };
+
+    Ok(SubdomainConfig::new(ttl, proxied, comment, no_delete?))
   }
 }
 
@@ -156,6 +182,7 @@ pub enum DomainParserErrorReason {
   ValidationError(validators::Error),
   InvalidTTLValue(String),
   InvalidProxiedValue(String),
+  InvalidNoDeleteValue(String),
 }
 
 impl Display for DomainParserError {
@@ -180,6 +207,11 @@ impl Display for DomainParserError {
         "Unable to parse `proxied` value as boolean for domain `{}`. Offending value: `{proxied}`",
         &self.domain
       ),
+      DomainParserErrorReason::InvalidNoDeleteValue(no_delete) => write!(
+        f,
+        "Unable to parse `NoDelete` value as boolean for domain `{}`: Offending value: `{no_delete}`",
+        &self.domain
+      )
     }
   }
 }
@@ -227,4 +259,13 @@ pub fn parse_interface_mapping(
     }
   }
   Ok(result)
+}
+
+pub fn trim_escape(s: String) -> String {
+  let open = '⟨';
+  let close = '⟩';
+
+  s.trim_start_matches(open)
+    .trim_end_matches(close)
+    .to_string()
 }

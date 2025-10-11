@@ -7,11 +7,60 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use surrealdb::RecordId;
 
-use crate::ddns::CanResolveTo;
+use crate::ddns::{model::DNSRecord, CanResolveTo, Subdomain, ToDNSRecord};
 
 pub trait CloudflareResult {}
 impl CloudflareResult for CFRecordResponse {}
 impl CloudflareResult for CFZonesResponse {}
+
+#[derive(Deserialize, Debug)]
+pub struct CFBatchResponse<R: CloudflareResult> {
+  #[serde(default)]
+  errors: Vec<String>,
+  #[serde(default)]
+  messages: Vec<String>,
+  success: bool,
+  result: CFBatchResponseFields<R>,
+}
+
+impl<R: CloudflareResult> CFBatchResponse<R> {
+  pub fn errors(&self) -> &[String] {
+    &self.errors
+  }
+  pub fn messages(&self) -> &[String] {
+    &self.messages
+  }
+  pub fn success(&self) -> bool {
+    self.success
+  }
+  pub fn result(&self) -> &CFBatchResponseFields<R> {
+    &self.result
+  }
+}
+
+#[derive(Deserialize, Debug)]
+// Need to use option here since serde(defalt) needs R to implement Default, which makes no sense in case of DNS records
+pub struct CFBatchResponseFields<R: CloudflareResult> {
+  deletes: Option<Vec<R>>,
+  patches: Option<Vec<R>>,
+  puts: Option<Vec<R>>,
+  posts: Option<Vec<R>>,
+}
+
+impl<R: CloudflareResult> CFBatchResponseFields<R> {
+  pub fn deletes(&self) -> Option<&Vec<R>> {
+    self.deletes.as_ref()
+  }
+  pub fn patches(&self) -> Option<&Vec<R>> {
+    self.patches.as_ref()
+  }
+  pub fn puts(&self) -> Option<&Vec<R>> {
+    self.puts.as_ref()
+  }
+  pub fn posts(&self) -> Option<&Vec<R>> {
+    self.posts.as_ref()
+  }
+}
 
 #[derive(Deserialize, Debug)]
 pub struct CFResponse<R: CloudflareResult> {
@@ -64,7 +113,6 @@ pub struct CFZonesResponse {
   name: String,
 }
 
-
 impl CFZonesResponse {
   pub fn id(&self) -> &str {
     &self.id
@@ -86,85 +134,111 @@ pub struct CFRecordResponse {
   // record: CFRecord
   id: String,
   content: String,
+  comment: Option<String>,
   name: String,
-  proxied: bool,
+  proxied: Option<bool>,
   #[serde(default)]
   tags: Vec<String>,
-  ttl: u32,
-  // #[serde(rename = "type")]
+  ttl: Option<u32>,
   r#type: String,
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
-pub struct CFRecord {
-  // Vedere cosa è optional
-  // #[serde(deserialize_with = "string_or_thing_to_record_id_cfrecord")]  // No way: you can't deserialize from two types to one without using untagged enums
-  id: RecordId,
-  cf_id: String,
-  content: String,
-  name: String,
-  proxied: bool,
-  #[serde(default)]
-  tags: Vec<String>,
-  #[serde(default)]
-  ttl: u32,
-  r#type: String,
-}
-
-impl CFRecord {
+impl CFRecordResponse {
+  pub fn id(&self) -> &str {
+    &self.id
+  }
   pub fn r#type(&self) -> &str {
     &self.r#type
   }
-  pub fn content(&self) -> &str {
-    &self.content
+  pub fn name(&self) -> &str {
+    &self.name
   }
-  pub fn is_in_zone(&self, zone: &str) -> bool {
-    (&self.content).ends_with(zone)
+  pub fn tags(&self) -> &Vec<String> {
+    &self.tags
   }
-  pub fn zone_for_record<'z>(&self, zones: &'z [&str]) -> Option<&&'z str> {
-    zones.into_iter().find(|zone| self.is_in_zone(zone))
+  pub fn ttl(&self) -> Option<u32> {
+    self.ttl
   }
 }
 
-impl CanResolveTo for CFRecord {
-  fn enity_dns_name(&self) -> &str {
+impl ToDNSRecord for CFRecordResponse {
+  fn id(&self) -> &str {
+    &self.id
+  }
+
+  fn name(&self) -> &str {
     &self.name
   }
 
-  fn table(&self) -> &str {
-    &self.id.table()
+  fn content(&self) -> &str {
+    &self.content
+  }
+
+  fn tags(&self) -> &Vec<String> {
+    &self.tags
+  }
+
+  fn ttl(&self) -> Option<u32> {
+    self.ttl
+  }
+
+  fn proxied(&self) -> &Option<bool> {
+    &self.proxied
+  }
+
+  fn r#type(&self) -> &String {
+    &self.r#type
+  }
+
+  fn comment(&self) -> Option<&String> {
+    self.comment.as_ref()
   }
 }
 
-impl From<CFRecordResponse> for CFRecord {
-  fn from(value: CFRecordResponse) -> Self {
+impl From<CFRecordResponse> for DNSRecord {
+  fn from(resp: CFRecordResponse) -> Self {
     let CFRecordResponse {
+      created_on,
+      meta,
+      modified_on,
+      proxiable,
+      comment_modified_on,
+      tags_modified_on,
       id,
       content,
+      comment,
       name,
       proxied,
       tags,
       ttl,
       r#type,
-      ..
-    } = value;
-
-    CFRecord {
-      id: RecordId::from((CFRecord::TABLE_NAME, &name)),
-      cf_id: id,
+    } = resp;
+    DNSRecord {
+      id: RecordId::from((DNSRecord::TABLE_NAME, name.as_str())),
+      server_id: id,
       content,
+      comment,
       name,
       proxied,
       tags,
       ttl,
       r#type,
+      no_delete: true,
     }
   }
 }
 
-impl crate::db::SurrealId for CFRecord {
-  const TABLE_NAME: &'static str = "records";
-  fn id(&self) -> &RecordId {
-    &self.id
-  }
+// for both create and update
+#[derive(Serialize)]
+pub struct CFRecordRequest {
+  pub id: Option<String>,
+  pub content: String,
+  pub comment: Option<String>,
+  pub name: String,
+  pub proxied: Option<bool>,
+  #[serde(default)]
+  pub tags: Vec<String>,
+  #[serde(default)]
+  pub ttl: u32,
+  pub r#type: String,
 }

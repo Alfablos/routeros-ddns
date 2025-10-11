@@ -1,16 +1,63 @@
-use crate::routeros::{ROSAuth, ROSClient};
-use config::{Map, Value};
-use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
-use std::fmt::{Display, Formatter};
-use std::net::ToSocketAddrs;
-use std::sync::Arc;
-use surrealdb::kvs::Val;
-use surrealdb::{RecordId, Surreal};
-
-use crate::cloudflare::CFRecord;
 use crate::configuration::Source;
 use crate::db::SurrealId;
+use crate::ddns::ToDNSRecord;
+use serde::{Deserialize, Serialize};
+use std::arch::x86_64::__get_cpuid_max;
+use std::cmp::Ordering;
+use std::fmt::{Display, Formatter};
+use surrealdb::RecordId;
+
+// Generic, for DB
+#[derive(Serialize, Deserialize, Debug)]
+pub struct DNSRecord {
+  pub id: RecordId,
+  pub server_id: String,
+  pub content: String,
+  pub comment: Option<String>,
+  pub name: String,
+  // Not supported by all DNS servers
+  pub proxied: Option<bool>,
+  #[serde(default)]
+  pub tags: Vec<String>,
+  #[serde(default)]
+  pub ttl: Option<u32>,
+  pub r#type: String,
+  pub no_delete: bool,
+}
+
+impl DNSRecord {
+  pub fn set_server_id(&mut self, server_id: String) {
+    self.server_id = server_id;
+  }
+  pub fn set_no_delete(&mut self, no_delete: bool) {
+    self.no_delete = no_delete
+  }
+}
+
+impl SurrealId for DNSRecord {
+  const TABLE_NAME: &'static str = "records";
+
+  fn id(&self) -> &RecordId {
+    &self.id
+  }
+}
+
+impl From<Box<dyn ToDNSRecord + Send>> for DNSRecord {
+  fn from(value: Box<dyn ToDNSRecord + Send>) -> Self {
+    Self {
+      id: RecordId::from((DNSRecord::TABLE_NAME, value.name())),
+      server_id: value.id().to_string(),
+      content: value.content().to_string(),
+      comment: value.comment().and_then(|c| Some(c.to_string())),
+      name: value.name().to_string(),
+      proxied: value.proxied().clone(),
+      tags: value.tags().clone(),
+      ttl: value.ttl(),
+      r#type: value.r#type().to_string(),
+      no_delete: true, // Placeholder must be set manually according to the subdomain configuration
+    }
+  }
+}
 
 #[derive(serde::Serialize, Deserialize, Debug, Clone, Eq, Hash)]
 pub struct Subdomain {
@@ -59,6 +106,7 @@ impl Subdomain {
       ttl,
       proxied,
       comment,
+      no_delete,
     } = config;
     Self {
       id: RecordId::from(("subdomains", name.to_string().clone())),
@@ -70,6 +118,7 @@ impl Subdomain {
         ttl,
         proxied,
         comment,
+        no_delete,
       }),
     }
   }
@@ -87,6 +136,14 @@ impl Subdomain {
   }
   pub fn enable(&mut self) {
     self.enabled = true;
+  }
+  /// Returns whether the program is allowed to delete DNS records on IP removal
+  pub fn delete_ok(&self) -> bool {
+    if let Some(config) = self.config.as_ref() {
+      !config.no_delete
+    } else {
+      false // Defaults no avoid deleting records
+    }
   }
   pub fn disable(&mut self) {
     self.enabled = false;
@@ -120,14 +177,21 @@ pub struct SubdomainConfig {
   ttl: Option<u32>,
   proxied: Option<bool>,
   comment: Option<String>,
+  no_delete: bool,
 }
 
 impl SubdomainConfig {
-  pub fn new(ttl: Option<u32>, proxied: Option<bool>, comment: Option<String>) -> Self {
+  pub fn new(
+    ttl: Option<u32>,
+    proxied: Option<bool>,
+    comment: Option<String>,
+    no_delete: bool,
+  ) -> Self {
     Self {
       ttl,
       proxied,
       comment,
+      no_delete,
     }
   }
   pub fn ttl(&self) -> &Option<u32> {
@@ -153,13 +217,17 @@ impl Display for SubdomainConfig {
     if let Some(comment) = &self.comment {
       write!(f, "comment={}", comment)?;
     }
+    write!(f, "NoDelete={}", self.no_delete)?;
     write!(f, ">")
   }
 }
 
 impl PartialEq for SubdomainConfig {
   fn eq(&self, other: &Self) -> bool {
-    self.ttl == other.ttl && self.proxied == other.proxied && self.comment == other.comment
+    self.ttl == other.ttl
+      && self.proxied == other.proxied
+      && self.comment == other.comment
+      && self.no_delete == other.no_delete
   }
 }
 
@@ -213,9 +281,9 @@ impl std::fmt::Display for Interface {
 impl PartialEq<Self> for Interface {
   fn eq(&self, other: &Self) -> bool {
     self.name == other.name
-        // && self.id == other.id       // Not needed since it only depends on name and table (which is a const)
-        && self.source == other.source
-        && self.enabled == other.enabled
+            // && self.id == other.id       // Not needed since it only depends on name and table (which is a const)
+            && self.source == other.source
+            && self.enabled == other.enabled
   }
 }
 
@@ -303,7 +371,7 @@ impl std::fmt::Display for Handles {
   }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct IPAddress {
   id: RecordId,
   #[serde(skip_serializing, skip_deserializing)]
@@ -338,6 +406,12 @@ impl IPAddress {
   }
   pub fn name(&self) -> &str {
     &self.name
+  }
+  pub fn enabled(&self) -> bool {
+    self.enabled
+  }
+  pub fn version(&self) -> u8 {
+    self.version
   }
 }
 
@@ -441,10 +515,10 @@ impl SurrealId for ResolvesTo {
 impl ResolvesTo {
   pub fn new<R: CanResolveTo>(entity: &R, address: &IPAddress) -> Result<Self, String> {
     let entity_table = entity.table();
-    if ![CFRecord::TABLE_NAME, Subdomain::TABLE_NAME].contains(&entity_table) {
+    if !Subdomain::TABLE_NAME.eq(entity_table) {
       return Err(format!(
-        "Cannot create relation `resolves_to` between IP addresses and {entity_table}, only CFRecords and Subdomains are allowed as IN"
-      ));
+                "Cannot create relation `resolves_to` between IP addresses and {entity_table}, only Subdomains are allowed as IN"
+            ));
     }
     Ok(Self {
       id: RecordId::from((ResolvesTo::TABLE_NAME, entity.enity_dns_name())),

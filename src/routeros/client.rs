@@ -8,7 +8,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client as HttpClient, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fmt::format;
+use std::fmt::{format, Write};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use surrealdb::opt::IntoQuery;
@@ -40,14 +40,14 @@ impl InterfaceNameResponse {
 /// Reads from RouterOS and
 /// 1. Writes on the DB the mapping between interfaces and subdomains.
 /// 2. Writes on the DB the mapping between interfaces and IP addresses.
-pub struct ROSClient<C: Connection> {
+pub struct ROSClient {
   endpoint: String,
   client: HttpClient,
-  db: Arc<Surreal<C>>,
+  // db: Arc<Surreal<C>>,
 }
 
-impl<C: Connection> ROSClient<C> {
-  pub fn new(ros_auth: ROSAuth, db: Arc<Surreal<C>>) -> Result<Self, Error> {
+impl ROSClient {
+  pub fn new(ros_auth: ROSAuth) -> Result<Self, Error> {
     let endpoint = ros_auth.endpoint().trim_end_matches('/').to_owned();
     let username = ros_auth.username();
     let password = ros_auth.password();
@@ -72,92 +72,111 @@ impl<C: Connection> ROSClient<C> {
       .build()
       .map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
 
-    Ok(Self {
-      endpoint,
-      client,
-      db,
-    })
+    Ok(Self { endpoint, client })
   }
 
   /// Syncs new annotation-sourced subdomains with existing ones, deleting those which are no longer needed
   pub async fn sync() {
+    // TODO: Sync?
     let existing = "SELECT VALUE name FROM subdomains WHERE source == \"annotations\"";
   }
 
   // These check if:
   // an IP address is available for interface, otherwise they disable interfaces, subdomains and addresses (if the address is available but disabled)
 
-  pub async fn check_ip_mapping(mut mapping: HashMap<Interface, IPAddress>) {}
   pub async fn check_interface_mapping(
     &self,
+    addresses: &HashMap<String, ROSIpAddress>,
     mut mapping: HashMap<Interface, Vec<Subdomain>>,
   ) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
-    let addresses: HashMap<String, ROSIpAddress> = self
-      .get_addresses()
-      .await?
-      .into_iter()
-      .map(|a| (a.interface().to_string(), a))
-      .collect();
-
-    let router_interfaces: HashMap<String, ROSInterface> = self.get_interfaces().await?;
     let mut final_mapping: HashMap<Interface, Vec<Subdomain>> =
       HashMap::with_capacity(mapping.len());
+    let router_interfaces: HashMap<String, ROSInterface> = self.get_interfaces().await?;
 
-    // Is the interface in the router?
-    // Is the interface enabled?
-    //   If so, does it have an IP address?
-    for (interface, subdomains) in mapping.iter_mut() {
-      let mut interface = interface.clone();
-      let in_router = router_interfaces.get(interface.name());
-      if in_router.is_none() {
-        log::warn!("Interface `{interface}` declared in {} is not (yet?) present on the router, storing it as disabled. The mapping will not be effective until the interface shows up and acquires an IP address.", interface.source());
+    let keys: Vec<Interface> = mapping.keys().map(|i| i.clone()).collect();
+    for mut interface in keys {
+      // Is the interface in the router?
+      // Is the interface enabled?
+      //   If so, does it have an IP address?
+      let mut subdomains = mapping.remove(&interface).unwrap();
+
+      let disabled = !interface.enabled();
+
+      let interface_in_router = router_interfaces.get(interface.name());
+      let interface_ip = addresses.get(interface.name());
+
+      let mut msg = String::new();
+
+      if interface_in_router.is_none() {
+        log::warn!("Interface `{interface}` declared in {} is not (yet?) present on the router, storing it as disabled. The mapping will not be effective until the interface shows up and has an IP address.", interface.source());
         interface.disable();
-        subdomains.iter_mut().for_each(|s| s.disable())
-      } else {
-        let in_router = in_router.unwrap();
-        if !in_router.enabled() {
-          log::warn!(
-            "Storing interface {interface} as disabled since it is disabled on the router"
-          );
-          interface.disable();
-          subdomains.iter_mut().for_each(Subdomain::disable)
-        }
+        subdomains.iter_mut().for_each(|s| s.disable());
+        final_mapping.insert(interface, subdomains);
+        continue;
       }
 
-      if let Some(address) = addresses.get(interface.name()) {
-        if !address.enabled() {
-          log::warn!("Storing interface {interface} as disabled since its IP address is disabled");
-          interface.disable();
-          subdomains.iter_mut().for_each(Subdomain::disable)
+      if !interface_in_router.unwrap().enabled() {
+        if disabled {
+          write!(msg, "Keeping mappings disabled for interface {interface}").unwrap();
+        } else {
+          write!(msg, "Disabling mappings for interface {interface}").unwrap()
         }
-      } else {
-        log::warn!("Storing interface {interface} as disabled since it has no IP address");
+        log::warn!("{msg} since it is disabled on the router. The mapping will not be effective until the interface is enabled and has an IP address.");
         interface.disable();
-        subdomains.iter_mut().for_each(Subdomain::disable)
+        subdomains.iter_mut().for_each(Subdomain::disable);
+        final_mapping.insert(interface, subdomains);
+        continue;
       }
-      final_mapping.insert(interface, subdomains.clone());
+
+      if interface_ip.is_none() {
+        if disabled {
+          write!(msg, "Keeping mappings disabled for interface {interface}").unwrap();
+        } else {
+          write!(msg, "Disabling mappings for interface {interface}").unwrap()
+        }
+        log::warn!("{msg} since it has no IP address. The mapping will not be effective until the acquires an IP address.");
+        interface.disable();
+        subdomains.iter_mut().for_each(Subdomain::disable);
+        final_mapping.insert(interface, subdomains);
+        continue;
+      }
+
+      if !interface_ip.unwrap().enabled() {
+        if disabled {
+          write!(msg, "Keeping mappings disabled for interface {interface}").unwrap();
+        } else {
+          write!(msg, "Disabling mappings for interface {interface}").unwrap()
+        }
+        log::warn!("{msg} since its IP address is disabled on the router");
+        interface.disable();
+        subdomains.iter_mut().for_each(Subdomain::disable);
+        final_mapping.insert(interface, subdomains);
+        continue;
+      }
+
+      // If we reach this we can enable the interface and its subdomains
+      if disabled {
+        log::info!("Enabling interface {interface} since it is now enabled on the router and has an active IP address.")
+      }
+      interface.enable();
+      subdomains.iter_mut().for_each(|s| s.enable());
+      final_mapping.insert(interface, subdomains);
     }
 
     Ok(final_mapping)
   }
 
-  pub async fn insert_address_mapping(&self) -> Result<(), Error> {
-    for (interface, address) in self.get_address_mapping().await? {
-      db::upsert_ip_mapping(Arc::clone(&self.db), &interface, &address).await?;
-    }
-    Ok(())
-  }
-
   /// Maps interfaces to their respective IP addresses, only if they have one
-  pub async fn get_address_mapping(&self) -> Result<HashMap<Interface, IPAddress>, Error> {
+  pub async fn get_address_mapping(
+    &self,
+    selected_interfaces: Vec<Interface>,
+  ) -> Result<HashMap<Interface, IPAddress>, Error> {
     let mut address_mapping: HashMap<Interface, IPAddress> = HashMap::new();
-
-    let mut interfaces: Vec<Interface> = self.db.select(Interface::TABLE_NAME).await?;
 
     for address in self.get_addresses().await?.into_iter() {
       // Try to find the interface in the DB
-      let interface = interfaces
-        .iter_mut()
+      let interface = selected_interfaces
+        .iter()
         .find(|i| i.name() == address.interface());
       // If It's not found it's because we're not interested in It and Its IP address
       if interface.is_none() {
@@ -165,7 +184,6 @@ impl<C: Connection> ROSClient<C> {
       }
 
       let interface = interface.unwrap();
-
       let ip_address = IPAddress::new(
         address.address().to_owned(),
         interface.name(),
@@ -178,31 +196,11 @@ impl<C: Connection> ROSClient<C> {
         ));
       }
     }
-
-    // for interface in &mut interfaces {
-    //   if let None = address_mapping.get(&interface) {
-    //     log::warn!("Disabling interface {interface} since it has no IP addresses");
-    //     interface.disable();
-    //     let if_name = interface.name().to_string();
-    //     self.db.query(r#"FOR $sub IN (SELECT VALUE ->handles->subdomains.id FROM type::thing("interfaces", $iface)).flatten() { UPDATE $sub SET enabled = false; };"#)
-    //         .bind(("iface", if_name))
-    //         .await?;
-    //   }
-    // }
-
-    for interface in interfaces {
-      self
-        .db
-        .update::<Option<Interface>>(interface.id().clone())
-        .content(interface)
-        .await?;
-    }
-
     Ok(address_mapping)
   }
 
   /// Lists all the addresses from the RouterOS address table
-  async fn get_addresses(&self) -> Result<Vec<ROSIpAddress>, Error> {
+  pub async fn get_addresses(&self) -> Result<Vec<ROSIpAddress>, Error> {
     let addresses = self.call(
       Method::GET,
       ROS_API_ADDRESS_PATH,
@@ -214,13 +212,13 @@ impl<C: Connection> ROSClient<C> {
       serde_json::from_str::<Vec<ROSIpAddress>>(&addresses.await.unwrap().text().await.unwrap())
         .map_err(|e| Error::DeserializationError(e))?;
 
-    for address in addresses.iter() {
+    addresses.iter().for_each(|a| {
       log::trace!(
         "Found address {} on associated interface {}",
-        address.address().to_string(),
-        address.interface()
+        a.address().to_string(),
+        a.interface()
       );
-    }
+    });
 
     Ok(addresses)
   }
@@ -249,21 +247,6 @@ impl<C: Connection> ROSClient<C> {
         .map(InterfaceNameResponse::inner)
         .collect::<Vec<String>>(),
     )
-  }
-
-  /// Inserts interface mappings into the database
-  pub async fn insert_interface_mapping(&self) -> Result<(), Error> {
-    let mapping = self.get_annontated_interface_mapping().await?;
-    for (interface, subdomains) in self.get_annontated_interface_mapping().await? {
-      db::upsert_handles_mapping(
-        Arc::clone(&self.db),
-        &interface,
-        &subdomains,
-        Source::Annotation,
-      )
-      .await?
-    }
-    Ok(())
   }
 
   async fn get_interfaces(&self) -> Result<HashMap<String, ROSInterface>, Error> {
