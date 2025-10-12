@@ -30,35 +30,35 @@ use crate::parser::parse_interface_mapping;
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[serde(try_from = "String")]
-pub enum Registrar {
+pub enum DNSServer {
   CloudFlare,
 }
 
-impl TryFrom<String> for Registrar {
-  type Error = RegistrarError;
+impl TryFrom<String> for DNSServer {
+  type Error = DNSServerError;
 
   fn try_from(value: String) -> Result<Self, Self::Error> {
     match value.to_ascii_lowercase().as_str() {
       "cloudflare" => Ok(Self::CloudFlare),
-      s => Err(RegistrarError::NoSuchRegistrar(s.to_string())),
+      s => Err(DNSServerError::NoSuchDNSServer(s.to_string())),
     }
   }
 }
 
 #[derive(Debug)]
-pub enum RegistrarError {
-  NoSuchRegistrar(String),
+pub enum DNSServerError {
+  NoSuchDNSServer(String),
 }
 
-impl Display for RegistrarError {
+impl Display for DNSServerError {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     match &self {
-      RegistrarError::NoSuchRegistrar(s) => write!(f, "Unsupported registrar: {s}"),
+      DNSServerError::NoSuchDNSServer(s) => write!(f, "Unsupported DNS server: {s}"),
     }
   }
 }
 
-impl std::error::Error for RegistrarError {}
+impl std::error::Error for DNSServerError {}
 
 /// CLI > Annotation > File > Env
 #[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]
@@ -169,7 +169,7 @@ pub fn from_cli(
     // implemented in such a way that None values are never written (no empty string of course)
     .set_override("routeros_authentication", routeros_auth)?
     .set_override_option(
-      "registrar",
+      "dns_server",
       cloudflare_auth.as_ref().and_then(|_| Some("Cloudflare")),
     )? // Will change on adding more!
     .set_override_option("cloudflare_authentication", cloudflare_auth)?
@@ -292,7 +292,7 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
       std::env::var("ROUTEROS_PASSWORD").ok(),
     )?
     .set_override_option(
-      "registrar",
+      "dns_server",
       whatever_cloudflare_auth_config
         .as_ref()
         .and_then(|_| Ok(Some("Cloudflare")))
@@ -422,7 +422,7 @@ pub fn check_config(config: &Config) -> Result<(), ConfigError> {
   }
 
   /*
-    THIS will change if new registrars are added!
+    THIS will change if new DNS servers are added!
   */
   if config.get_table("cloudflare_authentication").is_err() {
     log::error!("Unable to get table for cloudflare_authentication");

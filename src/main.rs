@@ -2,7 +2,7 @@ use clap::Parser;
 use config::ConfigError;
 use log::LevelFilter;
 use mikrotik_cloudflare::api::CFRecordResponse;
-use mikrotik_cloudflare::configuration::{Registrar, Source};
+use mikrotik_cloudflare::configuration::{DNSServer, Source};
 use mikrotik_cloudflare::ddns::{DDNSController, DNSClient, Interface, Subdomain};
 use mikrotik_cloudflare::{
   configuration, db, routeros, CLIConfig, CloudFlareClient, CloudflareAuth, HTTPClient,
@@ -72,10 +72,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let ros_auth = ROSAuth::try_from(&config)?;
   let ros_client = ROSClient::new(ros_auth)?;
 
-  let registrar: &Registrar = &config.get::<Registrar>("registrar")?;
+  let dns_server: &DNSServer = &config.get::<DNSServer>("registrar")?;
 
-  let dns_client: Arc<dyn DNSClient> = match registrar {
-    Registrar::CloudFlare => {
+  let dns_client: Arc<dyn DNSClient> = match dns_server {
+    DNSServer::CloudFlare => {
       let cloudflare_auth = CloudflareAuth::try_from(&config)?;
       let uninit_client =
         CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);

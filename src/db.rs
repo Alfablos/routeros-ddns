@@ -595,7 +595,7 @@ pub async fn init<'a, C: Connection>(
       .query(r#"DEFINE FIELD OVERWRITE content ON TABLE records TYPE string ASSERT $value.is_ip()"#)
       .query(r#"DEFINE FIELD OVERWRITE name ON TABLE records TYPE string ASSERT $value.is_domain()"#)
       .query(r#"DEFINE FIELD OVERWRITE proxied ON TABLE records TYPE option<bool>"#)
-      // TTL not optional since the code will provide a default depending on the registrar defaults
+      // TTL not optional since the code will provide a default depending on the DNS server defaults
       .query(r#"DEFINE FIELD OVERWRITE ttl ON TABLE records TYPE number ASSERT ($value == 1 || $value in 60..=86400)"#) // TODO: this values are specific to Cloudflare, manage this though the client
       .query(r#"DEFINE FIELD OVERWRITE comment ON TABLE records TYPE option<string>"#)
       .query(r#"DEFINE FIELD OVERWRITE tags ON TABLE records TYPE array<string>"#)
@@ -617,7 +617,7 @@ pub async fn init<'a, C: Connection>(
       .query(r#"DEFINE FIELD OVERWRITE interface ON TABLE subdomains TYPE string"#)
       .query(r#"DEFINE FIELD OVERWRITE config ON TABLE subdomains TYPE option<object>"#)
       .query(r#"DEFINE FIELD OVERWRITE config.comment ON TABLE subdomains TYPE option<string>"#)
-      // Cannot set default TTL since different registrars may have different defaults
+      // Cannot set default TTL since different DNS servers may have different defaults
       .query(r#"DEFINE FIELD OVERWRITE config.ttl ON TABLE subdomains TYPE option<int>"#)
       .query(r#"DEFINE FIELD OVERWRITE config.proxied ON TABLE subdomains TYPE option<bool>"#)
       .query(r#"DEFINE FIELD OVERWRITE config.no_delete ON TABLE subdomains TYPE option<bool>"#)
