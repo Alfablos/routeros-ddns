@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
+use thiserror::Error;
 use tokio::net::unix::uid_t;
 
 pub trait HClientError: std::error::Error {}
@@ -41,7 +42,7 @@ impl HClient for HTTPClient {
   ) -> Result<Vec<serde_json::Value>, Self::E> {
     use serde_json::Value;
 
-    let method = reqwest::Method::from_str(method.as_ref()).unwrap();
+    let method = reqwest::Method::from_str(method.as_ref()).expect("Couldn't parse HTTP method from string. This is a bug!");
 
     let resp_v = self
       .with_params(url.as_ref(), &method, &params, &headers, data)
@@ -199,7 +200,7 @@ impl HTTPClient {
   }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum HTTPClientError {
   RequestError {
     status_code: Option<StatusCode>,
@@ -287,8 +288,6 @@ impl Display for HTTPClientError {
     }
   }
 }
-
-impl std::error::Error for HTTPClientError {}
 
 impl From<validators::Error> for HTTPClientError {
   fn from(value: validators::Error) -> Self {

@@ -45,16 +45,21 @@ impl ROSInterface {
 
     let mut interface: Interface = Interface::new(self.name.to_string(), Source::Annotation);
 
-    if self.comment.is_none() {
+    // Alternative:
+    // let Some(comment) = &self.comment else {     // https://notes.iveselov.info/programming/refs-and-pattern-matching-in-rust
+    let Some(ref comment) = self.comment else {
       log::trace!(
         "No domains found for interface {} via annotations",
         self.name
       );
       return Ok(None);
-    }
+    };
 
     let mut subdomains =
-      DomainParser::parse_comment(&self.comment.as_ref().unwrap(), self.name.clone())?;
+      DomainParser::parse_comment(
+        comment,
+        self.name.clone()
+      )?;
 
     if subdomains.is_empty() {
       log::trace!(

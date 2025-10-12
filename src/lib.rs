@@ -3,6 +3,8 @@
 use std::fmt::{write, Debug, Display, Formatter};
 use std::str::FromStr;
 
+mod error;
+pub (crate) use error::{AppError, ConfigError, AuthError, HTTPError, DatabaseError};
 mod cloudflare;
 pub mod configuration;
 pub mod db;
