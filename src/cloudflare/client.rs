@@ -1,19 +1,23 @@
-use crate::api::{CFBatchResponse, CFRecordRequest, CloudflareResult};
+use crate::api::{CFBatchResponse, CFRecordRequest, CFZonesResponse, CloudflareResult};
 use crate::cloudflare::api::{CFRecordResponse, CFResponse};
 use crate::cloudflare::{auth, CLOUDFLARE_DEFAULT_TTL, CLOUDFLARE_ZONES_BASEURL};
-use crate::ddns::{DNSClient, DNSClientError, IPAddress, Subdomain, ToDNSRecord};
+use crate::ddns::{IPAddress, Subdomain, ToDNSRecord};
+use crate::dns_client::DNSClient;
+use crate::error::{AppError, DNSClientError};
 use crate::http::HTTPClient;
 use crate::utils::ipversion_to_type;
-use crate::{DNSRecord, HClient, HTTPClientError};
+use crate::{CloudflareAuthType, DNSRecord, HTTPClientError};
 use async_trait::async_trait;
 use auth::{CloudflareAuth, NoZones, WithZones, Zone};
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::marker::PhantomData;
 use std::str::FromStr;
+use indexmap::IndexMap;
 use surrealdb::{Connection, Error, RecordId, Surreal};
+use crate::cloudflare::auth::ZoneAuth;
 
 #[derive(Debug, Clone)]
 pub struct CloudFlareClient<Z: Zone> {
@@ -30,12 +34,143 @@ impl CloudFlareClient<NoZones> {
       phantom_data: Default::default(),
     }
   }
-  pub async fn consolidate(&self) -> Result<CloudFlareClient<WithZones>, DNSClientError> {
-    Ok(CloudFlareClient {
-      auth: self.auth.clone().build_zones(&self.inner).await?,
-      inner: self.inner.clone(),
-      phantom_data: Default::default(),
-    })
+  fn new_with_zones(inner: HTTPClient, auth: CloudflareAuth<WithZones>) -> CloudFlareClient<WithZones> {
+    CloudFlareClient {
+      auth,
+      inner,
+      phantom_data: Default::default()
+    }
+  }
+  pub async fn fetch_zones(&mut self) -> Result<CloudFlareClient<WithZones>, AppError> {
+    match self.auth.auth_type() {
+      CloudflareAuthType::GlobalApiKey => self.zones_for_global_api_key().await,
+      CloudflareAuthType::ApiToken => self.with_zones_for_api_token().await
+    }
+  }
+
+  async fn zones_for_global_api_key(&mut self) -> Result<CloudFlareClient<WithZones>, AppError> {
+    log::info!("Auhtenticating agains Cloudflare using the Global API Key.");
+    let auth = self.auth.zone_mappings().get("global_api_key")
+      .expect("The Cloudflare global API key should be stored here by now. This is a bug!"); // Actually the global_api_key
+    let headers = self.auth.auth_headers(None);
+    let resp_pages = self.inner
+      .paginate::<(), &str, &str>(
+        CLOUDFLARE_ZONES_BASEURL,
+        "GET",
+        HashMap::new(),
+        headers,
+        None as Option<&()>,
+      )
+      .await
+      .map_err(|e| match &e {
+        HTTPClientError::RequestError {
+          status_code,
+          url,
+          from_builder,
+          from_status,
+          from_timeout,
+          from_request,
+          from_body,
+          from_decode,
+        } => {
+          let sc = status_code.unwrap_or(StatusCode::IM_A_TEAPOT);
+          match sc {
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => crate::error::AuthError::DNSInvalidCredentials {
+              dns_server: "cloudflare".to_string(),
+              url: CLOUDFLARE_ZONES_BASEURL.into(),
+              method: Method::GET,
+            }.into(),
+            _ => crate::error::HTTPError::BadStatusCode {
+              status_code: sc.into(),
+              method: Method::GET,
+              url: CLOUDFLARE_ZONES_BASEURL.into(),
+              source: e,
+            }.into()
+          }
+        }
+        _ => crate::error::HTTPError::BadStatusCode {
+          status_code: 0,
+          method: Method::GET,
+          url: CLOUDFLARE_ZONES_BASEURL.into(),
+          source: e,
+        }.into(),
+      })?;
+
+    let mut map: IndexMap<String, ZoneAuth> = IndexMap::new();
+    for page in resp_pages {
+      let zones: CFResponse<CFZonesResponse> =
+        serde_json::from_value(page).map_err(|e| DNSClientError::DeserializationError(e))?;
+      for zone in zones.result() {
+        let name = zone.name();
+        let id = zone.id();
+        map.insert(
+          name.to_string(),
+          ZoneAuth::new(Some(id.to_string()), auth.api_token().to_string()),
+        );
+      }
+    }
+
+    let auth = self.auth.insert_zone_mapping(map);
+    Ok(CloudFlareClient::new_with_zones(
+      self.inner.clone(),
+      auth
+    ))
+  }
+
+  async fn with_zones_for_api_token(&mut self) -> Result<CloudFlareClient<WithZones>, AppError> {
+    log::info!("Auhtenticating agains Cloudflare using API tokens.");
+    let mut map: IndexMap<String, ZoneAuth> = IndexMap::new();
+    for (name, auth) in self.auth.zone_mappings() {
+      let headers = self.auth.auth_headers(Some(&auth));
+      let query: HashMap<String, String> =
+        HashMap::from([("name.equal".to_string(), name.clone())]);
+      let resp = self.inner
+        .with_params_to::<(), &str, CFResponse<CFZonesResponse>>(
+          CLOUDFLARE_ZONES_BASEURL,
+          &Method::GET,
+          &query.into(),
+          &headers,
+          None as Option<&()>,
+        )
+        .await
+        .map_err(|e| match &e {
+          HTTPClientError::RequestError {
+            status_code,
+            url,
+            from_builder,
+            from_status,
+            from_timeout,
+            from_request,
+            from_body,
+            from_decode,
+          } => {
+            let sc = status_code.unwrap_or(StatusCode::IM_A_TEAPOT);
+            match sc {
+              StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => DNSClientError::AuthError(
+                format!("Unable to authenticate against Cloudflare: {e}"),
+              ),
+              _ => DNSClientError::HTTPError(e),
+            }
+          }
+          _ => DNSClientError::HTTPError(e),
+        })?;
+      if !resp.success() {
+        return Err(HTTPClientError::ErrorsInResponse(resp.errors().to_vec()).into());
+      }
+      if resp.result().is_empty() {
+        return Err(DNSClientError::ZoneNotFound(name.to_string()).into());
+      }
+      let id = resp.result().get(0).unwrap().id();
+      map.insert(
+        name.to_string(),
+        ZoneAuth::new(Some(id.to_string()), auth.api_token().to_string()),
+      );
+    }
+    let auth = self.auth.insert_zone_mapping(map);
+    Ok(CloudFlareClient::new_with_zones(
+      self.inner.clone(),
+      auth
+    ))
   }
 }
 

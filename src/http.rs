@@ -1,4 +1,4 @@
-use crate::ddns::DNSClientError;
+use crate::error::DNSClientError;
 use crate::validators;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Error, IntoUrl, Method, Response, StatusCode};
@@ -10,36 +10,25 @@ use std::str::FromStr;
 use thiserror::Error;
 use tokio::net::unix::uid_t;
 
-pub trait HClientError: std::error::Error {}
-
-pub trait HClient {
-  type E: HClientError;
-  async fn paginate<T: serde::Serialize, U: AsRef<str>, S: AsRef<str>>(
-    &self,
-    url: U,
-    method: S,
-    params: HashMap<String, String>,
-    headers: HashMap<&str, String>,
-    data: Option<&T>,
-  ) -> Result<Vec<serde_json::Value>, Self::E>;
-}
 
 #[derive(Debug, Clone)]
 pub struct HTTPClient {
   inner: reqwest::Client,
 }
 
-impl HClient for HTTPClient {
-  type E = HTTPClientError;
+impl HTTPClient {
+  pub fn new(client: reqwest::Client) -> Self {
+    Self { inner: client }
+  }
 
-  async fn paginate<T: serde::Serialize, U: AsRef<str>, S: AsRef<str>>(
+  pub(crate) async fn paginate<T: serde::Serialize, U: AsRef<str>, S: AsRef<str>>(
     &self,
     url: U,
     method: S,
     mut params: HashMap<String, String>,
     headers: HashMap<&str, String>,
     data: Option<&T>,
-  ) -> Result<Vec<serde_json::Value>, Self::E> {
+  ) -> Result<Vec<serde_json::Value>, HTTPClientError> {
     use serde_json::Value;
 
     let method = reqwest::Method::from_str(method.as_ref()).expect("Couldn't parse HTTP method from string. This is a bug!");
@@ -89,12 +78,7 @@ impl HClient for HTTPClient {
     }
     Ok(resps)
   }
-}
 
-impl HTTPClient {
-  pub fn new(client: reqwest::Client) -> Self {
-    Self { inner: client }
-  }
 
   async fn with_params<T, U>(
     &self,
@@ -212,14 +196,12 @@ pub enum HTTPClientError {
     from_body: bool,
     from_decode: bool,
   },
-  ValidationParseError(validators::Error),
   UrlParseError(String),
   SerdeError(serde_json::Error),
   PaginationError(Vec<String>),
   ErrorsInResponse(Vec<String>),
 }
 
-impl HClientError for HTTPClientError {}
 
 impl Display for HTTPClientError {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -270,7 +252,6 @@ impl Display for HTTPClientError {
         }
         write!(f, ".")
       }
-      HTTPClientError::ValidationParseError(e) => write!(f, "{}", e.to_string()),
       HTTPClientError::SerdeError(e) => write!(f, "{}", e.to_string()),
       HTTPClientError::UrlParseError(e) => write!(f, "Unable to parse url: {}", e.to_string()),
       HTTPClientError::PaginationError(v) => {
@@ -289,11 +270,7 @@ impl Display for HTTPClientError {
   }
 }
 
-impl From<validators::Error> for HTTPClientError {
-  fn from(value: validators::Error) -> Self {
-    Self::ValidationParseError(value)
-  }
-}
+
 
 impl From<reqwest::Error> for HTTPClientError {
   fn from(re: Error) -> Self {

@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use crate::configuration::Source;
 use crate::ddns::{Interface, Subdomain};
 use crate::parser;
-use crate::parser::{DomainParser, DomainParserError};
+use crate::parser::{DomainParser, ParseError};
 use crate::utils::de_bool_from_str;
 use crate::validators::validate_domain;
 use crate::DDNS_ANNOTATION_TAG_STR;
@@ -40,7 +40,7 @@ impl ROSInterface {
   }
   pub fn parse_domains(
     self,
-  ) -> Result<Option<HashMap<Interface, Vec<Subdomain>>>, DomainParserError> {
+  ) -> Result<Option<HashMap<Interface, Vec<Subdomain>>>, ParseError> {
     log::trace!("Parsing domains for interface {}", self.name);
 
     let mut interface: Interface = Interface::new(self.name.to_string(), Source::Annotation);
@@ -102,8 +102,8 @@ pub enum Error {
   CommentParseError(String),
 }
 
-impl From<parser::DomainParserError> for Error {
-  fn from(err: parser::DomainParserError) -> Self {
+impl From<parser::ParseError> for Error {
+  fn from(err: parser::ParseError) -> Self {
     Error::CommentParseError(err.to_string())
   }
 }

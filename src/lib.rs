@@ -14,17 +14,19 @@ mod parser;
 pub mod routeros;
 mod utils;
 pub mod validators;
+pub mod dns_client;
+pub use dns_client::DNSClient;
+pub use crate::error::DNSClientError;
 
 pub use utils::StringMapping;
 
-use crate::ddns::DNSClientError;
 pub use cloudflare::{
   api,
   auth::{CloudflareAuth, CloudflareAuthType},
   CloudFlareClient, CloudflareCliCconfig,
 };
 pub use configuration::cli::CLIConfig;
-pub use http::{HClient, HTTPClient, HTTPClientError};
+pub use http::{HTTPClient, HTTPClientError};
 
 pub use ddns::model::DNSRecord;
 

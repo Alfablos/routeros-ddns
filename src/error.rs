@@ -1,5 +1,5 @@
 use thiserror::Error;
-use crate::validators;
+use crate::{parser, validators, HTTPClientError};
 
 pub type Result<T> = std::result::Result<T, AppError>;
 
@@ -11,6 +11,12 @@ pub enum ConfigError {
     key: String,
     #[source]
     source: validators::Error,
+  },
+  #[error("Failed to parse \"{offending}\": {source}")]
+  ParseError {
+    offending: String,
+    #[source]
+    source: parser::ParseError,
   }
 }
 
@@ -23,11 +29,8 @@ pub enum AuthError {
   DNSMissingAuthType { dns_server: String },
   #[error("Missing authentication data for method '{auth_type}' against DNS Server '{dns_server}'")]
   DNSMissingAuthConfig { dns_server: String, auth_type: String },
-}
-
-#[derive(Debug, Error)]
-pub enum HTTPError {
-
+  #[error("Invalid credentials for DNS server '{dns_server}'")]
+  DNSInvalidCredentials { dns_server: String, url: String, method: reqwest::Method }
 }
 
 #[derive(Debug, Error)]
@@ -36,12 +39,49 @@ pub enum DatabaseError {
 }
 
 #[derive(Debug, Error)]
+pub enum DNSClientError {
+  #[error("Zone `{0}` not found")]
+  ZoneNotFound(String),
+  #[error("Zone `{0}` already exists")]
+  DuplicatedZone(String),
+  #[error("Parse error: {0}")]
+  ParseError(String),
+  #[error("Deserialization error: {0}")]
+  DeserializationError(serde_json::Error),
+}
+
+
+#[derive(Debug, Error)]
 pub enum AppError {
   #[error("Configuration error: {source}")]
   ConfigError {
     #[source]
     #[from]
     source: ConfigError
+  },
+  #[error("Authentication error: {source}")]
+  AuthError {
+    #[source]
+    #[from]
+    source: AuthError
+  },
+  #[error("HTTP error: {source}")]
+  HTTPClientError {
+    #[source]
+    #[from]
+    source: reqwest::Error
+  },
+  #[error("Database error: {source}")]
+  DatabaseError {
+    #[source]
+    #[from]
+    source: DatabaseError
+  },
+  #[error("DNS client error: {source}")]
+  DNSClientError {
+    #[source]
+    #[from]
+    source: DNSClientError
   }
 }
 

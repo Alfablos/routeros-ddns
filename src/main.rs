@@ -3,7 +3,8 @@ use config::ConfigError;
 use log::LevelFilter;
 use mikrotik_cloudflare::api::CFRecordResponse;
 use mikrotik_cloudflare::configuration::{DNSServer, Source};
-use mikrotik_cloudflare::ddns::{DDNSController, DNSClient, Interface, Subdomain};
+use mikrotik_cloudflare::ddns::{DDNSController, Interface, Subdomain};
+use mikrotik_cloudflare::dns_client::DNSClient;
 use mikrotik_cloudflare::{
   configuration, db, routeros, CLIConfig, CloudFlareClient, CloudflareAuth, HTTPClient,
 };
