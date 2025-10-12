@@ -71,3 +71,5 @@ The datababse uses the following tablees:
 1. Annotate method_calls()? that are guaranteed to succceed with a comment
 2. Config must be generic over DNS Server! No hardcoded Cloudflare!
 3. Use a data store pattern to make DB generic!
+4. db_type in configuration should be an enum. Clap will handle invalid values!
+5. db_type: is `internal-default` really necessary?
