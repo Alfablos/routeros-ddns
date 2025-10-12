@@ -225,9 +225,8 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
   // CLOUDFLARE_GLOBAL_API_KEY_MAPPING: email:key
   // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
   let cloudflare_global_api_key_mapping = std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING");
-  let cloudflare_global_api_key_mapping = if cloudflare_global_api_key_mapping.is_ok() {
-    let mapping = cloudflare_global_api_key_mapping.unwrap();
-    let mut map = CloudflareCliCconfig::global_from_str(&mapping).map_err(|_| {
+  let cloudflare_global_api_key_mapping = if let Ok(cloudflare_global_api_key_mapping) = cloudflare_global_api_key_mapping {
+    let mut map = CloudflareCliCconfig::global_from_str(&cloudflare_global_api_key_mapping).map_err(|_| {
       ConfigError::Message("No Cloudflare Global API Key authentication provided. May be ok".into())
     })?;
     map.insert("type".into(), "global_api_key".into());
@@ -435,8 +434,8 @@ pub fn check_config(config: &Config) -> Result<(), ConfigError> {
 }
 
 fn parse_boolean_env(key: &str) -> Result<Option<bool>, crate::validators::Error> {
-  if let Some(val) = std::env::var("key").ok() {
-    let parsed = val.parse::<bool>().map_err(|e| {
+  if let Some(val) = std::env::var(key).ok() {
+    let parsed = val.parse::<bool>().map_err(|_| {
       validators::Error::StringValidationError(format!(
         "Cannot parse {val} as bool for environment variable {key}"
       ))

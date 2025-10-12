@@ -72,7 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let ros_auth = ROSAuth::try_from(&config)?;
   let ros_client = ROSClient::new(ros_auth)?;
 
-  let dns_server: &DNSServer = &config.get::<DNSServer>("registrar")?;
+  let dns_server: &DNSServer = &config.get::<DNSServer>("dns_server")?;
 
   let dns_client: Arc<dyn DNSClient> = match dns_server {
     DNSServer::CloudFlare => {

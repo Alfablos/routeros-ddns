@@ -79,7 +79,7 @@ impl DomainParser {
         reason: DomainParserErrorReason::InvalidDomainSpec(domain_config.to_string()),
       })?;
 
-    if let Err(e) = validators::is_valid_domain(&name) {
+    if let Err(e) = validators::validate_domain(&name) {
       return Err(DomainParserError {
         domain: name.to_string(),
         reason: DomainParserErrorReason::ValidationError(e),

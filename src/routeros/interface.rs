@@ -7,7 +7,7 @@ use crate::ddns::{Interface, Subdomain};
 use crate::parser;
 use crate::parser::{DomainParser, DomainParserError};
 use crate::utils::de_bool_from_str;
-use crate::validators::is_valid_domain;
+use crate::validators::validate_domain;
 use crate::DDNS_ANNOTATION_TAG_STR;
 use serde::{Deserialize, Serialize};
 

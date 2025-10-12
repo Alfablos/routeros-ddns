@@ -24,7 +24,7 @@ pub fn validate_email(email: &str) -> Result<(), Error> {
   }
 }
 
-pub fn is_valid_domain(domain: &str) -> Result<(), Error> {
+pub fn validate_domain(domain: &str) -> Result<(), Error> {
   if DOMAIN_REGEX.is_match(domain) {
     Ok(())
   } else {
