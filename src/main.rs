@@ -36,8 +36,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   config = config.add_source(cli_config);
   let config = config.build()?;
 
-  // Safe unwrap due to defaults
-  let log_level = &config.get_string("log_level")?;
+  let log_level = &config.get_string("log_level")
+    .expect("`log_level` should have a default value in the configuration!");
   SimpleLogger::new()
     .with_colors(true)
     .with_level(
@@ -49,7 +49,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_utc_timestamps()
     .init()?;
 
-  let with_annotations = config.get_bool("annotations_support")?;
+  let with_annotations = config.get_bool("annotations_support")
+    .expect("`annotations_support` should have a default value in the configuration!");
   log::info!(
     "Annotation support? {}",
     with_annotations.then_some("yes").unwrap_or("no")
@@ -58,8 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   configuration::check_config(&config)?;
 
   let db_config: HashMap<String, String> = config
-    .get_table("database")
-    .unwrap()
+    .get_table("database")?
     .into_iter()
     .map(|(k, v)| (k, v.to_string())) // None values?
     .collect();
@@ -89,7 +89,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     source_mapping,
   );
 
-  let with_loop = config.get_bool("loop")?;
+  let with_loop = config.get_bool("loop")
+    .expect("`loop` should have a default value in the configuration!");
 
   if with_loop {
     ddns_controller
