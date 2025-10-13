@@ -68,7 +68,49 @@ The datababse uses the following tablees:
 
 == TODOs
 
-1. Annotate method_calls()? that are guaranteed to succceed with a comment
+1. The DNS configuration should be general
+```json
+{
+  "dns": {
+    "server": "cloudflare",
+    "auth": {
+      "type": "api_token",
+      "zones": {
+        "mydomain.com": "a-long-token",
+        "yourdomain.com": "another-long-token",
+        "hisdomain.com": "yet-another-long-token"
+      }
+    }
+  }
+}
+```
+or
+```json
+{
+  "dns": {
+    "server": "cloudflare",
+    "auth": {
+      "type": "global_api_key",
+      "zones": {
+        "mydomain.com": "the-global-api-key",
+        "yourdomain.com": "the-global-api-key",
+        "hisdomain.com": "the-global-api-key"
+      }
+    }
+  }
+}
+```
+Instead of
+```json
+{
+  "cloudflare_authentication": {
+    "type": "api_token",
+    "mydomain.com": "a-long-token",
+    "yourdomain.com": "another-long-token",
+    "hisdomain.com": "yet-another-long-token"
+  }
+}
+```
 2. Config must be generic over DNS Server! No hardcoded Cloudflare!
 3. Use a data store pattern to make DB generic!
 4. db_type in configuration should be an enum. Clap will handle invalid values!
