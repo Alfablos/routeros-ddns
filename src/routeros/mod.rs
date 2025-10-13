@@ -14,7 +14,7 @@ mod interface;
 const ROS_API_INTERFACE_PATH: &str = "/rest/interface";
 const ROS_API_ADDRESS_PATH: &str = "/rest/ip/address";
 
-use crate::parser::DomainParserError;
+use crate::parser::ParseError;
 pub use auth::ROSAuth;
 pub use client::ROSClient;
 
@@ -73,7 +73,7 @@ pub enum Error {
   InterfaceNotFoundError(String),
   AddressNotFoundForInterfaceError(String),
   InternalError(String),
-  ParseError(DomainParserError),
+  ParseError(ParseError),
 }
 
 impl Display for Error {

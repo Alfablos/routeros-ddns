@@ -119,23 +119,3 @@ impl CloudflareCliCconfig {
   }
 }
 
-// impl TryInto<Map<String, String>> for CloudflareCliCconfig {
-//     type Error = ParseError;
-//
-//     fn try_into(self) -> Result<Map<String, String>, Self::Error> {
-//         // The first key of the map is the authentication type.
-//         // If type is global api key, only one additional key-value is needed,
-//         // to store the email:global_api_key mapping. Use map.get_range(1).
-//         // If the type is api_token read to end with map.get_range(1..)
-//         let auth_type = (! self.cloudflare_api_token_credentials.is_empty())
-//             .then_some(CLOUDFLARE_AUTH_API_TOKEN)
-//             .or(Some(CLOUDFLARE_AUTH_GLOBAL_API_KEY)).unwrap();
-//
-//         Ok(match auth_type {
-//             CLOUDFLARE_AUTH_GLOBAL_API_KEY => Self::global_from_str(&self.cloudflare_global_api_key_credentials.as_ref().unwrap())?,
-//             CLOUDFLARE_AUTH_API_TOKEN => Self::api_token_from_list(&self.cloudflare_api_token_credentials)?,
-//             _ => unreachable!()
-//         })
-//     }
-// }
-//

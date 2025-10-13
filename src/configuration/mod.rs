@@ -23,6 +23,7 @@ use surrealdb::engine::any::Any;
 use surrealdb::opt::auth::{Database, Namespace, Root};
 use surrealdb::opt::IntoQuery;
 use surrealdb::{Connection, Surreal};
+use thiserror::Error;
 
 pub mod cli;
 use crate::parser::parse_interface_mapping;
@@ -45,20 +46,12 @@ impl TryFrom<String> for DNSServer {
   }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum DNSServerError {
+  #[error("Unsupported DNS server: {0}")]
   NoSuchDNSServer(String),
 }
 
-impl Display for DNSServerError {
-  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    match &self {
-      DNSServerError::NoSuchDNSServer(s) => write!(f, "Unsupported DNS server: {s}"),
-    }
-  }
-}
-
-impl std::error::Error for DNSServerError {}
 
 /// CLI > Annotation > File > Env
 #[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]

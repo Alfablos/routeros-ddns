@@ -6,7 +6,7 @@ pub use crate::ddns::model::{
   CanResolveTo, Handles, HasIp, IPAddress, Interface, ResolvesTo, Subdomain, SubdomainConfig,
 };
 use crate::routeros::{ROSAuth, ROSClient};
-use crate::{db, CloudFlareClient, DNSRecord, HTTPClientError};
+use crate::{db, CloudFlareClient, DNSClient, DNSClientError, DNSRecord};
 use async_trait::async_trait;
 use config::{ConfigError, Map, Value};
 use futures::StreamExt;
@@ -22,20 +22,6 @@ use surrealdb::{Action, Connection, Error, RecordId, Surreal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub(crate) mod model;
-
-#[async_trait]
-pub trait DNSClient {
-  // fn ensure(&self, record: &DNSRecord) -> Result<(), DNSClientError>;
-  // fn ensure_list(&self, list: &[DNSRecord]) -> Result<(), DNSClientError>;
-  async fn to_records(
-    &self,
-    subdomains: &[Subdomain],
-  ) -> Result<Vec<Box<dyn ToDNSRecord + Send>>, DNSClientError>;
-  async fn create(
-    &self,
-    subdomains: &[(Subdomain, IPAddress)],
-  ) -> Result<Vec<Box<dyn ToDNSRecord + Send>>, DNSClientError>;
-}
 
 pub trait ToDNSRecord {
   fn id(&self) -> &str;
@@ -469,40 +455,3 @@ impl From<surrealdb::Error> for DDNSControllerError {
   }
 }
 
-#[derive(Debug)]
-pub enum DNSClientError {
-  AuthError(String),
-  ZoneNotFound(String),
-  DuplicatedZone(String),
-  ParseError(String),
-  DeserializationError(serde_json::Error),
-  HTTPError(HTTPClientError),
-}
-
-impl Display for DNSClientError {
-  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    match self {
-      DNSClientError::AuthError(s) => write!(f, "DDNS Client - Auth error: {s}"),
-      DNSClientError::ZoneNotFound(s) => write!(f, "DDNS Client - Zone `{s}` was not found."),
-      DNSClientError::DuplicatedZone(s) => {
-        write!(f, "DDNS Client - Zone `{s}` already exists in mappings")
-      }
-      DNSClientError::ParseError(s) => write!(
-        f,
-        "DDNS Client - Error parsing authentication data from given structure: {s}"
-      ),
-      DNSClientError::DeserializationError(e) => {
-        write!(f, "DDNS Client - Unable to deserialize reponse: {e}")
-      }
-      DNSClientError::HTTPError(e) => write!(f, "DDNS Client - HTTP error: {e}"),
-    }
-  }
-}
-
-impl std::error::Error for DNSClientError {}
-
-impl From<DNSClientError> for crate::Error {
-  fn from(value: DNSClientError) -> Self {
-    Self::DNSError(value)
-  }
-}
