@@ -16,7 +16,6 @@ use surrealdb::sql::value;
 use anyhow::Context as _;
 
 use crate::error::{AppError, DNSClientError};
-use crate::{HTTPClient, HTTPClientError};
 /* AUTH */
 
 pub trait Zone {}

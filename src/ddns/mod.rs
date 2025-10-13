@@ -6,7 +6,7 @@ pub use crate::ddns::model::{
   CanResolveTo, Handles, HasIp, IPAddress, Interface, ResolvesTo, Subdomain, SubdomainConfig,
 };
 use crate::routeros::{ROSAuth, ROSClient};
-use crate::{db, CloudFlareClient, DNSClient, DNSClientError, DNSRecord, HTTPClientError};
+use crate::{db, CloudFlareClient, DNSClient, DNSClientError, DNSRecord};
 use async_trait::async_trait;
 use config::{ConfigError, Map, Value};
 use futures::StreamExt;

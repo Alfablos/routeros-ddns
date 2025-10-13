@@ -6,8 +6,7 @@ use mikrotik_cloudflare::configuration::{DNSServer, Source};
 use mikrotik_cloudflare::ddns::{DDNSController, Interface, Subdomain};
 use mikrotik_cloudflare::dns::DNSClient;
 use mikrotik_cloudflare::{
-  configuration, db, routeros, CLIConfig, CloudFlareClient, CloudflareAuth, HTTPClient,
-};
+  configuration, db, routeros, CLIConfig, CloudFlareClient, CloudflareAuth};
 use routeros::{ROSAuth, ROSClient};
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
@@ -78,9 +77,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let dns_client: Arc<dyn DNSClient> = match dns_server {
     DNSServer::CloudFlare => {
       let cloudflare_auth = CloudflareAuth::try_from(&config)?;
-      let uninit_client =
-        CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
-      Arc::new(uninit_client.consolidate().await?)
+      let mut uninit_client =
+        CloudFlareClient::new(cloudflare_auth);
+      Arc::new(uninit_client.fetch_zones().await?)
     }
   };
 

@@ -207,10 +207,10 @@ impl<Z: Zone> CloudFlareClient<Z> {
 }
 
 impl CloudFlareClient<NoZones> {
-  pub fn new(inner: HTTPClient, auth: CloudflareAuth<NoZones>) -> Self {
+  pub fn new(auth: CloudflareAuth<NoZones>) -> Self {
     Self {
       auth,
-      inner,
+      inner: reqwest::Client::new(),
       phantom_data: Default::default(),
     }
   }
