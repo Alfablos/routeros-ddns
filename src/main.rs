@@ -1,5 +1,5 @@
 use clap::Parser;
-use config::ConfigError;
+use config::{Config, ConfigError};
 use log::LevelFilter;
 use mikrotik_cloudflare::api::CFRecordResponse;
 use mikrotik_cloudflare::configuration::{DNSServer, Source};
@@ -10,6 +10,7 @@ use mikrotik_cloudflare::{
 use routeros::{ROSAuth, ROSClient};
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
+use std::path::Path;
 use std::process;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -19,8 +20,7 @@ use surrealdb::{
   opt::auth::{Database, Root},
   Surreal,
 };
-
-
+use tokio::io::AsyncWriteExt;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -37,6 +37,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   config = config.add_source(env_config);
   config = config.add_source(cli_config);
   let config = config.build()?;
+
+  if let Some(command) = cli.command {
+    match command {
+      configuration::cli::Cmd::DumpConfig { path } => {
+        let config_str = dump_config(config).await?;
+
+        match path {
+          None => println!("{config_str}"),
+          Some(p) => {
+            let mut config_dump = tokio::fs::OpenOptions::new()
+              .write(true)
+              .read(false)
+              .create(true)
+              .append(false)
+              .open(p)
+              .await?;
+
+            config_dump.write_all(config_str.as_bytes()).await?
+          }
+        }
+      }
+    }
+    std::process::exit(0);
+  }
+
 
   let log_level = &config.get_string("log_level")
     .expect("`log_level` should have a default value in the configuration!");
@@ -91,6 +116,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     source_mapping,
   );
 
+
+
   let with_loop = config.get_bool("loop")
     .expect("`loop` should have a default value in the configuration!");
 
@@ -103,6 +130,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ddns_controller.sync().await?;
   }
 
-  // println!("{config:#?}");
   Ok(())
+}
+
+
+async fn dump_config(config: Config) -> anyhow::Result<String> {
+  let object_config = config.try_deserialize::<HashMap<String, serde_json::Value>>()?;
+  serde_json::to_string_pretty(&object_config).map_err(serde_json::error::Error::into)
 }
