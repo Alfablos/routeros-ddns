@@ -64,6 +64,9 @@ impl ZoneAuth {
   pub fn zone_id(&self) -> Option<&str> {
     self.id.as_deref()
   }
+  pub fn api_token(&self) -> &str {
+    &self.api_token
+  }
 }
 
 #[derive(Serialize, Debug, Clone)]

@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use crate::ddns::model::{IPAddress, Subdomain};
 use crate::ddns::ToDNSRecord;
 use crate::error::DNSClientError;
+use crate::Result;
 
 #[async_trait]
 pub trait DNSClient {
@@ -11,10 +12,10 @@ pub trait DNSClient {
   async fn to_records(
     &self,
     subdomains: &[Subdomain],
-  ) -> Result<Vec<Box<dyn ToDNSRecord + Send>>, DNSClientError>;
+  ) -> Result<Vec<Box<dyn ToDNSRecord + Send>>>;
   async fn create(
     &self,
     subdomains: &[(Subdomain, IPAddress)],
-  ) -> Result<Vec<Box<dyn ToDNSRecord + Send>>, DNSClientError>;
+  ) -> Result<Vec<Box<dyn ToDNSRecord + Send>>>;
 }
 

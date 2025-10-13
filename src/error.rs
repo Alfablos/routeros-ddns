@@ -1,7 +1,7 @@
+use reqwest::StatusCode;
 use thiserror::Error;
-use crate::{parser, validators, HTTPClientError};
+use crate::{parser, validators};
 
-pub type Result<T> = std::result::Result<T, AppError>;
 
 /// Config-related errors
 #[derive(Debug, Error)]
@@ -48,6 +48,20 @@ pub enum DNSClientError {
   ParseError(String),
   #[error("Deserialization error: {0}")]
   DeserializationError(serde_json::Error),
+  #[error("Unexpected response: {0}")]
+  UnexpectedResponse(String),
+  #[error("Encountered errors while performing `{method} {url}`: {}", .errors.join("\n"))]
+  ErrorsInResponse{
+    method: reqwest::Method,
+    url: String,
+    errors: Vec<String>
+  },
+  #[error("Got bad status code ({status_code}) from `{method} {url}`")]
+  BadStatusCode {
+    method: reqwest::Method,
+    url: String,
+    status_code: StatusCode,
+  },
 }
 
 
