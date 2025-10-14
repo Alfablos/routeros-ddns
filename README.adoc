@@ -26,6 +26,31 @@ run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint ht
 --config-file | --config | -c | $CONFIG_FILE
 ----
 
+== Environment Variables
+=== DNS Servers
+*  CLOUDFLARE_API_TOKEN_MAPPING
+*  CLOUDFLARE_GLOBAL_API_KEY_MAPPING
+
+=== Database
+*  DATABASE_AUTH_TYPE
+*  DATABASE_ENDPOINT
+*  DATABASE_NAME
+*  DATABASE_NAMESPACE
+*  DATABASE_PASSWORD
+*  DATABASE_TYPE
+*  DATABASE_USER
+
+=== RouterOS
+*  ROUTEROS_ENDPOINT
+*  ROUTEROS_PASSWORD
+*  ROUTEROS_USER
+
+=== App
+*  CONFIG_FILE
+*  IGNORE_ANNOTATIONS
+*  INTERFACE_MAPPING
+*  LOG_LEVEL
+
 
 == What?
 The app starts up and collects its configuration, along with _mappings_ from:

@@ -6,7 +6,7 @@ pub use crate::ddns::model::{
   CanResolveTo, Handles, HasIp, IPAddress, Interface, ResolvesTo, Subdomain, SubdomainConfig,
 };
 use crate::routeros::{ROSAuth, ROSClient};
-use crate::{db, CloudFlareClient, DNSClient, DNSClientError, DNSRecord};
+use crate::{db, CloudFlareClient, DNSClient, DNSRecord};
 use async_trait::async_trait;
 use config::{ConfigError, Map, Value};
 use futures::StreamExt;
@@ -20,6 +20,7 @@ use std::sync::Arc;
 use surrealdb::method::Stream;
 use surrealdb::{Action, Connection, Error, RecordId, Surreal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use crate::dns::DNSClientError;
 
 pub(crate) mod model;
 

@@ -2,10 +2,10 @@ use crate::api::{CFBatchResponse, CFRecordRequest, CFZonesResponse, CloudflareRe
 use crate::cloudflare::api::{CFRecordResponse, CFResponse};
 use crate::cloudflare::{auth, CLOUDFLARE_DEFAULT_TTL, CLOUDFLARE_ZONES_BASEURL};
 use crate::ddns::{IPAddress, Subdomain, ToDNSRecord};
-use crate::dns::DNSClient;
-use crate::error::{AppError, DNSClientError};
+use crate::dns::{DNSClient, DNSClientError};
+use crate::error::AppError;
 use crate::utils::ipversion_to_type;
-use crate::{CloudflareAuthType, DNSRecord, Result};
+use crate::{CloudflareAuthType, DNSRecord};
 use async_trait::async_trait;
 use auth::{CloudflareAuth, NoZones, WithZones, Zone};
 use reqwest::{IntoUrl, Method, Response, StatusCode};
@@ -17,10 +17,13 @@ use std::str::FromStr;
 use indexmap::IndexMap;
 use reqwest::Client as HTTPClient;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as DeError};
 use serde::Serialize;
 use surrealdb::{Connection, Error, RecordId, Surreal};
+use thiserror::__private17::AsDynError;
 use crate::cloudflare::auth::ZoneAuth;
+use crate::dns::Result;
+
 
 #[derive(Debug, Clone)]
 pub struct CloudFlareClient<Z: Zone> {
@@ -38,7 +41,7 @@ impl<Z: Zone> CloudFlareClient<Z> {
     mut params: HashMap<String, String>,
     headers: HashMap<&str, String>,
     data: Option<&T>,
-  ) -> crate::Result<Vec<serde_json::Value>> {
+  ) -> Result<Vec<serde_json::Value>> {
     use serde_json::Value;
 
     let method = reqwest::Method::from_str(method.as_ref()).expect("Couldn't parse HTTP method from string. This is a bug!");
@@ -111,7 +114,7 @@ impl<Z: Zone> CloudFlareClient<Z> {
     params: &HashMap<String, String>,
     headers: &HashMap<&str, String>,
     data: Option<&T>,
-  ) -> crate::Result<serde_json::Value>
+  ) -> Result<serde_json::Value>
   where
     T: serde::Serialize,
     U: AsRef<str>,
@@ -128,7 +131,7 @@ impl<Z: Zone> CloudFlareClient<Z> {
     params: &HashMap<String, String>,
     headers: &HashMap<&str, String>,
     data: Option<&T>,
-  ) -> crate::Result<R>
+  ) -> Result<R>
   where
     T: serde::Serialize,
     U: AsRef<str>,
@@ -145,7 +148,7 @@ impl<Z: Zone> CloudFlareClient<Z> {
     method: &Method,
     headers: &HashMap<&str, String>,
     data: Option<&T>,
-  ) -> crate::Result<R> {
+  ) -> Result<R> {
     let resp = self.call(url.clone(), method, headers, data).await?;
     let status = resp.status();
     if status != StatusCode::OK {
@@ -164,13 +167,26 @@ impl<Z: Zone> CloudFlareClient<Z> {
     method: &Method,
     headers: &HashMap<&str, String>,
     data: Option<&T>,
-  ) -> crate::Result<serde_json::Value> {
+  ) -> Result<Value> {
     self
       .call(url, method, &headers, data)
-      .await?
-      .json::<serde_json::Value>()
       .await
-      .map_err(|e| e.into())
+      .map_err(DNSClientError::HTTPClientError)?
+      .json::<Value>()
+      .await
+      // Even though reqwest::Error wraps the deserialization error,
+      // we want it to appear for what it is (a deserialization error) for
+      // easier troubleshooting
+      .map_err(|e: reqwest::Error| {
+        if e.is_request() { // Let's exclude a request problem
+          DNSClientError::HTTPClientError(e)
+        }
+        else if e.is_body() { // .is_body() errors if the error is caused EITHER by the request or the response
+          DNSClientError::DeserializationError(serde_json::error::Error::custom("Unable to deserialize Cloudflare's response body"))
+        } else {
+          DNSClientError::HTTPClientError(e)
+        }
+      })
     // serde_json::to_value(&response).map_err(|e| e.into())
   }
 

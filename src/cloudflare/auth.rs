@@ -14,8 +14,8 @@ use std::str::FromStr;
 use surrealdb::rpc::format::cbor::res;
 use surrealdb::sql::value;
 use anyhow::Context as _;
-
-use crate::error::{AppError, DNSClientError};
+use crate::dns::DNSClientError;
+use crate::error::AppError;
 /* AUTH */
 
 pub trait Zone {}
