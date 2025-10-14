@@ -56,6 +56,12 @@ pub enum AppError {
     #[source]
     #[from]
     source: DNSClientError
+  },
+  #[error("DNS provider error: {source}")]
+  DNSProviderError {
+    #[source]
+    #[from]
+    source: crate::dns::DNSProviderError
   }
 }
 

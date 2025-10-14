@@ -29,31 +29,6 @@ pub mod cli;
 use crate::parser::parse_interface_mapping;
 
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-#[serde(try_from = "String")]
-pub enum DNSServer {
-  CloudFlare,
-}
-
-impl TryFrom<String> for DNSServer {
-  type Error = DNSServerError;
-
-  fn try_from(value: String) -> Result<Self, Self::Error> {
-    match value.to_ascii_lowercase().as_str() {
-      "cloudflare" => Ok(Self::CloudFlare),
-      s => Err(DNSServerError::NoSuchDNSServer(s.to_string())),
-    }
-  }
-}
-
-#[derive(Debug, Error)]
-pub enum DNSServerError {
-  #[error("Unsupported DNS server: {0}")]
-  NoSuchDNSServer(String),
-}
-
-
 /// CLI > Annotation > File > Env
 #[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]
 pub enum Source {
@@ -163,10 +138,10 @@ pub fn from_cli(
     // implemented in such a way that None values are never written (no empty string of course)
     .set_override("routeros_authentication", routeros_auth)?
     .set_override_option(
-      "dns_server",
+      "dns.provider",
       cloudflare_auth.as_ref().and_then(|_| Some("Cloudflare")),
     )? // Will change on adding more!
-    .set_override_option("cloudflare_authentication", cloudflare_auth)?
+    .set_override_option("dns.auth", cloudflare_auth)?
     .set_override_option(
       "annotations_support",
       cli.ros_config.ignore_annotations.and_then(|b| Some(!b)),
@@ -220,10 +195,11 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
   // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
   let cloudflare_global_api_key_mapping = std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING");
   let cloudflare_global_api_key_mapping = if let Ok(cloudflare_global_api_key_mapping) = cloudflare_global_api_key_mapping {
+    // let mut auth_map: IndexMap<String, Value> = Map::new();
+    // auth_map.insert("type".into(), "global_api_key".into());
     let mut map = CloudflareCliCconfig::global_from_str(&cloudflare_global_api_key_mapping).map_err(|_| {
       ConfigError::Message("No Cloudflare Global API Key authentication provided. May be ok".into())
     })?;
-    map.insert("type".into(), "global_api_key".into());
     Ok(map)
   } else {
     Err(ConfigError::Message(
@@ -238,7 +214,7 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
       .split(',')
       .map(String::from)
       .collect::<Vec<_>>();
-    let mut map = CloudflareCliCconfig::api_token_from_list(&list)?;
+    let mut map = CloudflareCliCconfig::api_token_auth_from_list(&list)?;
     let _ = map.insert("type".into(), "api_token".into());
     Ok(map)
   } else {
@@ -285,14 +261,14 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
       std::env::var("ROUTEROS_PASSWORD").ok(),
     )?
     .set_override_option(
-      "dns_server",
+      "dns.provider",
       whatever_cloudflare_auth_config
         .as_ref()
         .and_then(|_| Ok(Some("Cloudflare")))
         .ok(),
     )? // Will change on adding more!
     .set_override_option(
-      "cloudflare_authentication",
+      "dns.auth",
       whatever_cloudflare_auth_config.ok(),
     )?
     .set_override_option("annotations_support", annotations_support)?
@@ -417,10 +393,10 @@ pub fn check_config(config: &Config) -> Result<(), ConfigError> {
   /*
     THIS will change if new DNS servers are added!
   */
-  if config.get_table("cloudflare_authentication").is_err() {
-    log::error!("Unable to get table for cloudflare_authentication");
+  if config.get_table("dns.auth").is_err() {
+    log::error!("Unable to get table for dns.auth");
     return Err(ConfigError::NotFound(
-      "cloudflare_authentication".to_string(),
+      "dns.auth".to_string(),
     ));
   }
 

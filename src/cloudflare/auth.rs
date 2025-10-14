@@ -14,7 +14,8 @@ use std::str::FromStr;
 use surrealdb::rpc::format::cbor::res;
 use surrealdb::sql::value;
 use anyhow::Context as _;
-use crate::dns::DNSClientError;
+use serde_json::to_string;
+use crate::dns::{DNSClientError, DNSProvider, DNSProviderError};
 use crate::error::AppError;
 /* AUTH */
 
@@ -148,20 +149,36 @@ where
 }
 
 impl TryFrom<&Config> for CloudflareAuth<NoZones> {
-  type Error = config::ConfigError;
+  type Error = DNSProviderError;
 
   fn try_from(c: &Config) -> Result<Self, Self::Error> {
-    let auth = c.get_table("cloudflare_authentication")?;
-    let auth_type = auth.get("type")
-            .ok_or(ConfigError::Message("Unable to build CloudflareAuth from Config: missing 'type' field in cloudflare_authentication".to_string()))?
-            .to_string();
-    match auth_type.as_ref() {
+    let Ok(auth) = c.get_table("dns.auth") else {
+      return Err(DNSProviderError::MissingConfig { provider: DNSProvider::CloudFlare.to_string(), key: "dns.auth".into() });
+    };
+    let Some(auth_type) = auth.get("type") else {
+      return Err(DNSProviderError::MissingConfig { provider: DNSProvider::CloudFlare.to_string(), key: "dns.auth.type".into() });
+    };
+
+    match auth_type.to_string().as_str() {
       "global_api_key" => {
-        let email = auth.get("email").unwrap().to_string();
-        let key = auth.get("global_api_key").unwrap().to_string();
+        let Some(email) = auth.get("email") else {
+          return Err(DNSProviderError::MissingConfig { provider: DNSProvider::CloudFlare.to_string(), key: "dns.auth.email".into() });
+        };
+         let email = email.to_string();
+
+        let Some(zones) = auth.get("zones") else {
+          return Err(DNSProviderError::MissingConfig { provider: DNSProvider::CloudFlare.to_string(), key: "dns.auth.zones".into() })
+        };
+        let zones: HashMap<String, String> = zones.clone().try_deserialize()
+          .expect("Cannot parse config key `dns.auth.zones` for the Cloudflare provider as a table.");
+
+        let Some(first_zone) = zones.iter().next() else {
+          return Err(DNSProviderError::MissingConfig { provider: DNSProvider::CloudFlare.to_string(), key: "dns.auth.zones.{}".into() })
+        };
+
         let zone = ZoneAuth {
           id: Some(email.clone()),
-          api_token: key,
+          api_token: first_zone.0.into(),
         };
         let mut zone_mapping: IndexMap<String, ZoneAuth> = IndexMap::new();
         let _ = zone_mapping.insert("global_api_key".to_string(), zone);
