@@ -22,8 +22,7 @@ use crate::routeros::Error;
 
 use crate::configuration::Source;
 use crate::{
-  db::{self, SurrealId},
-  HClient,
+  db::{self, SurrealId}
 };
 
 #[derive(Deserialize)]

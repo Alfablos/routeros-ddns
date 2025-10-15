@@ -1,16 +1,15 @@
 use clap::Parser;
-use config::ConfigError;
+use config::{Config, ConfigError};
 use log::LevelFilter;
 use mikrotik_cloudflare::api::CFRecordResponse;
-use mikrotik_cloudflare::configuration::{Registrar, Source};
-use mikrotik_cloudflare::ddns::{DDNSController, DNSClient, Interface, Subdomain};
-use mikrotik_cloudflare::{
-  configuration, db, routeros, CLIConfig, CloudFlareClient, CloudflareAuth, HTTPClient,
-};
+use mikrotik_cloudflare::configuration::Source;
+use mikrotik_cloudflare::ddns::{DDNSController, Interface, Subdomain};
+use mikrotik_cloudflare::dns::{DNSClient, DNSProvider};
+use mikrotik_cloudflare::{configuration, db, dns, routeros, CLIConfig, CloudFlareClient, CloudflareAuth};
 use routeros::{ROSAuth, ROSClient};
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
-use std::fmt::Debug;
+use std::path::Path;
 use std::process;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -20,6 +19,7 @@ use surrealdb::{
   opt::auth::{Database, Root},
   Surreal,
 };
+use tokio::io::AsyncWriteExt;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -37,7 +37,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   config = config.add_source(cli_config);
   let config = config.build()?;
 
-  let log_level = &config.get_string("log_level").unwrap();
+  if let Some(command) = cli.command {
+    match command {
+      configuration::cli::Cmd::DumpConfig { path } => {
+        let config_str = dump_config(config).await?;
+
+        match path {
+          None => println!("{config_str}"),
+          Some(p) => {
+            let mut config_dump = tokio::fs::OpenOptions::new()
+              .write(true)
+              .read(false)
+              .create(true)
+              .append(false)
+              .open(p)
+              .await?;
+
+            config_dump.write_all(config_str.as_bytes()).await?
+          }
+        }
+      }
+    }
+    std::process::exit(0);
+  }
+
+
+  let log_level = &config.get_string("log_level")
+    .expect("`log_level` should have a default value in the configuration!");
   SimpleLogger::new()
     .with_colors(true)
     .with_level(
@@ -47,10 +73,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       }),
     )
     .with_utc_timestamps()
-    .init()
-    .unwrap();
+    .init()?;
 
-  let with_annotations = config.get_bool("annotations_support").unwrap();
+  let with_annotations = config.get_bool("annotations_support")
+    .expect("`annotations_support` should have a default value in the configuration!");
   log::info!(
     "Annotation support? {}",
     with_annotations.then_some("yes").unwrap_or("no")
@@ -59,8 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   configuration::check_config(&config)?;
 
   let db_config: HashMap<String, String> = config
-    .get_table("database")
-    .unwrap()
+    .get_table("database")?
     .into_iter()
     .map(|(k, v)| (k, v.to_string())) // None values?
     .collect();
@@ -71,16 +96,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let ros_auth = ROSAuth::try_from(&config)?;
   let ros_client = ROSClient::new(ros_auth)?;
 
-  let registrar: &Registrar = &config.get::<Registrar>("registrar").unwrap();
+  let dns_provider: &DNSProvider = &config.get::<DNSProvider>("dns.provider")?;
 
-  let dns_client: Arc<dyn DNSClient> = match registrar {
-    Registrar::CloudFlare => {
-      let cloudflare_auth = CloudflareAuth::try_from(&config)?;
-      let uninit_client =
-        CloudFlareClient::new(HTTPClient::new(reqwest::Client::new()), cloudflare_auth);
-      Arc::new(uninit_client.consolidate().await?)
-    }
-  };
+  let dns_client: Arc<dyn DNSClient> = dns::provider_from_config(&config).await?;
 
   let mut ddns_controller = DDNSController::new(
     &db,
@@ -90,7 +108,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     source_mapping,
   );
 
-  let with_loop = config.get_bool("loop").unwrap();
+
+
+  let with_loop = config.get_bool("loop")
+    .expect("`loop` should have a default value in the configuration!");
 
   if with_loop {
     ddns_controller
@@ -101,6 +122,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ddns_controller.sync().await?;
   }
 
-  // println!("{config:#?}");
   Ok(())
+}
+
+
+async fn dump_config(config: Config) -> anyhow::Result<String> {
+  let object_config = config.try_deserialize::<HashMap<String, serde_json::Value>>()?;
+  serde_json::to_string_pretty(&object_config).map_err(serde_json::error::Error::into)
 }

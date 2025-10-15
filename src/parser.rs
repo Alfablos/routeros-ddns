@@ -7,6 +7,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Display, Formatter};
 use std::sync::LazyLock;
+use thiserror::Error;
 
 const DDNS_ANNOTATION_TAG_START_STR: &str = "@ddns(";
 const DDNS_ANNOTATION_TAG_END_STR: &str = ")";
@@ -23,7 +24,7 @@ impl DomainParser {
   pub fn parse_comment(
     comment: &str,
     interface: String,
-  ) -> Result<Vec<Subdomain>, DomainParserError> {
+  ) -> Result<Vec<Subdomain>, ParseError> {
     let r = COMMENT_PARSE_REGEX;
     let mut domains: Vec<Subdomain> = vec![];
     let comment_directives = r
@@ -53,7 +54,7 @@ impl DomainParser {
     domain_config: &str,
     interface: String,
     source: Source,
-  ) -> Result<Subdomain, DomainParserError> {
+  ) -> Result<Subdomain, ParseError> {
     // mysub.domain.com<comment=this is a comment!;ttl=360;proxied=true>
     // or
     // othersub.domain.com
@@ -64,25 +65,19 @@ impl DomainParser {
       .trim_end_matches("'");
     let captures = DOMAIN_CONFIG_PARSE_REGEX
       .captures(domain_config)
-      .ok_or(DomainParserError {
-        domain: format!("<not yet parsed> {}", domain_config),
-        reason: DomainParserErrorReason::InvalidDomainSpec(domain_config.to_string()),
-      })?;
+      .ok_or(ParseError::DomainInvalidSpec(format!("<not parsed> {}", domain_config)))?;
 
     log::trace!("Parsing domain config {:?}", &captures);
 
     let name = captures
       .name("domain")
       .map(|ma| ma.as_str().to_string())
-      .ok_or(DomainParserError {
-        domain: format!("<not yet parsed> {}", domain_config),
-        reason: DomainParserErrorReason::InvalidDomainSpec(domain_config.to_string()),
-      })?;
+      .ok_or(ParseError::DomainInvalidSpec(format!("<not parsed> {}", domain_config)))?;
 
-    if let Err(e) = validators::is_valid_domain(&name) {
-      return Err(DomainParserError {
-        domain: name.to_string(),
-        reason: DomainParserErrorReason::ValidationError(e),
+    if let Err(e) = validators::validate_domain(&name) {
+      return Err(ParseError::DomainValidationError {
+        domain_string: name.to_string(),
+        source: e,
       });
     }
 
@@ -100,7 +95,7 @@ impl DomainParser {
     }
   }
 
-  fn parse_domain_config(domain: &str, config: &str) -> Result<SubdomainConfig, DomainParserError> {
+  fn parse_domain_config(domain: &str, config: &str) -> Result<SubdomainConfig, ParseError> {
     let config: Vec<&str> = config
       .trim_start_matches('<')
       .trim_end_matches('>')
@@ -114,9 +109,9 @@ impl DomainParser {
       .map(|s| s.split('=').collect::<Vec<&str>>()[1])
       .map(ToString::to_string);
     let ttl = if let Some(ttl) = ttl {
-      Some(ttl.parse::<u32>().map_err(|_| DomainParserError {
+      Some(ttl.parse::<u32>().map_err(|_| ParseError::DomainInvalidTTLValue {
         domain: domain.to_string(),
-        reason: DomainParserErrorReason::InvalidTTLValue(ttl),
+        ttl
       })?)
     } else {
       None
@@ -127,9 +122,9 @@ impl DomainParser {
       .find(|s| s.starts_with("proxied="))
       .map(|s| s.split('=').collect::<Vec<&str>>()[1]);
     let proxied = if let Some(proxied) = proxied {
-      Some(proxied.parse::<bool>().map_err(|_| DomainParserError {
+      Some(proxied.parse::<bool>().map_err(|_| ParseError::DomainInvalidProxiedValue {
         domain: domain.to_string(),
-        reason: DomainParserErrorReason::InvalidProxiedValue(proxied.to_string()),
+        proxied: proxied.to_string(),
       })?)
     } else {
       None
@@ -146,19 +141,19 @@ impl DomainParser {
 
     let no_delete: Option<&str> = config.into_iter().find(|s| s.starts_with("NoDelete"));
 
-    let no_delete: Result<bool, DomainParserError> = if let Some(no_delete) = no_delete {
+    let no_delete: Result<bool, ParseError> = if let Some(no_delete) = no_delete {
       if no_delete.eq("NoDelete") {
         Ok(true)
       } else if !no_delete.contains('=') {
-        Err(DomainParserError {
+        Err(ParseError::DomainInvalidNoDeleteValue {
           domain: domain.to_string(),
-          reason: DomainParserErrorReason::InvalidNoDeleteValue(no_delete.to_string()),
+          no_delete: no_delete.to_string(),
         })
       } else {
         let no_delete = no_delete.split('=').collect::<Vec<&str>>()[1];
-        no_delete.parse::<bool>().map_err(|_| DomainParserError {
+        no_delete.parse::<bool>().map_err(|_| ParseError::DomainInvalidNoDeleteValue {
           domain: domain.to_string(),
-          reason: DomainParserErrorReason::InvalidProxiedValue(no_delete.to_string()),
+          no_delete: no_delete.to_string(),
         })
       }
     } else {
@@ -170,53 +165,7 @@ impl DomainParser {
   }
 }
 
-#[derive(Debug)]
-pub struct DomainParserError {
-  domain: String,
-  reason: DomainParserErrorReason,
-}
 
-#[derive(Debug)]
-pub enum DomainParserErrorReason {
-  InvalidDomainSpec(String),
-  ValidationError(validators::Error),
-  InvalidTTLValue(String),
-  InvalidProxiedValue(String),
-  InvalidNoDeleteValue(String),
-}
-
-impl Display for DomainParserError {
-  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    match &self.reason {
-      DomainParserErrorReason::InvalidDomainSpec(s) => {
-        write!(f, "Malformed domain specification for domains `{}`. A ddns directive was passed in but I was unable to decode it. Value: `{}`\n", &self.domain, s)?;
-        write!(f, "Valid configurations are, for example, `@ddns(mysub.domain.com)`, `@ddns(mysub.domain.com<ttl=60>)`, `mysub.domain.com<comment=a comment;ttl=360;proxied=true>)` and so on.")
-      }
-      DomainParserErrorReason::ValidationError(ve) => write!(
-        f,
-        "Validation error for domain `{}` while parsing: `{ve}`",
-        &self.domain
-      ),
-      DomainParserErrorReason::InvalidTTLValue(ttl) => write!(
-        f,
-        "Unable to parse TTL value as u32 for domain `{}`. Offending value: `{ttl}`",
-        &self.domain
-      ),
-      DomainParserErrorReason::InvalidProxiedValue(proxied) => write!(
-        f,
-        "Unable to parse `proxied` value as boolean for domain `{}`. Offending value: `{proxied}`",
-        &self.domain
-      ),
-      DomainParserErrorReason::InvalidNoDeleteValue(no_delete) => write!(
-        f,
-        "Unable to parse `NoDelete` value as boolean for domain `{}`: Offending value: `{no_delete}`",
-        &self.domain
-      )
-    }
-  }
-}
-
-impl std::error::Error for DomainParserError {}
 
 pub fn parse_interface_mapping(
   mappings: &Vec<String>,
@@ -269,3 +218,34 @@ pub fn trim_escape(s: String) -> String {
     .trim_end_matches(close)
     .to_string()
 }
+
+#[derive(Debug, Error)]
+pub enum ParseError {
+  #[error(
+    "Malformed domain specification, I couldn't parse domains. A ddns directive was passed in but I was unable to decode it. Offending value: `{0}`\
+    Valid configurations are, for example, `@ddns(mysub.domain.com)`, `@ddns(mysub.domain.com<ttl=60>)`, `mysub.domain.com<comment=a comment;ttl=360;proxied=true>)` and so on."
+  )]
+  DomainInvalidSpec(String),
+  #[error("Validation error for domain `{domain_string}` while parsing: `{source}`")]
+  DomainValidationError {
+    domain_string: String,
+    #[source]
+    source: validators::Error
+  },
+  #[error("Unable to parse TTL value as u32 for domain `{domain}`. Offending value: `{ttl}`")]
+  DomainInvalidTTLValue {
+    domain: String,
+    ttl: String
+  },
+  #[error("Unable to parse `proxied` value as boolean for domain `{domain}`. Offending value: `{proxied}`")]
+  DomainInvalidProxiedValue {
+    domain: String,
+    proxied: String
+  },
+  #[error("Unable to parse `NoDelete` value as boolean for domain `{domain}`. Offending value: `{no_delete}`\"")]
+  DomainInvalidNoDeleteValue {
+    domain: String,
+    no_delete: String
+  }
+}
+

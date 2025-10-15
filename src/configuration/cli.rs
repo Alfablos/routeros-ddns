@@ -1,7 +1,7 @@
 use crate::cloudflare::CloudflareCliCconfig;
 use crate::db;
 use crate::routeros::RouterOSCliConfig;
-use clap::{Args, Parser};
+use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
 pub struct CLIConfig {
@@ -26,4 +26,16 @@ pub struct CLIConfig {
   /// Keep running and update records as IP addresses change. Set to `false` for a one-time sync.
   #[arg(long, value_name = "BOOLEAN")]
   pub r#loop: Option<bool>,
+  #[command(subcommand)]
+  pub command: Option<Cmd>,
+}
+
+#[derive(Subcommand, Clone)]
+pub enum Cmd {
+  /// Dumps the configuration to stdout (default) or file
+  DumpConfig {
+    /// The path where to save the JSON configuration
+    #[arg(short = 'o', long, value_name = "PATH")]
+    path: Option<String>
+  }
 }

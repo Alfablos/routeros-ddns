@@ -25,7 +25,7 @@
       nix-shells,
     }:
     let
-      rustVersion = "1.84.0";
+      rustVersion = "1.90.0";
       forAllSystems =
         f:
         nixpkgs.lib.genAttrs

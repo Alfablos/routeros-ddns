@@ -26,6 +26,31 @@ run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint ht
 --config-file | --config | -c | $CONFIG_FILE
 ----
 
+== Environment Variables
+=== DNS Servers
+*  CLOUDFLARE_API_TOKEN_MAPPING
+*  CLOUDFLARE_GLOBAL_API_KEY_MAPPING
+
+=== Database
+*  DATABASE_AUTH_TYPE
+*  DATABASE_ENDPOINT
+*  DATABASE_NAME
+*  DATABASE_NAMESPACE
+*  DATABASE_PASSWORD
+*  DATABASE_TYPE
+*  DATABASE_USER
+
+=== RouterOS
+*  ROUTEROS_ENDPOINT
+*  ROUTEROS_PASSWORD
+*  ROUTEROS_USER
+
+=== App
+*  CONFIG_FILE
+*  IGNORE_ANNOTATIONS
+*  INTERFACE_MAPPING
+*  LOG_LEVEL
+
 
 == What?
 The app starts up and collects its configuration, along with _mappings_ from:
@@ -66,3 +91,53 @@ The datababse uses the following tablees:
 * Zones: contains the name, id, user id(optional) and token used to access the DNS server API.
 
 
+== TODOs
+
+1. The DNS configuration should be general
+```json
+{
+  "dns": {
+    "server": "cloudflare",
+    "auth": {
+      "type": "api_token",
+      "zones": {
+        "mydomain.com": "a-long-token",
+        "yourdomain.com": "another-long-token",
+        "hisdomain.com": "yet-another-long-token"
+      }
+    }
+  }
+}
+```
+or
+```json
+{
+  "dns": {
+    "server": "cloudflare",
+    "auth": {
+      "type": "global_api_key",
+      "email": "me@gmail.com",
+      "zones": {
+        "mydomain.com": "the-global-api-key",
+        "yourdomain.com": "the-global-api-key",
+        "hisdomain.com": "the-global-api-key"
+      }
+    }
+  }
+}
+```
+Instead of
+```json
+{
+  "cloudflare_authentication": {
+    "type": "api_token",
+    "mydomain.com": "a-long-token",
+    "yourdomain.com": "another-long-token",
+    "hisdomain.com": "yet-another-long-token"
+  }
+}
+```
+2. Config must be generic over DNS Server! No hardcoded Cloudflare!
+3. Use a data store pattern to make DB generic!
+4. db_type in configuration should be an enum. Clap will handle invalid values!
+5. db_type: is `internal-default` really necessary?

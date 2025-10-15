@@ -23,42 +23,11 @@ use surrealdb::engine::any::Any;
 use surrealdb::opt::auth::{Database, Namespace, Root};
 use surrealdb::opt::IntoQuery;
 use surrealdb::{Connection, Surreal};
+use thiserror::Error;
 
 pub mod cli;
 use crate::parser::parse_interface_mapping;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-#[serde(try_from = "String")]
-pub enum Registrar {
-  CloudFlare,
-}
-
-impl TryFrom<String> for Registrar {
-  type Error = RegistrarError;
-
-  fn try_from(value: String) -> Result<Self, Self::Error> {
-    match value.to_ascii_lowercase().as_str() {
-      "cloudflare" => Ok(Self::CloudFlare),
-      s => Err(RegistrarError::NoSuchRegistrar(s.to_string())),
-    }
-  }
-}
-
-#[derive(Debug)]
-pub enum RegistrarError {
-  NoSuchRegistrar(String),
-}
-
-impl Display for RegistrarError {
-  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    match &self {
-      RegistrarError::NoSuchRegistrar(s) => write!(f, "Unsupported registrar: {s}"),
-    }
-  }
-}
-
-impl std::error::Error for RegistrarError {}
 
 /// CLI > Annotation > File > Env
 #[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]
@@ -117,17 +86,17 @@ impl Ord for Source {
 pub fn defaults() -> ConfigBuilder<DefaultState> {
   Config::builder()
     .set_default("routeros_authentication.routeros_user", "admin")
-    .unwrap()
+    .expect("Bad default value for routeros_authentication.routeros_user setting. This is a bug.")
     .set_default("routeros_authentication.routeros_password", "")
-    .unwrap()
-    .set_default("annotations_support", "true")
-    .unwrap()
+    .expect("Bad default value for `routeros_authentication.routeros_password` setting. This is a bug.")
+    .set_default("annotations_support", true)
+    .expect("Bad default value for `annotations_support` setting. This is a bug.")
     .set_default("log_level", "INFO")
-    .unwrap()
+    .expect("Bad default value for `log_level` setting. This is a bug.")
     .set_default("database.type", "internal-default")
-    .unwrap()
+    .expect("Bad default value for `database.type` setting. This is a bug.")
     .set_default("loop", true)
-    .unwrap()
+    .expect("Bad default value for `loop` setting. This is a bug.")
 }
 
 /// Parses configuration and mappings from CLI
@@ -169,10 +138,10 @@ pub fn from_cli(
     // implemented in such a way that None values are never written (no empty string of course)
     .set_override("routeros_authentication", routeros_auth)?
     .set_override_option(
-      "registrar",
+      "dns.provider",
       cloudflare_auth.as_ref().and_then(|_| Some("Cloudflare")),
     )? // Will change on adding more!
-    .set_override_option("cloudflare_authentication", cloudflare_auth)?
+    .set_override_option("dns.auth", cloudflare_auth)?
     .set_override_option(
       "annotations_support",
       cli.ros_config.ignore_annotations.and_then(|b| Some(!b)),
@@ -225,12 +194,12 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
   // CLOUDFLARE_GLOBAL_API_KEY_MAPPING: email:key
   // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
   let cloudflare_global_api_key_mapping = std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING");
-  let cloudflare_global_api_key_mapping = if cloudflare_global_api_key_mapping.is_ok() {
-    let mapping = cloudflare_global_api_key_mapping.unwrap();
-    let mut map = CloudflareCliCconfig::global_from_str(&mapping).map_err(|_| {
+  let cloudflare_global_api_key_mapping = if let Ok(cloudflare_global_api_key_mapping) = cloudflare_global_api_key_mapping {
+    // let mut auth_map: IndexMap<String, Value> = Map::new();
+    // auth_map.insert("type".into(), "global_api_key".into());
+    let mut map = CloudflareCliCconfig::global_from_str(&cloudflare_global_api_key_mapping).map_err(|_| {
       ConfigError::Message("No Cloudflare Global API Key authentication provided. May be ok".into())
     })?;
-    map.insert("type".into(), "global_api_key".into());
     Ok(map)
   } else {
     Err(ConfigError::Message(
@@ -245,7 +214,7 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
       .split(',')
       .map(String::from)
       .collect::<Vec<_>>();
-    let mut map = CloudflareCliCconfig::api_token_from_list(&list)?;
+    let mut map = CloudflareCliCconfig::api_token_auth_from_list(&list)?;
     let _ = map.insert("type".into(), "api_token".into());
     Ok(map)
   } else {
@@ -257,8 +226,8 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
     cloudflare_api_token_mapping.or(cloudflare_global_api_key_mapping);
 
   let env_domain_mappings = std::env::var("INTERFACE_MAPPING").ok();
-  let mapping = if env_domain_mappings.is_some() {
-    let env_domain_mappings = env_domain_mappings.unwrap();
+  let mapping = if let Some(env_domain_mappings) = env_domain_mappings {
+    let env_domain_mappings = env_domain_mappings;
     let split: Vec<String> = env_domain_mappings.split(',').map(String::from).collect();
     parse_interface_mapping(&split, Source::Env)
             .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from INTERFACE_MAPPINGS environment variable with content '{env_domain_mappings}': {e}", )))?
@@ -282,27 +251,24 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
     .set_override_option(
       "routeros_authentication.routeros_endpoint",
       std::env::var("ROUTEROS_ENDPOINT").ok(),
-    )
-    .unwrap()
+    )?
     .set_override_option(
       "routeros_authentication.routeros_user",
       std::env::var("ROUTEROS_USER").ok(),
-    )
-    .unwrap()
+    )?
     .set_override_option(
       "routeros_authentication.routeros_password",
       std::env::var("ROUTEROS_PASSWORD").ok(),
-    )
-    .unwrap()
+    )?
     .set_override_option(
-      "registrar",
+      "dns.provider",
       whatever_cloudflare_auth_config
         .as_ref()
         .and_then(|_| Ok(Some("Cloudflare")))
         .ok(),
     )? // Will change on adding more!
     .set_override_option(
-      "cloudflare_authentication",
+      "dns.auth",
       whatever_cloudflare_auth_config.ok(),
     )?
     .set_override_option("annotations_support", annotations_support)?
@@ -324,12 +290,16 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
 /// 3. Makes sure that if the user explicitly set database_type to internal, then no auth data is provided
 /// 4. If the user provided a database_auth_type, it tries to build a DBAuthType independently. If the constructed one is < than the one the user requested, it fails because there's not enough information to perform it
 /// 5. If the user didn't provide any hint about the authentication type, the computed one will be used
-/// It is possible for the user to specify to specify more data than requested by the auth method, additional data will be used as configuration:
+/// It is possible for the user to specify more data than requested by the auth method, additional data will be used as configuration:
 /// If the user specifies `root` as an auth type (which only needs user and password), but also provides a database, then a namespace with a default name will be created and, inside it, a database with the name provided by the user.
 pub fn parse_db_config(
   mut db_config: HashMap<String, String>,
 ) -> Result<HashMap<String, String>, ConfigError> {
-  let mut db_type = db_config.get("type").as_ref().unwrap().to_string(); // Clap defaults to "internal-default"
+  let mut db_type = db_config
+    .get("type")
+    .as_ref()
+    .expect("`database.type` should have a default value in the configuration!")
+    .to_string(); // Clap defaults to "internal-default"
   if !["internal", "internal-default", "external"].contains(&db_type.as_str()) {
     return Err(ConfigError::Message(format!("Bad value `{db_type}` for the --db-type option or the DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]")));
   }
@@ -386,13 +356,13 @@ pub fn parse_db_config(
         return Err(ConfigError::Message(format!("Wrong value for database authentication type, found `{r}`, expected one of [ root, namespace, database ]")));
       }
 
-      // If equiavlent proceed with the user request else ...
+      // If equivalent proceed with the user request else ...
       if !(computed.to_string().eq(r)) {
-        let fake_as_requested = DBAuthType::fake_from_str(r.as_str()).unwrap();
+        let fake_as_requested = DBAuthType::fake_from_str(r.as_str()).expect("Failed to return a valid auth type while generating a fake one. This is a bug!");
         // If there's not enough data to use the requested method return an error
         if fake_as_requested.cmp(&computed).is_lt() {
           return Err(ConfigError::Message(
-            format!("Provided DB authentication data is not enough to perform {r} authentication type. It only allows for {}", computed.as_str())
+            format!("Provided DB authentication data is not enough to perform requested \"{r}\" authentication type. It only allows for {}", computed.as_str())
           ));
         } else {
           // more info than required so ok
@@ -421,12 +391,12 @@ pub fn check_config(config: &Config) -> Result<(), ConfigError> {
   }
 
   /*
-    THIS will change if new registrars are added!
+    THIS will change if new DNS servers are added!
   */
-  if config.get_table("cloudflare_authentication").is_err() {
-    log::error!("Unable to get table for cloudflare_authentication");
+  if config.get_table("dns.auth").is_err() {
+    log::error!("Unable to get table for dns.auth");
     return Err(ConfigError::NotFound(
-      "cloudflare_authentication".to_string(),
+      "dns.auth".to_string(),
     ));
   }
 
@@ -434,8 +404,8 @@ pub fn check_config(config: &Config) -> Result<(), ConfigError> {
 }
 
 fn parse_boolean_env(key: &str) -> Result<Option<bool>, crate::validators::Error> {
-  if let Some(val) = std::env::var("key").ok() {
-    let parsed = val.parse::<bool>().map_err(|e| {
+  if let Some(val) = std::env::var(key).ok() {
+    let parsed = val.parse::<bool>().map_err(|_| {
       validators::Error::StringValidationError(format!(
         "Cannot parse {val} as bool for environment variable {key}"
       ))

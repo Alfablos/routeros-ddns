@@ -13,9 +13,10 @@ use std::ops::Deref;
 use std::str::FromStr;
 use surrealdb::rpc::format::cbor::res;
 use surrealdb::sql::value;
-
-use crate::ddns::DNSClientError;
-use crate::{HClient, HTTPClient, HTTPClientError};
+use anyhow::Context as _;
+use serde_json::to_string;
+use crate::dns::{DNSClientError, DNSProvider, DNSProviderError};
+use crate::error::AppError;
 /* AUTH */
 
 pub trait Zone {}
@@ -63,6 +64,9 @@ impl ZoneAuth {
   pub fn zone_id(&self) -> Option<&str> {
     self.id.as_deref()
   }
+  pub fn api_token(&self) -> &str {
+    &self.api_token
+  }
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -98,14 +102,11 @@ impl<Z: Zone> CloudflareAuth<Z> {
       )]) as HashMap<&str, String>,
     }
   }
+  pub fn zone_mappings(&self) -> &IndexMap<String, ZoneAuth> {
+    &self.zone_mapping
+  }
 }
 
-// impl CloudflareAuth<APIToken, WithZones> {
-//     pub fn for_zone(&self, zone: impl AsRef<str>) -> Result<(String, String), Error>  {
-//         &self.map.get(zone.as_ref()).ok_or(Error::ZoneNotFound)?;
-//         Ok(("", "").into())
-//     }
-// }
 
 impl<'v, Z> From<CloudflareAuth<Z>> for IndexMap<String, config::Value>
 where
@@ -148,20 +149,36 @@ where
 }
 
 impl TryFrom<&Config> for CloudflareAuth<NoZones> {
-  type Error = config::ConfigError;
+  type Error = DNSProviderError;
 
   fn try_from(c: &Config) -> Result<Self, Self::Error> {
-    let auth = c.get_table("cloudflare_authentication")?;
-    let auth_type = auth.get("type")
-            .ok_or(ConfigError::Message("Unable to build CloudflareAuth from Config: missing 'type' field in cloudflare_authentication".to_string()))?
-            .to_string();
-    match auth_type.as_ref() {
+    let Ok(auth) = c.get_table("dns.auth") else {
+      return Err(DNSProviderError::MissingConfig { provider: DNSProvider::CloudFlare.to_string(), key: "dns.auth".into() });
+    };
+    let Some(auth_type) = auth.get("type") else {
+      return Err(DNSProviderError::MissingConfig { provider: DNSProvider::CloudFlare.to_string(), key: "dns.auth.type".into() });
+    };
+
+    match auth_type.to_string().as_str() {
       "global_api_key" => {
-        let email = auth.get("email").unwrap().to_string();
-        let key = auth.get("global_api_key").unwrap().to_string();
+        let Some(email) = auth.get("email") else {
+          return Err(DNSProviderError::MissingConfig { provider: DNSProvider::CloudFlare.to_string(), key: "dns.auth.email".into() });
+        };
+         let email = email.to_string();
+
+        let Some(zones) = auth.get("zones") else {
+          return Err(DNSProviderError::MissingConfig { provider: DNSProvider::CloudFlare.to_string(), key: "dns.auth.zones".into() })
+        };
+        let zones: HashMap<String, String> = zones.clone().try_deserialize()
+          .expect("Cannot parse config key `dns.auth.zones` for the Cloudflare provider as a table.");
+
+        let Some(first_zone) = zones.iter().next() else {
+          return Err(DNSProviderError::MissingConfig { provider: DNSProvider::CloudFlare.to_string(), key: "dns.auth.zones.{}".into() })
+        };
+
         let zone = ZoneAuth {
           id: Some(email.clone()),
-          api_token: key,
+          api_token: first_zone.0.into(),
         };
         let mut zone_mapping: IndexMap<String, ZoneAuth> = IndexMap::new();
         let _ = zone_mapping.insert("global_api_key".to_string(), zone);
@@ -189,7 +206,7 @@ impl TryFrom<&Config> for CloudflareAuth<NoZones> {
 }
 
 impl CloudflareAuth<NoZones> {
-  pub fn insert_zone_mapping(
+  pub fn insert_zone(
     &mut self,
     zone_name: impl AsRef<str>,
     api_token: impl AsRef<str>,
@@ -210,122 +227,18 @@ impl CloudflareAuth<NoZones> {
 
     Ok(())
   }
-
-  pub async fn build_zones(
-    mut self,
-    http_client: &HTTPClient,
-  ) -> Result<CloudflareAuth<WithZones>, DNSClientError> {
-    match self.auth_type {
-      CloudflareAuthType::GlobalApiKey => {
-        log::info!("Auhtenticating agains Cloudflare using the Global API Key.");
-        let auth = self.zone_mapping.get("global_api_key").unwrap(); // Actually the global_api_key
-        let headers = self.auth_headers(None);
-        let resp_pages = http_client
-          .paginate::<(), &str, &str>(
-            CLOUDFLARE_ZONES_BASEURL,
-            "GET",
-            HashMap::new(),
-            headers,
-            None as Option<&()>,
-          )
-          .await
-          .map_err(|e| match &e {
-            HTTPClientError::RequestError {
-              status_code,
-              url,
-              from_builder,
-              from_status,
-              from_timeout,
-              from_request,
-              from_body,
-              from_decode,
-            } => {
-              let sc = status_code.unwrap_or(StatusCode::IM_A_TEAPOT);
-              match sc {
-                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => DNSClientError::AuthError(
-                  format!("Unable to authenticate against Cloudflare: {e}"),
-                ),
-                _ => DNSClientError::HTTPError(e),
-              }
-            }
-            _ => DNSClientError::HTTPError(e),
-          })?;
-
-        let mut map: IndexMap<String, ZoneAuth> = IndexMap::new();
-        for page in resp_pages {
-          let zones: CFResponse<CFZonesResponse> =
-            serde_json::from_value(page).map_err(|e| DNSClientError::DeserializationError(e))?;
-          for zone in zones.result() {
-            let name = zone.name();
-            let id = zone.id();
-            map.insert(
-              name.to_string(),
-              ZoneAuth::new(Some(id.to_string()), auth.api_token.clone()),
-            );
-          }
-        }
-        Ok(CloudflareAuth {
-          auth_type: self.auth_type,
-          zone_mapping: map,
-          phantom_data_zone: Default::default(),
-        })
-      }
-      CloudflareAuthType::ApiToken => {
-        log::info!("Auhtenticating agains Cloudflare using API tokens.");
-        let mut map: IndexMap<String, ZoneAuth> = IndexMap::new();
-        for (name, auth) in &self.zone_mapping {
-          let headers = self.auth_headers(Some(&auth));
-          let query: HashMap<String, String> =
-            HashMap::from([("name.equal".to_string(), name.clone())]);
-          let resp = http_client
-            .with_params_to::<(), &str, CFResponse<CFZonesResponse>>(
-              CLOUDFLARE_ZONES_BASEURL,
-              &Method::GET,
-              &query.into(),
-              &headers,
-              None as Option<&()>,
-            )
-            .await
-            .map_err(|e| match &e {
-              HTTPClientError::RequestError {
-                status_code,
-                url,
-                from_builder,
-                from_status,
-                from_timeout,
-                from_request,
-                from_body,
-                from_decode,
-              } => {
-                let sc = status_code.unwrap_or(StatusCode::IM_A_TEAPOT);
-                match sc {
-                  StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => DNSClientError::AuthError(
-                    format!("Unable to authenticate against Cloudflare: {e}"),
-                  ),
-                  _ => DNSClientError::HTTPError(e),
-                }
-              }
-              _ => DNSClientError::HTTPError(e),
-            })?;
-          if !resp.success() {
-            return Err(HTTPClientError::ErrorsInResponse(resp.errors().to_vec()).into());
-          }
-          if resp.result().is_empty() {
-            return Err(DNSClientError::ZoneNotFound(name.to_string()).into());
-          }
-          let id = resp.result().get(0).unwrap().id();
-          map.insert(
-            name.to_string(),
-            ZoneAuth::new(Some(id.to_string()), auth.api_token.clone()),
-          );
-        }
-        Ok(CloudflareAuth {
-          auth_type: self.auth_type,
-          zone_mapping: map,
-          phantom_data_zone: Default::default(),
-        })
-      }
+  
+  pub fn insert_zone_mapping(mut self, map: IndexMap<String, ZoneAuth>) -> CloudflareAuth<WithZones> {
+    self.zone_mapping = map;
+    CloudflareAuth {
+      auth_type: self.auth_type,
+      zone_mapping: self.zone_mapping,
+      phantom_data_zone: PhantomData::default(),
     }
+  }
+
+  pub fn auth_type(&self) -> CloudflareAuthType {
+    self.auth_type.clone()
   }
 }
 

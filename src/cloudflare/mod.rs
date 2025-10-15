@@ -3,7 +3,7 @@ use crate::{
   StringMapping,
 };
 use clap::{Args, Parser};
-use config::{ConfigError, Map};
+use config::{ConfigError, Map, Value};
 use indexmap::IndexMap;
 use std::fmt::Display;
 use std::str::FromStr;
@@ -20,7 +20,7 @@ const CLOUDFLARE_DEFAULT_TTL: u32 = 1;
 
 /* CLI */
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug)]
 #[group(multiple = false)]
 pub struct CloudflareCliCconfig {
   /// A single mapping between an email and a Global API Key. Discouraged, prefer API token authentication. See https://developers.cloudflare.com/fundamentals/api/get-started/keys/ for more information.
@@ -41,11 +41,11 @@ pub struct CloudflareCliCconfig {
   pub cloudflare_api_token_credentials: Vec<String>,
 }
 
-impl TryFrom<CloudflareCliCconfig> for IndexMap<String, String> {
+impl TryFrom<CloudflareCliCconfig> for IndexMap<String, Value> {
   type Error = validators::Error;
   fn try_from(value: CloudflareCliCconfig) -> Result<Self, Self::Error> {
     let api_token =
-      CloudflareCliCconfig::api_token_from_list(&value.cloudflare_api_token_credentials);
+      CloudflareCliCconfig::api_token_auth_from_list(&value.cloudflare_api_token_credentials);
     let global_api_key = if let Some(s) = value.cloudflare_global_api_key_credentials {
       Ok(CloudflareCliCconfig::global_from_str(&s)?)
     } else {
@@ -53,27 +53,39 @@ impl TryFrom<CloudflareCliCconfig> for IndexMap<String, String> {
         "No Cloudflare credentials specified",
       ))
     };
-    api_token.or(global_api_key)
+    if let Ok(api_token) = api_token {
+      return if api_token.get("zones").is_some() {
+        Ok(api_token)
+      } else {
+        global_api_key
+      }
+    };
+    global_api_key
+
   }
 }
 
 impl CloudflareCliCconfig {
-  pub fn global_from_str(s: &str) -> Result<Map<String, String>, validators::Error> {
-    let mut map: Map<String, String> = Map::new();
+  pub fn global_from_str(s: &str) -> Result<Map<String, config::Value>, validators::Error> {
+    let mut map: Map<String, config::Value> = Map::new();
     let pair = StringMapping::with_separator(s, ':')?;
     validate_email(pair.key())?;
     let _ = map.insert("type".into(), "global_api_key".into());
-    let _ = map.insert("email".to_string(), pair.key().to_string());
-    let _ = map.insert("global_api_key".to_string(), pair.value().to_string());
+    let _ = map.insert("email".to_string(), pair.key().into());
     Ok(map)
   }
 
-  pub fn api_token_from_list(list: &Vec<String>) -> Result<Map<String, String>, validators::Error> {
-    let mut map: Map<String, String> = Map::new();
+  pub fn api_token_auth_from_list(list: &Vec<String>) -> Result<Map<String, config::Value>, validators::Error> {
+    let mut map: Map<String, config::Value> = Map::new();
     let _ = map.insert("type".into(), "api_token".into());
+
+    let mut zones_map: Map<String, String> = Map::new();
     for pair in list {
       let pair = StringMapping::with_separator(&pair, ':')?;
-      map.insert(pair.key().to_string(), pair.value().to_string());
+      zones_map.insert(pair.key().to_string(), pair.value().to_string());
+    }
+    if ! zones_map.is_empty() {
+      map.insert("zones".into(), config::Value::from(zones_map));
     }
     Ok(map)
   }
@@ -84,11 +96,11 @@ impl CloudflareCliCconfig {
     // API token credentials take precedence over global API key credentials
     match self.cloudflare_api_token_credentials.len() {
       1.. => {
-        let map = Self::api_token_from_list(&self.cloudflare_api_token_credentials)?;
+        let map = Self::api_token_auth_from_list(&self.cloudflare_api_token_credentials)?;
 
         let mut zone_mapping: IndexMap<String, ZoneAuth> = IndexMap::with_capacity(map.len());
         map.into_iter().for_each(|(zone, api_token)| {
-          let _ = zone_mapping.insert(zone, ZoneAuth::new(None, api_token));
+          let _ = zone_mapping.insert(zone, ZoneAuth::new(None, api_token.to_string()));
         });
 
         Ok(CloudflareAuth::<NoZones>::new(
@@ -119,23 +131,3 @@ impl CloudflareCliCconfig {
   }
 }
 
-// impl TryInto<Map<String, String>> for CloudflareCliCconfig {
-//     type Error = ParseError;
-//
-//     fn try_into(self) -> Result<Map<String, String>, Self::Error> {
-//         // The first key of the map is the authentication type.
-//         // If type is global api key, only one additional key-value is needed,
-//         // to store the email:global_api_key mapping. Use map.get_range(1).
-//         // If the type is api_token read to end with map.get_range(1..)
-//         let auth_type = (! self.cloudflare_api_token_credentials.is_empty())
-//             .then_some(CLOUDFLARE_AUTH_API_TOKEN)
-//             .or(Some(CLOUDFLARE_AUTH_GLOBAL_API_KEY)).unwrap();
-//
-//         Ok(match auth_type {
-//             CLOUDFLARE_AUTH_GLOBAL_API_KEY => Self::global_from_str(&self.cloudflare_global_api_key_credentials.as_ref().unwrap())?,
-//             CLOUDFLARE_AUTH_API_TOKEN => Self::api_token_from_list(&self.cloudflare_api_token_credentials)?,
-//             _ => unreachable!()
-//         })
-//     }
-// }
-//
