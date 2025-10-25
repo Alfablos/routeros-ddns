@@ -1,0 +1,98 @@
+use std::collections::HashMap;
+use async_trait::async_trait;
+use clap::Args;
+use config;
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use crate::{validators, CLIConfig, StringMapping};
+use crate::dns::DNSProviderError;
+use crate::dns::providers::cloudflare::auth::{CloudflareAuth, NoZones, Zone};
+use crate::validators::validate_email;
+
+pub (crate) mod cloudflare;
+
+pub type Result<T> = core::result::Result<T, DNSProviderError>;
+
+
+#[async_trait]
+pub trait Provider {
+  fn auth<A: Auth>(&self) -> &A;
+  // fn sync(&self) -> Result<(), anyhow::Error>;
+  /// Parses the given lines as a hashmap of <zone_name>:<token>
+  fn parse_auth(lines: &[String]) -> HashMap<String, String>;
+}
+
+pub trait Auth {
+  fn zones(&self) -> Vec<String>;
+  fn zone_mapping(&self) -> HashMap<String, String>;
+  // fn to_headers(&self, auth: Option<&ZoneAuth>) -> Result<HashMap<&'static str, String>>;
+  fn r#type(&self) -> &AuthType;
+}
+
+pub trait ConfigBuilder {
+  type C: Into<config::ValueKind>;
+  // Logical binding, just an associated function
+  fn parse_config(
+    cli_config: Option<&CLIConfig>,
+    // Does not access the env itself to have it centralized
+    env_config: HashMap<String, String>
+  ) -> Result<Self::C>;
+
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub enum AuthType {
+  /// One token per zone
+  ZonesApiToken(HashMap<String, String>),
+  GlobalApiKey {
+    email: Option<String>,
+    key: String
+  }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ZoneAuth {
+  id: Option<String>,
+  api_token: String,
+}
+
+impl ZoneAuth {
+  pub fn new(id: Option<String>, api_token: String) -> Self {
+    Self { id, api_token }
+  }
+  pub fn zone_id(&self) -> Option<&str> {
+    self.id.as_deref()
+  }
+  pub fn api_token(&self) -> &str {
+    &self.api_token
+  }
+}
+
+pub enum Providers {
+  Cloudflare
+}
+/* CLI */
+
+#[derive(Args, Clone, Debug)]
+#[group(multiple = false)]
+pub (crate) struct ProviderCliAuth {
+  /// A single mapping between an email and a Global API Key.
+  #[arg(
+        long,
+        value_name = "EMAIL:API_KEY",
+        visible_aliases = ["global-api-credentials", "global-credentials"]
+  )]
+  pub global_api_key_credentials: Option<String>,
+
+  /// Repeatable. Mapping between A ZONE NAME and an API token with (read and) write access to that zone.
+  #[arg(
+        long,
+        value_name = "ZONE_NAME:API_TOKEN",
+        visible_aliases = ["api-token-credentials", "token-map"]
+  )]
+  pub api_token_credentials: Vec<String>,
+}
+
+
+
+

@@ -1,4 +1,4 @@
-use crate::cloudflare::auth::{NoZones, WithZones};
+use crate::dns::providers::cloudflare::auth::{NoZones, WithZones};
 use crate::configuration::Source;
 use crate::configuration::Source::{Env, File, CLI};
 use crate::db::SurrealId;
@@ -6,7 +6,8 @@ pub use crate::ddns::model::{
   CanResolveTo, Handles, HasIp, IPAddress, Interface, ResolvesTo, Subdomain, SubdomainConfig,
 };
 use crate::routeros::{ROSAuth, ROSClient};
-use crate::{db, CloudFlareClient, DNSClient, DNSRecord};
+use crate::db;
+use crate::dns::{DNSClient, ToDNSRecord};
 use async_trait::async_trait;
 use config::{ConfigError, Map, Value};
 use futures::StreamExt;
@@ -20,20 +21,11 @@ use std::sync::Arc;
 use surrealdb::method::Stream;
 use surrealdb::{Action, Connection, Error, RecordId, Surreal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use crate::ddns::model::DNSRecord;
 use crate::dns::DNSClientError;
 
 pub(crate) mod model;
 
-pub trait ToDNSRecord {
-  fn id(&self) -> &str;
-  fn name(&self) -> &str;
-  fn content(&self) -> &str;
-  fn tags(&self) -> &Vec<String>;
-  fn ttl(&self) -> Option<u32>;
-  fn proxied(&self) -> &Option<bool>;
-  fn r#type(&self) -> &String;
-  fn comment(&self) -> Option<&String>;
-}
 
 pub struct DDNSController<C: Connection, D: DNSClient + ?Sized> {
   annotations_support: bool,
@@ -397,7 +389,7 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
         .get(0)
         .expect(format!("Subdomain {} must have an IP address", srv_record.name()).as_str());
       records.push(DNSRecord {
-        id: RecordId::from((DNSRecord::TABLE_NAME, subdomain.name())),
+        id: RecordId::from(("records", subdomain.name())),
         server_id: srv_record.id().to_string(),
         content: address.content().to_string(),
         comment: subdomain_cfg.and_then(|c| c.comment().and_then(|c| Some(c.to_string()))),

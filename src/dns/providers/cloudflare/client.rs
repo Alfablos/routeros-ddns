@@ -1,13 +1,12 @@
-use crate::api::{CFBatchResponse, CFRecordRequest, CFZonesResponse, CloudflareResult};
-use crate::cloudflare::api::{CFRecordResponse, CFResponse};
-use crate::cloudflare::{auth, CLOUDFLARE_DEFAULT_TTL, CLOUDFLARE_ZONES_BASEURL};
-use crate::ddns::{IPAddress, Subdomain, ToDNSRecord};
-use crate::dns::{DNSClient, DNSClientError};
+use super::api::{CFBatchResponse, CFRecordRequest, CFZonesResponse, CloudflareResult};
+use crate::ddns::{IPAddress, Subdomain};
+use crate::dns::{DNSClient, DNSClientError, ToDNSRecord};
 use crate::error::AppError;
 use crate::utils::ipversion_to_type;
-use crate::{CloudflareAuthType, DNSRecord};
+
 use async_trait::async_trait;
-use auth::{CloudflareAuth, NoZones, WithZones, Zone};
+use super::{CLOUDFLARE_DEFAULT_TTL, CLOUDFLARE_ZONES_BASEURL};
+use super::auth::{self, CloudflareAuth, NoZones, WithZones, Zone};
 use reqwest::{IntoUrl, Method, Response, StatusCode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -21,12 +20,12 @@ use serde::de::{DeserializeOwned, Error as DeError};
 use serde::Serialize;
 use surrealdb::{Connection, Error, RecordId, Surreal};
 use thiserror::__private17::AsDynError;
-use crate::cloudflare::auth::ZoneAuth;
+use crate::dns::providers::{ZoneAuth, AuthType};
 use crate::dns::Result;
 
 
 #[derive(Debug, Clone)]
-pub struct CloudFlareClient<Z: Zone> {
+pub (super) struct CloudFlareClient<Z: Zone> {
   inner: HTTPClient,
   auth: CloudflareAuth<Z>,
   phantom_data: PhantomData<Z>,
@@ -34,7 +33,10 @@ pub struct CloudFlareClient<Z: Zone> {
 
 /// Basic HTTP client implementation for CloudFlare
 impl<Z: Zone> CloudFlareClient<Z> {
-  pub(crate) async fn paginate<T: serde::Serialize, U: AsRef<str>, S: AsRef<str>>(
+  pub fn auth(&self) -> &CloudflareAuth<Z> {
+    &self.auth
+  }
+  pub async fn paginate<T: serde::Serialize, U: AsRef<str>, S: AsRef<str>>(
     &self,
     url: U,
     method: S,
@@ -239,8 +241,8 @@ impl CloudFlareClient<NoZones> {
   }
   pub async fn fetch_zones(&mut self) -> Result<CloudFlareClient<WithZones>> {
     match self.auth.auth_type() {
-      CloudflareAuthType::GlobalApiKey => self.zones_for_global_api_key().await,
-      CloudflareAuthType::ApiToken => self.with_zones_for_api_token().await
+      AuthType::GlobalApiKey => self.zones_for_global_api_key().await,
+      AuthType::Api => self.with_zones_for_api_token().await
     }
   }
 

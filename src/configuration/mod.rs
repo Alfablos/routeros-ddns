@@ -1,13 +1,11 @@
-use crate::cloudflare::auth::{CloudflareAuth, CloudflareAuthType};
-use crate::cloudflare::{auth::NoZones, CloudflareCliCconfig};
 use crate::configuration::cli::CLIConfig;
 use crate::db::{DBAuthType, DBLocation};
 use crate::ddns::{Interface, Subdomain};
 use crate::routeros::{ROSAuth, ROSClient};
-use crate::{db, validators};
+use crate::{configuration, db, validators};
 use clap::ValueEnum;
 use config::builder::DefaultState;
-use config::{Config, ConfigBuilder, ConfigError, Value};
+use config::{Config, ConfigError, Value, ConfigBuilder as Cbuilder};
 use config::{File, FileFormat, Map};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -24,9 +22,13 @@ use surrealdb::opt::auth::{Database, Namespace, Root};
 use surrealdb::opt::IntoQuery;
 use surrealdb::{Connection, Surreal};
 use thiserror::Error;
+use crate::dns::providers;
+use crate::dns::providers::{Provider, Providers, ConfigBuilder};
 
 pub mod cli;
 use crate::parser::parse_interface_mapping;
+
+pub type Result<T> = core::result::Result<T, ConfigError>;
 
 
 /// CLI > Annotation > File > Env
@@ -83,7 +85,52 @@ impl Ord for Source {
   }
 }
 
-pub fn defaults() -> ConfigBuilder<DefaultState> {
+
+pub fn parse(cli: &CLIConfig) -> Result<(Config, HashMap<Source, HashMap<Interface, Vec<Subdomain>>>)> {
+  let (env_config, env_mapping) = configuration::from_env()?;
+  dbg!(&env_config);
+  let (cli_config, cli_mapping) = configuration::from_cli(&cli)?;
+  dbg!(&cli_config);
+  let source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> = HashMap::from([
+    (Source::CLI, cli_mapping),
+    (Source::Env, env_mapping)
+  ]);
+  dbg!(&source_mapping);
+  
+  std::process::exit(0);
+  
+  // Check if different providers are specified via env and cli
+  let dns_provider = match (cli_config.get::<String>("dns.provider"), env_config.get("dns.provider")) {
+    (Ok(cli_p), Ok(env_p)) => {
+      if cli_p == env_p {
+        log::warn!("Found the same provider configured via env AND CLI: {cli_p}");
+        cli_p
+      } else {
+        return Err(ConfigError::Message(format!("Different providers specified via env and CLI: {} and {}", cli_p, env_p)));
+      }
+    }
+    (Err(_), Err(_)) => return Err(ConfigError::NotFound("No DNS provider specified".into())),
+    (Ok(cli_p), Err(_)) => cli_p,
+    (Err(_), Ok(env_p)) => env_p,
+  };
+  
+  // let auth_data = match dns_provider.as_str() {
+  //   "cloudflare" => crate::dns::providers::cloudflare::CloudflareProvider::parse_config(
+  //     
+  //   ),
+  //   provider => return Err(ConfigError::NotFound(format!("Unsupported provider: {provider}")))
+  // };
+  
+  
+  let mut config = configuration::defaults();
+  config = config.add_source(env_config);
+  config = config.add_source(cli_config);
+  let config = config.build()?;
+  Ok((config, source_mapping))
+}
+
+
+pub fn defaults() -> Cbuilder<DefaultState> {
   Config::builder()
     .set_default("routeros_authentication.routeros_user", "admin")
     .expect("Bad default value for routeros_authentication.routeros_user setting. This is a bug.")
@@ -102,7 +149,7 @@ pub fn defaults() -> ConfigBuilder<DefaultState> {
 /// Parses configuration and mappings from CLI
 pub fn from_cli(
   cli: &cli::CLIConfig,
-) -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigError> {
+) -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
   // let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)?;
   let split_mapping: Vec<String> = cli
     .interface_mapping
@@ -117,11 +164,13 @@ pub fn from_cli(
     ))
   })?;
 
-  let cloudflare_auth = if let Some(cf_auth) = cli.cloudflare_auth.clone() {
-    Some(IndexMap::try_from(cf_auth)?)
-  } else {
-    None
-  };
+  // let cloudflare_auth = if let Some(cf_auth) = cli.provider_auth.clone() {
+  //   Some(IndexMap::try_from(cf_auth)?)
+  // } else {
+  //   None
+  // };
+  // 
+  
 
   let routeros_auth = IndexMap::from(&cli.ros_config);
 
@@ -133,15 +182,28 @@ pub fn from_cli(
   let db_name = cli.db_config.database.clone();
   let db_auth_type = cli.db_config.db_auth_type.clone();
 
-  let config = config::Config::builder()
+  let mut config = config::Config::builder()
     // No set_override_option here because the From<ROSCLIConfig> for IndexMap<String,String> trait is
     // implemented in such a way that None values are never written (no empty string of course)
     .set_override("routeros_authentication", routeros_auth)?
-    .set_override_option(
-      "dns.provider",
-      cloudflare_auth.as_ref().and_then(|_| Some("Cloudflare")),
-    )? // Will change on adding more!
-    .set_override_option("dns.auth", cloudflare_auth)?
+    .set_override_option("dns.provider", cli.provider.clone())?; // Will change on adding more!;
+
+  // cli.provider_auth.as_ref().and_then(|auth| {
+  //   if auth.api_token_credentials.len() > 0 {
+  //     config = config.set_override("dns.auth.type", "api_token").unwrap()
+  //       .set_override("zones", Provider::parse_auth(&auth.api_token_credentials).into()).unwrap();
+  //   } else {
+  //     auth.global_api_key_credentials.and_then(|key_credentials| {
+  //       let (email, key) = Provider::parse_auth(&[key_credentials]).;
+  //       config = config.set_override("dns.auth.type", "global_api_key").unwrap()
+  //         .set_override("email", .into()).unwrap();
+  //       Some(providers::AuthType::GlobalApiKey(Provider::parse_auth(&[auth.global_api_key_credentials.unwrap()])))
+  //     })
+  //   }
+  // });
+
+    config = config
+    // .set_override_option("dns.auth", cloudflare_auth)?
     .set_override_option(
       "annotations_support",
       cli.ros_config.ignore_annotations.and_then(|b| Some(!b)),
@@ -160,14 +222,24 @@ pub fn from_cli(
   Ok((config.build()?, mapping))
 }
 
-pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), ConfigError> {
+pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
   let all_vars = std::env::vars();
+  let sensitive_vars = [
+    "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
+    "DNS_PROVIDER_API_TOKEN_MAPPING",
+
+    "ROUTEROS_PASSWORD",
+
+    "DATABASE_PASSWORD",
+  ];
   let config_vars: [&str; 16] = [
-    "CLOUDFLARE_GLOBAL_API_KEY_MAPPING",
-    "CLOUDFLARE_API_TOKEN_MAPPING",
+    "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
+    "DNS_PROVIDER_API_TOKEN_MAPPING",
+
     "ROUTEROS_ENDPOINT",
     "ROUTEROS_USER",
     "ROUTEROS_PASSWORD",
+
     "DATABASE_ENDPOINT",
     "DATABASE_USER",
     "DATABASE_PASSWORD",
@@ -175,6 +247,7 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
     "DATABASE_NAME",
     "DATABASE_AUTH_TYPE",
     "DATABASE_TYPE",
+
     "IGNORE_ANNOTATIONS",
     "LOG_LEVEL",
     "CONFIG_FILE",
@@ -186,44 +259,51 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
       .into_iter()
       .filter(|(k, _)| config_vars.contains(&k.as_str()))
       // .map(|(k, _)| format!("Found {k} environment variable."))
-      .map(|(k, _)| format!("{k}"))
+      .map(|(k, v)| {
+        if sensitive_vars.contains(&k.as_str()) {
+          format!("{k}: ****")
+        } else {
+          format!("{k}: {v}")
+        }
+
+      })
       .collect::<Vec<String>>()
       .join(", ")
   );
 
-  // CLOUDFLARE_GLOBAL_API_KEY_MAPPING: email:key
-  // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
-  let cloudflare_global_api_key_mapping = std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING");
-  let cloudflare_global_api_key_mapping = if let Ok(cloudflare_global_api_key_mapping) = cloudflare_global_api_key_mapping {
-    // let mut auth_map: IndexMap<String, Value> = Map::new();
-    // auth_map.insert("type".into(), "global_api_key".into());
-    let mut map = CloudflareCliCconfig::global_from_str(&cloudflare_global_api_key_mapping).map_err(|_| {
-      ConfigError::Message("No Cloudflare Global API Key authentication provided. May be ok".into())
-    })?;
-    Ok(map)
-  } else {
-    Err(ConfigError::Message(
-      "No Cloudflare Global API Key authentication provided. May be ok".into(),
-    ))
-  };
-
-  let cloudflare_api_token_mapping = std::env::var("CLOUDFLARE_API_TOKEN_MAPPING");
-  let cloudflare_api_token_mapping = if cloudflare_api_token_mapping.is_ok() {
-    let list = cloudflare_api_token_mapping
-      .unwrap()
-      .split(',')
-      .map(String::from)
-      .collect::<Vec<_>>();
-    let mut map = CloudflareCliCconfig::api_token_auth_from_list(&list)?;
-    let _ = map.insert("type".into(), "api_token".into());
-    Ok(map)
-  } else {
-    Err(ConfigError::Message("Ok.".into()))
-  };
-
-  // API Token authentication will be preferred
-  let whatever_cloudflare_auth_config =
-    cloudflare_api_token_mapping.or(cloudflare_global_api_key_mapping);
+  // // CLOUDFLARE_GLOBAL_API_KEY_MAPPING: email:key
+  // // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
+  // let cloudflare_global_api_key_mapping = std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING");
+  // let cloudflare_global_api_key_mapping = if let Ok(cloudflare_global_api_key_mapping) = cloudflare_global_api_key_mapping {
+  //   // let mut auth_map: IndexMap<String, Value> = Map::new();
+  //   // auth_map.insert("type".into(), "global_api_key".into());
+  //   let mut map = CloudflareCliCconfig::global_from_str(&cloudflare_global_api_key_mapping).map_err(|_| {
+  //     ConfigError::Message("No Cloudflare Global API Key authentication provided. May be ok".into())
+  //   })?;
+  //   Ok(map)
+  // } else {
+  //   Err(ConfigError::Message(
+  //     "No Cloudflare Global API Key authentication provided. May be ok".into(),
+  //   ))
+  // };
+  //
+  // let cloudflare_api_token_mapping = std::env::var("CLOUDFLARE_API_TOKEN_MAPPING");
+  // let cloudflare_api_token_mapping = if cloudflare_api_token_mapping.is_ok() {
+  //   let list = cloudflare_api_token_mapping
+  //     .unwrap()
+  //     .split(',')
+  //     .map(String::from)
+  //     .collect::<Vec<_>>();
+  //   let mut map = CloudflareCliCconfig::api_token_auth_from_list(&list)?;
+  //   let _ = map.insert("type".into(), "api_token".into());
+  //   Ok(map)
+  // } else {
+  //   Err(ConfigError::Message("Ok.".into()))
+  // };
+  //
+  // // API Token authentication will be preferred
+  // let whatever_cloudflare_auth_config =
+  //   cloudflare_api_token_mapping.or(cloudflare_global_api_key_mapping);
 
   let env_domain_mappings = std::env::var("INTERFACE_MAPPING").ok();
   let mapping = if let Some(env_domain_mappings) = env_domain_mappings {
@@ -260,17 +340,17 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
       "routeros_authentication.routeros_password",
       std::env::var("ROUTEROS_PASSWORD").ok(),
     )?
-    .set_override_option(
-      "dns.provider",
-      whatever_cloudflare_auth_config
-        .as_ref()
-        .and_then(|_| Ok(Some("Cloudflare")))
-        .ok(),
-    )? // Will change on adding more!
-    .set_override_option(
-      "dns.auth",
-      whatever_cloudflare_auth_config.ok(),
-    )?
+    // .set_override_option(
+    //   "dns.provider",
+    //   whatever_cloudflare_auth_config
+    //     .as_ref()
+    //     .and_then(|_| Ok(Some("Cloudflare")))
+    //     .ok(),
+    // )? // Will change on adding more!
+    // .set_override_option(
+    //   "dns.auth",
+    //   whatever_cloudflare_auth_config.ok(),
+    // )?
     .set_override_option("annotations_support", annotations_support)?
     .set_override_option("loop", r#loop)?
     .set_override_option("database.type", database_type)?
@@ -294,7 +374,7 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>), Config
 /// If the user specifies `root` as an auth type (which only needs user and password), but also provides a database, then a namespace with a default name will be created and, inside it, a database with the name provided by the user.
 pub fn parse_db_config(
   mut db_config: HashMap<String, String>,
-) -> Result<HashMap<String, String>, ConfigError> {
+) -> Result<HashMap<String, String>> {
   let mut db_type = db_config
     .get("type")
     .as_ref()
@@ -384,7 +464,7 @@ pub fn parse_db_config(
   Ok(db_config_cloned)
 }
 
-pub fn check_config(config: &Config) -> Result<(), ConfigError> {
+pub fn check_config(config: &Config) -> Result<()> {
   if config.get_table("routeros_authentication").is_err() {
     log::error!("Unable to get table for routeros_authentication");
     return Err(ConfigError::NotFound("routeros_authentication".to_string()));
@@ -403,7 +483,7 @@ pub fn check_config(config: &Config) -> Result<(), ConfigError> {
   Ok(())
 }
 
-fn parse_boolean_env(key: &str) -> Result<Option<bool>, crate::validators::Error> {
+fn parse_boolean_env(key: &str) -> core::result::Result<Option<bool>, crate::validators::Error> {
   if let Some(val) = std::env::var(key).ok() {
     let parsed = val.parse::<bool>().map_err(|_| {
       validators::Error::StringValidationError(format!(

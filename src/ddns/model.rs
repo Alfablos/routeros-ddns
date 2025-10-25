@@ -1,6 +1,6 @@
 use crate::configuration::Source;
 use crate::db::SurrealId;
-use crate::ddns::ToDNSRecord;
+use crate::dns::ToDNSRecord;
 use serde::{Deserialize, Serialize};
 use std::arch::x86_64::__get_cpuid_max;
 use std::cmp::Ordering;
@@ -42,10 +42,11 @@ impl SurrealId for DNSRecord {
   }
 }
 
+
 impl From<Box<dyn ToDNSRecord + Send>> for DNSRecord {
   fn from(value: Box<dyn ToDNSRecord + Send>) -> Self {
     Self {
-      id: RecordId::from((DNSRecord::TABLE_NAME, value.name())),
+      id: RecordId::from((value.table(), value.name())),
       server_id: value.id().to_string(),
       content: value.content().to_string(),
       comment: value.comment().and_then(|c| Some(c.to_string())),

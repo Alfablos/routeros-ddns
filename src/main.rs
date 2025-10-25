@@ -1,11 +1,11 @@
 use clap::Parser;
 use config::{Config, ConfigError};
+
 use log::LevelFilter;
-use mikrotik_cloudflare::api::CFRecordResponse;
-use mikrotik_cloudflare::configuration::Source;
-use mikrotik_cloudflare::ddns::{DDNSController, Interface, Subdomain};
-use mikrotik_cloudflare::dns::{DNSClient, DNSProvider};
-use mikrotik_cloudflare::{configuration, db, dns, routeros, CLIConfig, CloudFlareClient, CloudflareAuth};
+use mikrotik_ddns::configuration::Source;
+use mikrotik_ddns::ddns::{DDNSController, Interface, Subdomain};
+use mikrotik_ddns::dns::{DNSClient, DNSProvider};
+use mikrotik_ddns::{configuration, db, dns, routeros, CLIConfig};
 use routeros::{ROSAuth, ROSClient};
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
@@ -21,21 +21,14 @@ use surrealdb::{
 };
 use tokio::io::AsyncWriteExt;
 
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
 
-  let (env_config, env_mapping) = configuration::from_env()?;
-  let (cli_config, cli_mapping) = configuration::from_cli(&cli)?;
-  let mut source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> = HashMap::new();
-  source_mapping.insert(Source::CLI, cli_mapping);
-  source_mapping.insert(Source::Env, env_mapping);
 
-  // TODO: file config + mappings!
-  let mut config = configuration::defaults();
-  config = config.add_source(env_config);
-  config = config.add_source(cli_config);
-  let config = config.build()?;
+  let (config, source_mapping) = configuration::parse(&cli)?;
+  
 
   if let Some(command) = cli.command {
     match command {
@@ -90,37 +83,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .map(|(k, v)| (k, v.to_string())) // None values?
     .collect();
   let db_config = configuration::parse_db_config(db_config)?;
-  let db = db::from_config(db_config).await?;
-
-  // ROS Client
-  let ros_auth = ROSAuth::try_from(&config)?;
-  let ros_client = ROSClient::new(ros_auth)?;
-
-  let dns_provider: &DNSProvider = &config.get::<DNSProvider>("dns.provider")?;
-
-  let dns_client: Arc<dyn DNSClient> = dns::provider_from_config(&config).await?;
-
-  let mut ddns_controller = DDNSController::new(
-    &db,
-    ros_client,
-    dns_client,
-    with_annotations,
-    source_mapping,
-  );
-
-
-
-  let with_loop = config.get_bool("loop")
-    .expect("`loop` should have a default value in the configuration!");
-
-  if with_loop {
-    ddns_controller
-      .r#loop()
-      .await
-      .map_err(|e| format!("Error iterating routine: {e}."))?
-  } else {
-    ddns_controller.sync().await?;
-  }
+  // let db = db::from_config(db_config).await?;
+  // 
+  // // ROS Client
+  // let ros_auth = ROSAuth::try_from(&config)?;
+  // let ros_client = ROSClient::new(ros_auth)?;
+  // 
+  // let dns_provider: &DNSProvider = &config.get::<DNSProvider>("dns.provider")?;
+  // 
+  // let dns_client: Arc<dyn DNSClient> = dns::provider_from_config(&config).await?;
+  // 
+  // let mut ddns_controller = DDNSController::new(
+  //   &db,
+  //   ros_client,
+  //   dns_client,
+  //   with_annotations,
+  //   source_mapping,
+  // );
+  // 
+  // 
+  // 
+  // let with_loop = config.get_bool("loop")
+  //   .expect("`loop` should have a default value in the configuration!");
+  // 
+  // if with_loop {
+  //   ddns_controller
+  //     .r#loop()
+  //     .await
+  //     .map_err(|e| format!("Error iterating routine: {e}."))?
+  // } else {
+  //   ddns_controller.sync().await?;
+  // }
 
   Ok(())
 }

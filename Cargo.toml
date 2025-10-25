@@ -3,6 +3,13 @@ name = "mikrotik-cloudflare"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "mikrotik_ddns"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mikrotik_ddns"
+path = "src/main.rs"
 
 
 [dependencies]

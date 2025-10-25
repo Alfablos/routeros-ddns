@@ -1,3 +1,5 @@
+pub (crate) mod providers;
+
 use std::fmt::Display;
 use std::result;
 use std::sync::Arc;
@@ -5,31 +7,28 @@ use anyhow::Context;
 use async_trait::async_trait;
 use thiserror::Error;
 use reqwest::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use config::Config;
 use indexmap::IndexMap;
-use crate::{CloudFlareClient, CloudflareAuth};
-use crate::ddns::model::{IPAddress, Subdomain};
-use crate::ddns::ToDNSRecord;
+use crate::ddns::model::{DNSRecord, IPAddress, Subdomain};
 
 pub type Result<T> = core::result::Result<T, DNSClientError>;
 
-pub struct ProviderConfig {
-  server: String,
-  auth: ProviderAuth
+
+
+pub trait ToDNSRecord {
+  // const TABLE_NAME: &'static str = "records";
+  fn id(&self) -> &str;
+  fn name(&self) -> &str;
+  fn content(&self) -> &str;
+  fn tags(&self) -> &Vec<String>;
+  fn ttl(&self) -> Option<u32>;
+  fn proxied(&self) -> &Option<bool>;
+  fn r#type(&self) -> &String;
+  fn comment(&self) -> Option<&String>;
+  fn table(&self) -> &'static str;
 }
 
-struct ProviderAuth {
-  r#type: ProviderAuthKind
-}
-
-pub enum ProviderAuthKind {
-  /// One token per zones
-  Zones {
-    zones: IndexMap<String, String>
-  },
-  GlobalApiKey(String)
-}
 
 
 pub async fn provider_from_config(config: &Config) -> core::result::Result<Arc<dyn DNSClient>, DNSProviderError> {
@@ -38,13 +37,7 @@ pub async fn provider_from_config(config: &Config) -> core::result::Result<Arc<d
 
   match dns_provider {
     DNSProvider::CloudFlare => {
-      let auth = CloudflareAuth::try_from(config)?;
-      let client = CloudFlareClient::new(auth).fetch_zones().await
-        .map_err(|e| DNSProviderError::ClientBuildError {
-          provider: "cloudflare".into(),
-          error: e
-        })?;
-      Ok(Arc::new(client))
+      todo!()
     }
   }
 }
@@ -63,6 +56,11 @@ pub enum DNSProviderError {
   MissingConfig {
     provider: String,
     key: String
+  },
+  #[error("Validation error while trying to parse `{offending}`: {error}")]
+  ParseError {
+    offending: String,
+    error: crate::validators::Error
   },
   #[error("Error building client for provider {provider}: {error}")]
   ClientBuildError {

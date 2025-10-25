@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use surrealdb::RecordId;
 
-use crate::ddns::{model::DNSRecord, CanResolveTo, Subdomain, ToDNSRecord};
+use crate::ddns::{CanResolveTo, Subdomain};
+
+use crate::dns::{ToDNSRecord, DNSRecord};
 
 pub trait CloudflareResult {}
 impl CloudflareResult for CFRecordResponse {}
@@ -193,6 +195,10 @@ impl ToDNSRecord for CFRecordResponse {
   fn comment(&self) -> Option<&String> {
     self.comment.as_ref()
   }
+
+  fn table(&self) -> &'static str {
+    "records"
+  }
 }
 
 impl From<CFRecordResponse> for DNSRecord {
@@ -214,7 +220,7 @@ impl From<CFRecordResponse> for DNSRecord {
       r#type,
     } = resp;
     DNSRecord {
-      id: RecordId::from((DNSRecord::TABLE_NAME, name.as_str())),
+      id: RecordId::from(("records", name.as_str())),
       server_id: id,
       content,
       comment,
