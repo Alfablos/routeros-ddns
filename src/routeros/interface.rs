@@ -1,16 +1,12 @@
 use std::collections::HashMap;
-use std::fmt::{Display, Formatter};
-use std::marker::PhantomData;
-
 use crate::configuration::Source;
 use crate::ddns::{Interface, Subdomain};
-use crate::parser;
 use crate::parser::{DomainParser, ParseError};
 use crate::utils::de_bool_from_str;
-use crate::validators::validate_domain;
-use crate::DDNS_ANNOTATION_TAG_STR;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
+/// Representation of RouterOS interface as in '/interface'
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ROSInterface {
   #[serde(rename = ".id")]
@@ -31,13 +27,14 @@ impl ROSInterface {
   pub fn name(&self) -> &str {
     &self.name
   }
-  fn comment(&self) -> Option<&str> {
-    self.comment.as_deref()
-  }
   // pub fn domains_mut(&mut self) -> &mut Vec<String> { &mut self.domains }
   pub(crate) fn enabled(&self) -> bool {
     !self.disabled
   }
+
+  /// Parses domains associated with the interface using the '@ddns(...)' syntax
+  /// *Returns* a HashMap of 1 interface and its associated domains
+  /// *Errors* if the comment contains a 'ddns' directive that couldn't be parsed
   pub fn parse_domains(
     self,
   ) -> Result<Option<HashMap<Interface, Vec<Subdomain>>>, ParseError> {
@@ -55,7 +52,7 @@ impl ROSInterface {
       return Ok(None);
     };
 
-    let mut subdomains =
+    let mut subdomains: Vec<Subdomain> =
       DomainParser::parse_comment(
         comment,
         self.name.clone()
@@ -94,31 +91,14 @@ impl ROSInterface {
   }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum Error {
+  #[error("Interface `{interface_name}` is either disabled or stopped. Associated DNS records cannot be created/updated")]
   DisabledOrStoppedInterfaceError { interface_name: String },
-  DeserializationError(serde_json::Error),
+  #[error("Failed to deserialize ROS interface: {0}")]
+  DeserializationError(#[source] #[from] serde_json::Error),
+  #[error("Invalid domain name: {0}")]
   InvalidDomainError(String),
+  #[error("Failed to parse. Comment contains invalid configuration: {0}")]
   CommentParseError(String),
 }
-
-impl From<parser::ParseError> for Error {
-  fn from(err: parser::ParseError) -> Self {
-    Error::CommentParseError(err.to_string())
-  }
-}
-
-impl Display for Error {
-  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    match self {
-            Error::DisabledOrStoppedInterfaceError {
-                interface_name
-            } => writeln!(f, "Interface `{}` is either disabled or stopped. Associated DNS records cannot be created/updated", interface_name),
-            Error::DeserializationError(err) => writeln!(f, "Failed to deserialize ROS interface: {}", err),
-            Error::InvalidDomainError(domain) => writeln!(f, "Invalid domain name: {}", domain),
-            Error::CommentParseError(comment) => writeln!(f, "Failed to parse. Comment contains invalid configuration: {}", comment),
-        }
-  }
-}
-
-impl std::error::Error for Error {}

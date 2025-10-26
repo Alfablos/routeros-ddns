@@ -6,6 +6,7 @@ use crate::utils::de_bool_from_str;
 
 const IP_NOMASK_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new("[^/]+").unwrap());
 
+/// The representation of a RouterOS address as in '/ip/address'
 #[derive(Deserialize, Debug)]
 pub struct ROSIpAddress {
   #[serde(rename = ".id")]
