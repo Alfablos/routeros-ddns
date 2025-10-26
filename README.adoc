@@ -4,8 +4,8 @@ CAUTION: Multiple IP addresses per interface are NOT supported
 
 
 == Usage
-run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint 10.0.100.1 --cf-global-credentials "antonio.galanti@gmail.com::s0m34p1k3y" --log-level=debug
-run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint https://10.0.100.1 --cf-token-map "test.domain.com::s0m3t0k3ny" --cf-token-map "test2.domain.com::s0m3t0k3ny2" --log-level=debug -m ether2:test.mydomanin.com -m ether1:test.otherdomain.com
+run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint 10.0.100.1 --global-credentials "antonio.galanti@gmail.com::s0m34p1k3y" --log-level=debug
+run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint https://10.0.100.1 --token-map "test.domain.com:s0m3t0k3ny" --token-map "test2.domain.com:s0m3t0k3ny2" --log-level=debug -m ether2:test.mydomanin.com -m ether1:test.otherdomain.com
 
 
 
@@ -28,8 +28,8 @@ run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint ht
 
 == Environment Variables
 === DNS Servers
-*  CLOUDFLARE_API_TOKEN_MAPPING
-*  CLOUDFLARE_GLOBAL_API_KEY_MAPPING
+*  DNS_PROVIDER_API_TOKEN_MAPPING:
+*  DNS_PROVIDER_GLOBAL_API_KEY_MAPPING
 
 === Database
 *  DATABASE_AUTH_TYPE
@@ -97,7 +97,7 @@ The datababse uses the following tablees:
 ```json
 {
   "dns": {
-    "server": "cloudflare",
+    "provider": "cloudflare",
     "auth": {
       "type": "api_token",
       "zones": {
@@ -113,10 +113,11 @@ or
 ```json
 {
   "dns": {
-    "server": "cloudflare",
+    "provider": "cloudflare",
     "auth": {
       "type": "global_api_key",
       "email": "me@gmail.com",
+      "key": "the-global-api-key",
       "zones": {
         "mydomain.com": "the-global-api-key",
         "yourdomain.com": "the-global-api-key",

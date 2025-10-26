@@ -1,35 +1,34 @@
 use crate::configuration::cli::CLIConfig;
 use crate::db::{DBAuthType, DBLocation};
 use crate::ddns::{Interface, Subdomain};
+use crate::dns::providers;
+use crate::dns::providers::{ConfigBuilder, Provider, Providers};
 use crate::routeros::{ROSAuth, ROSClient};
 use crate::{configuration, db, validators};
 use clap::ValueEnum;
 use config::builder::DefaultState;
-use config::{Config, ConfigError, Value, ConfigBuilder as Cbuilder};
+use config::{Config, ConfigBuilder as Cbuilder, ConfigError, Value};
 use config::{File, FileFormat, Map};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::ascii::AsciiExt;
 use std::cmp::Ordering;
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::env;
-use std::fmt::{format, Display, Formatter};
+use std::fmt::{Display, Formatter, format};
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
 use surrealdb::engine::any::Any;
-use surrealdb::opt::auth::{Database, Namespace, Root};
 use surrealdb::opt::IntoQuery;
+use surrealdb::opt::auth::{Database, Namespace, Root};
 use surrealdb::{Connection, Surreal};
 use thiserror::Error;
-use crate::dns::providers;
-use crate::dns::providers::{Provider, Providers, ConfigBuilder};
 
 pub mod cli;
 use crate::parser::parse_interface_mapping;
 
 pub type Result<T> = core::result::Result<T, ConfigError>;
-
 
 /// CLI > Annotation > File > Env
 #[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]
@@ -85,43 +84,61 @@ impl Ord for Source {
   }
 }
 
-
-pub fn parse(cli: &CLIConfig) -> Result<(Config, HashMap<Source, HashMap<Interface, Vec<Subdomain>>>)> {
+pub fn parse(
+  cli: &CLIConfig,
+) -> Result<(Config, HashMap<Source, HashMap<Interface, Vec<Subdomain>>>)> {
   let (env_config, env_mapping) = configuration::from_env()?;
-  dbg!(&env_config);
+  // dbg!(&env_config);
+
+  let mut subdomains: Vec<&str> = env_mapping.values().flatten().map(|s| s.name()).collect();
+
   let (cli_config, cli_mapping) = configuration::from_cli(&cli)?;
-  dbg!(&cli_config);
-  let source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> = HashMap::from([
-    (Source::CLI, cli_mapping),
-    (Source::Env, env_mapping)
-  ]);
-  dbg!(&source_mapping);
-  
+  // dbg!(&cli_config);
+
+  subdomains.extend(cli_mapping.values().flatten().map(|s| s.name()));
+
+  let mut tmp_config = Config::builder();
+  tmp_config = tmp_config.add_source(cli_config.clone());
+  tmp_config = tmp_config.add_source(env_config.clone());
+  let config = tmp_config.build().unwrap();
+
+  let ros_auth = ROSAuth::try_from(&config).unwrap();
+  let ros_client = ROSClient::new(ros_auth).unwrap();
+
+  let source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> =
+    HashMap::from([(Source::CLI, cli_mapping), (Source::Env, env_mapping)]);
+  // dbg!(&source_mapping);
+
   std::process::exit(0);
-  
+
   // Check if different providers are specified via env and cli
-  let dns_provider = match (cli_config.get::<String>("dns.provider"), env_config.get("dns.provider")) {
+  let dns_provider = match (
+    cli_config.get::<String>("dns.provider"),
+    env_config.get("dns.provider"),
+  ) {
     (Ok(cli_p), Ok(env_p)) => {
       if cli_p == env_p {
         log::warn!("Found the same provider configured via env AND CLI: {cli_p}");
         cli_p
       } else {
-        return Err(ConfigError::Message(format!("Different providers specified via env and CLI: {} and {}", cli_p, env_p)));
+        return Err(ConfigError::Message(format!(
+          "Different providers specified via env and CLI: {} and {}",
+          cli_p, env_p
+        )));
       }
     }
     (Err(_), Err(_)) => return Err(ConfigError::NotFound("No DNS provider specified".into())),
     (Ok(cli_p), Err(_)) => cli_p,
     (Err(_), Ok(env_p)) => env_p,
   };
-  
+
   // let auth_data = match dns_provider.as_str() {
   //   "cloudflare" => crate::dns::providers::cloudflare::CloudflareProvider::parse_config(
-  //     
+  //
   //   ),
   //   provider => return Err(ConfigError::NotFound(format!("Unsupported provider: {provider}")))
   // };
-  
-  
+
   let mut config = configuration::defaults();
   config = config.add_source(env_config);
   config = config.add_source(cli_config);
@@ -129,13 +146,14 @@ pub fn parse(cli: &CLIConfig) -> Result<(Config, HashMap<Source, HashMap<Interfa
   Ok((config, source_mapping))
 }
 
-
 pub fn defaults() -> Cbuilder<DefaultState> {
   Config::builder()
     .set_default("routeros_authentication.routeros_user", "admin")
     .expect("Bad default value for routeros_authentication.routeros_user setting. This is a bug.")
     .set_default("routeros_authentication.routeros_password", "")
-    .expect("Bad default value for `routeros_authentication.routeros_password` setting. This is a bug.")
+    .expect(
+      "Bad default value for `routeros_authentication.routeros_password` setting. This is a bug.",
+    )
     .set_default("annotations_support", true)
     .expect("Bad default value for `annotations_support` setting. This is a bug.")
     .set_default("log_level", "INFO")
@@ -147,9 +165,7 @@ pub fn defaults() -> Cbuilder<DefaultState> {
 }
 
 /// Parses configuration and mappings from CLI
-pub fn from_cli(
-  cli: &cli::CLIConfig,
-) -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
+pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
   // let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)?;
   let split_mapping: Vec<String> = cli
     .interface_mapping
@@ -169,8 +185,7 @@ pub fn from_cli(
   // } else {
   //   None
   // };
-  // 
-  
+  //
 
   let routeros_auth = IndexMap::from(&cli.ros_config);
 
@@ -202,7 +217,7 @@ pub fn from_cli(
   //   }
   // });
 
-    config = config
+  config = config
     // .set_override_option("dns.auth", cloudflare_auth)?
     .set_override_option(
       "annotations_support",
@@ -227,19 +242,15 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
   let sensitive_vars = [
     "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
     "DNS_PROVIDER_API_TOKEN_MAPPING",
-
     "ROUTEROS_PASSWORD",
-
     "DATABASE_PASSWORD",
   ];
   let config_vars: [&str; 16] = [
     "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
     "DNS_PROVIDER_API_TOKEN_MAPPING",
-
     "ROUTEROS_ENDPOINT",
     "ROUTEROS_USER",
     "ROUTEROS_PASSWORD",
-
     "DATABASE_ENDPOINT",
     "DATABASE_USER",
     "DATABASE_PASSWORD",
@@ -247,7 +258,6 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
     "DATABASE_NAME",
     "DATABASE_AUTH_TYPE",
     "DATABASE_TYPE",
-
     "IGNORE_ANNOTATIONS",
     "LOG_LEVEL",
     "CONFIG_FILE",
@@ -265,7 +275,6 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
         } else {
           format!("{k}: {v}")
         }
-
       })
       .collect::<Vec<String>>()
       .join(", ")
@@ -372,16 +381,16 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
 /// 5. If the user didn't provide any hint about the authentication type, the computed one will be used
 /// It is possible for the user to specify more data than requested by the auth method, additional data will be used as configuration:
 /// If the user specifies `root` as an auth type (which only needs user and password), but also provides a database, then a namespace with a default name will be created and, inside it, a database with the name provided by the user.
-pub fn parse_db_config(
-  mut db_config: HashMap<String, String>,
-) -> Result<HashMap<String, String>> {
+pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap<String, String>> {
   let mut db_type = db_config
     .get("type")
     .as_ref()
     .expect("`database.type` should have a default value in the configuration!")
     .to_string(); // Clap defaults to "internal-default"
   if !["internal", "internal-default", "external"].contains(&db_type.as_str()) {
-    return Err(ConfigError::Message(format!("Bad value `{db_type}` for the --db-type option or the DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]")));
+    return Err(ConfigError::Message(format!(
+      "Bad value `{db_type}` for the --db-type option or the DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]"
+    )));
   }
   // We need to clone because I wouldn't be able to use db_config as mutable otherwise
   let db_endpoint = db_config.get("endpoint");
@@ -433,17 +442,21 @@ pub fn parse_db_config(
     let computed = DBAuthType::from_raw(&db_name, &db_namespace, &db_user, &db_password)?;
     if let Some(r) = requested {
       if !["root", "database", "namespace"].contains(&r.as_str()) {
-        return Err(ConfigError::Message(format!("Wrong value for database authentication type, found `{r}`, expected one of [ root, namespace, database ]")));
+        return Err(ConfigError::Message(format!(
+          "Wrong value for database authentication type, found `{r}`, expected one of [ root, namespace, database ]"
+        )));
       }
 
       // If equivalent proceed with the user request else ...
       if !(computed.to_string().eq(r)) {
-        let fake_as_requested = DBAuthType::fake_from_str(r.as_str()).expect("Failed to return a valid auth type while generating a fake one. This is a bug!");
+        let fake_as_requested = DBAuthType::fake_from_str(r.as_str())
+          .expect("Failed to return a valid auth type while generating a fake one. This is a bug!");
         // If there's not enough data to use the requested method return an error
         if fake_as_requested.cmp(&computed).is_lt() {
-          return Err(ConfigError::Message(
-            format!("Provided DB authentication data is not enough to perform requested \"{r}\" authentication type. It only allows for {}", computed.as_str())
-          ));
+          return Err(ConfigError::Message(format!(
+            "Provided DB authentication data is not enough to perform requested \"{r}\" authentication type. It only allows for {}",
+            computed.as_str()
+          )));
         } else {
           // more info than required so ok
           Some(r.to_string())
@@ -475,9 +488,7 @@ pub fn check_config(config: &Config) -> Result<()> {
   */
   if config.get_table("dns.auth").is_err() {
     log::error!("Unable to get table for dns.auth");
-    return Err(ConfigError::NotFound(
-      "dns.auth".to_string(),
-    ));
+    return Err(ConfigError::NotFound("dns.auth".to_string()));
   }
 
   Ok(())

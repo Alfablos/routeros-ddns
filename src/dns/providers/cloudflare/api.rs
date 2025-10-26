@@ -9,7 +9,7 @@ use surrealdb::RecordId;
 
 use crate::ddns::{CanResolveTo, Subdomain};
 
-use crate::dns::{ToDNSRecord, DNSRecord};
+use crate::dns::{DNSRecord, ToDNSRecord};
 
 pub trait CloudflareResult {}
 impl CloudflareResult for CFRecordResponse {}

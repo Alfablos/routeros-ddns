@@ -1,6 +1,6 @@
-use thiserror::Error;
-use crate::{parser, validators};
 use crate::dns::{AuthError, DNSClientError};
+use crate::{parser, validators};
+use thiserror::Error;
 
 /// Config-related errors
 #[derive(Debug, Error)]
@@ -16,14 +16,11 @@ pub enum ConfigError {
     offending: String,
     #[source]
     source: parser::ParseError,
-  }
+  },
 }
 
 #[derive(Debug, Error)]
-pub enum DatabaseError {
-
-}
-
+pub enum DatabaseError {}
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -31,37 +28,36 @@ pub enum AppError {
   ConfigError {
     #[source]
     #[from]
-    source: ConfigError
+    source: ConfigError,
   },
   #[error("Authentication error: {source}")]
   AuthError {
     #[source]
     #[from]
-    source: AuthError
+    source: AuthError,
   },
   #[error("HTTP error: {source}")]
   HTTPClientError {
     #[source]
     #[from]
-    source: reqwest::Error
+    source: reqwest::Error,
   },
   #[error("Database error: {source}")]
   DatabaseError {
     #[source]
     #[from]
-    source: DatabaseError
+    source: DatabaseError,
   },
   #[error("DNS client error: {source}")]
   DNSClientError {
     #[source]
     #[from]
-    source: DNSClientError
+    source: DNSClientError,
   },
   #[error("DNS provider error: {source}")]
   DNSProviderError {
     #[source]
     #[from]
-    source: crate::dns::DNSProviderError
-  }
+    source: crate::dns::DNSProviderError,
+  },
 }
-

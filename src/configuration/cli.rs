@@ -1,8 +1,8 @@
-use std::collections::HashMap;
 use crate::db;
-use crate::routeros::RouterOSCliConfig;
 use crate::dns::providers::ProviderCliAuth;
+use crate::routeros::RouterOSCliConfig;
 use clap::{Args, Parser, Subcommand};
+use std::collections::HashMap;
 
 #[derive(Parser)]
 pub struct CLIConfig {
@@ -36,8 +36,11 @@ pub struct CLIConfig {
 impl CLIConfig {
   pub fn get_global_api_key_credentials(&self) -> Option<HashMap<String, String>> {
     if let Some(p_auth) = self.provider_auth.as_ref() {
-      let global_api_key_credentials = p_auth.global_api_key_credentials.as_ref()
-        .and_then(|s| Some(s.split_once(":").expect("The validity of the user input for auth mapping hasn't been checked. This is a bug.")));
+      let global_api_key_credentials = p_auth.global_api_key_credentials.as_ref().and_then(|s| {
+        Some(s.split_once(":").expect(
+          "The validity of the user input for auth mapping hasn't been checked. This is a bug.",
+        ))
+      });
       global_api_key_credentials
         .and_then(|(k, v)| Some(HashMap::from([(k.to_string(), v.to_string())])))
     } else {
@@ -55,11 +58,7 @@ impl CLIConfig {
       }
     )
   }
-
 }
-
-
-
 
 #[derive(Subcommand, Clone)]
 pub enum Cmd {
@@ -67,6 +66,6 @@ pub enum Cmd {
   DumpConfig {
     /// The path where to save the JSON configuration
     #[arg(short = 'o', long, value_name = "PATH")]
-    path: Option<String>
-  }
+    path: Option<String>,
+  },
 }

@@ -4,7 +4,7 @@ use std::fmt::{Debug, Display};
 use std::str::FromStr;
 
 mod error;
-pub (crate) use error::AppError;
+pub(crate) use error::AppError;
 pub mod configuration;
 pub mod db;
 pub mod ddns;
@@ -29,6 +29,5 @@ pub use configuration::cli::CLIConfig;
 pub const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
 pub const CLOUDFLARE_AUTH_GLOBAL_API_KEY: &str = "global_api_key";
 pub const CLOUDFLARE_AUTH_API_TOKEN: &str = "api_token";
-
 
 pub type Result<T> = core::result::Result<T, AppError>;

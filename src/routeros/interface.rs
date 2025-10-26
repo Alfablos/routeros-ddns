@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::marker::PhantomData;
 
+use crate::DDNS_ANNOTATION_TAG_STR;
 use crate::configuration::Source;
 use crate::ddns::{Interface, Subdomain};
 use crate::parser;
 use crate::parser::{DomainParser, ParseError};
 use crate::utils::de_bool_from_str;
 use crate::validators::validate_domain;
-use crate::DDNS_ANNOTATION_TAG_STR;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -38,9 +38,7 @@ impl ROSInterface {
   pub(crate) fn enabled(&self) -> bool {
     !self.disabled
   }
-  pub fn parse_domains(
-    self,
-  ) -> Result<Option<HashMap<Interface, Vec<Subdomain>>>, ParseError> {
+  pub fn parse_domains(self) -> Result<Option<HashMap<Interface, Vec<Subdomain>>>, ParseError> {
     log::trace!("Parsing domains for interface {}", self.name);
 
     let mut interface: Interface = Interface::new(self.name.to_string(), Source::Annotation);
@@ -55,11 +53,7 @@ impl ROSInterface {
       return Ok(None);
     };
 
-    let mut subdomains =
-      DomainParser::parse_comment(
-        comment,
-        self.name.clone()
-      )?;
+    let mut subdomains = DomainParser::parse_comment(comment, self.name.clone())?;
 
     if subdomains.is_empty() {
       log::trace!(
@@ -76,7 +70,11 @@ impl ROSInterface {
     if !self.enabled() {
       log::warn!(
         "An annotation was set for subdomains [{}] on interface `{}`, but the interface is disabled. DNS records will not be created until an IP address is assigned.",
-        subdomains.iter().map(|d| d.name()).collect::<Vec<&str>>().join(", "),
+        subdomains
+          .iter()
+          .map(|d| d.name())
+          .collect::<Vec<&str>>()
+          .join(", "),
         self.name
       );
       interface.disable();
@@ -111,13 +109,21 @@ impl From<parser::ParseError> for Error {
 impl Display for Error {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     match self {
-            Error::DisabledOrStoppedInterfaceError {
-                interface_name
-            } => writeln!(f, "Interface `{}` is either disabled or stopped. Associated DNS records cannot be created/updated", interface_name),
-            Error::DeserializationError(err) => writeln!(f, "Failed to deserialize ROS interface: {}", err),
-            Error::InvalidDomainError(domain) => writeln!(f, "Invalid domain name: {}", domain),
-            Error::CommentParseError(comment) => writeln!(f, "Failed to parse. Comment contains invalid configuration: {}", comment),
-        }
+      Error::DisabledOrStoppedInterfaceError { interface_name } => writeln!(
+        f,
+        "Interface `{}` is either disabled or stopped. Associated DNS records cannot be created/updated",
+        interface_name
+      ),
+      Error::DeserializationError(err) => {
+        writeln!(f, "Failed to deserialize ROS interface: {}", err)
+      }
+      Error::InvalidDomainError(domain) => writeln!(f, "Invalid domain name: {}", domain),
+      Error::CommentParseError(comment) => writeln!(
+        f,
+        "Failed to parse. Comment contains invalid configuration: {}",
+        comment
+      ),
+    }
   }
 }
 

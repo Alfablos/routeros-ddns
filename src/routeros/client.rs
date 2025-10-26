@@ -1,29 +1,27 @@
 use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH};
 use crate::ddns::{IPAddress, Interface, Subdomain};
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use config::Map;
 use ipnetwork::Ipv4Network;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Client as HttpClient, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fmt::{format, Write};
+use std::fmt::{Write, format};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use surrealdb::opt::IntoQuery;
 use surrealdb::{Connection, Surreal};
 use url::Url;
 
+use crate::routeros::Error;
 use crate::routeros::address::ROSIpAddress;
 use crate::routeros::auth::ROSAuth;
 use crate::routeros::interface::ROSInterface;
-use crate::routeros::Error;
 
 use crate::configuration::Source;
-use crate::{
-  db::{self, SurrealId}
-};
+use crate::db::{self, SurrealId};
 
 #[derive(Deserialize)]
 struct InterfaceNameResponse {
@@ -107,7 +105,10 @@ impl ROSClient {
       let mut msg = String::new();
 
       if interface_in_router.is_none() {
-        log::warn!("Interface `{interface}` declared in {} is not (yet?) present on the router, storing it as disabled. The mapping will not be effective until the interface shows up and has an IP address.", interface.source());
+        log::warn!(
+          "Interface `{interface}` declared in {} is not (yet?) present on the router, storing it as disabled. The mapping will not be effective until the interface shows up and has an IP address.",
+          interface.source()
+        );
         interface.disable();
         subdomains.iter_mut().for_each(|s| s.disable());
         final_mapping.insert(interface, subdomains);
@@ -120,7 +121,9 @@ impl ROSClient {
         } else {
           write!(msg, "Disabling mappings for interface {interface}").unwrap()
         }
-        log::warn!("{msg} since it is disabled on the router. The mapping will not be effective until the interface is enabled and has an IP address.");
+        log::warn!(
+          "{msg} since it is disabled on the router. The mapping will not be effective until the interface is enabled and has an IP address."
+        );
         interface.disable();
         subdomains.iter_mut().for_each(Subdomain::disable);
         final_mapping.insert(interface, subdomains);
@@ -133,7 +136,9 @@ impl ROSClient {
         } else {
           write!(msg, "Disabling mappings for interface {interface}").unwrap()
         }
-        log::warn!("{msg} since it has no IP address. The mapping will not be effective until the acquires an IP address.");
+        log::warn!(
+          "{msg} since it has no IP address. The mapping will not be effective until the acquires an IP address."
+        );
         interface.disable();
         subdomains.iter_mut().for_each(Subdomain::disable);
         final_mapping.insert(interface, subdomains);
@@ -155,7 +160,9 @@ impl ROSClient {
 
       // If we reach this we can enable the interface and its subdomains
       if disabled {
-        log::info!("Enabling interface {interface} since it is now enabled on the router and has an active IP address.")
+        log::info!(
+          "Enabling interface {interface} since it is now enabled on the router and has an active IP address."
+        )
       }
       interface.enable();
       subdomains.iter_mut().for_each(|s| s.enable());

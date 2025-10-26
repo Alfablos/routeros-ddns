@@ -7,14 +7,14 @@ use clap::{Args, ValueEnum};
 use config::{Config, ConfigError, Map};
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::fmt::{write, Debug, Display, Formatter};
+use std::fmt::{Debug, Display, Formatter, write};
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use surrealdb::engine::any;
 use surrealdb::engine::any::Any;
 use surrealdb::error::Api;
 use surrealdb::opt::auth::{Credentials, Database, Jwt, Namespace, Root, Signin};
-use surrealdb::opt::{auth as SurrealAuth, IntoQuery};
+use surrealdb::opt::{IntoQuery, auth as SurrealAuth};
 use surrealdb::{Action, Connection, RecordId, Response, Surreal};
 use url::quirks::username;
 
@@ -353,7 +353,12 @@ pub async fn upsert_handles_mapping<C: Connection>(
     // }
     match interface.source().cmp(existing.source()) {
       Ordering::Greater => {
-        log::warn!("Replacing existing interface `{}` (declared via {}) with one from a higher priority source ({})", existing.name(), existing.source(), interface.source());
+        log::warn!(
+          "Replacing existing interface `{}` (declared via {}) with one from a higher priority source ({})",
+          existing.name(),
+          existing.source(),
+          interface.source()
+        );
         db.upsert::<Vec<Interface>>(Interface::TABLE_NAME)
           .content(interface.clone())
           .await?;
@@ -362,7 +367,10 @@ pub async fn upsert_handles_mapping<C: Connection>(
         if interface.eq(&existing) {
           log::debug!("No update needed for interface `{interface}` in the database")
         } else {
-          log::debug!("Updating interface `{interface}` in the database with one with different specs from the same source ({})", interface.source());
+          log::debug!(
+            "Updating interface `{interface}` in the database with one with different specs from the same source ({})",
+            interface.source()
+          );
           db.upsert::<Vec<Interface>>(Interface::TABLE_NAME)
             .content(interface.clone())
             .await?;
@@ -392,21 +400,33 @@ pub async fn upsert_handles_mapping<C: Connection>(
       let existing = existing.unwrap();
       match subdomain.source().cmp(existing.source()) {
         Ordering::Less => {
-          log::warn!("Refusing to replace existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a lower priority source ({})", existing.name(), existing.source(), subdomain.source());
+          log::warn!(
+            "Refusing to replace existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a lower priority source ({})",
+            existing.name(),
+            existing.source(),
+            subdomain.source()
+          );
           continue;
         }
         Ordering::Equal => {
           if subdomain.eq(&existing) {
             log::debug!("No update needed for subdomain `{subdomain}` in the database");
           } else {
-            log::debug!("Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})", subdomain.source());
+            log::debug!(
+              "Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})",
+              subdomain.source()
+            );
             db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
               .content(subdomain.clone())
               .await?;
           }
         }
         Ordering::Greater => {
-          log::warn!("Replacing subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a higher priority source ({})", existing.source(), subdomain.source());
+          log::warn!(
+            "Replacing subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a higher priority source ({})",
+            existing.source(),
+            subdomain.source()
+          );
           db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
             .content(subdomain.clone())
             .await?;
@@ -773,7 +793,9 @@ pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surre
       }
     }
     v => {
-      log::error!("It should be impossible to have values other than `internal` or `external` for database.type, found {v}");
+      log::error!(
+        "It should be impossible to have values other than `internal` or `external` for database.type, found {v}"
+      );
       unreachable!()
     }
   };

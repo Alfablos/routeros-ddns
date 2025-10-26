@@ -21,10 +21,7 @@ const COMMENT_PARSE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@ddns
 pub struct DomainParser {}
 
 impl DomainParser {
-  pub fn parse_comment(
-    comment: &str,
-    interface: String,
-  ) -> Result<Vec<Subdomain>, ParseError> {
+  pub fn parse_comment(comment: &str, interface: String) -> Result<Vec<Subdomain>, ParseError> {
     let r = COMMENT_PARSE_REGEX;
     let mut domains: Vec<Subdomain> = vec![];
     let comment_directives = r
@@ -63,16 +60,23 @@ impl DomainParser {
       .trim_end_matches('"')
       .trim_start_matches("'")
       .trim_end_matches("'");
-    let captures = DOMAIN_CONFIG_PARSE_REGEX
-      .captures(domain_config)
-      .ok_or(ParseError::DomainInvalidSpec(format!("<not parsed> {}", domain_config)))?;
+    let captures =
+      DOMAIN_CONFIG_PARSE_REGEX
+        .captures(domain_config)
+        .ok_or(ParseError::DomainInvalidSpec(format!(
+          "<not parsed> {}",
+          domain_config
+        )))?;
 
     log::trace!("Parsing domain config {:?}", &captures);
 
     let name = captures
       .name("domain")
       .map(|ma| ma.as_str().to_string())
-      .ok_or(ParseError::DomainInvalidSpec(format!("<not parsed> {}", domain_config)))?;
+      .ok_or(ParseError::DomainInvalidSpec(format!(
+        "<not parsed> {}",
+        domain_config
+      )))?;
 
     if let Err(e) = validators::validate_domain(&name) {
       return Err(ParseError::DomainValidationError {
@@ -109,10 +113,14 @@ impl DomainParser {
       .map(|s| s.split('=').collect::<Vec<&str>>()[1])
       .map(ToString::to_string);
     let ttl = if let Some(ttl) = ttl {
-      Some(ttl.parse::<u32>().map_err(|_| ParseError::DomainInvalidTTLValue {
-        domain: domain.to_string(),
+      Some(
         ttl
-      })?)
+          .parse::<u32>()
+          .map_err(|_| ParseError::DomainInvalidTTLValue {
+            domain: domain.to_string(),
+            ttl,
+          })?,
+      )
     } else {
       None
     };
@@ -122,10 +130,14 @@ impl DomainParser {
       .find(|s| s.starts_with("proxied="))
       .map(|s| s.split('=').collect::<Vec<&str>>()[1]);
     let proxied = if let Some(proxied) = proxied {
-      Some(proxied.parse::<bool>().map_err(|_| ParseError::DomainInvalidProxiedValue {
-        domain: domain.to_string(),
-        proxied: proxied.to_string(),
-      })?)
+      Some(
+        proxied
+          .parse::<bool>()
+          .map_err(|_| ParseError::DomainInvalidProxiedValue {
+            domain: domain.to_string(),
+            proxied: proxied.to_string(),
+          })?,
+      )
     } else {
       None
     };
@@ -151,10 +163,12 @@ impl DomainParser {
         })
       } else {
         let no_delete = no_delete.split('=').collect::<Vec<&str>>()[1];
-        no_delete.parse::<bool>().map_err(|_| ParseError::DomainInvalidNoDeleteValue {
-          domain: domain.to_string(),
-          no_delete: no_delete.to_string(),
-        })
+        no_delete
+          .parse::<bool>()
+          .map_err(|_| ParseError::DomainInvalidNoDeleteValue {
+            domain: domain.to_string(),
+            no_delete: no_delete.to_string(),
+          })
       }
     } else {
       // Defaulting to not deleting subdomains
@@ -164,8 +178,6 @@ impl DomainParser {
     Ok(SubdomainConfig::new(ttl, proxied, comment, no_delete?))
   }
 }
-
-
 
 pub fn parse_interface_mapping(
   mappings: &Vec<String>,
@@ -230,22 +242,16 @@ pub enum ParseError {
   DomainValidationError {
     domain_string: String,
     #[source]
-    source: validators::Error
+    source: validators::Error,
   },
   #[error("Unable to parse TTL value as u32 for domain `{domain}`. Offending value: `{ttl}`")]
-  DomainInvalidTTLValue {
-    domain: String,
-    ttl: String
-  },
-  #[error("Unable to parse `proxied` value as boolean for domain `{domain}`. Offending value: `{proxied}`")]
-  DomainInvalidProxiedValue {
-    domain: String,
-    proxied: String
-  },
-  #[error("Unable to parse `NoDelete` value as boolean for domain `{domain}`. Offending value: `{no_delete}`\"")]
-  DomainInvalidNoDeleteValue {
-    domain: String,
-    no_delete: String
-  }
+  DomainInvalidTTLValue { domain: String, ttl: String },
+  #[error(
+    "Unable to parse `proxied` value as boolean for domain `{domain}`. Offending value: `{proxied}`"
+  )]
+  DomainInvalidProxiedValue { domain: String, proxied: String },
+  #[error(
+    "Unable to parse `NoDelete` value as boolean for domain `{domain}`. Offending value: `{no_delete}`\""
+  )]
+  DomainInvalidNoDeleteValue { domain: String, no_delete: String },
 }
-

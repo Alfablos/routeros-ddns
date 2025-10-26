@@ -1,23 +1,23 @@
-use super::{CLOUDFLARE_ZONES_BASEURL};
-use crate::dns::providers::{Provider, Auth, AuthType};
+use super::CLOUDFLARE_ZONES_BASEURL;
+use crate::dns::providers::ZoneAuth;
+use crate::dns::providers::{Auth, AuthType, Provider};
+use crate::dns::{DNSClientError, DNSProvider, DNSProviderError};
+use crate::error::AppError;
+use anyhow::Context as _;
 use config::{Config, ConfigError, Map, Value, ValueKind};
 use indexmap::IndexMap;
 use reqwest::header::HeaderValue;
 use reqwest::{Method, StatusCode, Url};
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::to_string;
 use std::collections::HashMap;
-use std::fmt::{format, Display, Formatter};
+use std::fmt::{Display, Formatter, format};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::str::FromStr;
 use surrealdb::rpc::format::cbor::res;
 use surrealdb::sql::value;
-use anyhow::Context as _;
-use serde_json::to_string;
-use crate::dns::{DNSClientError, DNSProvider, DNSProviderError};
-use crate::error::AppError;
-use crate::dns::providers::ZoneAuth;
 
 /* AUTH */
 
@@ -41,17 +41,27 @@ pub struct CloudflareAuth<Z: Zone> {
 
 impl<Z> Auth for CloudflareAuth<Z>
 where
-  Z: Zone
+  Z: Zone,
 {
   fn zones(&self) -> Vec<String> {
-    self.zone_mapping
+    self
+      .zone_mapping
       .values()
-      .map(|zone_auth| zone_auth.id.as_ref().expect("The code shouldn't try to get a zone ID before it's been fetched from Cloudflare").clone())
+      .map(|zone_auth| {
+        zone_auth
+          .id
+          .as_ref()
+          .expect(
+            "The code shouldn't try to get a zone ID before it's been fetched from Cloudflare",
+          )
+          .clone()
+      })
       .collect::<Vec<String>>()
   }
 
   fn zone_mapping(&self) -> HashMap<String, String> {
-    self.zone_mapping
+    self
+      .zone_mapping
       .iter()
       .map(|(zone_name, zone_auth)| (zone_name.clone(), zone_auth.api_token.clone()))
       .collect()
@@ -82,7 +92,6 @@ where
   }
 }
 
-
 impl<Z: Zone> CloudflareAuth<Z> {
   pub fn new(
     auth_type: AuthType,
@@ -95,8 +104,6 @@ impl<Z: Zone> CloudflareAuth<Z> {
     }
   }
 }
-
-
 
 impl CloudflareAuth<NoZones> {
   pub fn insert_zone(
@@ -120,8 +127,11 @@ impl CloudflareAuth<NoZones> {
 
     Ok(())
   }
-  
-  pub fn insert_zone_mapping(mut self, map: IndexMap<String, ZoneAuth>) -> CloudflareAuth<WithZones> {
+
+  pub fn insert_zone_mapping(
+    mut self,
+    map: IndexMap<String, ZoneAuth>,
+  ) -> CloudflareAuth<WithZones> {
     self.zone_mapping = map;
     CloudflareAuth {
       auth_type: self.auth_type,

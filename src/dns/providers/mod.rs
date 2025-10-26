@@ -1,18 +1,17 @@
-use std::collections::HashMap;
+use crate::dns::DNSProviderError;
+use crate::dns::providers::cloudflare::auth::{CloudflareAuth, NoZones, Zone};
+use crate::validators::validate_email;
+use crate::{CLIConfig, StringMapping, validators};
 use async_trait::async_trait;
 use clap::Args;
 use config;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use crate::{validators, CLIConfig, StringMapping};
-use crate::dns::DNSProviderError;
-use crate::dns::providers::cloudflare::auth::{CloudflareAuth, NoZones, Zone};
-use crate::validators::validate_email;
+use std::collections::HashMap;
 
-pub (crate) mod cloudflare;
+pub(crate) mod cloudflare;
 
 pub type Result<T> = core::result::Result<T, DNSProviderError>;
-
 
 #[async_trait]
 pub trait Provider {
@@ -35,9 +34,8 @@ pub trait ConfigBuilder {
   fn parse_config(
     cli_config: Option<&CLIConfig>,
     // Does not access the env itself to have it centralized
-    env_config: HashMap<String, String>
+    env_config: HashMap<String, String>,
   ) -> Result<Self::C>;
-
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,8 +44,8 @@ pub enum AuthType {
   ZonesApiToken(HashMap<String, String>),
   GlobalApiKey {
     email: Option<String>,
-    key: String
-  }
+    key: String,
+  },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -69,13 +67,13 @@ impl ZoneAuth {
 }
 
 pub enum Providers {
-  Cloudflare
+  Cloudflare,
 }
 /* CLI */
 
 #[derive(Args, Clone, Debug)]
 #[group(multiple = false)]
-pub (crate) struct ProviderCliAuth {
+pub(crate) struct ProviderCliAuth {
   /// A single mapping between an email and a Global API Key.
   #[arg(
         long,
@@ -92,7 +90,3 @@ pub (crate) struct ProviderCliAuth {
   )]
   pub api_token_credentials: Vec<String>,
 }
-
-
-
-

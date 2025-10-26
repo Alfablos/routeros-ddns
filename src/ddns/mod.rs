@@ -1,13 +1,15 @@
-use crate::dns::providers::cloudflare::auth::{NoZones, WithZones};
 use crate::configuration::Source;
-use crate::configuration::Source::{Env, File, CLI};
+use crate::configuration::Source::{CLI, Env, File};
+use crate::db;
 use crate::db::SurrealId;
+use crate::ddns::model::DNSRecord;
 pub use crate::ddns::model::{
   CanResolveTo, Handles, HasIp, IPAddress, Interface, ResolvesTo, Subdomain, SubdomainConfig,
 };
-use crate::routeros::{ROSAuth, ROSClient};
-use crate::db;
+use crate::dns::DNSClientError;
+use crate::dns::providers::cloudflare::auth::{NoZones, WithZones};
 use crate::dns::{DNSClient, ToDNSRecord};
+use crate::routeros::{ROSAuth, ROSClient};
 use async_trait::async_trait;
 use config::{ConfigError, Map, Value};
 use futures::StreamExt;
@@ -16,16 +18,13 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::fmt::{format, write, Display, Formatter};
+use std::fmt::{Display, Formatter, format, write};
 use std::sync::Arc;
 use surrealdb::method::Stream;
 use surrealdb::{Action, Connection, Error, RecordId, Surreal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use crate::ddns::model::DNSRecord;
-use crate::dns::DNSClientError;
 
 pub(crate) mod model;
-
 
 pub struct DDNSController<C: Connection, D: DNSClient + ?Sized> {
   annotations_support: bool,
@@ -63,15 +62,15 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
       .collect();
 
     for source in [CLI, File, Env] {
-      let mapping = self.env_cli_mapping.remove(&source);
-      if mapping.is_none() {
+      let Some(mapping) = self.env_cli_mapping.remove(&source) else {
         continue;
-      }
+      };
+
       let _ = self.env_cli_mapping.insert(
         source,
         self
           .ros_client
-          .check_interface_mapping(&router_addresses, mapping.unwrap())
+          .check_interface_mapping(&router_addresses, mapping)
           .await?,
       );
     }
@@ -85,10 +84,14 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
         .check_interface_mapping(&router_addresses, mapping)
         .await?;
       if let Some(_) = annotations_mapping.insert(Source::Annotation, mapping) {
-        panic!("No data from annotations should have been inserted yet, annotations are treated as ephemeral.")
+        panic!(
+          "No data from annotations should have been inserted yet, annotations are treated as ephemeral."
+        )
       };
     } else {
-      log::info!("Making sure interfaces defined via annotation are not present since support for those is disabled.");
+      log::info!(
+        "Making sure interfaces defined via annotation are not present since support for those is disabled."
+      );
       self
         .db
         .query(r#"DELETE interfaces WHERE source == "Annotation" RETURN NONE"#)
@@ -447,4 +450,3 @@ impl From<surrealdb::Error> for DDNSControllerError {
     Self::DatabaseError(value)
   }
 }
-

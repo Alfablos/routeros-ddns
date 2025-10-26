@@ -1,20 +1,18 @@
-pub (crate) mod providers;
+pub(crate) mod providers;
 
+use crate::ddns::model::{DNSRecord, IPAddress, Subdomain};
+use anyhow::Context;
+use async_trait::async_trait;
+use config::Config;
+use indexmap::IndexMap;
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 use std::result;
 use std::sync::Arc;
-use anyhow::Context;
-use async_trait::async_trait;
 use thiserror::Error;
-use reqwest::StatusCode;
-use serde::{Deserialize, Serialize};
-use config::Config;
-use indexmap::IndexMap;
-use crate::ddns::model::{DNSRecord, IPAddress, Subdomain};
 
 pub type Result<T> = core::result::Result<T, DNSClientError>;
-
-
 
 pub trait ToDNSRecord {
   // const TABLE_NAME: &'static str = "records";
@@ -29,10 +27,11 @@ pub trait ToDNSRecord {
   fn table(&self) -> &'static str;
 }
 
-
-
-pub async fn provider_from_config(config: &Config) -> core::result::Result<Arc<dyn DNSClient>, DNSProviderError> {
-  let dns_provider: &DNSProvider = &config.get::<DNSProvider>("dns.provider")
+pub async fn provider_from_config(
+  config: &Config,
+) -> core::result::Result<Arc<dyn DNSClient>, DNSProviderError> {
+  let dns_provider: &DNSProvider = &config
+    .get::<DNSProvider>("dns.provider")
     .map_err(|_| DNSProviderError::NoProviderSpecified)?;
 
   match dns_provider {
@@ -46,44 +45,39 @@ pub async fn provider_from_config(config: &Config) -> core::result::Result<Arc<d
 pub enum DNSProviderError {
   #[error("No supported DNS providers were found in the configuration")]
   NoSupportedProviders,
-  #[error("Different configurations for different DNS providers found in the configuration, only one at a time is supported")]
+  #[error(
+    "Different configurations for different DNS providers found in the configuration, only one at a time is supported"
+  )]
   ConflictingProvidersConfig,
   #[error("No DNS provider was specified in the configuration")]
   NoProviderSpecified,
   #[error("Provider `{0}` is not supported")]
   NoSuchProvider(String),
   #[error("Missing config key `{key}` for provider `{provider}`")]
-  MissingConfig {
-    provider: String,
-    key: String
-  },
+  MissingConfig { provider: String, key: String },
   #[error("Validation error while trying to parse `{offending}`: {error}")]
   ParseError {
     offending: String,
-    error: crate::validators::Error
+    error: crate::validators::Error,
   },
   #[error("Error building client for provider {provider}: {error}")]
   ClientBuildError {
     provider: String,
     #[source]
-    error: DNSClientError
-  }
+    error: DNSClientError,
+  },
 }
 
 #[async_trait]
 pub trait DNSClient: Send + Sync {
   // fn ensure(&self, record: &DNSRecord) -> Result<(), DNSClientError>;
   // fn ensure_list(&self, list: &[DNSRecord]) -> Result<(), DNSClientError>;
-  async fn to_records(
-    &self,
-    subdomains: &[Subdomain],
-  ) -> Result<Vec<Box<dyn ToDNSRecord + Send>>>;
+  async fn to_records(&self, subdomains: &[Subdomain]) -> Result<Vec<Box<dyn ToDNSRecord + Send>>>;
   async fn create(
     &self,
     subdomains: &[(Subdomain, IPAddress)],
   ) -> Result<Vec<Box<dyn ToDNSRecord + Send>>>;
 }
-
 
 #[derive(Debug, Error)]
 pub enum DNSClientError {
@@ -100,10 +94,10 @@ pub enum DNSClientError {
   #[error("Unexpected response: {0}")]
   UnexpectedResponse(String),
   #[error("Encountered errors while performing `{method} {url}`: {}", .errors.join("\n"))]
-  ErrorsInResponse{
+  ErrorsInResponse {
     method: reqwest::Method,
     url: String,
-    errors: Vec<String>
+    errors: Vec<String>,
   },
   #[error("Got bad status code ({status_code}) from `{method} {url}`")]
   BadStatusCode {
@@ -119,9 +113,16 @@ pub enum AuthError {
   #[error("Missing authentication type for DNS Server '{dns_provider}'")]
   DNSMissingAuthType { dns_provider: String },
   #[error("Missing authentication data for method '{auth_type}' against '{dns_provider}'")]
-  DNSMissingAuthConfig { dns_provider: String, auth_type: String },
+  DNSMissingAuthConfig {
+    dns_provider: String,
+    auth_type: String,
+  },
   #[error("Invalid credentials for DNS server '{dns_provider}'")]
-  DNSInvalidCredentials { dns_provider: String, url: String, method: reqwest::Method }
+  DNSInvalidCredentials {
+    dns_provider: String,
+    url: String,
+    method: reqwest::Method,
+  },
 }
 
 #[derive(Deserialize)]
@@ -133,9 +134,13 @@ pub enum DNSProvider {
 
 impl Display for DNSProvider {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}", match &self {
-      DNSProvider::CloudFlare => "cloudflare".to_string(),
-    })
+    write!(
+      f,
+      "{}",
+      match &self {
+        DNSProvider::CloudFlare => "cloudflare".to_string(),
+      }
+    )
   }
 }
 

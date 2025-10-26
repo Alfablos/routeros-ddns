@@ -42,7 +42,6 @@ impl SurrealId for DNSRecord {
   }
 }
 
-
 impl From<Box<dyn ToDNSRecord + Send>> for DNSRecord {
   fn from(value: Box<dyn ToDNSRecord + Send>) -> Self {
     Self {
@@ -518,8 +517,8 @@ impl ResolvesTo {
     let entity_table = entity.table();
     if !Subdomain::TABLE_NAME.eq(entity_table) {
       return Err(format!(
-                "Cannot create relation `resolves_to` between IP addresses and {entity_table}, only Subdomains are allowed as IN"
-            ));
+        "Cannot create relation `resolves_to` between IP addresses and {entity_table}, only Subdomains are allowed as IN"
+      ));
     }
     Ok(Self {
       id: RecordId::from((ResolvesTo::TABLE_NAME, entity.enity_dns_name())),
