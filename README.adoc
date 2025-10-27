@@ -19,7 +19,7 @@ run --package mikrotik-cloudflare --bin mikrotik-cloudflare -- --ros-endpoint ht
 
 # Cloudflare
 --cloudflare-global-api-key-credentials | --cf-global-api-credentials | --cf-global-credentials | $CLOUDFLARE_GLOBAL_API_KEY_MAPPING
---cloudflare-api-token-credentials | --cf-api-token-credentials | --cf-token-map | $CLOUDFLARE_API_TOKEN_MAPPING
+--api-token-credentials | --cf-api-token-credentials | --cf-token-map | $CLOUDFLARE_API_TOKEN_MAPPING
 
 --log-level | -v | $LOG_LEVEL
 --interface-mapping | --iface-mapping | --mapping | --map | -m | $INTERFACE_MAPPING

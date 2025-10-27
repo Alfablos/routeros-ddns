@@ -27,7 +27,7 @@ database_name := "mydns"
 database_namespace := "ddns"
 database_auth_type := "root"
 
-run := "cargo run --package mikrotik-cloudflare --bin mikrotik-cloudflare"
+run := "cargo run --package mikrotik-cloudflare --bin mikrotik_ddns"
 
 default:
   @ just --list
@@ -59,7 +59,7 @@ run-dump:
 
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
-    --cloudflare-api-token-credentials {{ cloudflare_api_token_mapping }} \
+    --api-token-credentials {{ cloudflare_api_token_mapping }} \
     --db-endpoint {{ database_endpoint }} \
     --database-auth-type root \
     --database-user {{ database_user }} \
@@ -128,7 +128,7 @@ run-cli:
   
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
-    --cloudflare-api-token-credentials {{ cloudflare_api_token_mapping }} \
+    --api-token-credentials {{ cloudflare_api_token_mapping }} \
     --db-endpoint {{ database_endpoint }} \
     --database-auth-type root \
     --database-user {{ database_user }} \
@@ -197,7 +197,7 @@ run-cli-simple:
 
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
-    --cloudflare-api-token-credentials {{ cloudflare_api_token_mapping }} \
+    --api-token-credentials {{ cloudflare_api_token_mapping }} \
     --db-endpoint {{ database_endpoint }} \
     --database-auth-type root \
     --database-user {{ database_user }} \

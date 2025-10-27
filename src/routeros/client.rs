@@ -37,6 +37,7 @@ impl InterfaceNameResponse {
 /// Reads from RouterOS and
 /// 1. Writes on the DB the mapping between interfaces and subdomains.
 /// 2. Writes on the DB the mapping between interfaces and IP addresses.
+#[derive(Debug)]
 pub struct ROSClient {
   endpoint: String,
   client: HttpClient,

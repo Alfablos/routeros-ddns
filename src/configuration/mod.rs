@@ -104,6 +104,7 @@ pub fn parse(
 
   let ros_auth = ROSAuth::try_from(&config).unwrap();
   let ros_client = ROSClient::new(ros_auth).unwrap();
+  dbg!(ros_client);
 
   let source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> =
     HashMap::from([(Source::CLI, cli_mapping), (Source::Env, env_mapping)]);
