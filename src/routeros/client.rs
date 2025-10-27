@@ -50,10 +50,6 @@ impl ROSClient {
     let username = ros_auth.username();
     let password = ros_auth.password();
 
-    if !endpoint.starts_with("https://") {
-      return Err(Error::UnimplementedProtocol("HTTP".into()));
-    }
-
     let mut header_map = HeaderMap::new();
 
     let base64_auth = BASE64_STANDARD.encode(username.to_owned() + ":" + password);
@@ -64,7 +60,7 @@ impl ROSClient {
     header_map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
     let client = HttpClient::builder()
-      .https_only(true)
+      .https_only(endpoint.starts_with("https://"))
       .danger_accept_invalid_certs(true)
       .default_headers(header_map)
       .build()
@@ -73,15 +69,15 @@ impl ROSClient {
     Ok(Self { endpoint, client })
   }
 
-  /// Syncs new annotation-sourced subdomains with existing ones, deleting those which are no longer needed
-  pub async fn sync() {
-    // TODO: Sync?
-    let existing = "SELECT VALUE name FROM subdomains WHERE source == \"annotations\"";
-  }
-
-  // These check if:
-  // an IP address is available for interface, otherwise they disable interfaces, subdomains and addresses (if the address is available but disabled)
-
+  /// Given a mapping `Interface => [Subdomain]` this functions checks the following:
+  /// - Is the interface in the router? It's possible to declare an interface that's not yet been created on the router, but It needs to be disabled.
+  /// - Is the interface enabled?
+  /// - Does it have an IP address?
+  /// In an interface needs to be disabled It is and so are Its associated domains.
+  ///
+  /// **Params**:
+  /// - An updated list of interfaces with the associated IP address (`&HashMap<String, ROSIpAddress>`)
+  /// - A **mutable** `Interface => [Domains]` mapping the caller wants to check
   pub async fn check_interface_mapping(
     &self,
     addresses: &HashMap<String, ROSIpAddress>,
@@ -93,9 +89,6 @@ impl ROSClient {
 
     let keys: Vec<Interface> = mapping.keys().map(|i| i.clone()).collect();
     for mut interface in keys {
-      // Is the interface in the router?
-      // Is the interface enabled?
-      //   If so, does it have an IP address?
       let mut subdomains = mapping.remove(&interface).unwrap();
 
       let disabled = !interface.enabled();
@@ -173,7 +166,13 @@ impl ROSClient {
     Ok(final_mapping)
   }
 
-  /// Maps interfaces to their respective IP addresses, only if they have one
+  /// Maps interfaces to their respective IP addresses, only if they have one.
+  /// Provided a list of interfaces we're interested in (not necessarily all the interfaces available),
+  /// this function tries to find Its IP address. It's also responsible for checking if an elected
+  /// interface has **more than one IP address**, which is **not supported**.
+  /// 
+  /// **Params**:
+  /// - A list of interfaces we want to map to an IP address
   pub async fn get_address_mapping(
     &self,
     selected_interfaces: Vec<Interface>,
@@ -182,15 +181,13 @@ impl ROSClient {
 
     for address in self.get_addresses().await?.into_iter() {
       // Try to find the interface in the DB
-      let interface = selected_interfaces
+      let Some(interface) = selected_interfaces
         .iter()
-        .find(|i| i.name() == address.interface());
-      // If It's not found it's because we're not interested in It and Its IP address
-      if interface.is_none() {
+        .find(|i| i.name() == address.interface()) else {
+        // If It's not found it's because we're not interested in It and Its IP address
         continue; // We're not interested in that interface
-      }
+      };
 
-      let interface = interface.unwrap();
       let ip_address = IPAddress::new(
         address.address().to_owned(),
         interface.name(),
@@ -285,7 +282,7 @@ impl ROSClient {
   }
 
   /// Parses RouterOS interfaces and returns *annotated ones* with their associated subdomains
-  pub async fn get_annontated_interface_mapping(
+  pub async fn get_annotated_interface_mapping(
     &self,
   ) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
     let interfaces: Vec<ROSInterface> = self.get_interfaces().await?.into_values().collect();

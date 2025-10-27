@@ -78,7 +78,7 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
     let mut annotations_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> =
       HashMap::new();
     if self.annotations_support {
-      let mapping = self.ros_client.get_annontated_interface_mapping().await?;
+      let mapping = self.ros_client.get_annotated_interface_mapping().await?;
       let mapping = self
         .ros_client
         .check_interface_mapping(&router_addresses, mapping)
