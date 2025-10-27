@@ -66,6 +66,8 @@ pub enum DNSProviderError {
     #[source]
     error: DNSClientError,
   },
+  #[error("Provider error: {0}")]
+  NotEnoughData(String)
 }
 
 #[async_trait]

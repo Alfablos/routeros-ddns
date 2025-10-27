@@ -170,7 +170,7 @@ impl ROSClient {
   /// Provided a list of interfaces we're interested in (not necessarily all the interfaces available),
   /// this function tries to find Its IP address. It's also responsible for checking if an elected
   /// interface has **more than one IP address**, which is **not supported**.
-  /// 
+  ///
   /// **Params**:
   /// - A list of interfaces we want to map to an IP address
   pub async fn get_address_mapping(
@@ -183,7 +183,8 @@ impl ROSClient {
       // Try to find the interface in the DB
       let Some(interface) = selected_interfaces
         .iter()
-        .find(|i| i.name() == address.interface()) else {
+        .find(|i| i.name() == address.interface())
+      else {
         // If It's not found it's because we're not interested in It and Its IP address
         continue; // We're not interested in that interface
       };

@@ -8,6 +8,8 @@ use config;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use crate::configuration::Source;
+use crate::ddns::{Interface, Subdomain};
 
 pub(crate) mod cloudflare;
 
@@ -33,8 +35,7 @@ pub trait ConfigBuilder {
   // Logical binding, just an associated function
   fn parse_config(
     cli_config: Option<&CLIConfig>,
-    // Does not access the env itself to have it centralized
-    env_config: HashMap<String, String>,
+    mappings: &HashMap<Interface, Vec<Subdomain>>
   ) -> Result<Self::C>;
 }
 

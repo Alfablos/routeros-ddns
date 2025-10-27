@@ -1,29 +1,20 @@
 use crate::configuration::cli::CLIConfig;
 use crate::db::{DBAuthType, DBLocation};
 use crate::ddns::{Interface, Subdomain};
-use crate::dns::providers;
 use crate::dns::providers::{ConfigBuilder, Provider, Providers};
 use crate::routeros::{ROSAuth, ROSClient};
 use crate::{configuration, db, validators};
-use clap::ValueEnum;
 use config::builder::DefaultState;
 use config::{Config, ConfigBuilder as Cbuilder, ConfigError, Value};
 use config::{File, FileFormat, Map};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::ascii::AsciiExt;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::env;
-use std::fmt::{Display, Formatter, format};
-use std::ops::Deref;
-use std::str::FromStr;
-use std::sync::Arc;
-use surrealdb::engine::any::Any;
-use surrealdb::opt::IntoQuery;
+use std::fmt::{Display, Formatter};
+use surrealdb::Surreal;
 use surrealdb::opt::auth::{Database, Namespace, Root};
-use surrealdb::{Connection, Surreal};
-use thiserror::Error;
+use crate::dns::providers::cloudflare::auth::NoZones;
 
 pub mod cli;
 use crate::parser::parse_interface_mapping;
@@ -84,7 +75,7 @@ impl Ord for Source {
   }
 }
 
-pub fn parse(
+pub async fn parse(
   cli: &CLIConfig,
 ) -> Result<(Config, HashMap<Source, HashMap<Interface, Vec<Subdomain>>>)> {
   let (env_config, env_mapping) = configuration::from_env()?;
@@ -97,53 +88,65 @@ pub fn parse(
 
   subdomains.extend(cli_mapping.values().flatten().map(|s| s.name()));
 
-  let mut tmp_config = Config::builder();
-  tmp_config = tmp_config.add_source(cli_config.clone());
-  tmp_config = tmp_config.add_source(env_config.clone());
-  let config = tmp_config.build().unwrap();
+  // Build a partial configuration to be able to use the RouterOS client and
+  // fetch annotations if necessary.
+  // Needed to merge RouterOS authentication settings before crating the client.
+  // Expensive but only done once at startup.
+  let mut partial_config = defaults();
+  partial_config = partial_config.add_source(cli_config.clone());
+  partial_config = partial_config.add_source(env_config.clone());
+  let tmp_config = partial_config.build_cloned()?;
 
-  let ros_auth = ROSAuth::try_from(&config).unwrap();
-  let ros_client = ROSClient::new(ros_auth).unwrap();
-  dbg!(ros_client);
+  let with_annotations = tmp_config
+    .get_bool("annotations_support")
+    .expect("`annotations_support` should have a default value in the configuration!");
 
-  let source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> =
+  let mut source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> =
     HashMap::from([(Source::CLI, cli_mapping), (Source::Env, env_mapping)]);
-  // dbg!(&source_mapping);
 
-  std::process::exit(0);
+  if with_annotations {
+    let ros_auth = ROSAuth::try_from(&tmp_config)?;
+    let ros_client = ROSClient::new(ros_auth).map_err(|e| {
+      ConfigError::Message(format!(
+        "Error while creating RouterOS client to fetch annotations: {}",
+        e
+      ))
+    })?;
+    let router_mapping = ros_client.get_annotated_interface_mapping().await.unwrap();
+    let _ = source_mapping.insert(Source::Annotation, router_mapping);
+  }
+
+  dbg!(&tmp_config);
 
   // Check if different providers are specified via env and cli
-  let dns_provider = match (
-    cli_config.get::<String>("dns.provider"),
-    env_config.get("dns.provider"),
-  ) {
-    (Ok(cli_p), Ok(env_p)) => {
-      if cli_p == env_p {
-        log::warn!("Found the same provider configured via env AND CLI: {cli_p}");
-        cli_p
-      } else {
-        return Err(ConfigError::Message(format!(
-          "Different providers specified via env and CLI: {} and {}",
-          cli_p, env_p
-        )));
-      }
-    }
-    (Err(_), Err(_)) => return Err(ConfigError::NotFound("No DNS provider specified".into())),
-    (Ok(cli_p), Err(_)) => cli_p,
-    (Err(_), Ok(env_p)) => env_p,
+  let Ok(dns_provider) = &tmp_config.get_string("dns.provider") else {
+    return Err(ConfigError::NotFound("dns.provider".to_string()));
   };
 
-  // let auth_data = match dns_provider.as_str() {
-  //   "cloudflare" => crate::dns::providers::cloudflare::CloudflareProvider::parse_config(
-  //
-  //   ),
-  //   provider => return Err(ConfigError::NotFound(format!("Unsupported provider: {provider}")))
-  // };
+  let auth_data = match dns_provider.as_str() {
+    "cloudflare" => crate::dns::providers::cloudflare::CloudflareProvider::<NoZones>::parse_config(
+      &tmp_config,
+      &source_mapping
+        .values()
+        .fold(HashMap::new(), |mut acc, map| {
+          acc.extend(map.clone());
+          acc
+        }),
+    ),
+    provider => {
+      return Err(ConfigError::NotFound(format!(
+        "Unsupported provider: {provider}"
+      )));
+    }
+  };
 
   let mut config = configuration::defaults();
   config = config.add_source(env_config);
   config = config.add_source(cli_config);
   let config = config.build()?;
+
+  configuration::check_config(&config)?;
+
   Ok((config, source_mapping))
 }
 

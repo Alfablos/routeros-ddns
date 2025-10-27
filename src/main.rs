@@ -25,7 +25,7 @@ use tokio::io::AsyncWriteExt;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
 
-  let (config, source_mapping) = configuration::parse(&cli)?;
+  let (config, source_mapping) = configuration::parse(&cli).await?;
 
   if let Some(command) = cli.command {
     match command {
