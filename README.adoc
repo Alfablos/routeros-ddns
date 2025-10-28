@@ -116,12 +116,10 @@ or
     "provider": "cloudflare",
     "auth": {
       "type": "global_api_key",
-      "email": "me@gmail.com",
-      "key": "the-global-api-key",
       "zones": {
-        "mydomain.com": "the-global-api-key",
-        "yourdomain.com": "the-global-api-key",
-        "hisdomain.com": "the-global-api-key"
+        "mydomain.com": "me@gmail.com:the-global-api-key",
+        "yourdomain.com": "me@gmail.com:the-global-api-key",
+        "hisdomain.com": "me@gmail.com:the-global-api-key"
       }
     }
   }

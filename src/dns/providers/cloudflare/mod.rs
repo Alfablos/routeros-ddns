@@ -81,12 +81,12 @@ impl<Z: crate::dns::providers::cloudflare::auth::Zone> ConfigBuilder for Cloudfl
 
     let mut auth_mapping: HashMap<String, String> = HashMap::new();
 
-    let fill_hashmap = |opt| {
+    fn fill_hashmap(opt: Option<HashMap<String, String>>, mut auth_mapping: &mut HashMap<String, String>) {
       if let Some(h) = opt {
         // extend() OVERWRITES k, v pairs!
         auth_mapping.extend(h)
       }
-    };
+    }
 
     // tries to split the content of the DNS_PROVIDER_API_TOKEN_MAPPING env variable into k, v pairs of `zone:token`, trimming spaces if any
     // Example: DNS_PROVIDER_API_TOKEN_MAPPING="my.domain.com:abcdefg,your.domain.com:hijklmnop, test.example.com:qrstuvz" becomes:
@@ -99,13 +99,12 @@ impl<Z: crate::dns::providers::cloudflare::auth::Zone> ConfigBuilder for Cloudfl
       let each = env_mapping.split(",");
       let mut map = HashMap::new();
       for kv in each {
-        let validation = validators::validate_colon_mapping(kv);
-        if validation.is_err() {
-          return Err(DNSProviderError::ParseError {
+        validators::validate_colon_mapping(kv)
+          .map_err(|e| DNSProviderError::ParseError {
             offending: kv.to_string(),
-            error: validation.unwrap_err(),
-          })
-        }
+            error: e,
+          })?;
+
         let split = kv.split_once(':').expect("Already validated");
         if let Some(already) = map.insert(split.0.to_string(), split.1.to_string()) {
           return Err(DNSProviderError::ConflictingProvidersConfig)
@@ -116,36 +115,47 @@ impl<Z: crate::dns::providers::cloudflare::auth::Zone> ConfigBuilder for Cloudfl
       None
     };
 
-    fill_hashmap(env_api_token_credentials);
+    fill_hashmap(env_api_token_credentials, &mut auth_mapping);
 
     let cli_api_token_credentials = cli_config.and_then(|c| c.get_api_token_credentials());
-    fill_hashmap(cli_api_token_credentials);
+    fill_hashmap(cli_api_token_credentials, &mut auth_mapping);
 
     if !auth_mapping.is_empty() {
       return Ok(
         AuthData {
           r#type: "api_token".to_string(),
-          zones: Default::default(),
+          zones: auth_mapping.into_iter().collect::<IndexMap<String, String>>()
         }
         .into(),
       );
     }
 
+
+    let env_global_api_key_credentials = if let Some(email_and_key) = std::env::var("DNS_PROVIDER_GLOBAL_API_KEY_MAPPING").ok() {
+      validators::validate_colon_mapping(&email_and_key)
+        .map_err(|e| DNSProviderError::ParseError {
+          offending: email_and_key.clone(),
+          error: e,
+        })?;
+
+      let mut zones = HashMap::new();
+      for domain in mappings.values().flatten() {
+          let _ = zones.insert(domain.name().to_string(), email_and_key.clone());
+      }
+
+      Some(zones)
+    } else {
+      None
+    };
+    fill_hashmap(env_global_api_key_credentials, &mut auth_mapping);
+
     let cli_global_api_credentials = cli_config.and_then(|c| c.get_global_api_key_credentials());
-    fill_hashmap(cli_global_api_credentials);
+    fill_hashmap(cli_global_api_credentials, &mut auth_mapping);
 
-    let env_global_api_credentials = std::env::var("DNS_PROVIDER_GLOBAL_API_KEY")
-      .and_then(|s| Some(s.split_once(":").unwrap()))
-      .into_iter()
-      .map(|(k, v)| Some((k.to_string(), v.to_string())))
-      .collect::<Option<HashMap<String, String>>>();
-
-    // if cli_global_api_credentials.or(env_global_api_credentials).is_none() {
-    //   return Err()
-    // }
-
-    log::error!("shouldn't have got here");
-    std::process::exit(0);
+    Ok(AuthData {
+      r#type: "global_api_key".to_string(),
+      zones: auth_mapping.into_iter().collect::<IndexMap<String, String>>(),
+    }.into())
   }
 }
 

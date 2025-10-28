@@ -65,15 +65,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_utc_timestamps()
     .init()?;
 
-  let with_annotations = config
-    .get_bool("annotations_support")
-    .expect("`annotations_support` should have a default value in the configuration!");
-  log::info!(
-    "Annotation support? {}",
-    with_annotations.then_some("yes").unwrap_or("no")
-  );
-
-  configuration::check_config(&config)?;
+  dbg!(config);
+  std::process::exit(0);
 
   let db_config: HashMap<String, String> = config
     .get_table("database")?

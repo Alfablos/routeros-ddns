@@ -79,12 +79,10 @@ pub async fn parse(
   cli: &CLIConfig,
 ) -> Result<(Config, HashMap<Source, HashMap<Interface, Vec<Subdomain>>>)> {
   let (env_config, env_mapping) = configuration::from_env()?;
-  // dbg!(&env_config);
 
   let mut subdomains: Vec<&str> = env_mapping.values().flatten().map(|s| s.name()).collect();
 
   let (cli_config, cli_mapping) = configuration::from_cli(&cli)?;
-  // dbg!(&cli_config);
 
   subdomains.extend(cli_mapping.values().flatten().map(|s| s.name()));
 
@@ -116,8 +114,6 @@ pub async fn parse(
     let _ = source_mapping.insert(Source::Annotation, router_mapping);
   }
 
-  dbg!(&tmp_config);
-
   // Check if different providers are specified via env and cli
   let Ok(dns_provider) = &tmp_config.get_string("dns.provider") else {
     return Err(ConfigError::NotFound("dns.provider".to_string()));
@@ -125,14 +121,14 @@ pub async fn parse(
 
   let auth_data = match dns_provider.as_str() {
     "cloudflare" => crate::dns::providers::cloudflare::CloudflareProvider::<NoZones>::parse_config(
-      &tmp_config,
+      Some(cli),
       &source_mapping
         .values()
         .fold(HashMap::new(), |mut acc, map| {
           acc.extend(map.clone());
           acc
         }),
-    ),
+    ).map_err(|e| ConfigError::Message(e.to_string()))?,
     provider => {
       return Err(ConfigError::NotFound(format!(
         "Unsupported provider: {provider}"
@@ -141,6 +137,7 @@ pub async fn parse(
   };
 
   let mut config = configuration::defaults();
+  config = config.set_override("dns.auth", auth_data)?;
   config = config.add_source(env_config);
   config = config.add_source(cli_config);
   let config = config.build()?;
