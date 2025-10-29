@@ -34,15 +34,11 @@ pub struct CLIConfig {
 }
 
 impl CLIConfig {
-  pub fn get_global_api_key_credentials(&self) -> Option<HashMap<String, String>> {
+  pub fn get_global_api_key_credentials(&self) -> Option<String> {
     if let Some(p_auth) = self.provider_auth.as_ref() {
-      let global_api_key_credentials = p_auth.global_api_key_credentials.as_ref().and_then(|s| {
-        Some(s.split_once(":").expect(
-          "The validity of the user input for auth mapping hasn't been checked. This is a bug.",
-        ))
-      });
-      global_api_key_credentials
-        .and_then(|(k, v)| Some(HashMap::from([(k.to_string(), v.to_string())])))
+      p_auth.global_api_key_credentials.as_ref().and_then(|s| {
+        Some(s.to_string())
+      })
     } else {
       None
     }

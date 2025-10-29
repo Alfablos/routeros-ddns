@@ -495,10 +495,10 @@ pub fn check_config(config: &Config) -> Result<()> {
   Ok(())
 }
 
-fn parse_boolean_env(key: &str) -> core::result::Result<Option<bool>, crate::validators::Error> {
+fn parse_boolean_env(key: &str) -> core::result::Result<Option<bool>, crate::validators::ValidationError> {
   if let Some(val) = std::env::var(key).ok() {
     let parsed = val.parse::<bool>().map_err(|_| {
-      validators::Error::StringValidationError(format!(
+      validators::ValidationError::InvalidString(format!(
         "Cannot parse {val} as bool for environment variable {key}"
       ))
     })?;

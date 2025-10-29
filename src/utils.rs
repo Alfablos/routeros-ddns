@@ -21,9 +21,9 @@ impl<'s> StringMapping<'s> {
   pub fn with_separator(
     s: &'s str,
     separator: char,
-  ) -> Result<StringMapping<'s>, validators::Error> {
+  ) -> Result<StringMapping<'s>, validators::ValidationError> {
     let pos = s.find(separator).ok_or_else(|| {
-      validators::Error::StringValidationError(format!(
+      validators::ValidationError::InvalidString(format!(
         "Unable to find separator '{}' in string '{}'",
         separator, s
       ))
@@ -63,3 +63,8 @@ pub fn ipversion_to_type(v: u8) -> String {
     _ => unreachable!("IP version cannot be other than 4 and 6!"),
   }
 }
+
+pub fn is_subdomain(zone: &str, subdomain: &str) {
+
+}
+

@@ -55,11 +55,8 @@ pub enum DNSProviderError {
   NoSuchProvider(String),
   #[error("Missing config key `{key}` for provider `{provider}`")]
   MissingConfig { provider: String, key: String },
-  #[error("Validation error while trying to parse `{offending}`: {error}")]
-  ParseError {
-    offending: String,
-    error: crate::validators::Error,
-  },
+  #[error("Validation error: {0}")]
+  ParseError(#[from] crate::validators::ValidationError),
   #[error("Error building client for provider {provider}: {error}")]
   ClientBuildError {
     provider: String,
@@ -118,6 +115,7 @@ pub enum AuthError {
   DNSMissingAuthConfig {
     dns_provider: String,
     auth_type: String,
+    message: String
   },
   #[error("Invalid credentials for DNS server '{dns_provider}'")]
   DNSInvalidCredentials {

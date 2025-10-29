@@ -242,7 +242,7 @@ pub enum ParseError {
   DomainValidationError {
     domain_string: String,
     #[source]
-    source: validators::Error,
+    source: validators::ValidationError,
   },
   #[error("Unable to parse TTL value as u32 for domain `{domain}`. Offending value: `{ttl}`")]
   DomainInvalidTTLValue { domain: String, ttl: String },

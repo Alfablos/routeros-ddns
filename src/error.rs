@@ -9,7 +9,7 @@ pub enum ConfigError {
   KeyError {
     key: String,
     #[source]
-    source: validators::Error,
+    source: validators::ValidationError,
   },
   #[error("Failed to parse \"{offending}\": {source}")]
   ParseError {
