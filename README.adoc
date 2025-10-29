@@ -136,7 +136,14 @@ Instead of
   }
 }
 ```
-2. Config must be generic over DNS Server! No hardcoded Cloudflare!
-3. Use a data store pattern to make DB generic!
-4. db_type in configuration should be an enum. Clap will handle invalid values!
-5. db_type: is `internal-default` really necessary?
+2. Use a data store pattern to make DB generic?
+3. db_type in configuration should be an enum. Clap will handle invalid values!
+4. db_type: is `internal-default` really necessary?
+5. Still no plug-in like architecture. How to implement it?
+6. Some methods return Box<dyn ToDNSRecord + Send> while others return concrete types
+7. Mixed use of different error types across modules
+8. If the type-state pattern adds unnecessary complexity for this use case, what should I replace it with?
+9. Check the usage of `.unwrap()` and `dbg!()`
+10. Is the code for handling different auth types repetitive?
+11. Can the logic in parse_config() be simplified?
+12. How to TEST?
