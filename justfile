@@ -95,7 +95,8 @@ run-dump-global-api-key:
 
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
-    --cf-global-credentials {{ cloudflare_global_api_key_mapping }} \
+    --dns-provider {{ dns_provider }} \
+    --global-credentials {{ cloudflare_global_api_key_mapping }} \
     --db-endpoint {{ database_endpoint }} \
     --database-auth-type root \
     --database-user {{ database_user }} \
@@ -166,7 +167,8 @@ run-cli-global-api-key:
 
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
-    --cf-global-credentials {{ cloudflare_global_api_key_mapping }} \
+    --dns-provider {{ dns_provider }} \
+    --global-credentials {{ cloudflare_global_api_key_mapping }} \
     --db-endpoint {{ database_endpoint }} \
     --database-auth-type root \
     --database-user {{ database_user }} \
@@ -217,7 +219,7 @@ run-env:
 run-flake:
     nix run -- --ros-endpoint {{ routeros_endpoint }} \
       --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
-      --cf-global-credentials {{ cloudflare_global_api_key_mapping }} \
+      --global-credentials {{ cloudflare_global_api_key_mapping }} \
       --db-endpoint {{ database_endpoint }} \
       --database-auth-type root \
       --database-user {{ database_user }} \
