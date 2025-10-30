@@ -78,7 +78,7 @@ impl DomainParser {
         domain_config
       )))?;
 
-    if let Err(e) = validators::validate_domain(&name) {
+    if let Err(e) = validators::domains::validate_domain(&name) {
       return Err(ParseError::DomainValidationError {
         domain_string: name.to_string(),
         source: e,

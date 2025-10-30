@@ -1,6 +1,6 @@
 use super::CLOUDFLARE_ZONES_BASEURL;
 use crate::dns::providers::ZoneAuth;
-use crate::dns::providers::{Auth, AuthType, Provider};
+use crate::dns::providers::{Auth, AuthMethod, Provider};
 use crate::dns::{DNSClientError, DNSProvider, DNSProviderError};
 use crate::error::AppError;
 use anyhow::Context as _;
@@ -33,7 +33,7 @@ impl Zone for NoZones {}
 
 #[derive(Serialize, Debug, Clone)]
 pub struct CloudflareAuth<Z: Zone> {
-  auth_type: AuthType,
+  auth_type: AuthMethod,
   zone_mapping: IndexMap<String, ZoneAuth>,
   #[serde(skip)]
   _phantom_data_zone: PhantomData<Z>,
@@ -87,14 +87,14 @@ where
   //   }
   // }
 
-  fn r#type(&self) -> &AuthType {
+  fn r#type(&self) -> &AuthMethod {
     &self.auth_type
   }
 }
 
 impl<Z: Zone> CloudflareAuth<Z> {
   pub fn new(
-    auth_type: AuthType,
+    auth_type: AuthMethod,
     zone_mapping: IndexMap<String, ZoneAuth>,
   ) -> CloudflareAuth<NoZones> {
     CloudflareAuth {
@@ -140,7 +140,7 @@ impl CloudflareAuth<NoZones> {
     }
   }
 
-  pub fn auth_type(&self) -> AuthType {
+  pub fn auth_type(&self) -> AuthMethod {
     self.auth_type.clone()
   }
 }

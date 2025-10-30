@@ -21,12 +21,12 @@ use crate::parser::parse_interface_mapping;
 
 pub type Result<T> = core::result::Result<T, ConfigError>;
 
-/// CLI > Annotation > File > Env
+/// Annotation > CLI > File > Env
 #[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]
 pub enum Source {
   Annotation,
   CLI,
-  File,
+  // File,
   Env,
 }
 
@@ -35,7 +35,7 @@ impl std::fmt::Display for Source {
     match *self {
       Source::Annotation => write!(f, "Annotation"),
       Source::CLI => write!(f, "CLI"),
-      Source::File => write!(f, "File"),
+      // Source::File => write!(f, "File"),
       Source::Env => write!(f, "Env"),
     }
   }
@@ -62,11 +62,11 @@ impl Ord for Source {
         &Source::CLI => Ordering::Equal,
         _ => Ordering::Greater,
       },
-      Source::File => match other {
-        &Source::Annotation | &Source::CLI => Ordering::Less,
-        &Source::File => Ordering::Equal,
-        &Source::Env => Ordering::Greater,
-      },
+      // Source::File => match other {
+      //   &Source::Annotation | &Source::CLI => Ordering::Less,
+      //   &Source::File => Ordering::Equal,
+      //   &Source::Env => Ordering::Greater,
+      // },
       Source::Env => match other {
         &Source::Env => Ordering::Equal,
         _ => Ordering::Less,

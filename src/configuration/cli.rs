@@ -1,7 +1,7 @@
 use crate::db;
 use crate::dns::providers::ProviderCliAuth;
 use crate::routeros::RouterOSCliConfig;
-use clap::{Args, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use std::collections::HashMap;
 
 #[derive(Parser)]

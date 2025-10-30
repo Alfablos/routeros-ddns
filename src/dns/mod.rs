@@ -63,8 +63,14 @@ pub enum DNSProviderError {
     #[source]
     error: DNSClientError,
   },
-  #[error("Provider error: {0}")]
-  NotEnoughData(String)
+  #[error("Not enough data to configure a DNS provider: {0}")]
+  NotEnoughData(String),
+  #[error("Error while building authentication for DNS Provider `{provider}`: {error}")]
+  AuthConfigError {
+    provider: String,
+    #[source]
+    error: AuthError
+  }
 }
 
 #[async_trait]
@@ -106,19 +112,23 @@ pub enum DNSClientError {
   },
 }
 
-/// Authentication Errors for the DNS Server
+/// Authentication Errors for the DNS Provider
 #[derive(Debug, Error)]
 pub enum AuthError {
-  #[error("Missing authentication type for DNS Server '{dns_provider}'")]
-  DNSMissingAuthType { dns_provider: String },
+  #[error("Missing authentication for DNS provider '{dns_provider}'")]
+  MissingAuth { dns_provider: String },
+  #[error("More than one authentication method per provider is not supported: {0}")]
+  ConflictingAuthConfig(String),
+  #[error("Zone `{0}` was found multiple times while parsing auth configuration, this is not allowed.")]
+  DuplicatedZone(String),
   #[error("Missing authentication data for method '{auth_type}' against '{dns_provider}'")]
-  DNSMissingAuthConfig {
+  MissingAuthConfig {
     dns_provider: String,
     auth_type: String,
     message: String
   },
   #[error("Invalid credentials for DNS server '{dns_provider}'")]
-  DNSInvalidCredentials {
+  InvalidCredentials {
     dns_provider: String,
     url: String,
     method: reqwest::Method,

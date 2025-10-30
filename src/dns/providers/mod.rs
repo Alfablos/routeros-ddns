@@ -4,7 +4,7 @@ use crate::validators::validate_email;
 use crate::{CLIConfig, StringMapping, validators};
 use async_trait::async_trait;
 use clap::Args;
-use config;
+use config::{self, ValueKind};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -27,20 +27,21 @@ pub trait Auth {
   fn zones(&self) -> Vec<String>;
   fn zone_mapping(&self) -> HashMap<String, String>;
   // fn to_headers(&self, auth: Option<&ZoneAuth>) -> Result<HashMap<&'static str, String>>;
-  fn r#type(&self) -> &AuthType;
+  fn r#type(&self) -> &AuthMethod;
 }
 
 pub trait ConfigBuilder {
-  type C: Into<config::ValueKind>;
   // Logical binding, just an associated function
   fn parse_config(
     cli_config: Option<&CLIConfig>,
     mappings: &HashMap<Interface, Vec<Subdomain>>
-  ) -> Result<Self::C>;
+  ) -> Result<AuthData>;
 }
 
+
+
 #[derive(Debug, Clone, Serialize)]
-pub enum AuthType {
+pub enum AuthMethod {
   /// One token per zone
   ZonesApiToken(HashMap<String, String>),
   GlobalApiKey {
@@ -48,6 +49,23 @@ pub enum AuthType {
     key: String,
   },
 }
+
+
+pub struct AuthData {
+  r#type: String,
+  zones: IndexMap<String, String>,
+}
+
+impl Into<ValueKind> for AuthData {
+  fn into(self) -> ValueKind {
+    let mut map: IndexMap<String, config::Value> = IndexMap::new();
+
+    map.insert("type".to_string(), self.r#type.into());
+    map.insert("auth".to_string(), self.zones.into());
+    map.into()
+  }
+}
+
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ZoneAuth {
@@ -79,7 +97,7 @@ pub(crate) struct ProviderCliAuth {
   #[arg(
         long,
         value_name = "EMAIL:API_KEY",
-        visible_aliases = ["global-api-credentials", "global-credentials"]
+        visible_aliases = ["global-api-credentials", "global-credentials", "api-key"]
   )]
   pub global_api_key_credentials: Option<String>,
 
