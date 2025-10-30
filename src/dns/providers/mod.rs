@@ -16,7 +16,7 @@ pub(crate) mod cloudflare;
 pub type Result<T> = core::result::Result<T, DNSProviderError>;
 
 #[async_trait]
-pub trait Provider {
+pub trait Provider: ConfigBuilder {
   fn auth<A: Auth>(&self) -> &A;
   // fn sync(&self) -> Result<(), anyhow::Error>;
   /// Parses the given lines as a hashmap of <zone_name>:<token>
