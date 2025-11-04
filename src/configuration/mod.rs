@@ -1,6 +1,7 @@
 use crate::configuration::cli::CLIConfig;
 use crate::db::{DBAuthType, DBLocation};
 use crate::ddns::{Interface, Subdomain};
+use crate::dns::providers::cloudflare::auth::NoZones;
 use crate::dns::providers::{ConfigBuilder, Provider, Providers};
 use crate::routeros::{ROSAuth, ROSClient};
 use crate::{configuration, db, validators};
@@ -14,7 +15,6 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt::{Display, Formatter};
 use surrealdb::Surreal;
 use surrealdb::opt::auth::{Database, Namespace, Root};
-use crate::dns::providers::cloudflare::auth::NoZones;
 
 pub mod cli;
 use crate::parser::parse_interface_mapping;
@@ -95,9 +95,9 @@ pub async fn parse(
   partial_config = partial_config.add_source(env_config.clone());
   let tmp_config = partial_config.build_cloned()?;
 
-  let with_annotations = tmp_config
-    .get_bool("annotations_support")
-    .expect("`annotations_support` should have a default value in the configuration!");
+  let with_annotations = tmp_config.get_bool("annotations_support").expect(
+    "`annotations_support` should have a default value in the configuration! This is a bug!",
+  );
 
   let mut source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> =
     HashMap::from([(Source::CLI, cli_mapping), (Source::Env, env_mapping)]);
@@ -128,7 +128,8 @@ pub async fn parse(
           acc.extend(map.clone());
           acc
         }),
-    ).map_err(|e| ConfigError::Message(e.to_string()))?,
+    )
+    .map_err(|e| ConfigError::Message(e.to_string()))?,
     provider => {
       return Err(ConfigError::NotFound(format!(
         "Unsupported provider: {provider}"
@@ -264,7 +265,7 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
     "CONFIG_FILE",
     "INTERFACE_MAPPING",
   ];
-  println!(
+  log::trace!(
     "Found environment variables {:#?}",
     all_vars
       .into_iter()
@@ -280,40 +281,6 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
       .collect::<Vec<String>>()
       .join(", ")
   );
-
-  // // CLOUDFLARE_GLOBAL_API_KEY_MAPPING: email:key
-  // // CLOUDFLARE_API_TOKEN_MAPPING: zone1:token1,zone2:token2,zone3:token3
-  // let cloudflare_global_api_key_mapping = std::env::var("CLOUDFLARE_GLOBAL_API_KEY_MAPPING");
-  // let cloudflare_global_api_key_mapping = if let Ok(cloudflare_global_api_key_mapping) = cloudflare_global_api_key_mapping {
-  //   // let mut auth_map: IndexMap<String, Value> = Map::new();
-  //   // auth_map.insert("type".into(), "global_api_key".into());
-  //   let mut map = CloudflareCliCconfig::global_from_str(&cloudflare_global_api_key_mapping).map_err(|_| {
-  //     ConfigError::Message("No Cloudflare Global API Key authentication provided. May be ok".into())
-  //   })?;
-  //   Ok(map)
-  // } else {
-  //   Err(ConfigError::Message(
-  //     "No Cloudflare Global API Key authentication provided. May be ok".into(),
-  //   ))
-  // };
-  //
-  // let cloudflare_api_token_mapping = std::env::var("CLOUDFLARE_API_TOKEN_MAPPING");
-  // let cloudflare_api_token_mapping = if cloudflare_api_token_mapping.is_ok() {
-  //   let list = cloudflare_api_token_mapping
-  //     .unwrap()
-  //     .split(',')
-  //     .map(String::from)
-  //     .collect::<Vec<_>>();
-  //   let mut map = CloudflareCliCconfig::api_token_auth_from_list(&list)?;
-  //   let _ = map.insert("type".into(), "api_token".into());
-  //   Ok(map)
-  // } else {
-  //   Err(ConfigError::Message("Ok.".into()))
-  // };
-  //
-  // // API Token authentication will be preferred
-  // let whatever_cloudflare_auth_config =
-  //   cloudflare_api_token_mapping.or(cloudflare_global_api_key_mapping);
 
   let env_domain_mappings = std::env::var("INTERFACE_MAPPING").ok();
   let mapping = if let Some(env_domain_mappings) = env_domain_mappings {
@@ -374,6 +341,7 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
 
   Ok((config.build()?, mapping))
 }
+
 /// Parses the database configuration in input and ouptuts the computed on after applying some logics
 /// 1. The user can only input "internal" or "external" as database_type (internal-default is allowed as default value)
 /// 2. Checks if the input database_type is consistent with the provided data (data has precedence over database_type: if the user didn't set database_type but provided external auth data database_type becomes "external"
@@ -495,7 +463,9 @@ pub fn check_config(config: &Config) -> Result<()> {
   Ok(())
 }
 
-fn parse_boolean_env(key: &str) -> core::result::Result<Option<bool>, crate::validators::ValidationError> {
+fn parse_boolean_env(
+  key: &str,
+) -> core::result::Result<Option<bool>, crate::validators::ValidationError> {
   if let Some(val) = std::env::var(key).ok() {
     let parsed = val.parse::<bool>().map_err(|_| {
       validators::ValidationError::InvalidString(format!(
