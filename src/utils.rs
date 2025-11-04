@@ -64,7 +64,3 @@ pub fn ipversion_to_type(v: u8) -> String {
   }
 }
 
-pub fn is_subdomain(zone: &str, subdomain: &str) {
-
-}
-
