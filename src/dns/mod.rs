@@ -69,8 +69,8 @@ pub enum DNSProviderError {
   AuthConfigError {
     provider: String,
     #[source]
-    error: AuthError
-  }
+    error: AuthError,
+  },
 }
 
 #[async_trait]
@@ -119,13 +119,15 @@ pub enum AuthError {
   MissingAuth { dns_provider: String },
   #[error("More than one authentication method per provider is not supported: {0}")]
   ConflictingAuthConfig(String),
-  #[error("Zone `{0}` was found multiple times while parsing auth configuration, this is not allowed.")]
+  #[error(
+    "Zone `{0}` was found multiple times while parsing auth configuration, this is not allowed."
+  )]
   DuplicatedZone(String),
   #[error("Missing authentication data for method '{auth_type}' against '{dns_provider}'")]
   MissingAuthConfig {
     dns_provider: String,
     auth_type: String,
-    message: String
+    message: String,
   },
   #[error("Invalid credentials for DNS server '{dns_provider}'")]
   InvalidCredentials {

@@ -1,8 +1,7 @@
 use crate::configuration::Source;
 use crate::configuration::Source::{
   CLI,
-  Env
-  // File
+  Env, // File
 };
 use crate::db;
 use crate::db::SurrealId;
@@ -66,9 +65,8 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
       .collect();
 
     for source in [
-      CLI,
-      // File,
-      Env
+      CLI, // File,
+      Env,
     ] {
       let Some(mapping) = self.env_cli_mapping.remove(&source) else {
         continue;

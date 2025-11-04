@@ -211,10 +211,8 @@ pub async fn sync_interface_mapping<C: Connection>(
   // (for example signaling when a domain is being specified more than once using a different source with a different priority)
   // for source in [ Source::Env, Source::File, Source::CLI, Source::Annotation ] {
   for source in [
-    Annotation,
-    CLI,
-    // File,
-    Env
+    Annotation, CLI, // File,
+    Env,
   ] {
     let interface_mapping = mappings.get(&source);
     if interface_mapping.is_none() {
