@@ -36,9 +36,10 @@ pub struct CLIConfig {
 impl CLIConfig {
   pub fn get_global_api_key_credentials(&self) -> Option<String> {
     if let Some(p_auth) = self.provider_auth.as_ref() {
-      p_auth.global_api_key_credentials.as_ref().and_then(|s| {
-        Some(s.to_string())
-      })
+      p_auth
+        .global_api_key_credentials
+        .as_ref()
+        .and_then(|s| Some(s.to_string()))
     } else {
       None
     }
