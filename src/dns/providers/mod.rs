@@ -1,3 +1,5 @@
+use crate::configuration::Source;
+use crate::ddns::{Interface, Subdomain};
 use crate::dns::DNSProviderError;
 use crate::dns::providers::cloudflare::auth::{CloudflareAuth, NoZones, Zone};
 use crate::validators::validate_email;
@@ -8,8 +10,6 @@ use config::{self, ValueKind};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use crate::configuration::Source;
-use crate::ddns::{Interface, Subdomain};
 
 pub(crate) mod cloudflare;
 
@@ -34,11 +34,9 @@ pub trait ConfigBuilder {
   // Logical binding, just an associated function
   fn parse_config(
     cli_config: Option<&CLIConfig>,
-    mappings: &HashMap<Interface, Vec<Subdomain>>
+    mappings: &HashMap<Interface, Vec<Subdomain>>,
   ) -> Result<AuthData>;
 }
-
-
 
 #[derive(Debug, Clone, Serialize)]
 pub enum AuthMethod {
@@ -50,7 +48,6 @@ pub enum AuthMethod {
   },
 }
 
-
 pub struct AuthData {
   r#type: String,
   zones: IndexMap<String, String>,
@@ -61,11 +58,10 @@ impl Into<ValueKind> for AuthData {
     let mut map: IndexMap<String, config::Value> = IndexMap::new();
 
     map.insert("type".to_string(), self.r#type.into());
-    map.insert("auth".to_string(), self.zones.into());
+    map.insert("zones".to_string(), self.zones.into());
     map.into()
   }
 }
-
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ZoneAuth {
