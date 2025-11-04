@@ -202,6 +202,7 @@ run-cli-simple:
 
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
+    --dns-provider {{ dns_provider }} \
     --api-token-credentials {{ cloudflare_api_token_mapping }} \
     --db-endpoint {{ database_endpoint }} \
     --database-auth-type root \
