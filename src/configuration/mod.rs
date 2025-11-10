@@ -350,8 +350,8 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
 /// 5. If the user didn't provide any hint about the authentication type, the computed one will be used
 /// It is possible for the user to specify more data than requested by the auth method, additional data will be used as configuration:
 /// If the user specifies `root` as an auth type (which only needs user and password), but also provides a database, then a namespace with a default name will be created and, inside it, a database with the name provided by the user.
-pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap<String, String>> {
-  let mut db_type = db_config
+pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<String, String>> {
+  let mut db_type = config
     .get("type")
     .as_ref()
     .expect("`database.type` should have a default value in the configuration!")
@@ -362,12 +362,12 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
     )));
   }
   // We need to clone because I wouldn't be able to use db_config as mutable otherwise
-  let db_endpoint = db_config.get("endpoint");
-  let db_user = db_config.get("user");
-  let db_password = db_config.get("password");
-  let db_name = db_config.get("name");
-  let db_namespace = db_config.get("namespace");
-  let db_auth_type = db_config.get("auth_type");
+  let db_endpoint = config.get("endpoint");
+  let db_user = config.get("user");
+  let db_password = config.get("password");
+  let db_name = config.get("name");
+  let db_namespace = config.get("namespace");
+  let db_auth_type = config.get("auth_type");
 
   // If any of this is true the user should be requesting an external DB config
   let auth_type_external_based_on_data = db_endpoint.is_some()
@@ -402,7 +402,7 @@ pub fn parse_db_config(mut db_config: HashMap<String, String>) -> Result<HashMap
 
   // Update db type
   // Must clone because the original has immutable reference (.get()) pending that cannot be dropped
-  let mut db_config_cloned = db_config.clone();
+  let mut db_config_cloned = config.clone();
   db_config_cloned.insert("type".to_string(), db_type);
 
   // db_auth_type

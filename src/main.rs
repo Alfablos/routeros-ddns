@@ -65,46 +65,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_utc_timestamps()
     .init()?;
 
-  dbg!(config);
-  std::process::exit(0);
 
   let db_config: HashMap<String, String> = config
     .get_table("database")?
     .into_iter()
     .map(|(k, v)| (k, v.to_string())) // None values?
     .collect();
-  let db_config = configuration::parse_db_config(db_config)?;
-  // let db = db::from_config(db_config).await?;
-  //
-  // // ROS Client
-  // let ros_auth = ROSAuth::try_from(&config)?;
-  // let ros_client = ROSClient::new(ros_auth)?;
-  //
-  // let dns_provider: &DNSProvider = &config.get::<DNSProvider>("dns.provider")?;
-  //
-  // let dns_client: Arc<dyn DNSClient> = dns::provider_from_config(&config).await?;
-  //
-  // let mut ddns_controller = DDNSController::new(
-  //   &db,
-  //   ros_client,
-  //   dns_client,
-  //   with_annotations,
-  //   source_mapping,
-  // );
-  //
-  //
-  //
-  // let with_loop = config.get_bool("loop")
-  //   .expect("`loop` should have a default value in the configuration!");
-  //
-  // if with_loop {
-  //   ddns_controller
-  //     .r#loop()
-  //     .await
-  //     .map_err(|e| format!("Error iterating routine: {e}."))?
-  // } else {
-  //   ddns_controller.sync().await?;
-  // }
+  let db_config = configuration::parse_db_config(&db_config)?;
+  dbg!(&db_config);
+
+  let db = db::from_config(db_config).await?;
+  
+  // ROS Client
+  let ros_auth = ROSAuth::try_from(&config)?;
+  let ros_client = ROSClient::new(ros_auth)?;
+  
+  let dns_provider: &DNSProvider = &config.get::<DNSProvider>("dns.provider")?;
+  
+  let dns_client: Arc<dyn DNSClient> = dns::provider_from_config(&config).await?;
+  
+  let with_loop = config.get_bool("loop")
+    .expect("`loop` should have a default value in the configuration!");
+  
+  let mut ddns_controller = DDNSController::new(
+    &db,
+    ros_client,
+    dns_client,
+    config,
+    source_mapping,
+  );
+  
+  
+  
+  
+  if with_loop {
+    ddns_controller
+      .r#loop()
+      .await
+      .map_err(|e| format!("Error iterating routine: {e}."))?
+  } else {
+    ddns_controller.sync().await?;
+  }
 
   Ok(())
 }

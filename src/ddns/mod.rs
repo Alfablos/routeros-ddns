@@ -1,8 +1,5 @@
 use crate::configuration::Source;
-use crate::configuration::Source::{
-  CLI,
-  Env, // File
-};
+use crate::configuration::Source::{CLI, Env, Annotation};
 use crate::db;
 use crate::db::SurrealId;
 use crate::ddns::model::DNSRecord;
@@ -14,7 +11,7 @@ use crate::dns::providers::cloudflare::auth::{NoZones, WithZones};
 use crate::dns::{DNSClient, ToDNSRecord};
 use crate::routeros::{ROSAuth, ROSClient};
 use async_trait::async_trait;
-use config::{ConfigError, Map, Value};
+use config::{Config, ConfigError, Map, Value};
 use futures::StreamExt;
 use log::error;
 use serde::{Deserialize, Serialize};
@@ -25,17 +22,18 @@ use std::fmt::{Display, Formatter, format, write};
 use std::sync::Arc;
 use surrealdb::method::Stream;
 use surrealdb::{Action, Connection, Error, RecordId, Surreal};
+use thiserror::Error;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub(crate) mod model;
 
 pub struct DDNSController<C: Connection, D: DNSClient + ?Sized> {
-  annotations_support: bool,
+  config: config::Config,
   // rate_limiter:
   db: Arc<Surreal<C>>,
   ros_client: ROSClient,
   dns_client: Arc<D>,
-  env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
+  mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
 }
 
 impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
@@ -43,19 +41,24 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
     db: &Arc<Surreal<C>>,
     ros_client: ROSClient,
     dns_client: Arc<D>,
-    annotations_support: bool,
-    env_cli_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
+    config: Config,
+    mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
   ) -> DDNSController<C, D> {
     DDNSController {
-      annotations_support,
+      config,
       db: Arc::clone(db),
       ros_client,
       dns_client,
-      env_cli_mapping,
+      mapping,
     }
   }
 
+  /// Syncs the desired state (mapping) to the DNS provider
   pub async fn sync(&mut self) -> Result<(), DDNSControllerError> {
+    
+    let annotations_support = self.config.get_bool("annotations_support")?;
+    
+    // HM<interface, address>
     let router_addresses = self
       .ros_client
       .get_addresses()
@@ -65,14 +68,17 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
       .collect();
 
     for source in [
+      Annotation,
       CLI, // File,
       Env,
     ] {
-      let Some(mapping) = self.env_cli_mapping.remove(&source) else {
+      // Work on a source at a time
+      // HM<Interface, [Subdomains]>
+      let Some(mapping) = self.mapping.remove(&source) else {
         continue;
       };
 
-      let _ = self.env_cli_mapping.insert(
+      let _ = self.mapping.insert(
         source,
         self
           .ros_client
@@ -83,7 +89,7 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
 
     let mut annotations_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> =
       HashMap::new();
-    if self.annotations_support {
+    if annotations_support {
       let mapping = self.ros_client.get_annotated_interface_mapping().await?;
       let mapping = self
         .ros_client
@@ -104,11 +110,11 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
         .await?;
     }
 
-    if !self.env_cli_mapping.is_empty() {
+    if !self.mapping.is_empty() {
       log::info!("Current interface interface mapping:");
       let mut total_mappings: HashMap<&Source, &HashMap<Interface, Vec<Subdomain>>> =
         HashMap::new();
-      total_mappings.extend(self.env_cli_mapping.iter());
+      total_mappings.extend(self.mapping.iter());
       total_mappings.extend(annotations_mapping.iter());
       for (source, map) in total_mappings.iter() {
         let str_map: Vec<String> = map
@@ -129,7 +135,7 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
       }
     }
 
-    db::sync_interface_mapping(Arc::clone(&self.db), &self.env_cli_mapping).await?;
+    db::sync_interface_mapping(Arc::clone(&self.db), &self.mapping).await?;
     db::sync_interface_mapping(Arc::clone(&self.db), &annotations_mapping).await?;
     self.sync_address_mapping().await?;
 
@@ -418,28 +424,20 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
   }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum DDNSControllerError {
+  #[error("RouterOS error: {0}")]
   RouterOSError(crate::routeros::Error),
+  #[error("The database module returned an error: {0}")]
   DBModuleError(db::Error),
+  #[error("Database error: {0}")]
   DatabaseError(surrealdb::Error),
+  #[error("The DNS client returned an error: {0}")]
   DNSClientError(String),
+  #[error("Config error: {0}")]
+  ConfigError(#[from] #[source] ConfigError)
 }
 
-impl Display for DDNSControllerError {
-  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    match &self {
-      DDNSControllerError::RouterOSError(e) => write!(f, "RouterOS error: {e}"),
-      DDNSControllerError::DBModuleError(e) => {
-        write!(f, "The database module returned an error: {e}")
-      }
-      DDNSControllerError::DatabaseError(e) => write!(f, "Database error: {e}"),
-      DDNSControllerError::DNSClientError(s) => write!(f, "The DNS client returned an error: {s}"),
-    }
-  }
-}
-
-impl std::error::Error for DDNSControllerError {}
 
 impl From<db::Error> for DDNSControllerError {
   fn from(value: db::Error) -> Self {

@@ -60,4 +60,10 @@ pub enum AppError {
     #[from]
     source: crate::dns::DNSProviderError,
   },
+  #[error("DNS controller error: {source}")]
+  DNSControllerError {
+    #[source]
+    #[from]
+    source: crate::ddns::DDNSControllerError,
+  }
 }
