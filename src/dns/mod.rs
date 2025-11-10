@@ -77,6 +77,12 @@ pub enum DNSProviderError {
 pub trait DNSClient: Send + Sync {
   // fn ensure(&self, record: &DNSRecord) -> Result<(), DNSClientError>;
   // fn ensure_list(&self, list: &[DNSRecord]) -> Result<(), DNSClientError>;
+  /// Fetches a list of subdomains from the DNS provider and returns something intellegible
+  /// by the DNS Controller.
+  /// **warning**: while implementing this method make sure you DO NOT perform a GET on a whole zone,
+  /// as this application is designed to only handle domains and zones involved. Data that's not needed
+  /// for this purpose MUST NOT be fetched from the provider. E.g.: if the zones is `domain.com` and the domain is `my.domain.com`, DO NOT fetch all
+  /// the records for `domain.com`, jusr `my.domain.com`!
   async fn to_records(&self, subdomains: &[Subdomain]) -> Result<Vec<Box<dyn ToDNSRecord + Send>>>;
   async fn create(
     &self,

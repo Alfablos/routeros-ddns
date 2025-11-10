@@ -75,18 +75,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   dbg!(&db_config);
 
   let db = db::from_config(db_config).await?;
-  
+
   // ROS Client
   let ros_auth = ROSAuth::try_from(&config)?;
   let ros_client = ROSClient::new(ros_auth)?;
-  
+
   let dns_provider: &DNSProvider = &config.get::<DNSProvider>("dns.provider")?;
-  
+
   let dns_client: Arc<dyn DNSClient> = dns::provider_from_config(&config).await?;
-  
+
   let with_loop = config.get_bool("loop")
     .expect("`loop` should have a default value in the configuration!");
-  
+
   let mut ddns_controller = DDNSController::new(
     &db,
     ros_client,
@@ -94,10 +94,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config,
     source_mapping,
   );
-  
-  
-  
-  
+
+
   if with_loop {
     ddns_controller
       .r#loop()

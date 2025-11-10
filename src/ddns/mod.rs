@@ -55,9 +55,10 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
 
   /// Syncs the desired state (mapping) to the DNS provider
   pub async fn sync(&mut self) -> Result<(), DDNSControllerError> {
-    
+    // 1. check if annotations are to be considered as a mapping source
     let annotations_support = self.config.get_bool("annotations_support")?;
-    
+
+    // 2. Collect interface -> address mapping from ROS
     // HM<interface, address>
     let router_addresses = self
       .ros_client
@@ -67,8 +68,11 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
       .map(|a| (a.interface().to_string(), a))
       .collect();
 
+    // 3. For each source (CLI, Env)
+    // 3.1 - Check if there's any mapping (Source -> mapping) from that source
+    // 3.2 - For each mapping (interface -> address):
+    // 3.2.1 - Use RouterOS information to see if that interface is able to be synced with the provider. See RouterOS::check_interface_mapping.
     for source in [
-      Annotation,
       CLI, // File,
       Env,
     ] {
@@ -87,6 +91,7 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
       );
     }
 
+    // Should we also source from annotations?
     let mut annotations_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> =
       HashMap::new();
     if annotations_support {
@@ -101,6 +106,7 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
         )
       };
     } else {
+      // If not, make sure the DB does NOT contain any previously inserted mapping from annotations
       log::info!(
         "Making sure interfaces defined via annotation are not present since support for those is disabled."
       );
@@ -110,6 +116,7 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
         .await?;
     }
 
+    // Log the current state
     if !self.mapping.is_empty() {
       log::info!("Current interface interface mapping:");
       let mut total_mappings: HashMap<&Source, &HashMap<Interface, Vec<Subdomain>>> =
@@ -135,12 +142,18 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
       }
     }
 
+    // Sync with the database
     db::sync_interface_mapping(Arc::clone(&self.db), &self.mapping).await?;
     db::sync_interface_mapping(Arc::clone(&self.db), &annotations_mapping).await?;
     self.sync_address_mapping().await?;
 
+    // Fetch domains that are enabled after all the checks
     let enabled_subdomains: Vec<Subdomain> = self
       .db
+      // At the moment  "WHERE enabled" is enough because it's a boolean. When used on a non-boolean value
+      // this syntax checks for existence. "== true" may appear redundant but if the database behavior changes
+      // in new versions it's safer to keep it
+      // TODO: move this to a database struct
       .query(r#"SELECT * from type::table($st) WHERE enabled == true"#)
       .bind(("st", Subdomain::TABLE_NAME))
       .await?
@@ -362,6 +375,7 @@ impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
       time::sleep(Duration::from_secs(5)).await
     }
   }
+
 
   // TODO: Here or in "sync"?
   pub async fn sync_address_mapping(&self) -> Result<(), DDNSControllerError> {
