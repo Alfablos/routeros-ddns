@@ -7,3 +7,7 @@
 
 *.drawio
 *.drawio.bkp
+
+*.md
+!README.md
+!README.adoc
