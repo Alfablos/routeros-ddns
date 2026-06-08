@@ -2,7 +2,7 @@
 
 A tool for seamlessly syncing your RouterOS interfaces' IP address with A/AAAA records in your DNS provider via simple annotations (comments). It can be launched as a one-shot sync or as a service running anywhere, including your MikroTik routerboard if it supports containers.
 
-[!WARNING]
+> [!WARNING]
 > The project is undergoing heavy refactoring and is **not** production-ready.
 
 
