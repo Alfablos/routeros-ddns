@@ -2,10 +2,10 @@ use clap::Parser;
 use config::{Config, ConfigError};
 
 use log::LevelFilter;
-use mikrotik_ddns::configuration::Source;
-use mikrotik_ddns::ddns::{DDNSController, Interface, Subdomain};
-use mikrotik_ddns::dns::{DNSClient, DNSProvider};
-use mikrotik_ddns::{CLIConfig, configuration, db, dns, routeros};
+use routeros_ddns::configuration::Source;
+use routeros_ddns::ddns::{DDNSController, Interface, Subdomain};
+use routeros_ddns::dns::{DNSClient, DNSProvider};
+use routeros_ddns::{CLIConfig, configuration, db, dns, routeros};
 use routeros::{ROSAuth, ROSClient};
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
