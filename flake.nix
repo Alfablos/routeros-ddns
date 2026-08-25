@@ -1,31 +1,22 @@
 {
-  description = "RouterOS Cloudflare DDNS client";
+  description = "RouterOS DDNS";
   inputs = {
-    # nixpkgs.url = "github:nixos/nixpkgs?rev=041c867bad68dfe34b78b2813028a2e2ea70a23c";
-    nixpkgs.url = "github:nixos/nixpkgs?rev=6c5963357f3c1c840201eda129a99d455074db04";
-    crate2nix = {
-      url = "github:nix-community/crate2nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-    # # Nightly and macrobacktrace
-    # fenix = {
-    #   url = "github:nix-community/fenix";
-    #   inputs.nixpkgs.follows = "nixpkgs";
-    # };
+    nixpkgs.url = "github:nixos/nixpkgs?ref=nixpkgs-unstable";
     oxalica-rust.url = "github:oxalica/rust-overlay";
-    nix-shells.url = "github:Alfablos/nix-shells";
+    oxalica-rust.inputs.nixpkgs.follows = "nixpkgs";
+    crane.url = "github:ipetkov/crane";
   };
 
   outputs =
     {
       self,
       nixpkgs,
-      crate2nix,
       oxalica-rust,
-      nix-shells,
+      crane,
+      ...
     }:
     let
-      rustVersion = "1.90.0";
+      rustVersion = "1.96.0";
       forAllSystems =
         f:
         nixpkgs.lib.genAttrs
@@ -38,62 +29,147 @@
             f (
               import nixpkgs {
                 inherit system;
+                config.allowUnfree = true;
                 overlays = [ oxalica-rust.overlays.default ];
               }
             )
           );
+      getRustToolchain =
+        pkgs:
+        if builtins.pathExists ./rust-toolchain.toml then
+          (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
+        else
+          pkgs.rust-bin.stable."${rustVersion}".default.override {
+            extensions = [
+              "rust-src"
+              "clippy"
+              "rust-analyzer"
+              "rustfmt"
+              "cargo"
+              "rustc"
+            ];
+          };
+      buildCraneLib =
+        pkgs:
+        let
+          rustToolchain = getRustToolchain pkgs;
+        in
+        (crane.mkLib pkgs).overrideToolchain rustToolchain;
     in
     {
       packages = forAllSystems (
         pkgs:
         let
-          buildRust =
-            cargoNixOverrides:
-            let
-              cargoNix =
-                pkgs.callPackage ./Cargo.nix {
-                  inherit buildRustCrateForPkgs;
-                }
-                // cargoNixOverrides;
-              buildRustCrateForPkgs =
-                pkgs:
-                pkgs.buildRustCrate.override {
-                  defaultCrateOverrides = pkgs.defaultCrateOverrides // {
-                    mikrotik-cloudflare-ddns = attrs: {
-                      # nativeBuildInputs = with pkgs; [ protobuf ];
-                    };
-                  };
-                };
-            in
-            cargoNix.rootCrate.build;
+          craneLib = buildCraneLib pkgs;
+          src = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter =
+              name: type:
+              let
+                baseName = baseNameOf name;
+                isInSrc = (builtins.match ".*/src($|/.*)" (toString name)) != null;
+              in
+              (isInSrc || baseName == "Cargo.toml" || baseName == "Cargo.lock");
+          };
+          releaseBuildArgs = {
+            inherit src;
+          };
+          releaseCargoArtifacts = craneLib.buildDepsOnly releaseBuildArgs;
+          releasePackage = craneLib.buildPackage (releaseBuildArgs // { inherit releaseCargoArtifacts; });
+
+          debugBuildArgs = releaseBuildArgs // {
+            CARGO_PROFILE = "dev";
+          };
+          debugCargoArtifacts = craneLib.buildDepsOnly debugBuildArgs;
+          debugPackage = craneLib.buildPackage (debugBuildArgs // { inherit debugCargoArtifacts; });
         in
         {
-          default = buildRust { };
-          debug = buildRust { release = false; };
+          default = releasePackage;
+          debug = debugPackage;
         }
       );
 
       apps = forAllSystems (pkgs: {
         default = {
           type = "app";
-          program = "${self.packages.${pkgs.system}.default}";
+          program = "${self.packages.${pkgs.system}.default}/bin/rosddns";
         };
         debug = {
           type = "app";
-          program = "${self.packages.${pkgs.system}.debug}";
-        };
-        crate2nix = {
-          type = "app";
-          program = "${nixpkgs.legacyPackages.${pkgs.system}.crate2nix}/bin/crate2nix";
+          program = "${self.packages.${pkgs.system}.debug}/bin/rosddns";
         };
       });
-      devShells = forAllSystems (pkgs: {
-        default = nix-shells.devShells.${pkgs.system}.rust-stable {
-          version = rustVersion;
-          withPkgs = with pkgs; [
-            (writeShellScriptBin "rustrover" "tmux new -d 'rust-rover .'")
-          ];
-        };
-      });
+
+      devShells = forAllSystems (
+        pkgs:
+        let
+          rustToolchain = getRustToolchain pkgs;
+        in
+        {
+          default = pkgs.mkShell {
+            packages = with pkgs; [
+              mold
+              pkg-config
+
+              rustToolchain
+              bacon
+              surrealdb
+              mermaid-cli
+              
+              cargo-watch
+              cargo-expand
+              cargo-audit
+              cargo-nextest
+              cargo-tarpaulin
+              cargo-criterion
+              cargo-sort
+              cargo-deny
+
+              nodejs # IDEs and Agents
+              python313 # IDEs and Agents
+              git
+            ]
+            ++ (pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ]);
+
+            RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+            RUSTFLAGS = if pkgs.stdenv.hostPlatform.isLinux then "-C link-arg=-fuse-ld=mold" else "";
+
+            shellHook = ''
+              echo
+
+              alias v=nvim
+              alias vim=nvim
+              alias fmt="cargo fmt --all"
+              alias lint="cargo clippy --all-targets --all-features -- -D warnings"
+              alias check="cargo check --all-targets --all-features"
+
+              echo "Development aliases:"
+              echo "  fmt: Format all code"
+              echo "  lint: Run clippy with deny warnings"
+              echo "  check: Run cargo check"
+
+              alias test="cargo nextest run"
+              alias coverage="cargo tarpaulin --out html"
+              alias bench="cargo criterion"
+
+              echo "Testing aliases:"
+              echo "  test: Run tests with nextest"
+              echo "  coverage: Generate coverage report"
+              echo "  bench: Run benchmarks"
+
+              alias audit="cargo audit"
+              alias deny="cargo deny check"
+              alias sort-deps="cargo sort"
+
+              echo "Security aliases:"
+              echo "  audit: Check for security vulnerabilities"
+              echo "  deny: Check licenses and dependencies"
+              echo "  sort-deps: Sort Cargo.toml dependencies"
+
+              echo
+            '';
+          };
+        }
+      );
     };
 }

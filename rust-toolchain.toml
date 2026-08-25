@@ -1,0 +1,14 @@
+# https://doc.rust-lang.org/beta/rustc/platform-support.html
+[toolchain]
+channel  = "1.96.0"
+components = [
+    "rustc",
+    "cargo",
+    "rustfmt",
+    "rust-analyzer",
+    "clippy",
+    "rust-src"
+]
+targets = [
+    "x86_64-unknown-linux-gnu"
+]
