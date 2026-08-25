@@ -1,14 +1,14 @@
 [package]
-name = "mikrotik-cloudflare"
+name = "routeros_ddns"
 version = "0.1.0"
 edition = "2024"
 
 [lib]
-name = "mikrotik_ddns"
+name = "routeros_ddns"
 path = "src/lib.rs"
 
 [[bin]]
-name = "mikrotik_ddns"
+name = "rosddns"
 path = "src/main.rs"
 
 
