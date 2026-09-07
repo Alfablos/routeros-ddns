@@ -11,3 +11,6 @@
 *.md
 !README.md
 !README.adoc
+
+Caddyfile
+markdown.html
