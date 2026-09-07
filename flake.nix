@@ -16,7 +16,7 @@
       ...
     }:
     let
-      rustVersion = "1.96.0";
+      rustVersion = "1.96.1";
       forAllSystems =
         f:
         nixpkgs.lib.genAttrs
@@ -26,13 +26,16 @@
           ]
           (
             system:
-            f (
-              import nixpkgs {
+            let
+              pkgs = import nixpkgs {
                 inherit system;
                 config.allowUnfree = true;
                 overlays = [ oxalica-rust.overlays.default ];
-              }
-            )
+              };
+              rustToolchain = getRustToolchain pkgs;
+              craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
+            in
+            f { inherit pkgs rustToolchain craneLib; }
           );
       getRustToolchain =
         pkgs:
@@ -49,18 +52,11 @@
               "rustc"
             ];
           };
-      buildCraneLib =
-        pkgs:
-        let
-          rustToolchain = getRustToolchain pkgs;
-        in
-        (crane.mkLib pkgs).overrideToolchain rustToolchain;
     in
     {
       packages = forAllSystems (
-        pkgs:
+        { pkgs, craneLib, ... }: # ... ignores the other arguments the function is called with (rustToolchain)
         let
-          craneLib = buildCraneLib pkgs;
           src = pkgs.lib.cleanSourceWith {
             src = ./.;
             filter =
@@ -101,35 +97,34 @@
       });
 
       devShells = forAllSystems (
-        pkgs:
-        let
-          rustToolchain = getRustToolchain pkgs;
-        in
+        { pkgs, rustToolchain, ... }: # ... ignores the other arguments the function is called with (craneLib)
         {
           default = pkgs.mkShell {
-            packages = with pkgs; [
-              mold
-              pkg-config
+            packages =
+              with pkgs;
+              [
+                mold
+                pkg-config
 
-              rustToolchain
-              bacon
-              surrealdb
-              mermaid-cli
-              
-              cargo-watch
-              cargo-expand
-              cargo-audit
-              cargo-nextest
-              cargo-tarpaulin
-              cargo-criterion
-              cargo-sort
-              cargo-deny
+                rustToolchain
+                bacon
+                surrealdb
+                mermaid-cli
 
-              nodejs # IDEs and Agents
-              python313 # IDEs and Agents
-              git
-            ]
-            ++ (pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ]);
+                cargo-watch
+                cargo-expand
+                cargo-audit
+                cargo-nextest
+                cargo-tarpaulin
+                cargo-criterion
+                cargo-sort
+                cargo-deny
+
+                nodejs # IDEs and Agents
+                python313 # IDEs and Agents
+                git
+              ]
+              ++ (pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ]);
 
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
             RUSTFLAGS = if pkgs.stdenv.hostPlatform.isLinux then "-C link-arg=-fuse-ld=mold" else "";
