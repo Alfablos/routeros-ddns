@@ -1,377 +1,206 @@
-use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH};
-use crate::ddns::{IPAddress, Interface, Subdomain};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use config::Map;
-use ipnetwork::Ipv4Network;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
-use reqwest::{Client as HttpClient, Method, Response, StatusCode};
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fmt::{Write, format};
-use std::net::Ipv4Addr;
-use std::sync::Arc;
-use surrealdb::opt::IntoQuery;
-use surrealdb::{Connection, Surreal};
-use url::Url;
+//! RouterOS REST reads adapted to declarations and IPv4 availability snapshots.
+//!
+//! Annotation syntax errors reject a cycle, while failed reads retain stale evidence.
+//! A successful snapshot can still mark individual interfaces unavailable.
+//! See [polling recovery](../../../../operator-guide.html#polling-recovery) and
+//! [transport security](../../../../operator-guide.html#transport-security).
 
+use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH};
+use crate::ddns::state::{Declaration, RouterSnapshot};
+use crate::ddns::{Interface, RouterReadError, RouterReader, Subdomain};
 use crate::routeros::Error;
 use crate::routeros::address::ROSIpAddress;
 use crate::routeros::auth::ROSAuth;
 use crate::routeros::interface::ROSInterface;
+use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::{Client as HttpClient, Method};
+use serde::de::DeserializeOwned;
+use std::collections::{BTreeMap, HashMap};
+use std::net::Ipv4Addr;
+use std::time::Duration;
 
-use crate::configuration::Source;
-use crate::db::{self, SurrealId};
-
-#[derive(Deserialize)]
-struct InterfaceNameResponse {
-  name: String,
-}
-
-impl InterfaceNameResponse {
-  fn inner(self) -> String {
-    self.name
-  }
-}
-
-/// Reads from RouterOS and
-/// 1. Writes on the DB the mapping between interfaces and subdomains.
-/// 2. Writes on the DB the mapping between interfaces and IP addresses.
+/// A read-only RouterOS REST client; all requests use GET.
+///
+/// Inherited security limitation: HTTPS certificate verification is disabled.
+/// This is not fixed by the read-only boundary; use a trusted transport/network.
 #[derive(Debug)]
 pub struct ROSClient {
   endpoint: String,
   client: HttpClient,
-  // db: Arc<Surreal<C>>,
 }
 
 impl ROSClient {
+  /// Builds Basic authentication with a sensitive header and a 30-second timeout.
+  ///
+  /// Trims the endpoint's trailing slash; HTTPS endpoints restrict request schemes
+  /// but still accept invalid certificates. No custom redirect or retry policy is
+  /// installed here. Construction performs no requests and does not verify reachability.
   pub fn new(ros_auth: ROSAuth) -> Result<Self, Error> {
     let endpoint = ros_auth.endpoint().trim_end_matches('/').to_owned();
-    let username = ros_auth.username();
-    let password = ros_auth.password();
-
-    let mut header_map = HeaderMap::new();
-
-    let base64_auth = BASE64_STANDARD.encode(username.to_owned() + ":" + password);
-    let auth_header_value_string = "Basic ".to_owned() + &base64_auth;
-    let mut auth_header = HeaderValue::from_str(&auth_header_value_string).unwrap();
+    let credentials =
+      BASE64_STANDARD.encode(format!("{}:{}", ros_auth.username(), ros_auth.password()));
+    let mut auth_header = HeaderValue::from_str(&format!("Basic {credentials}"))
+      .map_err(|error| Error::HTTPClientBuildError(error.to_string()))?;
     auth_header.set_sensitive(true);
-    header_map.insert(AUTHORIZATION, auth_header);
-    header_map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, auth_header);
     let client = HttpClient::builder()
       .https_only(endpoint.starts_with("https://"))
       .danger_accept_invalid_certs(true)
-      .default_headers(header_map)
+      .default_headers(headers)
+      .timeout(Duration::from_secs(30))
       .build()
-      .map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
-
+      .map_err(|error| Error::HTTPClientBuildError(error.to_string()))?;
     Ok(Self { endpoint, client })
   }
 
-  /// Given a mapping `Interface => [Subdomain]` this functions checks the following:
-  /// - Is the interface in the router? It's possible to declare an interface that's not yet been created on the router, but It needs to be disabled.
-  /// - Is the interface enabled?
-  /// - Does it have an IP address?
-  /// In an interface needs to be disabled It is and so are Its associated domains.
-  ///
-  /// **Params**:
-  /// - An updated list of interfaces with the associated IP address (`&HashMap<String, ROSIpAddress>`)
-  /// - A **mutable** `Interface => [Domains]` mapping the caller wants to check
-  pub async fn check_interface_mapping(
-    &self,
-    addresses: &HashMap<String, ROSIpAddress>,
-    mut mapping: HashMap<Interface, Vec<Subdomain>>,
-  ) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
-    let mut final_mapping: HashMap<Interface, Vec<Subdomain>> =
-      HashMap::with_capacity(mapping.len());
-    let router_interfaces: HashMap<String, ROSInterface> = self.get_interfaces().await?;
-
-    let keys: Vec<Interface> = mapping.keys().map(|i| i.clone()).collect();
-    for mut interface in keys {
-      let mut subdomains = mapping.remove(&interface).unwrap();
-
-      let disabled = !interface.enabled();
-
-      let interface_in_router = router_interfaces.get(interface.name());
-      let interface_ip = addresses.get(interface.name());
-
-      let mut msg = String::new();
-
-      if interface_in_router.is_none() {
-        log::warn!(
-          "Interface `{interface}` declared in {} is not (yet?) present on the router, storing it as disabled. The mapping will not be effective until the interface shows up and has an IP address.",
-          interface.source()
-        );
-        interface.disable();
-        subdomains.iter_mut().for_each(|s| s.disable());
-        final_mapping.insert(interface, subdomains);
-        continue;
-      }
-
-      if !interface_in_router.unwrap().enabled() {
-        if disabled {
-          write!(msg, "Keeping mappings disabled for interface {interface}").unwrap();
-        } else {
-          write!(msg, "Disabling mappings for interface {interface}").unwrap()
-        }
-        log::warn!(
-          "{msg} since it is disabled on the router. The mapping will not be effective until the interface is enabled and has an IP address."
-        );
-        interface.disable();
-        subdomains.iter_mut().for_each(Subdomain::disable);
-        final_mapping.insert(interface, subdomains);
-        continue;
-      }
-
-      if interface_ip.is_none() {
-        if disabled {
-          write!(msg, "Keeping mappings disabled for interface {interface}").unwrap();
-        } else {
-          write!(msg, "Disabling mappings for interface {interface}").unwrap()
-        }
-        log::warn!(
-          "{msg} since it has no IP address. The mapping will not be effective until the acquires an IP address."
-        );
-        interface.disable();
-        subdomains.iter_mut().for_each(Subdomain::disable);
-        final_mapping.insert(interface, subdomains);
-        continue;
-      }
-
-      if !interface_ip.unwrap().enabled() {
-        if disabled {
-          write!(msg, "Keeping mappings disabled for interface {interface}").unwrap();
-        } else {
-          write!(msg, "Disabling mappings for interface {interface}").unwrap()
-        }
-        log::warn!("{msg} since its IP address is disabled on the router");
-        interface.disable();
-        subdomains.iter_mut().for_each(Subdomain::disable);
-        final_mapping.insert(interface, subdomains);
-        continue;
-      }
-
-      // If we reach this we can enable the interface and its subdomains
-      if disabled {
-        log::info!(
-          "Enabling interface {interface} since it is now enabled on the router and has an active IP address."
-        )
-      }
-      interface.enable();
-      subdomains.iter_mut().for_each(|s| s.enable());
-      final_mapping.insert(interface, subdomains);
-    }
-
-    Ok(final_mapping)
-  }
-
-  /// Maps interfaces to their respective IP addresses, only if they have one.
-  /// Provided a list of interfaces we're interested in (not necessarily all the interfaces available),
-  /// this function tries to find Its IP address. It's also responsible for checking if an elected
-  /// interface has **more than one IP address**, which is **not supported**.
-  ///
-  /// **Params**:
-  /// - A list of interfaces we want to map to an IP address
-  pub async fn get_address_mapping(
-    &self,
-    selected_interfaces: Vec<Interface>,
-  ) -> Result<HashMap<Interface, IPAddress>, Error> {
-    let mut address_mapping: HashMap<Interface, IPAddress> = HashMap::new();
-
-    for address in self.get_addresses().await?.into_iter() {
-      // Try to find the interface in the DB
-      let Some(interface) = selected_interfaces
-        .iter()
-        .find(|i| i.name() == address.interface())
-      else {
-        // If It's not found it's because we're not interested in It and Its IP address
-        continue; // We're not interested in that interface
-      };
-
-      let ip_address = IPAddress::new(
-        address.address().to_owned(),
-        interface.name(),
-        address.enabled(),
-      );
-      // Only one ip per interface is allowed
-      if let Some(_already) = address_mapping.insert(interface.clone(), ip_address) {
-        return Err(Error::DuplicateAddressPerInterface(
-          address.interface().to_string(),
-        ));
-      }
-    }
-    Ok(address_mapping)
-  }
-
-  /// Lists all the addresses from the RouterOS address table
+  /// Reads address rows without selecting a usable address or interpreting availability.
   pub async fn get_addresses(&self) -> Result<Vec<ROSIpAddress>, Error> {
-    let addresses = self.call(
-      Method::GET,
-      ROS_API_ADDRESS_PATH,
-      HashMap::new(),
-      None as Option<&str>,
-    );
-
-    let addresses =
-      serde_json::from_str::<Vec<ROSIpAddress>>(&addresses.await.unwrap().text().await.unwrap())
-        .map_err(|e| Error::DeserializationError(e))?;
-
-    addresses.iter().for_each(|a| {
-      log::trace!(
-        "Found address {} on associated interface {}",
-        a.address().to_string(),
-        a.interface()
-      );
-    });
-
-    Ok(addresses)
+    self.get(ROS_API_ADDRESS_PATH).await
   }
 
-  /// Retrieves all the interface names on the router.
-  /// Useful to check if mapping passed via CLI or env need to be put on hold due to unexisting interface.
-  pub async fn get_all_interface_names(&self) -> Result<Vec<String>, Error> {
-    let props = Vec::from(["name"]);
-    let data: HashMap<&str, Vec<&str>> = HashMap::from([(".proplist", props)]);
-    let url = ROS_API_INTERFACE_PATH.to_string() + "/print";
-
-    let resp = self
-      .call(Method::POST, &url, HashMap::new(), Some(&data))
-      .await?;
-
-    Ok(
-      resp
-        .json::<Vec<InterfaceNameResponse>>() // RouterOS returns [{"name": "ether1"},{"name": "ether2"},{"name": "ether3"}]
-        .await
-        .map_err(|e| Error::HTTPClientError {
-          source: e,
-          url,
-          method: Method::POST,
-        })?
-        .into_iter()
-        .map(InterfaceNameResponse::inner)
-        .collect::<Vec<String>>(),
-    )
-  }
-
+  /// Index by name only after rejecting duplicates, avoiding arbitrary overwrite.
   async fn get_interfaces(&self) -> Result<HashMap<String, ROSInterface>, Error> {
-    let resp = self
-      .call(
-        Method::GET,
-        ROS_API_INTERFACE_PATH,
-        HashMap::new(),
-        None as Option<&str>,
-      )
-      .await?;
-
-    let interfaces = resp.json::<Vec<ROSInterface>>().await;
-    if interfaces.is_err() {
-      return Err(Error::ROSApiError {
-        source: interfaces.unwrap_err(),
-        path: ROS_API_INTERFACE_PATH.to_string(),
-        method: Method::GET,
-      });
+    let interfaces: Vec<ROSInterface> = self.get(ROS_API_INTERFACE_PATH).await?;
+    let mut by_name = HashMap::with_capacity(interfaces.len());
+    for interface in interfaces {
+      let name = interface.name().to_owned();
+      if by_name.insert(name.clone(), interface).is_some() {
+        return Err(Error::DuplicateInterfaceNameDetectedError(name));
+      }
     }
-
-    Ok(
-      interfaces
-        .unwrap()
-        .into_iter()
-        .map(|i| (i.name().to_string(), i))
-        .collect(),
-    )
+    Ok(by_name)
   }
 
-  /// Parses RouterOS interfaces and returns *annotated ones* with their associated subdomains
+  /// Parses complete interface comments into annotation-source declarations.
+  ///
+  /// Text outside `@ddns(...)` tags is ignored; malformed recognized annotations
+  /// fail rather than silently dropping requested records. This read does not merge
+  /// with CLI/environment declarations or validate provider field capabilities.
   pub async fn get_annotated_interface_mapping(
     &self,
   ) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
-    let interfaces: Vec<ROSInterface> = self.get_interfaces().await?.into_values().collect();
-    let mut mapping: HashMap<Interface, Vec<Subdomain>> = HashMap::with_capacity(interfaces.len());
-
-    for interface in interfaces {
-      let if_name = interface.name().to_string();
-      if let Some(single_mapping) = interface
-        .parse_domains()
-        .map_err(|e| Error::ParseError(e))?
-      {
-        mapping.extend(single_mapping);
-      } else {
-        log::debug!("No domains found for interface {} via annotation", if_name);
+    let mut mapping = HashMap::new();
+    for interface in self.get_interfaces().await?.into_values() {
+      if let Some(declarations) = interface.parse_domains().map_err(Error::ParseError)? {
+        mapping.extend(declarations);
       }
     }
-    // let mapping = self.check_interface_mapping(&mut mapping).await?;
     Ok(mapping)
   }
 
-  /// Base method for performing API calls against RouterOS
-  async fn call<T: Serialize + ?Sized>(
-    &self,
-    method: Method,
-    path: impl AsRef<str>,
-    query_params: HashMap<&str, &str>,
-    data: Option<&T>,
-  ) -> Result<Response, Error> {
-    let url_string = self.endpoint.clone() + path.as_ref();
-    let mut url: Url =
-      Url::parse(&url_string).map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
+  /// Keep the network operation GET-only; status and JSON failures remain errors
+  /// rather than being misrepresented as successful empty snapshots.
+  async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+    let url = format!("{}{path}", self.endpoint);
+    self
+      .client
+      .get(&url)
+      .send()
+      .await
+      .and_then(reqwest::Response::error_for_status)
+      .map_err(|source| Error::HTTPClientError {
+        source,
+        url,
+        method: Method::GET,
+      })?
+      .json()
+      .await
+      .map_err(|source| Error::ROSApiError {
+        source,
+        path: path.to_owned(),
+        method: Method::GET,
+      })
+  }
+}
 
-    if query_params.len() != 0 {
-      url = reqwest::Url::parse_with_params(&url_string, query_params)
-        .map_err(|e| Error::HTTPClientBuildError(e.to_string()))?;
+#[async_trait]
+impl RouterReader for ROSClient {
+  /// Annotation parse errors and duplicate interface names are invalid input;
+  /// transport/status/deserialization errors are recoverable read failures.
+  async fn annotations(&self) -> Result<Vec<Declaration>, RouterReadError> {
+    self
+      .get_annotated_interface_mapping()
+      .await
+      .map(|mapping| {
+        mapping
+          .into_values()
+          .flatten()
+          .map(|subdomain| Declaration::from_subdomain(&subdomain))
+          .collect()
+      })
+      .map_err(|error| match error {
+        Error::ParseError(_) | Error::DuplicateInterfaceNameDetectedError(_) => {
+          RouterReadError::Invalid(error.to_string())
+        }
+        _ => RouterReadError::Read(error.to_string()),
+      })
+  }
+
+  /// Reads interfaces then address rows and constructs a successful availability map.
+  ///
+  /// Missing/disabled interfaces or addresses, invalid IPv4 values and multiple rows
+  /// on one interface are unavailable, not whole-read failures. Multiple rows remain
+  /// ambiguous even if one is disabled; no arbitrary first-address selection occurs.
+  /// Address rows referring to unknown interfaces are ignored. Failure of either
+  /// REST read (including duplicate interface discovery) fails the complete snapshot.
+  async fn addresses(&self) -> Result<RouterSnapshot, RouterReadError> {
+    let interfaces = self
+      .get_interfaces()
+      .await
+      .map_err(|error| RouterReadError::Read(error.to_string()))?;
+    let addresses = self
+      .get_addresses()
+      .await
+      .map_err(|error| RouterReadError::Read(error.to_string()))?;
+    let mut snapshot = RouterSnapshot::default();
+    for (name, interface) in &interfaces {
+      let reason = if interface.enabled() {
+        format!("Interface {name} has no IPv4 address")
+      } else {
+        format!("Interface {name} is disabled")
+      };
+      snapshot.unavailable.insert(name.clone(), reason);
     }
-
-    match method {
-      Method::GET => {
-        log::debug!("Calling {url}");
-        let resp = self
-          .client
-          .get(url.clone())
-          .send()
-          .await
-          .map_err(|e| Error::HTTPClientError {
-            source: e,
-            url: url.to_string(),
-            method,
-          });
-
-        if resp.is_err() {
-          log::error!("{}", resp.unwrap_err());
-          Err(Error::InternalError(String::from("GET failed")))
-        } else {
-          let resp = resp?;
-          let sc = resp.status();
-          if &sc != &StatusCode::OK {
-            log::error!("RouterOS returned a bad status code: {}", sc);
+    let mut counts = BTreeMap::new();
+    for address in addresses {
+      let name = address.interface();
+      let Some(interface) = interfaces.get(name) else {
+        continue;
+      };
+      let count = counts.entry(name.to_owned()).or_insert(0);
+      *count += 1;
+      if *count > 1 {
+        snapshot.addresses.remove(name);
+        snapshot.unavailable.insert(
+          name.to_owned(),
+          format!("Interface {name} has multiple IPv4 addresses; only one is supported"),
+        );
+      } else if !interface.enabled() {
+        continue;
+      } else if !address.enabled() {
+        snapshot.unavailable.insert(
+          name.to_owned(),
+          format!("The IPv4 address on interface {name} is disabled"),
+        );
+      } else {
+        match address.address().parse::<Ipv4Addr>() {
+          Ok(ip) => {
+            snapshot.addresses.insert(name.to_owned(), ip.to_string());
+            snapshot.unavailable.remove(name);
           }
-          log::debug!("{} returned {sc}", url.clone());
-          Ok(resp)
+          Err(_) => {
+            snapshot.unavailable.insert(
+              name.to_owned(),
+              format!("Interface {name} has an invalid IPv4 address"),
+            );
+          }
         }
       }
-
-      Method::POST => {
-        let mut req = self.client.post(url.as_str());
-
-        if let Some(data) = data {
-          req = req.json(data);
-        }
-
-        let resp = req.send().await;
-        if resp.is_err() {
-          Err(Error::HTTPClientError {
-            source: resp.unwrap_err(),
-            url: url.to_string(),
-            method,
-          })
-        } else {
-          resp.map_err(|e| Error::HTTPClientError {
-            source: e,
-            url: url.to_string(),
-            method,
-          })
-        }
-      }
-      _ => Err(Error::UnimplementedMethod(Method::POST)),
     }
+    Ok(snapshot)
   }
 }

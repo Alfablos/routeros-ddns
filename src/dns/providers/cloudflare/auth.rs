@@ -1,168 +1,122 @@
-use super::CLOUDFLARE_ZONES_BASEURL;
-use crate::dns::providers::ZoneAuth;
-use crate::dns::providers::{Auth, AuthMethod, Provider};
-use crate::dns::{DNSClientError, DNSProvider, DNSProviderError};
-use crate::error::AppError;
-use anyhow::Context as _;
-use config::{Config, ConfigError, Map, Value, ValueKind};
-use indexmap::IndexMap;
-use reqwest::header::HeaderValue;
-use reqwest::{Method, StatusCode, Url};
-use serde::de::IntoDeserializer;
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::to_string;
-use std::collections::HashMap;
-use std::fmt::{Display, Formatter, format};
-use std::marker::PhantomData;
-use std::ops::Deref;
-use std::str::FromStr;
-use surrealdb::rpc::format::cbor::res;
-use surrealdb::sql::value;
-
-/* AUTH */
+use crate::dns::{AuthError, DNSClientError, DNSProviderError};
+use crate::validators;
+use config::Config;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use std::collections::BTreeMap;
 
 pub trait Zone {}
-
-#[derive(Debug)]
-pub struct WithZones {}
-impl Zone for WithZones {}
-
-#[derive(Debug, Clone)]
-pub struct NoZones {}
+pub struct NoZones;
 impl Zone for NoZones {}
 
-#[derive(Serialize, Debug, Clone)]
-pub struct CloudflareAuth<Z: Zone> {
-  auth_type: AuthMethod,
-  zone_mapping: IndexMap<String, ZoneAuth>,
-  #[serde(skip)]
-  _phantom_data_zone: PhantomData<Z>,
+// Credentials live only in sensitive HTTP headers, never Debug or serialized state.
+pub(super) enum CloudflareAuth {
+  Global(HeaderMap),
+  Tokens(BTreeMap<String, HeaderMap>),
 }
 
-impl<Z> Auth for CloudflareAuth<Z>
-where
-  Z: Zone,
-{
-  fn zones(&self) -> Vec<String> {
-    self
-      .zone_mapping
-      .values()
-      .map(|zone_auth| {
-        zone_auth
-          .id
-          .as_ref()
-          .expect(
-            "The code shouldn't try to get a zone ID before it's been fetched from Cloudflare",
-          )
-          .clone()
-      })
-      .collect::<Vec<String>>()
-  }
-
-  fn zone_mapping(&self) -> HashMap<String, String> {
-    self
-      .zone_mapping
-      .iter()
-      .map(|(zone_name, zone_auth)| (zone_name.clone(), zone_auth.api_token.clone()))
-      .collect()
-  }
-
-  // fn to_headers(&self, auth: Option<&ZoneAuth>) -> crate::dns::providers::Result<HashMap<&'static str, std::string::String>> {
-  //   match self.auth_type {
-  //     AuthType::GlobalApiKey(api_key_auth) => {
-  //       let (email, key) = api_key_auth.split_once(':').unwrap();
-  //       let mut headers: HashMap<&str, String> = HashMap::with_capacity(2);
-  //       headers.insert("X-Auth-Key", key.into());
-  //       headers.insert("X-Auth-Email", email.into());
-  //       Ok(headers)
-  //     }
-  //     AuthType::ZonesApiToken { zones } => {
-  //       let auth = auth.expect("`to_headers` auth method called without specifying a zone in an API token auth use case.");
-  //       let token = auth.api_token;
-  //       Ok(HashMap::from([(
-  //         "Authorization",
-  //         "Bearer ".to_string() + &token,
-  //       )]))
-  //     }
-  //   }
-  // }
-
-  fn r#type(&self) -> &AuthMethod {
-    &self.auth_type
+pub(super) fn invalid_auth(message: &str) -> DNSProviderError {
+  DNSProviderError::AuthConfigError {
+    provider: "cloudflare".into(),
+    error: AuthError::MissingAuthConfig {
+      dns_provider: "cloudflare".into(),
+      auth_type: "configured credentials".into(),
+      message: message.into(),
+    },
   }
 }
 
-impl<Z: Zone> CloudflareAuth<Z> {
-  pub fn new(
-    auth_type: AuthMethod,
-    zone_mapping: IndexMap<String, ZoneAuth>,
-  ) -> CloudflareAuth<NoZones> {
-    CloudflareAuth {
-      auth_type,
-      zone_mapping,
-      _phantom_data_zone: PhantomData::default(),
-    }
-  }
+pub(super) fn normalize_zone(zone: &str) -> Result<String, DNSProviderError> {
+  validators::domains::normalize_domain(zone)
+    .map_err(|_| invalid_auth("Invalid DNS zone in authentication mapping"))
 }
 
-impl CloudflareAuth<NoZones> {
-  pub fn insert_zone(
-    &mut self,
-    zone_name: impl AsRef<str>,
-    api_token: impl AsRef<str>,
-  ) -> Result<(), DNSClientError> {
-    if self.zone_mapping.get(zone_name.as_ref()).is_some() {
-      return Err(DNSClientError::DuplicatedZone(
-        zone_name.as_ref().to_string(),
-      ));
-    }
-
-    self.zone_mapping.insert(
-      zone_name.as_ref().to_string(),
-      ZoneAuth {
-        id: None,
-        api_token: api_token.as_ref().to_string(),
-      },
-    );
-
-    Ok(())
+pub(super) fn split_credentials(mapping: &str) -> Result<(&str, &str), DNSProviderError> {
+  let (identity, secret) = mapping
+    .split_once(':')
+    .ok_or_else(|| invalid_auth("Credentials must use an identity:secret mapping"))?;
+  let (identity, secret) = (identity.trim(), secret.trim());
+  if identity.is_empty() || secret.is_empty() || secret.contains(':') {
+    return Err(invalid_auth(
+      "Credentials require a nonempty identity and secret",
+    ));
   }
-
-  pub fn insert_zone_mapping(
-    mut self,
-    map: IndexMap<String, ZoneAuth>,
-  ) -> CloudflareAuth<WithZones> {
-    self.zone_mapping = map;
-    CloudflareAuth {
-      auth_type: self.auth_type,
-      zone_mapping: self.zone_mapping,
-      _phantom_data_zone: PhantomData::default(),
-    }
-  }
-
-  pub fn auth_type(&self) -> AuthMethod {
-    self.auth_type.clone()
-  }
+  Ok((identity, secret))
 }
 
-impl CloudflareAuth<WithZones> {
-  pub fn zone_mapping(&self) -> &IndexMap<String, ZoneAuth> {
-    &self.zone_mapping
-  }
-  pub fn auth_for(&self, domain: &str) -> Option<&ZoneAuth> {
-    let mut possible: IndexMap<&String, &ZoneAuth> = self
-      .zone_mapping
-      .iter()
-      .filter(|(zone_name, _)| domain.ends_with(zone_name.as_str()))
-      .collect();
-    match possible.len() {
-      0 => None,
-      1 => Some(possible.get_index(0).unwrap().1),
-      n => {
-        // Return the most specific match
-        possible.sort_by(|k1, _, k2, _| k1.chars().count().cmp(&k2.chars().count()));
-        Some(possible.first().unwrap().1)
+fn sensitive_header(value: &str) -> Result<HeaderValue, DNSProviderError> {
+  let mut header = HeaderValue::from_str(value)
+    .map_err(|_| invalid_auth("Credentials contain invalid HTTP header characters"))?;
+  header.set_sensitive(true);
+  Ok(header)
+}
+
+impl CloudflareAuth {
+  pub(super) fn from_config(config: &Config) -> Result<Self, DNSProviderError> {
+    let method = config
+      .get_string("dns.auth.type")
+      .map_err(|_| invalid_auth("Missing authentication method"))?;
+    let zones = config
+      .get::<BTreeMap<String, String>>("dns.auth.zones")
+      .map_err(|_| invalid_auth("Missing authentication mapping"))?;
+    match method.as_str() {
+      "global_api_key" => {
+        if zones.len() != 1 {
+          return Err(invalid_auth(
+            "Global API key requires one global credential mapping",
+          ));
+        }
+        let value = zones
+          .get("global")
+          .ok_or_else(|| invalid_auth("Missing global API key credential mapping"))?;
+        let (email, key) = split_credentials(value)?;
+        validators::validate_email(email)
+          .map_err(|_| invalid_auth("Invalid global API key email"))?;
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Auth-Email", sensitive_header(email)?);
+        headers.insert("X-Auth-Key", sensitive_header(key)?);
+        Ok(Self::Global(headers))
       }
+      "api_token" => {
+        if zones.is_empty() {
+          return Err(invalid_auth("At least one zone token is required"));
+        }
+        let mut tokens = BTreeMap::new();
+        for (zone, token) in zones {
+          let zone = normalize_zone(&zone)?;
+          if token.is_empty() || token.trim() != token || token.contains(':') {
+            return Err(invalid_auth("Invalid zone API token"));
+          }
+          let mut headers = HeaderMap::new();
+          headers.insert(AUTHORIZATION, sensitive_header(&format!("Bearer {token}"))?);
+          if tokens.insert(zone.clone(), headers).is_some() {
+            return Err(DNSProviderError::AuthConfigError {
+              provider: "cloudflare".into(),
+              error: AuthError::DuplicatedZone(zone),
+            });
+          }
+        }
+        Ok(Self::Tokens(tokens))
+      }
+      _ => Err(invalid_auth("Unsupported Cloudflare authentication method")),
     }
   }
+
+  pub(super) fn for_name(&self, name: &str) -> Result<(Option<&str>, &HeaderMap), DNSClientError> {
+    match self {
+      Self::Global(headers) => Ok((None, headers)),
+      Self::Tokens(tokens) => tokens
+        .iter()
+        .filter(|(zone, _)| name_in_zone(name, zone))
+        .max_by_key(|(zone, _)| zone.len())
+        .map(|(zone, headers)| (Some(zone.as_str()), headers))
+        .ok_or_else(|| DNSClientError::ZoneNotFound(format!("no configured token for {name}"))),
+    }
+  }
+}
+
+pub(super) fn name_in_zone(name: &str, zone: &str) -> bool {
+  name == zone
+    || name
+      .strip_suffix(zone)
+      .is_some_and(|prefix| prefix.ends_with('.'))
 }

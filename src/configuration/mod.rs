@@ -1,32 +1,84 @@
+//! Network-free configuration parsing and database-option consistency.
+//!
+//! There are two different merges. Ordinary options (endpoints, credentials,
+//! loop mode and so on) use defaults, then environment values, then explicitly
+//! supplied CLI values. Record declarations are kept separate by [`Source`]:
+//! an environment declaration does not disappear just because the CLI declares
+//! the same record. The controller later validates overlap and chooses each
+//! requested field independently, after reading RouterOS annotations.
+//!
+//! See the [configuration guide](../../../operator-guide.html#configuration-sources)
+//! and its [worked merge example](../../../operator-guide.html#source-merging).
+//! The [startup description](../../../architecture.html#startup) connects
+//! this module to clients, storage and the controller.
+//!
+//! # Parsing is not reconciliation
+//!
+//! [`parse`] reads process environment and the parsed CLI, validates mapping
+//! syntax, selects the supported provider and parses its authentication data.
+//! It returns ordinary configuration plus distinct CLI/environment mappings.
+//! It does not read RouterOS annotations, contact Cloudflare, open a database,
+//! resolve current IP addresses, or accept a desired state. Malformed values in
+//! a source are errors even if a later source could override them.
+//!
+//! The executable's `dump-config` branch runs after this step but before
+//! [`parse_db_config`] and client construction. A successful redacted dump is
+//! therefore not proof that the database options or remote credentials work;
+//! it also contains no live annotations or merged desired records.
+//!
+//! # Authentication has two owners
+//!
+//! Provider credential parsing builds the effective `dns.auth` value. The
+//! storage credential gate later fingerprints that value to check continuity
+//! with retained observations; it does not prove remote account ownership.
+//! [`parse_db_config`] instead determines the **SurrealDB** storage mode and
+//! login scope. [`crate::db::from_config`] uses those validated options to
+//! connect and sign in. Neither database login nor `--force-credentials`
+//! substitutes for the other check.
+//!
+//! # Defaults and explicit requests
+//!
+//! Optional CLI fields preserve omission so a missing CLI flag cannot erase an
+//! environment value. `internal-default` records that memory storage was not an
+//! explicit user choice: any DB connection or auth-scope hint then requests
+//! external storage. An explicit `internal` choice rejects the same hints.
+//! Record-setting defaults are not applied here; doing that before the source
+//! merge would hide explicit lower-priority values.
+//!
 use crate::configuration::cli::CLIConfig;
-use crate::db::{DBAuthType, DBLocation};
+use crate::db::DBAuthType;
 use crate::ddns::{Interface, Subdomain};
+use crate::dns::providers::ConfigBuilder;
 use crate::dns::providers::cloudflare::auth::NoZones;
-use crate::dns::providers::{ConfigBuilder, Provider, Providers};
-use crate::routeros::{ROSAuth, ROSClient};
-use crate::{configuration, db, validators};
 use config::builder::DefaultState;
-use config::{Config, ConfigBuilder as Cbuilder, ConfigError, Value};
-use config::{File, FileFormat, Map};
+use config::{Config, ConfigBuilder as Cbuilder, ConfigError};
 use indexmap::IndexMap;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::fmt::{Display, Formatter};
-use surrealdb::Surreal;
-use surrealdb::opt::auth::{Database, Namespace, Root};
+use std::collections::HashMap;
+use std::fmt::Formatter;
 
 pub mod cli;
+
+#[cfg(test)]
+mod tests;
 use crate::parser::parse_interface_mapping;
 
 pub type Result<T> = core::result::Result<T, ConfigError>;
 
-/// Annotation > CLI > File > Env
+type SourceMappings = HashMap<Source, HashMap<Interface, Vec<Subdomain>>>;
+
+/// Declaration priority: Annotation > CLI > Env.
+///
+/// Ordering expresses declaration priority, not chronological order or a
+/// preferred router interface. It is used only after validation permits source
+/// overlap. The controller picks a supplier per field rather than selecting one
+/// entire winning declaration. Annotation removal can expose a retained CLI or
+/// environment value; competing interfaces are never treated as failover.
 #[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]
 pub enum Source {
   Annotation,
   CLI,
-  // File,
   Env,
 }
 
@@ -35,7 +87,6 @@ impl std::fmt::Display for Source {
     match *self {
       Source::Annotation => write!(f, "Annotation"),
       Source::CLI => write!(f, "CLI"),
-      // Source::File => write!(f, "File"),
       Source::Env => write!(f, "Env"),
     }
   }
@@ -57,97 +108,85 @@ impl Ord for Source {
           Ordering::Greater
         }
       }
-      Source::CLI => match other {
-        &Source::Annotation => Ordering::Less,
-        &Source::CLI => Ordering::Equal,
+      Source::CLI => match *other {
+        Source::Annotation => Ordering::Less,
+        Source::CLI => Ordering::Equal,
         _ => Ordering::Greater,
       },
-      // Source::File => match other {
-      //   &Source::Annotation | &Source::CLI => Ordering::Less,
-      //   &Source::File => Ordering::Equal,
-      //   &Source::Env => Ordering::Greater,
-      // },
-      Source::Env => match other {
-        &Source::Env => Ordering::Equal,
+      Source::Env => match *other {
+        Source::Env => Ordering::Equal,
         _ => Ordering::Less,
       },
     }
   }
 }
 
+/// Assemble ordinary configuration and retain each startup declaration source.
+///
+/// CLI values override environment values only when supplied. Provider auth has
+/// its own merge rules (for example, CLI tokens override matching environment
+/// zones); unsupported providers and invalid source mappings return errors.
+/// [`check_config`] checks required table presence, not full client validity.
+///
+/// The returned map contains CLI and environment sources, including empty
+/// mappings. An empty current source is authoritative at startup, not a request
+/// to resurrect its stored declarations. Annotations belong to the controller's
+/// current-run reads and are deliberately absent here.
+///
+/// Although the signature is async, parsing currently performs no network or
+/// storage I/O. Database-option consistency is a later [`parse_db_config`] step;
+/// desired-state validation and merging belong to the controller.
 pub async fn parse(
   cli: &CLIConfig,
 ) -> Result<(Config, HashMap<Source, HashMap<Interface, Vec<Subdomain>>>)> {
-  let (env_config, env_mapping) = configuration::from_env()?;
+  parse_with_env(cli, &|key| std::env::var(key))
+}
 
-  let mut subdomains: Vec<&str> = env_mapping.values().flatten().map(|s| s.name()).collect();
-
-  let (cli_config, cli_mapping) = configuration::from_cli(&cli)?;
-
-  subdomains.extend(cli_mapping.values().flatten().map(|s| s.name()));
-
-  // Build a partial configuration to be able to use the RouterOS client and
-  // fetch annotations if necessary.
-  // Needed to merge RouterOS authentication settings before crating the client.
-  // Expensive but only done once at startup.
-  let mut partial_config = defaults();
-  partial_config = partial_config.add_source(cli_config.clone());
-  partial_config = partial_config.add_source(env_config.clone());
-  let tmp_config = partial_config.build_cloned()?;
-
-  let with_annotations = tmp_config.get_bool("annotations_support").expect(
-    "`annotations_support` should have a default value in the configuration! This is a bug!",
-  );
-
-  let mut source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> =
-    HashMap::from([(Source::CLI, cli_mapping), (Source::Env, env_mapping)]);
-
-  if with_annotations {
-    let ros_auth = ROSAuth::try_from(&tmp_config)?;
-    let ros_client = ROSClient::new(ros_auth).map_err(|e| {
-      ConfigError::Message(format!(
-        "Error while creating RouterOS client to fetch annotations: {}",
-        e
-      ))
-    })?;
-    let router_mapping = ros_client.get_annotated_interface_mapping().await.unwrap();
-    let _ = source_mapping.insert(Source::Annotation, router_mapping);
-  }
-
-  // Check if different providers are specified via env and cli
-  let Ok(dns_provider) = &tmp_config.get_string("dns.provider") else {
-    return Err(ConfigError::NotFound("dns.provider".to_string()));
-  };
-
-  let auth_data = match dns_provider.as_str() {
+// Both ordinary settings and provider credentials use this lookup. Tests supply
+// local values; production reads the process environment without copying it.
+fn parse_with_env(
+  cli: &CLIConfig,
+  env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+) -> Result<(Config, SourceMappings)> {
+  let (env_config, env_mapping) = from_env_with(env)?;
+  let (cli_config, cli_mapping) = from_cli(cli)?;
+  // Ordinary configuration is resolved environment first, then explicit CLI values.
+  // Declarations stay separate: the runtime resolves their fields, not whole rows.
+  let config = defaults()
+    .add_source(env_config)
+    .add_source(cli_config)
+    .build()?;
+  let auth_data = match config.get_string("dns.provider")?.as_str() {
     "cloudflare" => crate::dns::providers::cloudflare::CloudflareProvider::<NoZones>::parse_config(
       Some(cli),
-      &source_mapping
-        .values()
-        .fold(HashMap::new(), |mut acc, map| {
-          acc.extend(map.clone());
-          acc
-        }),
+      &HashMap::new(),
+      env,
     )
-    .map_err(|e| ConfigError::Message(e.to_string()))?,
+    .map_err(|error| ConfigError::Message(error.to_string()))?,
     provider => {
-      return Err(ConfigError::NotFound(format!(
+      return Err(ConfigError::Message(format!(
         "Unsupported provider: {provider}"
       )));
     }
   };
-
-  let mut config = configuration::defaults();
-  config = config.set_override("dns.auth", auth_data)?;
-  config = config.add_source(env_config);
-  config = config.add_source(cli_config);
-  let config = config.build()?;
-
-  configuration::check_config(&config)?;
-
-  Ok((config, source_mapping))
+  let config = Config::builder()
+    .add_source(config)
+    .set_override("dns.auth", auth_data)?
+    .build()?;
+  check_config(&config)?;
+  Ok((
+    config,
+    HashMap::from([(Source::CLI, cli_mapping), (Source::Env, env_mapping)]),
+  ))
 }
 
+/// Build application defaults without masking optional record settings.
+///
+/// Memory storage, continuous polling, annotations, strict mode and priority
+/// fallback are enabled by default. RouterOS user/password default to `admin`
+/// and an empty password; endpoints and provider selection must still be
+/// supplied. No TTL/proxying/comment/NoDelete defaults are inserted into input
+/// declarations.
 pub fn defaults() -> Cbuilder<DefaultState> {
   Config::builder()
     .set_default("routeros_authentication.routeros_user", "admin")
@@ -164,198 +203,184 @@ pub fn defaults() -> Cbuilder<DefaultState> {
     .expect("Bad default value for `database.type` setting. This is a bug.")
     .set_default("loop", true)
     .expect("Bad default value for `loop` setting. This is a bug.")
+    .set_default("strict", true)
+    .expect("Bad default value for `strict` setting. This is a bug.")
+    .set_default("priority_fallback", true)
+    .expect("Bad default value for `priority_fallback` setting. This is a bug.")
+    .set_default("force_credentials", false)
+    .expect("Bad default value for `force_credentials` setting. This is a bug.")
 }
 
-/// Parses configuration and mappings from CLI
+/// Parse explicit CLI options and this source's mappings without reading peers.
+///
+/// Optional booleans stay optional: an omitted CLI option is not `false` and
+/// must not override the environment. `force_credentials` is a one-way flag;
+/// only its presence installs an override. Database choices remain raw until
+/// [`parse_db_config`] sees the result of environment/CLI merging.
 pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
-  // let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)?;
-  let split_mapping: Vec<String> = cli
-    .interface_mapping
-    .iter()
-    .map(|s| s.to_string())
-    .map(|s| s.split(',').map(String::from).collect::<Vec<String>>())
-    .flatten()
-    .collect();
-  let mapping = parse_interface_mapping(&split_mapping, Source::CLI).map_err(|e| {
-    ConfigError::Message(format!(
-      "Unable to parse mappings from CLI with content '{split_mapping:?}': {e}",
-    ))
-  })?;
-
-  // let cloudflare_auth = if let Some(cf_auth) = cli.provider_auth.clone() {
-  //   Some(IndexMap::try_from(cf_auth)?)
-  // } else {
-  //   None
-  // };
-  //
-
-  let routeros_auth = IndexMap::from(&cli.ros_config);
-
-  let db_type = cli.db_config.db_type.clone();
-  let db_endpoint = cli.db_config.db_endpoint.clone();
-  let db_user = cli.db_config.db_user.clone();
-  let db_password = cli.db_config.db_password.clone();
-  let db_namespace = cli.db_config.db_namespace.clone();
-  let db_name = cli.db_config.database.clone();
-  let db_auth_type = cli.db_config.db_auth_type.clone();
-
-  let mut config = config::Config::builder()
-    // No set_override_option here because the From<ROSCLIConfig> for IndexMap<String,String> trait is
-    // implemented in such a way that None values are never written (no empty string of course)
-    .set_override("routeros_authentication", routeros_auth)?
-    .set_override_option("dns.provider", cli.provider.clone())?; // Will change on adding more!;
-
-  // cli.provider_auth.as_ref().and_then(|auth| {
-  //   if auth.api_token_credentials.len() > 0 {
-  //     config = config.set_override("dns.auth.type", "api_token").unwrap()
-  //       .set_override("zones", Provider::parse_auth(&auth.api_token_credentials).into()).unwrap();
-  //   } else {
-  //     auth.global_api_key_credentials.and_then(|key_credentials| {
-  //       let (email, key) = Provider::parse_auth(&[key_credentials]).;
-  //       config = config.set_override("dns.auth.type", "global_api_key").unwrap()
-  //         .set_override("email", .into()).unwrap();
-  //       Some(providers::AuthType::GlobalApiKey(Provider::parse_auth(&[auth.global_api_key_credentials.unwrap()])))
-  //     })
-  //   }
-  // });
-
-  config = config
-    // .set_override_option("dns.auth", cloudflare_auth)?
+  let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)
+    .map_err(|error| ConfigError::Message(format!("Unable to parse CLI mappings: {error}")))?;
+  let mut config = Config::builder()
+    .set_override("routeros_authentication", IndexMap::from(&cli.ros_config))?
+    .set_override_option("dns.provider", cli.provider.clone())?
+    .set_override_option("dns.endpoint", cli.dns_endpoint.clone())?
     .set_override_option(
       "annotations_support",
-      cli.ros_config.ignore_annotations.and_then(|b| Some(!b)),
+      cli.ros_config.ignore_annotations.map(|v| !v),
     )?
     .set_override_option("loop", cli.r#loop)?
-    // .set_override_option("config_file", cli.config_file.clone())?
-    .set_override_option("log_level", cli.log_level.and_then(|l| Some(l.as_str())))?
-    .set_override_option("database.type", db_type.and_then(|l| Some(l.to_string())))?
-    .set_override_option("database.user", db_user)?
-    .set_override_option("database.endpoint", db_endpoint)?
-    .set_override_option("database.password", db_password)?
-    .set_override_option("database.namespace", db_namespace)?
-    .set_override_option("database.name", db_name)?
-    .set_override_option("database.auth_type", db_auth_type)?;
-
+    .set_override_option("strict", cli.strict)?
+    .set_override_option("priority_fallback", cli.priority_fallback)?
+    .set_override_option("log_level", cli.log_level.map(|level| level.as_str()))?
+    .set_override_option(
+      "database.type",
+      cli.db_config.db_type.as_ref().map(ToString::to_string),
+    )?
+    .set_override_option("database.user", cli.db_config.db_user.clone())?
+    .set_override_option("database.endpoint", cli.db_config.db_endpoint.clone())?
+    .set_override_option("database.password", cli.db_config.db_password.clone())?
+    .set_override_option("database.namespace", cli.db_config.db_namespace.clone())?
+    .set_override_option("database.name", cli.db_config.database.clone())?
+    .set_override_option("database.auth_type", cli.db_config.db_auth_type.clone())?;
+  if cli.force_credentials {
+    config = config.set_override("force_credentials", true)?;
+  }
   Ok((config.build()?, mapping))
 }
 
+/// Read supported process environment variables and environment declarations.
+///
+/// Missing variables contribute no override. The declaration and boolean
+/// readers reject invalid Unicode and malformed values rather than converting
+/// them to omission. Boolean spellings are Rust's `true`/`false`, not shell
+/// conventions such as `yes` or `1`. Other string options use `std::env::var`
+/// with `.ok()`, so this function is not a blanket validator of every variable.
+///
+/// Tests exercise the same loading logic with a local environment lookup,
+/// without mutating process-global variables or spawning the executable.
 pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
-  let all_vars = std::env::vars();
-  let sensitive_vars = [
-    "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
-    "DNS_PROVIDER_API_TOKEN_MAPPING",
-    "ROUTEROS_PASSWORD",
-    "DATABASE_PASSWORD",
-  ];
-  let config_vars: [&str; 16] = [
-    "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
-    "DNS_PROVIDER_API_TOKEN_MAPPING",
-    "ROUTEROS_ENDPOINT",
-    "ROUTEROS_USER",
-    "ROUTEROS_PASSWORD",
-    "DATABASE_ENDPOINT",
-    "DATABASE_USER",
-    "DATABASE_PASSWORD",
-    "DATABASE_NAMESPACE",
-    "DATABASE_NAME",
-    "DATABASE_AUTH_TYPE",
-    "DATABASE_TYPE",
-    "IGNORE_ANNOTATIONS",
-    "LOG_LEVEL",
-    "CONFIG_FILE",
-    "INTERFACE_MAPPING",
-  ];
-  log::trace!(
-    "Found environment variables {:#?}",
-    all_vars
-      .into_iter()
-      .filter(|(k, _)| config_vars.contains(&k.as_str()))
-      // .map(|(k, _)| format!("Found {k} environment variable."))
-      .map(|(k, v)| {
-        if sensitive_vars.contains(&k.as_str()) {
-          format!("{k}: ****")
-        } else {
-          format!("{k}: {v}")
-        }
-      })
-      .collect::<Vec<String>>()
-      .join(", ")
-  );
+  from_env_with(&|key| std::env::var(key))
+}
 
-  let env_domain_mappings = std::env::var("INTERFACE_MAPPING").ok();
-  let mapping = if let Some(env_domain_mappings) = env_domain_mappings {
-    let env_domain_mappings = env_domain_mappings;
-    let split: Vec<String> = env_domain_mappings.split(',').map(String::from).collect();
-    parse_interface_mapping(&split, Source::Env)
-            .map_err(|e| ConfigError::Message(format!("Unable to parse mappings from INTERFACE_MAPPINGS environment variable with content '{env_domain_mappings}': {e}", )))?
-  } else {
-    HashMap::new()
+fn from_env_with(
+  env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+) -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
+  let mapping = match env("INTERFACE_MAPPING") {
+    Ok(mapping) => parse_interface_mapping(&[mapping], Source::Env).map_err(|error| {
+      ConfigError::Message(format!("Unable to parse INTERFACE_MAPPING: {error}"))
+    })?,
+    Err(std::env::VarError::NotPresent) => HashMap::new(),
+    Err(_) => {
+      return Err(ConfigError::Message(
+        "INTERFACE_MAPPING is not valid Unicode".into(),
+      ));
+    }
   };
-
-  let database_endpoint = std::env::var("DATABASE_ENDPOINT").ok();
-  let database_user = std::env::var("DATABASE_USER").ok();
-  let database_password = std::env::var("DATABASE_PASSWORD").ok();
-  let database_namespace = std::env::var("DATABASE_NAMESPACE").ok();
-  let database_name = std::env::var("DATABASE_NAME").ok();
-  let database_auth_type = std::env::var("DATABASE_AUTH_TYPE").ok();
-  let database_type = std::env::var("DATABASE_TYPE").ok();
-
-  let annotations_support = parse_boolean_env("IGNORE_ANNOTATIONS")?.and_then(|v| Some(!v)); // Negate for adding support
-  let r#loop = parse_boolean_env("LOOP")?;
-
   let config = Config::builder()
-    .set_override_option("log_level", std::env::var("LOG_LEVEL").ok())?
+    .set_override_option("dns.provider", env("DNS_PROVIDER").ok())?
+    .set_override_option("dns.endpoint", env("DNS_ENDPOINT").ok())?
+    .set_override_option("log_level", env("LOG_LEVEL").ok())?
     .set_override_option(
       "routeros_authentication.routeros_endpoint",
-      std::env::var("ROUTEROS_ENDPOINT").ok(),
+      env("ROUTEROS_ENDPOINT").ok(),
     )?
     .set_override_option(
       "routeros_authentication.routeros_user",
-      std::env::var("ROUTEROS_USER").ok(),
+      env("ROUTEROS_USER").ok(),
     )?
     .set_override_option(
       "routeros_authentication.routeros_password",
-      std::env::var("ROUTEROS_PASSWORD").ok(),
+      env("ROUTEROS_PASSWORD").ok(),
     )?
-    // .set_override_option(
-    //   "dns.provider",
-    //   whatever_cloudflare_auth_config
-    //     .as_ref()
-    //     .and_then(|_| Ok(Some("Cloudflare")))
-    //     .ok(),
-    // )? // Will change on adding more!
-    // .set_override_option(
-    //   "dns.auth",
-    //   whatever_cloudflare_auth_config.ok(),
-    // )?
-    .set_override_option("annotations_support", annotations_support)?
-    .set_override_option("loop", r#loop)?
-    .set_override_option("database.type", database_type)?
-    .set_override_option("database.user", database_user)?
-    .set_override_option("database.endpoint", database_endpoint)?
-    .set_override_option("database.password", database_password)?
-    .set_override_option("database.namespace", database_namespace)?
-    .set_override_option("database.name", database_name)?
-    .set_override_option("database.auth_type", database_auth_type)?;
-  //.set_override_option("config_file", std::env::var("CONFIG_FILE").ok())?;
-
+    .set_override_option(
+      "annotations_support",
+      parse_boolean_env("IGNORE_ANNOTATIONS", env)?.map(|v| !v),
+    )?
+    .set_override_option("loop", parse_boolean_env("LOOP", env)?)?
+    .set_override_option("strict", parse_boolean_env("STRICT", env)?)?
+    .set_override_option("priority_fallback", parse_boolean_env("PRIORITY_FALLBACK", env)?)?
+    .set_override_option("database.type", env("DATABASE_TYPE").ok())?
+    .set_override_option("database.user", env("DATABASE_USER").ok())?
+    .set_override_option("database.endpoint", env("DATABASE_ENDPOINT").ok())?
+    .set_override_option("database.password", env("DATABASE_PASSWORD").ok())?
+    .set_override_option(
+      "database.namespace",
+      env("DATABASE_NAMESPACE").ok(),
+    )?
+    .set_override_option("database.name", env("DATABASE_NAME").ok())?
+    .set_override_option(
+      "database.auth_type",
+      env("DATABASE_AUTH_TYPE").ok(),
+    )?;
   Ok((config.build()?, mapping))
 }
 
-/// Parses the database configuration in input and ouptuts the computed on after applying some logics
-/// 1. The user can only input "internal" or "external" as database_type (internal-default is allowed as default value)
-/// 2. Checks if the input database_type is consistent with the provided data (data has precedence over database_type: if the user didn't set database_type but provided external auth data database_type becomes "external"
-/// 3. Makes sure that if the user explicitly set database_type to internal, then no auth data is provided
-/// 4. If the user provided a database_auth_type, it tries to build a DBAuthType independently. If the constructed one is < than the one the user requested, it fails because there's not enough information to perform it
-/// 5. If the user didn't provide any hint about the authentication type, the computed one will be used
-/// It is possible for the user to specify more data than requested by the auth method, additional data will be used as configuration:
-/// If the user specifies `root` as an auth type (which only needs user and password), but also provides a database, then a namespace with a default name will be created and, inside it, a database with the name provided by the user.
+/// Select storage mode and validate the requested SurrealDB login scope.
+///
+/// Input is the already merged `database` table, with string keys `type`,
+/// `endpoint`, `user`, `password`, `namespace`, `name`, and `auth_type`.
+/// The returned copy preserves supplied values and replaces `type` and, for
+/// external storage, `auth_type` with the selected choices. No connection,
+/// sign-in, schema inspection or default namespace/database creation occurs.
+///
+/// # Storage selection
+///
+/// `internal-default` means memory was implicit. Presence of **any** endpoint,
+/// user, password, namespace, database name or authentication scope changes that
+/// choice to `external`; empty strings still count as supplied values.
+/// The same options conflict with an explicit `internal` request.
+/// With no hints, the implicit default becomes `internal`.
+/// An explicit external request with no external options is rejected.
+///
+/// In particular, `--db-auth-type namespace` is an external-authentication
+/// request, not an instruction that may be ignored while using memory. Without
+/// the other required data it fails validation.
+///
+/// # Login scope
+///
+/// All external scopes require a username and password. Inference uses the
+/// names the user actually supplied, before data-location defaults:
+///
+/// | Namespace supplied | Database supplied | Inferred scope |
+/// | --- | --- | --- |
+/// | No | No or yes | Root |
+/// | Yes | No | Namespace |
+/// | Yes | Yes | Database |
+///
+/// A database name without its namespace cannot identify a database-scoped
+/// login. An explicit scope wins if its required names exist: requesting root
+/// with both names is valid, while requesting database scope without both is
+/// not. The scope ordering on [`DBAuthType`] implements this check by rejecting
+/// **requested < inferred**, where narrower scopes sort first. It is not an
+/// attempt to authenticate using several mechanisms until one succeeds.
+///
+/// # What the connection step still checks
+///
+/// [`crate::db::from_config`] requires an endpoint for external storage, signs
+/// in using the selected scope, and then selects the data location. It defaults
+/// missing selection names to `ddns`; these defaults do not satisfy the names
+/// needed for namespace/database-scoped authentication. For example, root
+/// credentials plus `name=mydns` select `ddns/mydns` after root sign-in.
+///
+/// Presence here is not a guarantee that credentials are nonempty, valid at the
+/// server, authorized to create schema, or appropriate for the chosen account.
+/// No DNS-provider credential continuity check happens here.
+///
+/// # Errors and precondition
+///
+/// Unknown mode/scope values, explicit-internal conflicts, absent external
+/// credentials and insufficient names return [`ConfigError`]. The merged
+/// input must contain `type`, as installed by [`defaults`]; violating that
+/// caller precondition panics. Endpoint validity and server failures are the
+/// connection layer's responsibility.
+///
+/// See the [database guide](../../../operator-guide.html#database-authentication)
+/// for complete root/namespace/database examples and failure cases.
 pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<String, String>> {
   let mut db_type = config
     .get("type")
-    .as_ref()
     .expect("`database.type` should have a default value in the configuration!")
-    .to_string(); // Clap defaults to "internal-default"
+    .to_string(); // Configuration defaults retain whether memory was explicitly requested.
   if !["internal", "internal-default", "external"].contains(&db_type.as_str()) {
     return Err(ConfigError::Message(format!(
       "Bad value `{db_type}` for the --db-type option or the DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]"
@@ -367,14 +392,14 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
   let db_password = config.get("password");
   let db_name = config.get("name");
   let db_namespace = config.get("namespace");
-  let db_auth_type = config.get("auth_type");
 
   // If any of this is true the user should be requesting an external DB config
   let auth_type_external_based_on_data = db_endpoint.is_some()
     || db_user.is_some()
     || db_password.is_some()
     || db_name.is_some()
-    || db_namespace.is_some();
+    || db_namespace.is_some()
+    || config.contains_key("auth_type");
 
   if auth_type_external_based_on_data {
     match db_type.as_str() {
@@ -386,12 +411,10 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
       "external" => { /* Consistent, ok */ }
       _ => unreachable!("There's a check at the beginning of this function!")
     }
-  } else {
-    if !["internal", "internal-default"].contains(&db_type.as_str()) {
-      return Err(ConfigError::Message(
-        "External database type is set to `external` but no auth data was provided.".to_string(),
-      ));
-    }
+  } else if !["internal", "internal-default"].contains(&db_type.as_str()) {
+    return Err(ConfigError::Message(
+      "External database type is set to `external` but no auth data was provided.".to_string(),
+    ));
   }
 
   // No benefits from having a third option from now on
@@ -446,15 +469,17 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
   Ok(db_config_cloned)
 }
 
+/// Require the configuration tables used by later authentication construction.
+///
+/// This is only a shape check for `routeros_authentication` and `dns.auth`.
+/// It does not validate individual fields, call [`parse_db_config`], check
+/// credentials remotely, or prove a reconciliation cycle can run.
 pub fn check_config(config: &Config) -> Result<()> {
   if config.get_table("routeros_authentication").is_err() {
     log::error!("Unable to get table for routeros_authentication");
     return Err(ConfigError::NotFound("routeros_authentication".to_string()));
   }
 
-  /*
-    THIS will change if new DNS servers are added!
-  */
   if config.get_table("dns.auth").is_err() {
     log::error!("Unable to get table for dns.auth");
     return Err(ConfigError::NotFound("dns.auth".to_string()));
@@ -465,37 +490,15 @@ pub fn check_config(config: &Config) -> Result<()> {
 
 fn parse_boolean_env(
   key: &str,
-) -> core::result::Result<Option<bool>, crate::validators::ValidationError> {
-  if let Some(val) = std::env::var(key).ok() {
-    let parsed = val.parse::<bool>().map_err(|_| {
-      validators::ValidationError::InvalidString(format!(
-        "Cannot parse {val} as bool for environment variable {key}"
+  env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+) -> Result<Option<bool>> {
+  match env(key) {
+    Ok(value) => value.parse().map(Some).map_err(|_| {
+      ConfigError::Message(format!(
+        "Cannot parse {value} as bool for environment variable {key}"
       ))
-    })?;
-    // Negating!!
-    Ok(Some(parsed))
-  } else {
-    Ok(None)
+    }),
+    Err(std::env::VarError::NotPresent) => Ok(None),
+    Err(_) => Err(ConfigError::Message(format!("{key} is not valid Unicode"))),
   }
 }
-
-#[derive(Debug)]
-pub enum Error {
-  InvalidCloudflareGlobalApiKeyError,
-  InvalidCloudflareApiTokenError,
-  InvalidEmailError,
-  InvalidCloudflareZoneIdError,
-}
-
-impl Display for Error {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match self {
-      Error::InvalidCloudflareGlobalApiKeyError => write!(f, "Invalid Cloudflare API key"),
-      Error::InvalidCloudflareApiTokenError => write!(f, "Invalid Cloudflare API token"),
-      Error::InvalidEmailError => write!(f, "Invalid email"),
-      Error::InvalidCloudflareZoneIdError => write!(f, "Invalid zone ID"),
-    }
-  }
-}
-
-impl std::error::Error for Error {}

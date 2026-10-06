@@ -1,8 +1,6 @@
 use crate::validators;
 use config::ConfigError;
-use lazy_static::lazy_static;
 use regex::Regex;
-use std::fmt::{Debug, Display, Formatter};
 use std::sync::LazyLock;
 use thiserror::Error;
 
@@ -14,12 +12,12 @@ static MAPPING_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r".+:[^<]+")
 
 pub fn validate_email(email: &str) -> Result<(), ValidationError> {
   if EMAIL_REGEX.is_match(email) {
-    return Ok(());
+    Ok(())
   } else {
-    return Err(ValidationError::InvalidString(format!(
+    Err(ValidationError::InvalidString(format!(
       "Invalid email: {}",
       email
-    )));
+    )))
   }
 }
 
@@ -48,10 +46,7 @@ pub enum ValidationError {
 
 impl From<ValidationError> for ConfigError {
   fn from(value: validators::ValidationError) -> Self {
-    ConfigError::Message(format!(
-      "Unable to parse configuration: {}",
-      value.to_string()
-    ))
+    ConfigError::Message(format!("Unable to parse configuration: {}", value))
   }
 }
 
@@ -61,13 +56,14 @@ pub mod domains {
   use std::sync::LazyLock;
 
   static DOMAIN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,6}$").unwrap()
+    Regex::new(r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$").unwrap()
   });
 
   /**
     This check needs to run after authentication hashmaps (maps between zones and whatever authentication medium is provided) have been filled:
     - `requested_domains` are those domains the user wants to manage via this application, they come from the mappings, not AUTH mappings
     - `authenticated_zones` are zones for which a valid or invalid authentication (not yet known) is present, they come from AUTH mappings
+
     In order for this check to pass ALL the domains need to have a matching authenticated zone; this will prevent an authentication error but, most importantly, gives the user a clear feedback on the problem answering the question "Can you authenticate against the provider for all the zones you need to manage your domains?".
   */
   pub fn have_auth_for_domains(
@@ -77,9 +73,8 @@ pub mod domains {
     // let requested_domains: Vec<&str> = mappings.values().flatten().map(|d| d.name()).collect();
 
     for domain in requested_domains {
-      if let None = best_zone_for_domain(domain, &authenticated_zones)? {
+      if best_zone_for_domain(domain, authenticated_zones)?.is_none() {
         return Ok(false);
-      } else {
       }
     }
     Ok(true)
@@ -108,8 +103,7 @@ pub mod domains {
   }
 
   fn is_valid_label(label: &str) -> bool {
-    !label.is_empty()
-      && !(label.starts_with('-') || label.ends_with('-'))
+    !(label.is_empty() || label.starts_with('-') || label.ends_with('-'))
       && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
       && label.len() <= 63
   }
@@ -140,7 +134,10 @@ pub mod domains {
     }
 
     if !DOMAIN_REGEX.is_match(domain) {
-      return Err(ValidationError::InvalidDomain(domain.to_string(), r"Domain does not match regex `^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,6}$`".to_string()));
+      return Err(ValidationError::InvalidDomain(
+        domain.to_string(),
+        "Invalid fully qualified domain name".to_string(),
+      ));
     }
 
     Ok(())

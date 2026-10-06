@@ -1,10 +1,32 @@
-//! A client to update DNS records without relying on routes
+//! Read-only RouterOS-to-DNS reconciliation with persisted current state.
+//!
+//! # Read the process, then the contract
+//!
+//! The [operator guide](../../operator-guide.html) explains configuration,
+//! worked source merges, authentication, reports and recovery.
+//! The [architecture guide](../../architecture.html) follows startup and a
+//! complete cycle, including the reasons for separating declarations, desired
+//! state and observed records. This API reference repeats enough context to
+//! explain each module on its own, then gives its exact contracts and limits.
+//!
+//! ## Reading map
+//!
+//! - [`db`]: storage ownership, schema compatibility, transactions, credential
+//!   fingerprints, and the database serialization adapters.
+//! - [`ddns::state`]: declarations, desired state, observed values, and current
+//!   snapshots, including field meanings and validation limits.
+//! - [`ddns`]: controller, reader, and reporting APIs.
+//! - [`configuration`]: application configuration and declaration-source priority.
+//! - [`dns`]: DNS read-client contracts and provider implementations.
+//! - [`routeros`]: RouterOS authentication, interface/address values, and reads.
+//!
+//! Generate with `just docs` inside `nix develop` to include the
+//! private helpers used by maintainers. For working links in both directions,
+//! follow the [combined documentation build](../../development.html#documentation):
+//! it copies the Cargo API output under `docs/generated/`. The
+//! [documentation index](../../index.html) maps first-phase decisions to
+//! explanations; API listings alone are not a complete account of the design.
 
-use std::fmt::{Debug, Display};
-use std::str::FromStr;
-
-mod error;
-pub(crate) use error::AppError;
 pub mod configuration;
 pub mod db;
 pub mod ddns;
@@ -12,22 +34,13 @@ mod parser;
 pub mod routeros;
 mod utils;
 pub mod validators;
-// pub use dns::DNSClient;
-// pub use dns::DNSClientError;
 
 pub use utils::StringMapping;
 
 pub mod dns;
 
-// pub use cloudflare::{
-//   api,
-//   auth::{CloudflareAuth, CloudflareAuthType},
-//   CloudFlareClient, CloudflareCliCconfig,
-// };
 pub use configuration::cli::CLIConfig;
 
 pub const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
 pub const CLOUDFLARE_AUTH_GLOBAL_API_KEY: &str = "global_api_key";
 pub const CLOUDFLARE_AUTH_API_TOKEN: &str = "api_token";
-
-pub type Result<T> = core::result::Result<T, AppError>;

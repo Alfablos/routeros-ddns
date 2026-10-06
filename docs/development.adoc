@@ -11,12 +11,13 @@ Run the commands below from the repository root.
 ----
 cargo build
 cargo clippy --all-targets -- -D warnings
-cargo test --test storage --test reconciliation --test cli
+cargo test
 ----
 
 These automated tests need no live credentials or external services.
 Each test owns its data and controls its readers; a passing run must not depend on the operator's exported credentials or another test's database.
-The storage tests cover persistence and database reuse; reconciliation tests exercise finite cycles with isolated storage; CLI tests exercise the real executable with controlled HTTP responses.
+Configuration tests construct CLI structs and call the real assembly with a local environment lookup; config-dump tests call serialization/redaction directly.
+The storage tests cover persistence and database reuse; reconciliation tests exercise finite cycles with isolated storage; the remaining CLI tests exercise reconciliation output and HTTP requests through the executable.
 
 [#testing-strategy]
 == What the tests prove, and why
@@ -31,6 +32,10 @@ Keep the individual layers' responsibilities visible:
 |===
 |Boundary |What to assert |What it cannot prove alone
 
+|`src/configuration/tests.rs` and the test module in `src/main.rs`
+|CLI/environment precedence, explicit values versus omission, source declarations, provider authentication/conflicts, DB mode/scope inference, invalid inputs and config-dump redaction.
+|Clap argument parsing, remote credential permissions or database connectivity.
+
 |`tests/reconciliation.rs`
 |Source merge/provenance, omission and explicit values, validation rejection, drift, failure/recovery, restart baselines and retirement across finite cycles.
 |Whether the concrete HTTP client uses only GET, or whether a real RouterOS response is decoded correctly.
@@ -40,7 +45,7 @@ Keep the individual layers' responsibilities visible:
 |Whether the executable constructs the right clients or explains results correctly.
 
 |`tests/cli.rs`
-|Actual process exit/output and authenticated HTTP requests against controlled local endpoints, including provider methods and startup configuration errors.
+|Actual reconciliation exit/output and authenticated HTTP requests against controlled local endpoints, including provider methods and competing declarations.
 |Production TLS trust, Cloudflare permissions, every pagination/error payload, or an external server's authentication setup.
 
 |`scripts/smoke_readonly.py`
@@ -54,7 +59,12 @@ For restart tests, keep the same test database connection/state and construct a 
 
 Test consumer-visible behavior, not SQL text, private field layout, internal forwarding/call order, or exact human-readable wording. For example, an invalid cycle should leave the last accepted snapshot unchanged; a missing provider record should produce a create proposal without any provider mutation; a changed requested comment should produce the right field difference. These survive ordinary internal refactoring and catch plausible operator-visible regressions.
 
-The DB-authentication regression exercises the real CLI: an explicit scope from CLI or environment must not silently choose memory, and explicit memory plus a scope must fail before RouterOS/provider observations. Do not replace it with a test of the single boolean expression used to detect external hints.
+The DB-authentication regression now constructs CLI structs, assembles them with controlled environment values, and validates the resulting database configuration: a scope from either source must not silently choose memory, and explicit memory plus an external hint must fail.
+Configuration tests supply values through the same lookup used by the production loader and Cloudflare credential parser. They do not call `set_var`/`remove_var`, spawn the executable, or use the operator's environment.
+The config-dump test checks that ordinary settings survive while global keys, zone tokens, passwords and URL credentials disappear; it does not pin human-readable replacement text.
+
+Run just these tests with `cargo test --lib configuration::tests` and `cargo test --bin rosddns`.
+This migration is tracked by https://antoniogalanti.atlassian.net/browse/RD-21[RD-21]. The remaining reconciliation subprocess tests and Python smoke runner are unchanged here; their direct-Rust replacement belongs to https://antoniogalanti.atlassian.net/browse/RD-22[RD-22].
 
 Finite-cycle tests pass refresh requests explicitly and avoid real-time sleeps. They should be deterministic and safe to run together. The supplemental smoke script intentionally uses the executable's actual cadence; its deadlines detect a stuck process rather than establish timing guarantees.
 

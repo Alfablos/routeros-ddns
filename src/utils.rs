@@ -1,7 +1,6 @@
 use crate::validators;
-use config::ConfigError;
 use serde::Deserialize;
-use std::{fmt::Write, str::FromStr};
+use std::str::FromStr;
 
 pub struct StringMapping<'s> {
   key: &'s str,
@@ -43,24 +42,3 @@ where
   let s = String::deserialize(deserializer)?;
   bool::from_str(&s).map_err(serde::de::Error::custom)
 }
-
-pub fn report_err<E: std::error::Error>(error: E) -> String {
-  let mut error_src = error.source();
-  let mut s = format!("{}", error);
-
-  while let Some(src) = error_src {
-    let _ = write!(s, "\n\ncaused by: {}", src);
-    error_src = src.source();
-  }
-
-  s
-}
-
-pub fn ipversion_to_type(v: u8) -> String {
-  match v {
-    4 => "A".into(),
-    6 => "AAAA".into(),
-    _ => unreachable!("IP version cannot be other than 4 and 6!"),
-  }
-}
-

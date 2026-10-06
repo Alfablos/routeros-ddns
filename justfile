@@ -213,6 +213,33 @@ run-cli-simple:
     --database-name {{ database_name }} \
     --log-level debug
 
+run-cli-internal-noloop:
+  #!/usr/bin/env bash
+  set -euxo pipefail
+  unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
+  unset CLOUDFLARE_API_TOKEN_MAPPING
+  unset ROUTEROS_USER
+  unset ROUTEROS_PASSWORD
+  unset ROUTEROS_ENDPOINT
+  unset DATABASE_ENDPOINT
+  unset DATABASE_USER
+  unset DATABASE_PASSWORD
+  unset DATABASE_NAMESPACE
+  unset DATABASE_NAME
+  unset DATABASE_AUTH_TYPE
+  unset DATABASE_TYPE
+  unset IGNORE_ANNOTATIONS
+  unset LOG_LEVEL
+  unset CONFIG_FILE
+  unset INTERFACE_MAPPING
+
+  {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
+    --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
+    --dns-provider {{ dns_provider }} \
+    --api-token-credentials {{ cloudflare_api_token_mapping }} \
+    --log-level debug \
+    --loop false
+
 
 run-env:
   {{ run }}
