@@ -104,12 +104,16 @@
               with pkgs;
               [
                 mold
+                llvmPackages.bintools
                 pkg-config
 
                 rustToolchain
                 bacon
+                just
+                pre-commit
                 surrealdb
                 mermaid-cli
+                asciidoctor
 
                 cargo-watch
                 cargo-expand
