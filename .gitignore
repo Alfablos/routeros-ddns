@@ -20,7 +20,7 @@ markdown.html
 node_modules/
 
 # Generated documentation
-docs/**/*.html
+*.html
 docs/generated
 
 # scripts
