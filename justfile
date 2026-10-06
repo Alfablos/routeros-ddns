@@ -29,7 +29,8 @@ database_auth_type := "root"
 
 dns_provider := "cloudflare"
 
-run := "cargo run --package mikrotik-cloudflare --bin mikrotik_ddns"
+run := "cargo run --package routeros_ddns --bin rosddns"
+
 
 default:
   @ just --list
@@ -128,7 +129,7 @@ run-cli:
   unset LOG_LEVEL
   unset CONFIG_FILE
   # unset INTERFACE_MAPPING # Keep this
-  
+
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
     --dns-provider {{ dns_provider }} \
@@ -232,4 +233,9 @@ run-flake:
       -m ether1:test.otherdomain.com \
       -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>"
 
-
+docs:
+  cargo doc --no-deps --document-private-items && \
+  doc_dir="$(cargo metadata --no-deps --format-version 1 | jq -r '.target_directory')/doc" && \
+  rm -rf docs/generated && mkdir -p docs/generated && \
+  cp -a "$doc_dir/." docs/generated/
+  asciidoctor README.adoc docs/*.adoc
