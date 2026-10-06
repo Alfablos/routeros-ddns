@@ -1,0 +1,95 @@
+= Documentation
+:toc:
+
+Start with the operator guide to run the application, the architecture guide to follow its decisions and data flow, or the contributor guide to verify and change it.
+These guides and Rustdoc describe the same application at different depths. A short summary may appear in both; the links should make the next level of detail easy to find.
+
+== Reading paths
+
+* xref:../README.adoc[Project overview and quick start]
+* xref:operator-guide.adoc[Operator guide] — inputs, complete source-merging examples, validation, authentication, reports, polling and troubleshooting.
+* xref:architecture.adoc[Architecture and reconciliation decisions] — why the state is separated, startup and cycle order, failure handling, persistence and provider-read responsibilities.
+* xref:development.adoc[Contributor guide] — testing decisions, automated checks, actual CLI smoke runs and the combined documentation build.
+* link:flow.svg[Sequence diagram] — a compact view of the runtime flow; link:basic_flow.md[Mermaid source].
+* link:generated/routeros_ddns/index.html[Generated library documentation] and link:generated/rosddns/index.html[generated executable documentation].
+
+The generated API links require the xref:development.adoc#documentation[combined documentation build].
+Run `just docs` inside `nix develop`: this index is rendered as `docs/index.html`, with API documentation under `docs/generated/`, so guide -> API -> guide navigation works without a hardcoded checkout path.
+
+== First-phase decision coverage
+
+This table replaces the earlier three-item list, which understated the missing explanations by counting brief mentions as sufficient coverage.
+Each row now has a process explanation and a more detailed implementation contract. The scope is the read-only first phase, not every long-term idea in the discussion notes.
+
+[cols="2,3,3"]
+|===
+|Question |Guide and example |Detailed contract
+
+|How do ordinary options differ from record declarations?
+|xref:operator-guide.adoc#configuration-sources[Configuration sources] and xref:architecture.adoc#startup[startup]
+|link:generated/routeros_ddns/configuration/index.html[`configuration`] and link:generated/routeros_ddns/configuration/fn.parse.html[`parse`]
+
+|How are fields merged, retained and restored after annotation changes?
+|xref:operator-guide.adoc#source-merging[Three-source merge and fallback]
+|link:generated/routeros_ddns/ddns/fn.merge_declarations.html[`merge_declarations`] and link:generated/routeros_ddns/ddns/state/index.html[state models]
+
+|What does strict mode reject, and what keeps polling?
+|xref:operator-guide.adoc#strict-mode[Mode table] and xref:architecture.adoc#validation[validation versus unavailable observations]
+|link:generated/routeros_ddns/ddns/struct.CycleOptions.html[`CycleOptions`], link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`poll`] and link:generated/rosddns/fn.main.html[`main`]
+
+|How are database type and login scope selected?
+|xref:operator-guide.adoc#database-authentication[Inference, overrides and complete commands]
+|link:generated/routeros_ddns/configuration/fn.parse_db_config.html[`parse_db_config`], link:generated/routeros_ddns/db/enum.DBAuthType.html[`DBAuthType`] and link:generated/routeros_ddns/db/fn.from_config.html[`from_config`]
+
+|What does credential replacement mean for retained state?
+|xref:operator-guide.adoc#credential-continuity[Credential continuity] and xref:architecture.adoc#storage[storage ownership]
+|link:generated/routeros_ddns/db/trait.Store.html#tymethod.check_credentials[`Store::check_credentials`] and link:generated/routeros_ddns/ddns/state/struct.CredentialMetadata.html[`CredentialMetadata`]
+
+|How do restart, removal and failed observations differ?
+|xref:architecture.adoc#observation-lifecycle[Annotation baselines and retirement] and xref:operator-guide.adoc#polling-recovery[recovery examples]
+|link:generated/routeros_ddns/ddns/struct.DDNSController.html[`DDNSController`] and link:generated/routeros_ddns/ddns/state/struct.Observation.html[`Observation`]
+
+|When is state accepted and persisted?
+|xref:architecture.adoc#cycle[Finite cycle] and xref:architecture.adoc#storage[snapshot storage]
+|link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`poll`], link:generated/routeros_ddns/db/trait.Store.html[`Store`] and link:generated/routeros_ddns/db/struct.SurrealStore.html[`SurrealStore`]
+
+|Why can an unapplied update stop printing without becoming unchanged?
+|xref:operator-guide.adoc#reports[Report examples] and xref:architecture.adoc#reporting[classification versus rendering]
+|link:generated/routeros_ddns/ddns/struct.CycleReport.html#method.render[`CycleReport::render`] and link:generated/rosddns/fn.main.html[loop recovery]
+
+|How are provider zones, pages, records and errors handled?
+|xref:architecture.adoc#provider-reads[Read-client responsibilities] and xref:operator-guide.adoc#transport-security[transport limits]
+|link:generated/routeros_ddns/dns/trait.DNSClient.html[`DNSClient`], link:generated/routeros_ddns/dns/providers/cloudflare/client/struct.CloudFlareClient.html[`CloudFlareClient`] and link:generated/routeros_ddns/routeros/client/struct.ROSClient.html[`ROSClient`]
+
+|What does a configuration dump prove?
+|xref:operator-guide.adoc#dump-config[Dump contents, redaction and validation limits]
+|link:generated/rosddns/fn.dump_config.html[`dump_config`] and link:generated/rosddns/fn.redact_config.html[`redact_config`]
+
+|Why use these test boundaries?
+|xref:development.adoc#testing-strategy[Testing strategy] and xref:development.adoc#smoke-check[actual CLI smoke]
+|link:generated/routeros_ddns/db/trait.Store.html[`Store`] and link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[finite-cycle contract]
+|===
+
+== Where explanations belong
+
+The operator guide must explain what happens, why the choice matters, how to configure it and how to recognize failure. A reader should not need to reverse-engineer an implementation function to choose database authentication.
+The architecture guide connects modules and explains decisions such as application-owned policy, atomic snapshots and current-run annotation baselines.
+Rustdoc repeats the relevant rule, then specifies arguments, fields, validation ownership, state transitions, error behavior, representation and limits.
+The contributor guide explains how to verify those contracts and why its tests use those boundaries.
+
+Keep long implementation detail close to its code, but do not use that rule to remove the short explanation that makes a guide usable. For example, both the database guide and `parse_db_config` document scope inference: one provides complete commands and failure cases, the other defines the input/output contract and how explicit names affect selection.
+Update both explanations when behavior changes and check their links in the combined rendered documentation.
+
+== Missing Documentation
+
+The gaps identified by this first-phase audit are addressed by the explanations mapped above, including the previously listed controller contracts, report comparison/recovery, and Cloudflare read implementation.
+This is not a claim that every future feature or every production deployment has documentation and proof.
+New gaps should identify the specific unanswered question, its decision source, the relevant guide/API page and whether the problem is missing explanation, incorrect wording or unimplemented behavior.
+
+=== Decisions that remain future work
+
+Provider writes, deletion authorization/retries, history/housekeeping, migration, multiple writers/providers, IPv6 and a full rate-limit/backoff subsystem are outside this phase. Their current limits are explained in xref:operator-guide.adoc#limitations[the operator guide] and xref:architecture.adoc#current-scope[the architecture scope].
+The known RouterOS certificate-verification bypass remains tracked by https://antoniogalanti.atlassian.net/browse/RD-18[RD-18]; documentation and a ticket are not a fix.
+The xref:development.adoc#testing-strategy[testing guide] explicitly lists what the current fixtures do not prove.
+
+Decision provenance and superseded historical descriptions are explained in xref:architecture.adoc#decisions[the decision map]. The parent epic https://antoniogalanti.atlassian.net/browse/RD-9[RD-9] remains the boundary for this read-only increment.

@@ -1,10 +1,42 @@
 = RouterOS DDNS
+:doc-guides: docs
 
-A tool for seamlessly syncing your RouterOS interfaces' IP address with A/AAAA records in your DNS provider via simple annotations (comments). It can be launched as a one-shot sync or as a service running anywhere, including your MikroTik routerboard if it supports containers.
+A read-only DDNS reconciler for RouterOS-managed interfaces and Cloudflare DNS records. It reads record declarations from RouterOS interface annotations, the command line, and the environment; observes real RouterOS interface addresses and Cloudflare records; and continuously reports what *would* change. Proposed creates and updates are labeled `unapplied` and are never sent to Cloudflare: the provider is only ever read.
 
-[!WARNING]
-> The project is undergoing heavy refactoring and is **not** production-ready.
+image::{doc-guides}/flow.svg[Read-only reconciliation flow]
 
+[WARNING]
+This is an in-progress refactoring checkpoint, not a production-ready sync tool. It deliberately does **not** write to DNS providers, evaluate or execute deletions, keep change history, migrate old databases, or support IPv6.
 
+RouterOS HTTPS certificate verification is currently disabled; HTTPS alone does not protect against an impersonated router. See xref:{doc-guides}/operator-guide.adoc#transport-security[transport security] before supplying credentials.
 
+== How it works
 
+* Declarations come from RouterOS annotations (comments), `--mapping` flags, and environment variables, merged per field by priority (annotation > CLI > environment) with strict-mode and fallback rules.
+* Polling reads RouterOS interfaces/addresses and periodically refreshes Cloudflare observations over HTTP GET, compares them with desired state, and persists accepted snapshots.
+* Results are reported as `create (proposed, unapplied)`, `update (proposed, unapplied)`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates.
+* State is kept in an isolated in-memory database by default, or in an external SurrealDB 2.x database that survives restarts. Fresh databases are initialized; compatible databases are reopened; incompatible ones are rejected without modification.
+
+== Quick start
+
+[source,shell]
+----
+cargo run --package routeros_ddns --bin rosddns -- \
+  --routeros-endpoint http://10.0.100.1:8000 \
+  --routeros-user admin --routeros-password secret \
+  --provider cloudflare \
+  --global-credentials "you@example.com:your-api-key" \
+  --mapping "ether1:home.example.com<ttl=300;comment=home>"
+----
+
+== Documentation
+
+Generate the documentation with `just docs` inside `nix develop` (or run `nix develop -c just docs`), then open `README.html`.
+
+Start with xref:{doc-guides}/index.adoc[the documentation index].
+The xref:{doc-guides}/operator-guide.adoc[operator guide] explains configuration, source merging, database authentication, credential continuity, reports and recovery with examples.
+The xref:{doc-guides}/architecture.adoc[architecture guide] follows startup and a complete cycle, including decisions, failure boundaries and storage ownership.
+The xref:{doc-guides}/development.adoc[contributor guide] explains the testing strategy and builds the guides and Rustdoc as one linked documentation set.
+The guides introduce the process and then link to the exact API contracts; Rustdoc repeats useful context and links back.
+
+The xref:{doc-guides}/generated/routeros_ddns/index.html[crate documentation] contains the low-level documentation.

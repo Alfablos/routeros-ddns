@@ -14,3 +14,14 @@
 
 Caddyfile
 markdown.html
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+node_modules/
+
+# Generated documentation
+docs/**/*.html
+docs/generated
+
+# scripts
+scripts

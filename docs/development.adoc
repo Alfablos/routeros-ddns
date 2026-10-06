@@ -1,0 +1,171 @@
+= Contributor Guide
+:toc:
+
+This guide explains how to verify the read-only reconciler, why the tests use their current boundaries, and how to build the guides and API reference as one linked documentation set.
+Start with the xref:operator-guide.adoc[operator guide] for configuration and the xref:architecture.adoc[architecture guide] for startup, the finite cycle and storage ownership. The xref:index.adoc[index] maps decisions to detailed explanations.
+Run the commands below from the repository root.
+
+== Build and automated checks
+
+[source,shell]
+----
+cargo build
+cargo clippy --all-targets -- -D warnings
+cargo test --test storage --test reconciliation --test cli
+----
+
+These automated tests need no live credentials or external services.
+Each test owns its data and controls its readers; a passing run must not depend on the operator's exported credentials or another test's database.
+The storage tests cover persistence and database reuse; reconciliation tests exercise finite cycles with isolated storage; CLI tests exercise the real executable with controlled HTTP responses.
+
+[#testing-strategy]
+== What the tests prove, and why
+
+The primary application boundary is a complete finite reconciliation cycle using a real isolated in-memory SurrealDB and controlled RouterOS/provider readers.
+A test supplies declarations and observations, runs the cycle, and checks both the returned report and state loaded through the storage API.
+This catches failures that a mocked storage call would conceal: omitted settings becoming defaults during serialization, lower-priority declarations disappearing, stale reads becoming successful absence, or a report claiming a state that was never saved.
+
+Keep the individual layers' responsibilities visible:
+
+[cols="1,3,3"]
+|===
+|Boundary |What to assert |What it cannot prove alone
+
+|`tests/reconciliation.rs`
+|Source merge/provenance, omission and explicit values, validation rejection, drift, failure/recovery, restart baselines and retirement across finite cycles.
+|Whether the concrete HTTP client uses only GET, or whether a real RouterOS response is decoded correctly.
+
+|`tests/storage.rs`
+|Round trips, atomic replacement, fresh/compatible/incompatible opening, retained-state reopening and credential continuity through `Store`.
+|Whether the executable constructs the right clients or explains results correctly.
+
+|`tests/cli.rs`
+|Actual process exit/output and authenticated HTTP requests against controlled local endpoints, including provider methods and startup configuration errors.
+|Production TLS trust, Cloudflare permissions, every pagination/error payload, or an external server's authentication setup.
+
+|`scripts/smoke_readonly.py`
+|The actual continuous process, real polling cadence, quiet/debug/recovery output and provider method boundary; optionally retained external storage.
+|A complete provider integration certification or production deployment readiness.
+|===
+
+The distinction between a controlled reader and a controlled HTTP endpoint matters. A reader returning a canned record can prove how the controller reacts, but cannot prove that the real provider implementation does not send a POST. The CLI tests and smoke script therefore observe methods at the actual HTTP boundary, including when a record is missing, differs, or is no longer managed.
+
+For restart tests, keep the same test database connection/state and construct a new controller. Creating a new empty in-memory database only proves fresh startup, not reopening. A normal production in-memory run remains stateless across process restarts; test retention does not change that promise.
+
+Test consumer-visible behavior, not SQL text, private field layout, internal forwarding/call order, or exact human-readable wording. For example, an invalid cycle should leave the last accepted snapshot unchanged; a missing provider record should produce a create proposal without any provider mutation; a changed requested comment should produce the right field difference. These survive ordinary internal refactoring and catch plausible operator-visible regressions.
+
+The DB-authentication regression exercises the real CLI: an explicit scope from CLI or environment must not silently choose memory, and explicit memory plus a scope must fail before RouterOS/provider observations. Do not replace it with a test of the single boolean expression used to detect external hints.
+
+Finite-cycle tests pass refresh requests explicitly and avoid real-time sleeps. They should be deterministic and safe to run together. The supplemental smoke script intentionally uses the executable's actual cadence; its deadlines detect a stuck process rather than establish timing guarantees.
+
+This boundary choice follows https://antoniogalanti.atlassian.net/browse/RD-9[RD-9's accepted testing decisions]. Earlier discussion of fake-store application tests is not the delivered primary cycle boundary. See link:generated/routeros_ddns/db/trait.Store.html[`Store`], link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`] and the xref:architecture.adoc#cycle[cycle walkthrough] for the contracts the tests protect.
+
+=== Boundaries still requiring separate evidence
+
+The fixtures do not establish live Cloudflare account permissions, external database user provisioning or certificate trust. The existing HTTP cases do not exhaustively cover every multi-page/malformed Cloudflare response or concrete RouterOS multi-address payload. Do not infer those proofs from a green suite.
+The inherited RouterOS certificate-verification bypass remains tracked by https://antoniogalanti.atlassian.net/browse/RD-18[RD-18], not fixed by this verification strategy.
+
+When changing one of those behaviors, add a case at the highest practical boundary that reproduces the failure: real HTTP decoding for a response-format bug, the storage API for persistence, or a complete cycle for merge/lifecycle behavior. Use a smaller helper-only test only when it exposes an otherwise hard-to-diagnose behavior.
+
+[#smoke-check]
+== Read-only CLI smoke check
+
+Build the executable first with `cargo build`.
+Cargo may use a configured target directory outside the repository, so resolve the binary rather than assuming `target/debug/rosddns`:
+
+[source,shell]
+----
+binary="$(cargo metadata --format-version 1 --no-deps | jq -r '.target_directory')/debug/rosddns"
+python3 scripts/smoke_readonly.py "$binary"
+----
+
+The smoke script drives the real binary against controlled RouterOS/Cloudflare endpoints and verifies that every outgoing provider request is a GET.
+It needs Python 3; the path-resolution command also needs `jq`.
+
+With a dedicated external SurrealDB 2.x test endpoint, also exercise retained-database restart, credential, schema-compatibility, and provider-mismatch scenarios:
+
+[source,shell]
+----
+python3 scripts/smoke_readonly.py "$binary" \
+  --db-endpoint ws://surreal:8000 \
+  --db-user smoke --db-password smoke-password
+----
+
+Use test credentials and a test database service, not production infrastructure.
+This external run supplements the isolated automated suite; it is not required to run that suite.
+
+[#documentation]
+== Build guides and Rustdoc together
+
+The guides introduce the process, decision tables and runnable examples; Rustdoc supplies the exact API, validation, representation and error contracts.
+Short summaries deliberately appear on both sides so an API page makes sense without reconstructing the whole guide.
+The detailed explanations link in both directions instead of forcing readers to choose one documentation system.
+
+=== Requirements and output layout
+
+Enter the Nix development shell so the recipe has the project's Rust toolchain, `just`, Asciidoctor and `jq`.
+No documentation package is added to the application's runtime dependencies.
+From the repository root:
+
+[source,shell]
+----
+nix develop
+just docs
+----
+
+For a noninteractive build, use `nix develop -c just docs`.
+
+The existing justfile evaluates its development environment exports for every recipe. `ROUTEROS_ENDPOINT`, `ROUTEROS_USER`, `ROUTEROS_PASSWORD`, `CLOUDFLARE_GLOBAL_API_KEY_MAPPING`, `CLOUDFLARE_API_TOKEN_MAPPING` and `DATABASE_ENDPOINT` must therefore be set. Empty values suffice for a documentation-only build; no router, provider or database credentials are used by `docs`. Do not use those empty values for application run recipes.
+
+The recipe builds Rustdoc including private items, copies Cargo's documentation output into `docs/generated/`, and renders `README.adoc` and the guides beside their sources.
+Open `README.html` or `docs/index.html` in a browser. The linked tree is:
+
+[source,text]
+----
+README.html
+docs/
+  index.html
+  operator-guide.html
+  architecture.html
+  development.html
+  flow.svg
+  basic_flow.md
+  generated/
+    routeros_ddns/
+      index.html
+      configuration/...
+      db/...
+      ddns/...
+      dns/...
+      routeros/...
+    rosddns/
+      index.html
+----
+
+Cargo's configured target directory can be outside the checkout. The recipe resolves it through `cargo metadata`; published links use `docs/generated/`, not a hardcoded `target/doc` or developer home directory.
+Rebuilding replaces `docs/generated/`; it is generated output, not a place to maintain source documentation.
+
+For an HTTP preview, run `python3 -m http.server --bind 127.0.0.1 8000` from the repository root and open `http://127.0.0.1:8000/README.html`. Stop the server when finished.
+This serves the checkout locally; it is not a deployment or hosting configuration.
+
+[#rustdoc]
+=== API-only builds and private helpers
+
+`cargo doc --no-deps --document-private-items --open` is still useful while editing an API comment. `--document-private-items` includes the merge/report helpers, parser and database serialization adapters that maintainers need to understand.
+Backlinks to guides use the `docs/generated/` layout produced by `just docs`; an API-only Cargo build neither copies that output nor renders AsciiDoc.
+
+The crate landing page links into the implementation modules. Examples of useful detailed entry points are link:generated/routeros_ddns/configuration/fn.parse_db_config.html[database option selection], link:generated/routeros_ddns/ddns/fn.merge_declarations.html[source merging], link:generated/routeros_ddns/ddns/struct.CycleReport.html#method.render[report rendering], and link:generated/routeros_ddns/db/struct.SurrealStore.html[storage].
+The executable has its own link:generated/rosddns/index.html[Rustdoc page] for startup, polling, dump redaction and output recovery.
+
+=== Authoring and verification rules
+
+* Give cross-document destinations explicit AsciiDoc anchors. Use `xref:` between guide source files so Asciidoctor produces HTML links.
+* Guide API links start at `generated/routeros_ddns/` or `generated/rosddns/`. The README uses `xref:{doc-guides}/generated/routeros_ddns/index.html`. Rustdoc links back out of `generated/` to the guide HTML using the number of parent directories appropriate to that module.
+* Use Rustdoc intra-doc links for Rust symbols where possible. Public Rustdoc cannot directly link private implementation items through an intra-doc link; the combined private-item output can still be linked explicitly from guides.
+* Check rendered links and fragments, not merely whether an `.adoc` source file exists. Exercise guide -> function/type -> guide navigation in a browser.
+* Describe implemented behavior separately from a long-term decision or deferred feature. A Jira task's existence does not mean its fix shipped.
+* Keep user-facing Clap help separate from internal API prose. Derive macros interpret doc comments as help metadata; flattened argument groups must not replace the parent command description. Smoke-run `rosddns --help` after changing those docs.
+
+When changing the sequence diagram, edit `docs/basic_flow.md` first and regenerate `docs/flow.svg` with Mermaid CLI, then inspect the rendered image. It summarizes the flow; the xref:architecture.adoc#cycle[cycle explanation] owns the detailed error and publication rules.
+
+Generated HTML and Cargo output are build artifacts, not another set of documentation to edit or commit. A normal source change belongs in AsciiDoc, Mermaid or Rustdoc; rebuild the linked view afterward.
