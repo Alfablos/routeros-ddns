@@ -1,0 +1,706 @@
+//! Application values shared by reconciliation, reporting, and persistence.
+//!
+//! # Why these are separate models
+//!
+//! The user’s declarations, the desired state, and the observed DNS records are separate values.
+//! Keeping them separate lets the application report unapplied changes without
+//! claiming they succeeded, preserve provider settings the user did not request,
+//! and recover from failed reads without confusing failure with record absence.
+//!
+//! | Type | Question it answers | What it must not be treated as |
+//! | --- | --- | --- |
+//! | [`RecordKey`] | Which DNS name and IP version are involved? | A provider-assigned ID or an interface identity. |
+//! | [`Declaration`] | What did one input source explicitly request? | A complete desired record with defaults already filled in. |
+//! | [`DesiredRecord`] | What IP address and settings should the record have? | Evidence that a provider write succeeded. |
+//! | [`ProviderRecord`] | What did the provider return for one record? | A requested setting or an instruction to write it back. |
+//! | [`Observation`] | Was a read successful, unknown, or failed with an optional stale value? | A successful empty result just because no current value is usable. |
+//! | [`RouterSnapshot`] | Which interfaces have usable addresses, and which are unavailable? | Active declarations or a fallback cache of usable targets after failure. |
+//! | [`CurrentState`] | What is the complete current reconciliation snapshot? | An event log, work queue, or history of past cycles. |
+//! | [`CredentialMetadata`] | Which provider credentials have been accepted for this database? | Raw secrets or proof of remote account ownership. |
+//!
+//! # Ownership and validation
+//!
+//! These are owned, serializable values, independent of network clients and
+//! SurrealDB record IDs. Public getters borrow strings/collections where possible.
+//! Constructors and consuming `with_*` methods assemble values; they do not run
+//! reconciliation, perform I/O, or generally validate business rules.
+//!
+//! Parsing validates declarations; the controller rejects duplicate/conflicting
+//! inputs, merges explicitly supplied fields, and resolves current observations.
+//! [`crate::db`] handles storage layout, compatibility, and credential reuse.
+//! The types here can represent intermediate or inconsistent values, so creating
+//! or deserializing a value is not proof that a reconciliation cycle accepted it.
+//! Derived deserialization also bypasses constructor normalization.
+//!
+//! # Presence is part of the request
+//!
+//! Declaration and desired `ttl`, `proxied`, and `comment` values use `Option`
+//! to distinguish omission from an explicit request. `None` means "do not choose
+//! this setting here"; `Some(false)` disables proxying and `Some("")` requests
+//! clearing a comment. For an existing provider record, a setting omitted by all
+//! declarations is preserved, not overwritten with a local default.
+//!
+//! For example, in non-strict priority-fallback mode an annotation supplying only
+//! proxying can combine with a CLI TTL/comment and an environment policy value.
+//! The controller records the supplying [`Source`] separately for each effective
+//! field. It retains the declarations too, so removal of a higher-priority field
+//! can reveal a still-current lower-priority value.
+//!
+//! `NoDelete` follows the same explicit-presence rule in [`Declaration`], but is
+//! a resolved `bool` in [`DesiredRecord`], with `true` used when no declaration
+//! supplies it. It is application policy, not a provider capability or provider
+//! diff. Nothing in these models implements deletion.
+//!
+//! # Lifecycle and persistence
+//!
+//! A successful read produces [`Observation::success`]; a failure produces
+//! [`Observation::failed`] with the caller's last successful value, if any. The
+//! controller must not reuse a stale router address as a valid desired target.
+//! Provider observations remain separate, so a later provider failure can block
+//! comparison while preserving useful last-known record details for reporting.
+//!
+//! The controller assembles a complete [`CurrentState`] and publishes it in
+//! memory only after storage accepts it. A restart reuses observations for
+//! continuity, but old stored declarations are not automatically current input:
+//! CLI/environment and the first successful annotation baseline establish that.
+//! A key no longer requested moves to `unmanaged`; retained provider observations
+//! explain what was left untouched, without creating deletion work.
+//!
+//! `BTreeMap` gives keyed collections deterministic iteration order. Vectors
+//! preserve caller order, and derived equality includes that order; the controller
+//! sorts where needed for stable comparisons. There are no timestamps or stored
+//! "synced" flags. The custom provider-map serialization below preserves compound
+//! keys in JSON; the database's row adapters are separately documented in
+//! [`crate::db`].
+//!
+//! When changing these types, review the controller's merge/report logic and
+//! database schema/adapters together. Existing coverage lives in
+//! `tests/reconciliation.rs` and `tests/storage.rs`. A change to a serializable
+//! field may affect retained data even when its Rust getter is unchanged.
+//!
+//! Read the [state-model walkthrough](../../../../architecture.html#state-model)
+//! to see these values used in one cycle, and the
+//! [source-merge example](../../../../operator-guide.html#source-merging)
+//! for inputs, field suppliers and recalculation after annotation changes.
+//!
+use crate::configuration::Source;
+use crate::ddns::Subdomain;
+use crate::dns::ToDNSRecord;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Provider-independent identity of a desired or observed DNS record.
+///
+/// Name plus IP version permits matching before a provider has assigned an ID.
+/// It deliberately excludes source and interface: conflicting declarations must
+/// be recognized as requests for the same record, not stored as different keys.
+/// Equality, ordering, and hashing compare both stored fields.
+///
+/// The model can represent IPv6, but that does not enable IPv6 reconciliation:
+/// declarations currently enter this pipeline as IPv4. See [`Self::new`] for
+/// the limited normalization performed here and its validation responsibilities.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RecordKey {
+  /// DNS name; constructor strips trailing dots and lowercases ASCII characters.
+  pub(crate) name: String,
+  /// IP family number (normally 4 or 6), not a DNS-provider record type string.
+  pub(crate) ip_version: u8,
+}
+
+impl RecordKey {
+  /// Remove trailing dots and ASCII case differences while retaining IP version.
+  ///
+  /// This does not trim whitespace, validate DNS labels, or restrict the version
+  /// to 4/6. Callers must validate input before treating the key as supported.
+  /// Deserializing a key does not call this constructor or normalize its fields.
+  pub fn new(name: impl Into<String>, ip_version: u8) -> Self {
+    Self {
+      name: name.into().trim_end_matches('.').to_ascii_lowercase(),
+      ip_version,
+    }
+  }
+  /// Stored name; normalized only when constructed through [`Self::new`].
+  pub fn name(&self) -> &str {
+    &self.name
+  }
+  /// Stored IP family number; inspect caller validation before assuming support.
+  pub fn ip_version(&self) -> u8 {
+    self.ip_version
+  }
+}
+
+/// One source's request for a record on a RouterOS interface.
+///
+/// All declarations are retained, rather than only a winning one, because the
+/// controller merges per field and may later need lower-priority fallback.
+/// `(key, source)` is the declaration identity; the controller rejects duplicates
+/// within a source and rejects competing interfaces across sources.
+///
+/// `None` means the source did not supply that setting. In particular, an empty
+/// comment, `proxied=false`, and `NoDelete=false` are not omissions. No defaults
+/// are applied here; see [`DesiredRecord`] for the effective merged result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Declaration {
+  /// Record requested by this declaration, independent of its source.
+  pub(crate) key: RecordKey,
+  /// Interface whose current IPv4 address should supply the record's target.
+  pub(crate) interface: String,
+  /// Origin of the request, used by the controller's per-field priority rules.
+  pub(crate) source: Source,
+  /// Explicit TTL request; `None` leaves lower-priority/provider values available.
+  pub(crate) ttl: Option<u32>,
+  /// Explicit proxying request, preserving `Some(false)` distinctly from absence.
+  pub(crate) proxied: Option<bool>,
+  /// Explicit comment request; an empty string means clear, not preserve.
+  pub(crate) comment: Option<String>,
+  /// Explicit application policy; omission is resolved only after source merging.
+  pub(crate) no_delete: Option<bool>,
+}
+
+impl Declaration {
+  /// Copy a parsed declaration into the persisted model without filling defaults.
+  ///
+  /// A missing settings block and a block omitting a particular field both yield
+  /// `None` for that field. The record key is currently always IPv4. Parser and
+  /// controller validation, not this conversion, establish input validity.
+  pub fn from_subdomain(subdomain: &Subdomain) -> Self {
+    let config = subdomain.config();
+    Self {
+      key: RecordKey::new(subdomain.name(), 4),
+      interface: subdomain.interface().into(),
+      source: *subdomain.source(),
+      ttl: config.and_then(|config| *config.ttl()),
+      proxied: config.and_then(|config| *config.proxied()),
+      comment: config.and_then(|config| config.comment().cloned()),
+      no_delete: config.and_then(|config| config.no_delete()),
+    }
+  }
+  pub fn key(&self) -> &RecordKey {
+    &self.key
+  }
+  pub fn interface(&self) -> &str {
+    &self.interface
+  }
+  pub fn source(&self) -> Source {
+    self.source
+  }
+  /// Explicit TTL, if supplied by this source; not a provider/default TTL.
+  pub fn ttl(&self) -> Option<u32> {
+    self.ttl
+  }
+  /// Explicit proxying value; `Some(false)` remains a request.
+  pub fn proxied(&self) -> Option<bool> {
+    self.proxied
+  }
+  /// Explicit comment, including an empty string for clearing.
+  pub fn comment(&self) -> Option<&str> {
+    self.comment.as_deref()
+  }
+  /// Explicit deletion-policy value, before the effective default is resolved.
+  pub fn no_delete(&self) -> Option<bool> {
+    self.no_delete
+  }
+}
+
+/// Effective requirements for a record, computed from current declarations.
+///
+/// This is desired state, not a copy of a provider record. Unspecified provider
+/// settings remain `None` after merging so existing values are preserved.
+/// Provider defaults used in a proposed create belong to the report, not here.
+///
+/// `sources` explains which declaration supplied each effective field. `blocked`
+/// records target/input problems such as an unavailable address or stale
+/// annotation. Provider-read errors live in the separate [`Observation`] instead,
+/// so an otherwise usable desired target can still produce a blocked report.
+///
+/// The builders do not enforce consistency between address, sources, and blocked
+/// reason. In accepted controller state, blocked target/input records have no
+/// usable address; callers must not infer readiness solely from object existence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredRecord {
+  /// Record identity shared with declarations and observations.
+  pub(crate) key: RecordKey,
+  /// Resolved interface; source priority is not interface failover.
+  pub(crate) interface: String,
+  /// Current usable address, absent when target/input resolution is blocked.
+  pub(crate) address: Option<String>,
+  /// Requested TTL after merging, still absent if no declaration supplies it.
+  pub(crate) ttl: Option<u32>,
+  /// Requested proxying after merging, with omission distinct from false.
+  pub(crate) proxied: Option<bool>,
+  /// Requested comment after merging, with omission distinct from clearing.
+  pub(crate) comment: Option<String>,
+  /// Effective application policy; true when every declaration omits NoDelete.
+  pub(crate) no_delete: bool,
+  /// Effective field name to supplying source; implicit defaults have no entry.
+  pub(crate) sources: BTreeMap<String, Source>,
+  /// Target/input unavailability reason, not the result of a provider comparison.
+  pub(crate) blocked: Option<String>,
+}
+
+impl DesiredRecord {
+  /// Assemble an unresolved target with no address, settings, sources, or reason.
+  ///
+  /// Initializes the effective policy to `no_delete=true`. The absence of a
+  /// blocked reason here does not mean resolution succeeded: this is a starting
+  /// value for callers to populate, not an accepted reconciliation result.
+  pub fn new(key: RecordKey, interface: impl Into<String>) -> Self {
+    Self {
+      key,
+      interface: interface.into(),
+      address: None,
+      ttl: None,
+      proxied: None,
+      comment: None,
+      no_delete: true,
+      sources: BTreeMap::new(),
+      blocked: None,
+    }
+  }
+  /// Replace the target address without parsing it or changing the blocked reason.
+  pub fn with_address(mut self, address: Option<String>) -> Self {
+    self.address = address;
+    self
+  }
+  /// Replace all merged settings and the already-resolved application policy.
+  ///
+  /// This is not a priority merge: `None` replaces the previous value. The caller
+  /// must resolve declarations and keep [`Self::sources`] consistent separately.
+  pub fn with_settings(
+    mut self,
+    ttl: Option<u32>,
+    proxied: Option<bool>,
+    comment: Option<String>,
+    no_delete: bool,
+  ) -> Self {
+    self.ttl = ttl;
+    self.proxied = proxied;
+    self.comment = comment;
+    self.no_delete = no_delete;
+    self
+  }
+  /// Replace per-field source attribution without validating field names/values.
+  pub fn with_sources(mut self, sources: BTreeMap<String, Source>) -> Self {
+    self.sources = sources;
+    self
+  }
+  /// Replace the target/input reason without clearing the address automatically.
+  pub fn with_blocked(mut self, blocked: Option<String>) -> Self {
+    self.blocked = blocked;
+    self
+  }
+  pub fn key(&self) -> &RecordKey {
+    &self.key
+  }
+  pub fn interface(&self) -> &str {
+    &self.interface
+  }
+  /// Target address, not a provider observation or evidence of synchronization.
+  pub fn address(&self) -> Option<&str> {
+    self.address.as_deref()
+  }
+  /// Merged TTL requirement; `None` leaves the provider value unspecified.
+  pub fn ttl(&self) -> Option<u32> {
+    self.ttl
+  }
+  /// Merged proxying requirement; omission is not a request for false.
+  pub fn proxied(&self) -> Option<bool> {
+    self.proxied
+  }
+  /// Merged comment requirement; `Some("")` requests clearing.
+  pub fn comment(&self) -> Option<&str> {
+    self.comment.as_deref()
+  }
+  /// Resolved application policy, with no provider-side deletion implication.
+  pub fn no_delete(&self) -> bool {
+    self.no_delete
+  }
+  /// Supplying source for each effective field.
+  ///
+  /// The controller currently uses `interface`, `address`, `ttl`, `proxied`,
+  /// `comment`, and `no_delete`. `address` identifies the declaration selecting
+  /// the interface, not the origin of the numeric IP (which is RouterOS).
+  /// Together with this record's key, the source identifies a retained
+  /// declaration. Implicit defaults, such as an unsupplied NoDelete, have no entry.
+  pub fn sources(&self) -> &BTreeMap<String, Source> {
+    &self.sources
+  }
+  /// Reason the target/input is blocked; provider-read failures are separate.
+  pub fn blocked(&self) -> Option<&str> {
+    self.blocked.as_deref()
+  }
+}
+
+/// An actual record returned by the DNS provider, stripped to compared fields.
+///
+/// The provider-assigned ID is retained separately from [`RecordKey`]. Multiple
+/// provider records can share a key, so observations hold a vector rather than
+/// choosing one or overwriting duplicates in a map. The controller can report
+/// that ambiguity instead of silently picking a record.
+///
+/// Optional settings here describe what the provider adapter exposes, not what
+/// a user requested. `None` must not be interpreted as an instruction to clear
+/// a field or substitute a desired value. No NoDelete policy belongs here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRecord {
+  /// Portable name/IP-version identity used to associate this record with a lookup.
+  pub(crate) key: RecordKey,
+  /// Opaque provider-assigned ID, useful even when multiple records share a key.
+  pub(crate) provider_id: String,
+  /// Observed record content, not the interface's desired address.
+  pub(crate) address: String,
+  /// Observed TTL when exposed by the provider adapter.
+  pub(crate) ttl: Option<u32>,
+  /// Observed proxying flag when exposed by the provider adapter.
+  pub(crate) proxied: Option<bool>,
+  /// Observed optional comment; separate from a requested comment or clearing.
+  pub(crate) comment: Option<String>,
+}
+
+impl ProviderRecord {
+  /// Assemble an observed record with no optional settings populated.
+  ///
+  /// Does not validate content as an IP address or look up the provider ID.
+  pub fn new(key: RecordKey, provider_id: impl Into<String>, address: impl Into<String>) -> Self {
+    Self {
+      key,
+      provider_id: provider_id.into(),
+      address: address.into(),
+      ttl: None,
+      proxied: None,
+      comment: None,
+    }
+  }
+  /// Attach the provider's optional field values without applying desired settings.
+  pub fn with_settings(
+    mut self,
+    ttl: Option<u32>,
+    proxied: Option<bool>,
+    comment: Option<String>,
+  ) -> Self {
+    self.ttl = ttl;
+    self.proxied = proxied;
+    self.comment = comment;
+    self
+  }
+  pub fn key(&self) -> &RecordKey {
+    &self.key
+  }
+  /// Opaque identity assigned by the provider, not the logical reconciliation key.
+  pub fn provider_id(&self) -> &str {
+    &self.provider_id
+  }
+  /// Observed address/content exactly as supplied to the model.
+  pub fn address(&self) -> &str {
+    &self.address
+  }
+  pub fn ttl(&self) -> Option<u32> {
+    self.ttl
+  }
+  pub fn proxied(&self) -> Option<bool> {
+    self.proxied
+  }
+  pub fn comment(&self) -> Option<&str> {
+    self.comment.as_deref()
+  }
+}
+
+/// Copy a supported provider record into the application observation model.
+///
+/// `AAAA` maps to version 6 and every other type maps to 4; this conversion is
+/// not a record-type validator. The current controller filters for `A` before
+/// calling it. Callers must not use it to coerce arbitrary DNS types into addresses.
+impl From<&dyn ToDNSRecord> for ProviderRecord {
+  fn from(record: &dyn ToDNSRecord) -> Self {
+    Self::new(
+      RecordKey::new(record.name(), if record.r#type() == "AAAA" { 6 } else { 4 }),
+      record.id(),
+      record.content(),
+    )
+    .with_settings(record.ttl(), *record.proxied(), record.comment().cloned())
+  }
+}
+
+/// Last successful read value plus the latest recorded read failure, if any.
+///
+/// Keeping value and error separate retains useful stale data without turning a
+/// failed lookup into confirmed absence. These four combinations are meaningful:
+///
+/// | `value` | `error` | Meaning |
+/// | --- | --- | --- |
+/// | `None` | `None` | Unknown: no read recorded yet (the default). |
+/// | `Some(value)` | `None` | Successful read, including a successfully empty value. |
+/// | `None` | `Some(error)` | Failed read with no successful value to retain. |
+/// | `Some(value)` | `Some(error)` | Failed read with an explicitly stale previous value. |
+///
+/// For a provider lookup, `Some(vec![])` with no error means no matching records;
+/// `None` does not. For a router, stale addresses remain reportable but must not
+/// supply a usable current target. No timestamp, expiry, or retry policy is
+/// encoded here: the controller decides when to read again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observation<T> {
+  /// Last successful value, if one exists; check `error` before treating it as usable.
+  pub(crate) value: Option<T>,
+  /// Read failure that makes a retained value stale, not an instruction to discard it.
+  pub(crate) error: Option<String>,
+}
+
+impl<T> Default for Observation<T> {
+  /// Construct the unknown state, not a successful empty observation.
+  fn default() -> Self {
+    Self {
+      value: None,
+      error: None,
+    }
+  }
+}
+
+impl<T> Observation<T> {
+  /// Record a successful read and clear any prior error.
+  ///
+  /// An empty collection is still a successful observation, not a failure.
+  pub fn success(value: T) -> Self {
+    Self {
+      value: Some(value),
+      error: None,
+    }
+  }
+  /// Record failure while retaining exactly the previous value the caller supplies.
+  ///
+  /// This neither fetches nor validates a cached value. Passing `None` means no
+  /// successful value is available; passing a value makes it stale with this error.
+  pub fn failed(previous_value: Option<T>, error: impl Into<String>) -> Self {
+    Self {
+      value: previous_value,
+      error: Some(error.into()),
+    }
+  }
+  /// Last successful value, which may be stale when [`Self::error`] is present.
+  pub fn value(&self) -> Option<&T> {
+    self.value.as_ref()
+  }
+  /// Recorded read failure; `None` alone does not imply a value was ever read.
+  pub fn error(&self) -> Option<&str> {
+    self.error.as_deref()
+  }
+}
+
+/// Router address availability from one successful read, indexed by interface.
+///
+/// A usable address and an unavailable reason are kept separately so the operator
+/// can distinguish a known disabled/unusable interface from a missing one.
+/// Absence from both maps means the snapshot supplies neither an address nor a
+/// specific reason; the controller treats the requested interface as unavailable.
+///
+/// This model holds at most one address per interface. The RouterOS reader
+/// rejects unsupported multiple-address input rather than selecting a winner.
+/// Construction does not enforce valid IPv4 strings or disjoint maps; if both
+/// maps contain an interface, the controller gives `unavailable` precedence.
+///
+/// An empty snapshot is legitimate successful emptiness only when wrapped in
+/// [`Observation::success`]. A request failure belongs in [`Observation::failed`]
+/// and must not be represented by silently replacing the snapshot with empty maps.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterSnapshot {
+  /// Interface name to usable address string from the reader.
+  pub(crate) addresses: BTreeMap<String, String>,
+  /// Interface name to explanation of why its address cannot be used.
+  pub(crate) unavailable: BTreeMap<String, String>,
+}
+
+impl RouterSnapshot {
+  /// Assemble reader-provided maps without validation, fallback, or network I/O.
+  pub fn new(addresses: BTreeMap<String, String>, unavailable: BTreeMap<String, String>) -> Self {
+    Self {
+      addresses,
+      unavailable,
+    }
+  }
+  /// Addresses from this snapshot, not historical fallback targets.
+  pub fn addresses(&self) -> &BTreeMap<String, String> {
+    &self.addresses
+  }
+  /// Explicit unavailability reasons, taking precedence over addresses in conflicts.
+  pub fn unavailable(&self) -> &BTreeMap<String, String> {
+    &self.unavailable
+  }
+}
+
+/// Complete current application snapshot passed to [`crate::db::Store`].
+///
+/// Declarations, merged targets, and observations remain distinct so none can be
+/// mistaken for a successful synchronization. The controller builds this value;
+/// the store persists it atomically without re-running merge or reporting logic.
+/// The constructor and deserializer do not enforce cross-collection consistency.
+///
+/// Accepted controller snapshots keep declaration `(key, source)` pairs unique,
+/// desired keys unique, and desired/unmanaged keys disjoint. Provider observations
+/// can belong to either desired or unmanaged keys, so they are not restricted to
+/// records that would currently receive an update proposal.
+///
+/// `unmanaged` retains formerly requested keys for "left unmanaged" reporting.
+/// It is neither a deletion queue nor a list of unrelated provider records to
+/// adopt. Reappearing current declarations can make those keys desired again.
+///
+/// Derived `Default` is an empty snapshot with an unknown router observation.
+/// Credential metadata lives separately because a normal snapshot replacement
+/// must not reset the database's accepted provider identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurrentState {
+  /// Explicit source inputs retained for merge attribution and fallback.
+  pub(crate) declarations: Vec<Declaration>,
+  /// Effective current requirements, including target/input-blocked mappings.
+  pub(crate) desired: Vec<DesiredRecord>,
+  /// Router read state; successful and stale snapshots use the same payload type.
+  pub(crate) router: Observation<RouterSnapshot>,
+  /// Record key to lookup observation, including retained unmanaged records.
+  ///
+  /// Whole-snapshot serialization uses a sequence of `[key, observation]` pairs
+  /// because JSON object keys cannot encode a compound RecordKey. The store uses
+  /// its own row representation; see the private serialization module below.
+  #[serde(with = "provider_observations")]
+  pub(crate) provider: BTreeMap<RecordKey, Observation<Vec<ProviderRecord>>>,
+  /// Formerly desired keys with no current declaration, retained for reporting only.
+  pub(crate) unmanaged: Vec<RecordKey>,
+}
+
+impl CurrentState {
+  /// Assemble a snapshot without sorting, deduplication, or source reconciliation.
+  ///
+  /// Callers must supply a consistent accepted state. Vectors retain the order
+  /// supplied, so reordering them changes equality even if their contents match.
+  pub fn new(
+    declarations: Vec<Declaration>,
+    desired: Vec<DesiredRecord>,
+    router: Observation<RouterSnapshot>,
+    provider: BTreeMap<RecordKey, Observation<Vec<ProviderRecord>>>,
+    unmanaged: Vec<RecordKey>,
+  ) -> Self {
+    Self {
+      declarations,
+      desired,
+      router,
+      provider,
+      unmanaged,
+    }
+  }
+  /// All retained declarations, not just those supplying an effective field.
+  pub fn declarations(&self) -> &[Declaration] {
+    &self.declarations
+  }
+  /// Current requirements, not provider observations or a pending-write list.
+  pub fn desired(&self) -> &[DesiredRecord] {
+    &self.desired
+  }
+  /// Successful/unknown/failed router read state, including a stale retained value.
+  pub fn router(&self) -> &Observation<RouterSnapshot> {
+    &self.router
+  }
+  /// Lookup results for managed or formerly managed keys.
+  ///
+  /// A missing key is not confirmed provider absence; inspect each observation's
+  /// value/error and distinguish successful empty results from failed reads.
+  pub fn provider(&self) -> &BTreeMap<RecordKey, Observation<Vec<ProviderRecord>>> {
+    &self.provider
+  }
+  /// Formerly managed keys that are no longer requested; no deletion is scheduled.
+  pub fn unmanaged(&self) -> &[RecordKey] {
+    &self.unmanaged
+  }
+}
+
+/// Serde adapter for the compound-keyed provider map in [`CurrentState`].
+///
+/// JSON object member names must be strings. Turning a [`RecordKey`] into a
+/// handcrafted string would introduce another encoding and escaping rule.
+/// Instead, encode the map as `[[key_object, observation_object], ...]`; an empty
+/// map is `[]`. `BTreeMap` traversal gives deterministic key order on serialization.
+///
+/// Deserialization rejects duplicate stored keys rather than letting the last
+/// observation silently overwrite an earlier one. Equality uses stored key
+/// fields: this adapter does not normalize names or validate addresses/IP versions.
+/// It is used for serializing a whole `CurrentState`, not for SurrealDB's table
+/// rows, whose conversion is owned by [`crate::db`].
+// JSON object keys cannot represent RecordKey; serialize these entries as pairs.
+mod provider_observations {
+  use super::{Observation, ProviderRecord, RecordKey};
+  use serde::{Deserialize, Deserializer, Serializer};
+  use std::collections::BTreeMap;
+  /// Local shorthand for the application map, with no additional ownership layer.
+  type Observations = BTreeMap<RecordKey, Observation<Vec<ProviderRecord>>>;
+
+  /// Stream borrowed map entries as key/value pairs without first cloning a vector.
+  pub fn serialize<S: Serializer>(value: &Observations, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(value)
+  }
+  /// Decode a pair sequence, building the map and refusing exact duplicate keys.
+  pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Observations, D::Error> {
+    let entries = Vec::<(RecordKey, Observation<Vec<ProviderRecord>>)>::deserialize(deserializer)?;
+    let mut observations = BTreeMap::new();
+    for (key, value) in entries {
+      if observations.insert(key, value).is_some() {
+        return Err(serde::de::Error::custom(
+          "duplicate provider observation key",
+        ));
+      }
+    }
+    Ok(observations)
+  }
+}
+
+/// Persistable identity of the DNS credentials accepted for a database.
+///
+/// This is separate from [`CurrentState`] so saving a reconciliation snapshot
+/// cannot overwrite the credential gate. It stores provider/method names and
+/// SHA-256 fingerprints, never authentication tokens or the global key itself.
+///
+/// In global-key mode, the map has a `global` entry covering provider, method,
+/// email, and key. In token mode, normalized zones have independent entries
+/// covering provider, method, and token, so adding a zone need not invalidate
+/// existing zones. [`Self::from_config`] in the storage module performs that
+/// canonical encoding; [`crate::db::Store::check_credentials`] compares/accepts
+/// it and can retain hashes of removed zones to detect later replacements.
+///
+/// Fingerprints test equality, not account ownership or remote credential
+/// validity. Use a separate database for a different provider/account and follow
+/// the explicit credential-reuse policy documented in [`crate::db`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialMetadata {
+  /// Provider identity, lowercased by the constructor.
+  pub(crate) provider: String,
+  /// Authentication method name; no secret data belongs in this field.
+  pub(crate) method: String,
+  /// `global` or normalized-zone key to a digest, not to the raw credential.
+  pub(crate) fingerprints: BTreeMap<String, String>,
+}
+
+impl CredentialMetadata {
+  /// Assemble already-computed metadata, lowercasing only the provider name.
+  ///
+  /// Does not hash values, normalize map keys, validate digest contents, or verify
+  /// method names. Callers must never pass raw secrets in the fingerprint map.
+  /// Normal startup should use [`Self::from_config`] to construct canonical hashes.
+  pub fn new(
+    provider: impl Into<String>,
+    method: impl Into<String>,
+    fingerprints: BTreeMap<String, String>,
+  ) -> Self {
+    Self {
+      provider: provider.into().to_ascii_lowercase(),
+      method: method.into(),
+      fingerprints,
+    }
+  }
+  /// Accepted provider identity, compared separately from credential fingerprints.
+  pub fn provider(&self) -> &str {
+    &self.provider
+  }
+  /// Authentication method identity used to detect a method switch.
+  pub fn method(&self) -> &str {
+    &self.method
+  }
+  /// Per-credential hashes, potentially including previously accepted removed zones.
+  pub fn fingerprints(&self) -> &BTreeMap<String, String> {
+    &self.fingerprints
+  }
+}

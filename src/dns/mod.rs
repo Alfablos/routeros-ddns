@@ -1,21 +1,32 @@
+//! Provider-neutral read boundary and explicit-setting capabilities.
+//!
+//! Readers return evidence, not mutations. The controller validates explicitly
+//! supplied fields against provider capabilities before reading records; omission
+//! leaves a provider field unmanaged, including on update proposals.
+//! See [provider reads](../../../architecture.html#provider-reads) and
+//! [declaration settings](../../../operator-guide.html#declarations).
+
 pub(crate) mod providers;
 
-use crate::ddns::model::{DNSRecord, IPAddress, Subdomain};
-use anyhow::Context;
+use crate::ddns::Subdomain;
 use async_trait::async_trait;
 use config::Config;
-use indexmap::IndexMap;
 use reqwest::StatusCode;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::fmt::Display;
 use std::result;
 use std::sync::Arc;
 use thiserror::Error;
 
+/// Result of a provider observation read; failure must not imply record absence.
 pub type Result<T> = core::result::Result<T, DNSClientError>;
 
+/// Borrowed view of a provider's returned record, before application conversion.
+///
+/// The adapter retains provider identity/type/optional fields rather than filling
+/// defaults. The controller filters A records and matching normalized keys, converts
+/// them into stored observations and sorts them; this view does not declare intent.
 pub trait ToDNSRecord {
-  // const TABLE_NAME: &'static str = "records";
   fn id(&self) -> &str;
   fn name(&self) -> &str;
   fn content(&self) -> &str;
@@ -24,20 +35,23 @@ pub trait ToDNSRecord {
   fn proxied(&self) -> &Option<bool>;
   fn r#type(&self) -> &String;
   fn comment(&self) -> Option<&String>;
-  fn table(&self) -> &'static str;
 }
 
+/// Constructs the configured read client without discovering zones or reading DNS.
+///
+/// Only Cloudflare is supported. Configuration/authentication/HTTP-client setup
+/// failures stop startup; zone visibility and record-read failures occur during polling.
 pub async fn provider_from_config(
   config: &Config,
 ) -> core::result::Result<Arc<dyn DNSClient>, DNSProviderError> {
-  let dns_provider: &DNSProvider = &config
+  let dns_provider = config
     .get::<DNSProvider>("dns.provider")
     .map_err(|_| DNSProviderError::NoProviderSpecified)?;
 
   match dns_provider {
-    DNSProvider::CloudFlare => {
-      todo!()
-    }
+    DNSProvider::CloudFlare => Ok(Arc::new(
+      providers::cloudflare::CloudFlareClient::from_config(config)?,
+    )),
   }
 }
 
@@ -73,23 +87,41 @@ pub enum DNSProviderError {
   },
 }
 
+/// Read-only provider contract used by finite reconciliation.
+///
+/// Implementations must not expose mutations through observation reads. Successful
+/// empty results mean absence only after the requested read fully succeeds.
 #[async_trait]
 pub trait DNSClient: Send + Sync {
-  // fn ensure(&self, record: &DNSRecord) -> Result<(), DNSClientError>;
-  // fn ensure_list(&self, list: &[DNSRecord]) -> Result<(), DNSClientError>;
-  /// Fetches a list of subdomains from the DNS provider and returns something intellegible
-  /// by the DNS Controller.
-  /// **warning**: while implementing this method make sure you DO NOT perform a GET on a whole zone,
-  /// as this application is designed to only handle domains and zones involved. Data that's not needed
-  /// for this purpose MUST NOT be fetched from the provider. E.g.: if the zones is `domain.com` and the domain is `my.domain.com`, DO NOT fetch all
-  /// the records for `domain.com`, jusr `my.domain.com`!
+  /// Reads only the requested DNS names. Provider/zone failures must remain errors,
+  /// not successful empty observations, so polling can retain stale observations.
   async fn to_records(&self, subdomains: &[Subdomain]) -> Result<Vec<Box<dyn ToDNSRecord + Send>>>;
-  async fn create(
-    &self,
-    subdomains: &[(Subdomain, IPAddress)],
-  ) -> Result<Vec<Box<dyn ToDNSRecord + Send>>>;
+
+  /// Explicit provider fields accepted even when supplied as false or empty text.
+  ///
+  /// The default Cloudflare fields are ttl, proxied and comment. `NoDelete` belongs
+  /// to application policy and is deliberately not a provider field.
+  fn supported_fields(&self) -> &'static [&'static str] {
+    &["ttl", "proxied", "comment"]
+  }
+
+  /// Stable provider label for validation diagnostics.
+  fn provider_name(&self) -> &str {
+    "cloudflare"
+  }
+
+  /// The provider's required TTL for an otherwise unspecified proposed create.
+  /// This is explanatory create-only data, never a requested update field.
+  /// The default is Cloudflare's automatic TTL; implementations can return no default.
+  fn proposed_create_ttl(&self) -> Option<u32> {
+    Some(providers::cloudflare::CLOUDFLARE_DEFAULT_TTL)
+  }
 }
 
+/// Provider-read failure propagated into stale/unknown observations by the controller.
+///
+/// Errors are not converted to empty record sets. Concrete clients own response
+/// validation and credential-safe diagnostic construction.
 #[derive(Debug, Error)]
 pub enum DNSClientError {
   #[error("Zone `{0}` not found")]
@@ -129,7 +161,9 @@ pub enum AuthError {
     "Zone `{0}` was found multiple times while parsing auth configuration, this is not allowed."
   )]
   DuplicatedZone(String),
-  #[error("Missing authentication data for method '{auth_type}' against '{dns_provider}'")]
+  #[error(
+    "Invalid authentication data for method '{auth_type}' against '{dns_provider}': {message}"
+  )]
   MissingAuthConfig {
     dns_provider: String,
     auth_type: String,
@@ -156,7 +190,7 @@ impl Display for DNSProvider {
       f,
       "{}",
       match &self {
-        DNSProvider::CloudFlare => "cloudflare".to_string(),
+        DNSProvider::CloudFlare => "cloudflare",
       }
     )
   }

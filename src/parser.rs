@@ -1,241 +1,268 @@
+//! Shared syntax for CLI/environment mappings and RouterOS annotation declarations.
+//!
+//! Parsing normalizes names and preserves omitted settings as absent; it does not
+//! merge sources, apply provider create defaults or check provider capabilities.
+//! Those application decisions occur during complete controller validation.
+//! See [declaration syntax](../../../operator-guide.html#declarations) and
+//! [source merging](../../../operator-guide.html#source-merging).
+
 use crate::configuration::Source;
 use crate::ddns::{Interface, Subdomain, SubdomainConfig};
 use crate::validators;
 use config::ConfigError;
-use regex::{Match, Regex};
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::fmt::{Debug, Display, Formatter};
-use std::sync::LazyLock;
 use thiserror::Error;
 
 const DDNS_ANNOTATION_TAG_START_STR: &str = "@ddns(";
-const DDNS_ANNOTATION_TAG_END_STR: &str = ")";
 
-const DOMAIN_CONFIG_PARSE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-  Regex::new(r"^(?<domain>[^<]*)?(?<config><.*>)?$").unwrap() // Matches "mysub.domain.com<ttl=360;proxied=true>" and "mysub.domain.com"
-});
-
-const COMMENT_PARSE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@ddns\(.*?\)").unwrap());
-
-pub struct DomainParser {}
+/// Parses declaration syntax without converting it into effective desired state.
+pub struct DomainParser;
 
 impl DomainParser {
+  /// Scans every `@ddns(...)` tag, ignoring surrounding ordinary comment text.
+  ///
+  /// A recognized tag without a closing parenthesis, malformed specification or
+  /// repeated normalized name fails the complete comment. All returned declarations
+  /// carry annotation provenance and the supplied interface; no tags means no records.
   pub fn parse_comment(comment: &str, interface: String) -> Result<Vec<Subdomain>, ParseError> {
-    let r = COMMENT_PARSE_REGEX;
-    let mut domains: Vec<Subdomain> = vec![];
-    let comment_directives = r
-      .find_iter(comment)
-      .map(|m| m.as_str())
-      .collect::<Vec<&str>>(); // [ "@ddns(mysub.domain.com<comment=this is a comment!;ttl=360;proxied=true>,othersub.domain.com)", "@ddns(othersub2.domain.com)" ]
-
-    for directive_str in comment_directives {
-      // Example: @ddns(mysub.domain.com<comment=this is a comment!;ttl=360;proxied=true>,othersub.domain.com) <- contains multiple domains
-      let domain_configs: Vec<&str> = directive_str
-        .trim_start_matches(DDNS_ANNOTATION_TAG_START_STR)
-        .trim_end_matches(DDNS_ANNOTATION_TAG_END_STR)
-        .split(',')
-        .filter(|s| s.ne(&""))
-        .map(|s| s.trim())
-        .collect();
-      for domain_config in domain_configs {
-        let parsed_domain =
-          Self::parse_domain_spec(domain_config, interface.clone(), Source::Annotation)?;
-        domains.push(parsed_domain)
+    let mut domains = Vec::new();
+    let mut seen = HashMap::new();
+    let mut remaining = comment;
+    while let Some(start) = remaining.find(DDNS_ANNOTATION_TAG_START_STR) {
+      remaining = &remaining[start + DDNS_ANNOTATION_TAG_START_STR.len()..];
+      let end = remaining
+        .find(')')
+        .ok_or_else(|| ParseError::DomainInvalidSpec(comment.to_string()))?;
+      for spec in split_domain_specs(&remaining[..end])? {
+        let domain = Self::parse_domain_spec(spec, interface.clone(), Source::Annotation)?;
+        if let Some(previous) = seen.insert(domain.name().to_string(), domain.to_string()) {
+          return Err(ParseError::DuplicateRecord {
+            name: domain.name().to_string(),
+            first: format!("{interface}:{previous}"),
+            second: format!("{interface}:{domain}"),
+          });
+        }
+        domains.push(domain);
       }
+      remaining = &remaining[end + 1..];
     }
     Ok(domains)
   }
 
+  /// Parses `DOMAIN` or `DOMAIN<field=value;...>` with optional matching outer quotes.
+  ///
+  /// Names are validated and normalized by the shared domain validator. Settings
+  /// require one closed, non-nested angle block. Omitted fields remain absent,
+  /// including NoDelete; false and empty comments remain explicit values.
+  /// Syntax/type validation happens here, while source overlap, interface conflicts,
+  /// IPv4 support and provider-supported explicit fields are controller responsibilities.
   pub fn parse_domain_spec(
     domain_config: &str,
     interface: String,
     source: Source,
   ) -> Result<Subdomain, ParseError> {
-    // mysub.domain.com<comment=this is a comment!;ttl=360;proxied=true>
-    // or
-    // othersub.domain.com
-    let domain_config = domain_config
-      .trim_start_matches('"')
-      .trim_end_matches('"')
-      .trim_start_matches("'")
-      .trim_end_matches("'");
-    let captures =
-      DOMAIN_CONFIG_PARSE_REGEX
-        .captures(domain_config)
-        .ok_or(ParseError::DomainInvalidSpec(format!(
-          "<not parsed> {}",
-          domain_config
-        )))?;
-
-    log::trace!("Parsing domain config {:?}", &captures);
-
-    let name = captures
-      .name("domain")
-      .map(|ma| ma.as_str().to_string())
-      .ok_or(ParseError::DomainInvalidSpec(format!(
-        "<not parsed> {}",
-        domain_config
-      )))?;
-
-    if let Err(e) = validators::domains::validate_domain(&name) {
-      return Err(ParseError::DomainValidationError {
-        domain_string: name.to_string(),
-        source: e,
-      });
+    let spec = domain_config.trim();
+    let spec = if let Some(inner) = spec.strip_prefix('"') {
+      inner.strip_suffix('"')
+    } else if let Some(inner) = spec.strip_prefix('\'') {
+      inner.strip_suffix('\'')
+    } else {
+      Some(spec)
     }
+    .ok_or_else(|| ParseError::DomainInvalidSpec(domain_config.to_string()))?;
 
-    match captures.name("config") {
-      None => {
-        log::debug!("No configuration provided for domain {name}, using defaults...");
-        Ok(Subdomain::new(name, interface, source))
-      }
-      Some(cfg) => Ok(Subdomain::with_config(
-        name.clone(),
-        interface,
-        Self::parse_domain_config(&name, cfg.as_str())?,
+    let (name, config) = if let Some((name, rest)) = spec.split_once('<') {
+      let config = rest
+        .strip_suffix('>')
+        .filter(|value| !value.contains(['<', '>']))
+        .ok_or_else(|| ParseError::DomainInvalidSpec(domain_config.to_string()))?;
+      (name, Some(config))
+    } else {
+      (spec, None)
+    };
+    let name = validators::domains::normalize_domain(name).map_err(|source| {
+      ParseError::DomainValidationError {
+        domain_string: name.to_string(),
         source,
-      )),
+      }
+    })?;
+
+    match config {
+      Some(config) => {
+        let config = Self::parse_domain_config(&name, config)?;
+        Ok(Subdomain::with_config(name, interface, config, source))
+      }
+      None => Ok(Subdomain::new(name, interface, source)),
     }
   }
 
+  /// Keys are case-sensitive: ttl, proxied, comment and NoDelete only. Reject unknown
+  /// and repeated keys before interpreting their values, so typos never disappear.
+  /// TTL parses as u32 (not a provider-specific range); booleans use Rust bool syntax.
+  /// Bare NoDelete means true; bare/empty comment requests an empty comment.
+  /// Values are not generally trimmed or escaped, and semicolons always split fields.
+  /// An empty block preserves all omissions; a trailing empty field is invalid.
   fn parse_domain_config(domain: &str, config: &str) -> Result<SubdomainConfig, ParseError> {
-    let config: Vec<&str> = config
-      .trim_start_matches('<')
-      .trim_end_matches('>')
-      .split(';')
-      .map(|s| s.trim())
-      .collect();
-
-    let ttl = config
-      .iter()
-      .find(|s| s.starts_with("ttl="))
-      .map(|s| s.split('=').collect::<Vec<&str>>()[1])
-      .map(ToString::to_string);
-    let ttl = if let Some(ttl) = ttl {
-      Some(
-        ttl
-          .parse::<u32>()
-          .map_err(|_| ParseError::DomainInvalidTTLValue {
-            domain: domain.to_string(),
-            ttl,
-          })?,
-      )
-    } else {
-      None
-    };
-
-    let proxied = config
-      .iter()
-      .find(|s| s.starts_with("proxied="))
-      .map(|s| s.split('=').collect::<Vec<&str>>()[1]);
-    let proxied = if let Some(proxied) = proxied {
-      Some(
-        proxied
-          .parse::<bool>()
-          .map_err(|_| ParseError::DomainInvalidProxiedValue {
-            domain: domain.to_string(),
-            proxied: proxied.to_string(),
-          })?,
-      )
-    } else {
-      None
-    };
-
-    let comment = config.iter().find(|s| s.starts_with("comment")).map(|s| {
-      let split = s.split("=").collect::<Vec<&str>>();
-      if split.len() > 1 {
-        split[1].to_string()
-      } else {
-        "".to_string()
-      }
-    });
-
-    let no_delete: Option<&str> = config.into_iter().find(|s| s.starts_with("NoDelete"));
-
-    let no_delete: Result<bool, ParseError> = if let Some(no_delete) = no_delete {
-      if no_delete.eq("NoDelete") {
-        Ok(true)
-      } else if !no_delete.contains('=') {
-        Err(ParseError::DomainInvalidNoDeleteValue {
+    let mut ttl = None;
+    let mut proxied = None;
+    let mut comment = None;
+    let mut no_delete = None;
+    let mut seen = HashSet::new();
+    if config.trim().is_empty() {
+      return Ok(SubdomainConfig::default());
+    }
+    for field in config.split(';') {
+      let field = field.trim();
+      let (key, value) = match field.split_once('=') {
+        Some((key, value)) => (key.trim(), Some(value)),
+        None => (field, None),
+      };
+      if !["ttl", "proxied", "comment", "NoDelete"].contains(&key) {
+        return Err(ParseError::UnknownField {
           domain: domain.to_string(),
-          no_delete: no_delete.to_string(),
-        })
-      } else {
-        let no_delete = no_delete.split('=').collect::<Vec<&str>>()[1];
-        no_delete
-          .parse::<bool>()
-          .map_err(|_| ParseError::DomainInvalidNoDeleteValue {
-            domain: domain.to_string(),
-            no_delete: no_delete.to_string(),
-          })
+          field: key.to_string(),
+        });
       }
-    } else {
-      // Defaulting to not deleting subdomains
-      Ok(true)
-    };
-
-    Ok(SubdomainConfig::new(ttl, proxied, comment, no_delete?))
+      if !seen.insert(key) {
+        return Err(ParseError::RepeatedField {
+          domain: domain.to_string(),
+          field: key.to_string(),
+        });
+      }
+      match key {
+        "ttl" => {
+          let value = value.unwrap_or_default();
+          ttl = Some(
+            value
+              .parse()
+              .map_err(|_| ParseError::DomainInvalidTTLValue {
+                domain: domain.to_string(),
+                ttl: value.to_string(),
+              })?,
+          );
+        }
+        "proxied" => {
+          let value = value.unwrap_or_default();
+          proxied = Some(
+            value
+              .parse()
+              .map_err(|_| ParseError::DomainInvalidProxiedValue {
+                domain: domain.to_string(),
+                proxied: value.to_string(),
+              })?,
+          );
+        }
+        "comment" => comment = Some(value.unwrap_or_default().to_string()),
+        "NoDelete" => {
+          let value = value.unwrap_or("true");
+          no_delete = Some(
+            value
+              .parse()
+              .map_err(|_| ParseError::DomainInvalidNoDeleteValue {
+                domain: domain.to_string(),
+                no_delete: value.to_string(),
+              })?,
+          );
+        }
+        _ => unreachable!(),
+      }
+    }
+    Ok(SubdomainConfig::new(ttl, proxied, comment, no_delete))
   }
 }
 
+// A comma separates records, except inside the record's settings block.
+// Quote characters do not form an escaping language here. Only angle-block depth
+// protects commas, so malformed/nested blocks fail before individual records parse.
+fn split_domain_specs(input: &str) -> Result<Vec<&str>, ParseError> {
+  let mut specs = Vec::new();
+  let mut in_config = false;
+  let mut start = 0;
+  for (index, character) in input.char_indices() {
+    match character {
+      '<' if !in_config => in_config = true,
+      '>' if in_config => in_config = false,
+      '<' | '>' => return Err(ParseError::DomainInvalidSpec(input.to_string())),
+      ',' if !in_config => {
+        specs.push(input[start..index].trim());
+        start = index + 1;
+      }
+      _ => {}
+    }
+  }
+  if in_config {
+    return Err(ParseError::DomainInvalidSpec(input.to_string()));
+  }
+  specs.push(input[start..].trim());
+  if specs.iter().any(|spec| spec.is_empty()) {
+    return Err(ParseError::DomainInvalidSpec(input.to_string()));
+  }
+  Ok(specs)
+}
+
+/// Parses current source mappings, retaining each declaration's supplied provenance.
+///
+/// Each string starts with `INTERFACE:DOMAIN`; following comma-separated domains can
+/// inherit that interface until another header appears. Inheritance resets for each
+/// string. Only header colons select interfaces, so comment-value colons survive.
+/// Empty interfaces and duplicate normalized names across the entire source fail,
+/// even when the duplicate uses a different interface. Cross-source conflict and
+/// provider capability validation are deliberately deferred to the controller.
 pub fn parse_interface_mapping(
-  mappings: &Vec<String>,
+  mappings: &[String],
   source: Source,
 ) -> Result<HashMap<Interface, Vec<Subdomain>>, ConfigError> {
   let mut result: HashMap<Interface, Vec<Subdomain>> = HashMap::new();
-  let mut result_set: HashSet<&str> = HashSet::new();
-
+  let mut seen = HashMap::new();
   for mapping in mappings {
-    let split: Vec<&str> = mapping.split(':').collect();
-    if split.len() != 2 {
-      return Err(ConfigError::Message(format!(
-        "Malformed mapping `{}`; found multiple `:`",
-        mapping
-      )));
-    }
-    let (interface, domain_spec) = (split[0], split[1]);
-    let domain =
-      DomainParser::parse_domain_spec(domain_spec, interface.to_string(), source.clone())
-        .map_err(|e| ConfigError::Message(e.to_string()))?;
-
-    let is_new = result_set.insert(interface);
-    if !is_new {
-      return Err(ConfigError::Message(format!(
-        "Duplicate mapping for {interface} => {domain}"
-      )));
-    }
-
-    let interface = Interface::new(interface.to_owned(), source.clone());
-    match result.entry(interface.clone()) {
-      Entry::Occupied(records) => {
-        if records.get().contains(&domain) {
-          continue;
+    let mut current_interface = None;
+    let specs = split_domain_specs(mapping).map_err(|e| ConfigError::Message(e.to_string()))?;
+    for spec in specs {
+      let header = spec.split('<').next().unwrap_or(spec);
+      let domain_spec = if let Some((interface, _)) = header.split_once(':') {
+        let interface = interface.trim();
+        if interface.is_empty() {
+          return Err(ConfigError::Message(format!(
+            "Missing interface in mapping `{spec}`"
+          )));
         }
-        records.into_mut().push(domain);
+        current_interface = Some(interface);
+        // The colon was found before any settings, so colons inside comments are preserved.
+        spec
+          .split_once(':')
+          .expect("mapping header contains a colon")
+          .1
+      } else {
+        spec
+      };
+      let interface = current_interface.ok_or_else(|| {
+        ConfigError::Message(format!(
+          "Missing interface in mapping `{spec}`; expected INTERFACE:DOMAIN"
+        ))
+      })?;
+      let domain = DomainParser::parse_domain_spec(domain_spec, interface.to_string(), source)
+        .map_err(|e| ConfigError::Message(e.to_string()))?;
+      let declaration = format!("{interface}:{domain}");
+      if let Some(previous) = seen.insert(domain.name().to_string(), declaration.clone()) {
+        return Err(ConfigError::Message(format!(
+          "Duplicate record `{}` in {source}: `{previous}` conflicts with `{declaration}`; a record cannot be declared twice or use competing interfaces",
+          domain.name()
+        )));
       }
-      Entry::Vacant(_) => {
-        let _ = result.insert(interface.into(), vec![domain]);
-      }
+      result
+        .entry(Interface::new(interface.to_string(), source))
+        .or_default()
+        .push(domain);
     }
   }
   Ok(result)
 }
 
-pub fn trim_escape(s: String) -> String {
-  let open = '⟨';
-  let close = '⟩';
-
-  s.trim_start_matches(open)
-    .trim_end_matches(close)
-    .to_string()
-}
-
+/// Syntax, normalization or same-input duplication failure, not a failed network read.
 #[derive(Debug, Error)]
 pub enum ParseError {
   #[error(
-    "Malformed domain specification, I couldn't parse domains. A ddns directive was passed in but I was unable to decode it. Offending value: `{0}`\
-    Valid configurations are, for example, `@ddns(mysub.domain.com)`, `@ddns(mysub.domain.com<ttl=60>)`, `mysub.domain.com<comment=a comment;ttl=360;proxied=true>)` and so on."
+    "Malformed domain specification: `{0}`; expected DOMAIN or DOMAIN<ttl=60;proxied=false;comment=;NoDelete=true>"
   )]
   DomainInvalidSpec(String),
   #[error("Validation error for domain `{domain_string}` while parsing: `{source}`")]
@@ -251,7 +278,17 @@ pub enum ParseError {
   )]
   DomainInvalidProxiedValue { domain: String, proxied: String },
   #[error(
-    "Unable to parse `NoDelete` value as boolean for domain `{domain}`. Offending value: `{no_delete}`\""
+    "Unable to parse `NoDelete` value as boolean for domain `{domain}`. Offending value: `{no_delete}`"
   )]
   DomainInvalidNoDeleteValue { domain: String, no_delete: String },
+  #[error("Unknown field `{field}` for domain `{domain}`")]
+  UnknownField { domain: String, field: String },
+  #[error("Repeated field `{field}` for domain `{domain}`")]
+  RepeatedField { domain: String, field: String },
+  #[error("Duplicate normalized record `{name}`: `{first}` conflicts with `{second}`")]
+  DuplicateRecord {
+    name: String,
+    first: String,
+    second: String,
+  },
 }

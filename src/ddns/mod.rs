@@ -1,470 +1,922 @@
+//! Finite, read-only reconciliation of declarations, desired state and observations.
+//!
+//! Current CLI/environment declarations and fresh RouterOS annotations are inputs;
+//! stored observations are evidence, never replacement configuration. Each accepted
+//! cycle builds a complete snapshot, saves it, then publishes it in memory and returns
+//! a report. No DNS create, update or delete operation exists in this controller.
+//!
+//! See the [cycle walkthrough](../../../architecture.html#cycle),
+//! [source-merging examples](../../../operator-guide.html#source-merging) and
+//! [polling recovery rules](../../../operator-guide.html#polling-recovery).
+
 use crate::configuration::Source;
-use crate::configuration::Source::{CLI, Env, Annotation};
-use crate::db;
-use crate::db::SurrealId;
-use crate::ddns::model::DNSRecord;
-pub use crate::ddns::model::{
-  CanResolveTo, Handles, HasIp, IPAddress, Interface, ResolvesTo, Subdomain, SubdomainConfig,
-};
-use crate::dns::DNSClientError;
-use crate::dns::providers::cloudflare::auth::{NoZones, WithZones};
-use crate::dns::{DNSClient, ToDNSRecord};
-use crate::routeros::{ROSAuth, ROSClient};
+use crate::db::{self, Store};
+use crate::dns::DNSClient;
 use async_trait::async_trait;
-use config::{Config, ConfigError, Map, Value};
-use futures::StreamExt;
-use log::error;
-use serde::{Deserialize, Serialize};
-use std::any::Any;
-use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
-use std::fmt::{Display, Formatter, format, write};
+use config::Config;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{Display, Formatter, Write};
 use std::sync::Arc;
-use surrealdb::method::Stream;
-use surrealdb::{Action, Connection, Error, RecordId, Surreal};
 use thiserror::Error;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub(crate) mod model;
+pub mod state;
 
-pub struct DDNSController<C: Connection, D: DNSClient + ?Sized> {
-  config: config::Config,
-  // rate_limiter:
-  db: Arc<Surreal<C>>,
-  ros_client: ROSClient,
-  dns_client: Arc<D>,
-  mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
+pub use model::{Interface, Subdomain, SubdomainConfig};
+use state::{
+  CurrentState, Declaration, DesiredRecord, Observation, ProviderRecord, RecordKey, RouterSnapshot,
+};
+
+/// The only RouterOS operations used by a reconciliation cycle.
+///
+/// An implementation must distinguish a failed read from successfully discovering
+/// an unavailable interface. The latter belongs in the returned snapshot and blocks
+/// only dependent mappings; it does not reject the entire cycle.
+#[async_trait]
+pub trait RouterReader: Send + Sync {
+  /// Reads the complete current annotation declarations, all with annotation provenance.
+  /// An empty successful result removes the previous current-run annotation baseline.
+  async fn annotations(&self) -> Result<Vec<Declaration>, RouterReadError>;
+  /// Reads current IPv4 availability, including per-interface unavailability reasons.
+  async fn addresses(&self) -> Result<RouterSnapshot, RouterReadError>;
 }
 
-impl<C: Connection, D: DNSClient + ?Sized> DDNSController<C, D> {
-  pub fn new(
-    db: &Arc<Surreal<C>>,
-    ros_client: ROSClient,
-    dns_client: Arc<D>,
-    config: Config,
-    mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
-  ) -> DDNSController<C, D> {
-    DDNSController {
-      config,
-      db: Arc::clone(db),
-      ros_client,
-      dns_client,
-      mapping,
+/// Separates recoverable observation failure from invalid live declarations.
+///
+/// `Read` retains stale evidence and produces blocked mappings/warnings. `Invalid`
+/// rejects the whole cycle before publication; the caller decides whether to retry.
+#[derive(Debug, Error)]
+pub enum RouterReadError {
+  #[error("{0}")]
+  /// Transport, response or other read failure, not proof of absence.
+  Read(String),
+  #[error("{0}")]
+  /// Invalid declarations or reader contract violation.
+  Invalid(String),
+}
+
+/// Declaration-overlap policy and whether annotations participate in polling.
+///
+/// Defaults are strict=true, priority_fallback=true and annotations_support=true.
+/// Cross-source overlap is accepted only when strict=false and fallback=true.
+/// Same-source duplicates, competing interfaces and unsupported explicit provider
+/// fields always fail. Strict mode does not turn unavailable addresses into errors.
+/// See [strict-mode behavior](../../../operator-guide.html#strict-mode).
+#[derive(Clone, Copy, Debug)]
+pub struct CycleOptions {
+  strict: bool,
+  priority_fallback: bool,
+  annotations_support: bool,
+}
+
+impl Default for CycleOptions {
+  fn default() -> Self {
+    Self {
+      strict: true,
+      priority_fallback: true,
+      annotations_support: true,
+    }
+  }
+}
+
+impl CycleOptions {
+  /// Policy constructor; annotation support stays enabled unless overridden by `from_config`.
+  pub fn new(strict: bool, priority_fallback: bool) -> Self {
+    Self {
+      strict,
+      priority_fallback,
+      annotations_support: true,
     }
   }
 
-  /// Syncs the desired state (mapping) to the DNS provider
-  pub async fn sync(&mut self) -> Result<(), DDNSControllerError> {
-    // 1. check if annotations are to be considered as a mapping source
-    let annotations_support = self.config.get_bool("annotations_support")?;
+  pub fn strict(&self) -> bool {
+    self.strict
+  }
 
-    // 2. Collect interface -> address mapping from ROS
-    // HM<interface, address>
-    let router_addresses = self
-      .ros_client
-      .get_addresses()
-      .await?
-      .into_iter()
-      .map(|a| (a.interface().to_string(), a))
-      .collect();
+  pub fn priority_fallback(&self) -> bool {
+    self.priority_fallback
+  }
 
-    // 3. For each source (CLI, Env)
-    // 3.1 - Check if there's any mapping (Source -> mapping) from that source
-    // 3.2 - For each mapping (interface -> address):
-    // 3.2.1 - Use RouterOS information to see if that interface is able to be synced with the provider. See RouterOS::check_interface_mapping.
-    for source in [
-      CLI, // File,
-      Env,
-    ] {
-      // Work on a source at a time
-      // HM<Interface, [Subdomains]>
-      let Some(mapping) = self.mapping.remove(&source) else {
-        continue;
-      };
+  pub fn annotations_support(&self) -> bool {
+    self.annotations_support
+  }
 
-      let _ = self.mapping.insert(
-        source,
-        self
-          .ros_client
-          .check_interface_mapping(&router_addresses, mapping)
-          .await?,
-      );
+  /// Reads all three boolean policy keys; missing or mistyped values are errors.
+  pub fn from_config(config: &Config) -> Result<Self, config::ConfigError> {
+    Ok(Self {
+      strict: config.get_bool("strict")?,
+      priority_fallback: config.get_bool("priority_fallback")?,
+      annotations_support: config.get_bool("annotations_support")?,
+    })
+  }
+}
+
+/// Read-only classification, not an instruction already executed against DNS.
+///
+/// Create/update are unapplied proposals; blocked means evidence is insufficient or
+/// ambiguous. Left-unmanaged records have no current declaration and remain untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordAction {
+  Create,
+  Update,
+  Unchanged,
+  Blocked,
+  LeftUnmanaged,
+}
+
+impl Display for RecordAction {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    f.write_str(match self {
+      Self::Create => "create (proposed, unapplied)",
+      Self::Update => "update (proposed, unapplied)",
+      Self::Unchanged => "unchanged (matches requested state)",
+      Self::Blocked => "blocked",
+      Self::LeftUnmanaged => "left unmanaged",
+    })
+  }
+}
+
+/// Typed comparison value; absence is distinct from false, zero and empty text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldValue {
+  Absent,
+  Text(String),
+  Number(u32),
+  Boolean(bool),
+}
+
+impl Display for FieldValue {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Absent => f.write_str("absent"),
+      Self::Text(value) => write!(f, "{value:?}"),
+      Self::Number(value) => write!(f, "{value}"),
+      Self::Boolean(value) => write!(f, "{value}"),
     }
+  }
+}
 
-    // Should we also source from annotations?
-    let mut annotations_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>> =
-      HashMap::new();
-    if annotations_support {
-      let mapping = self.ros_client.get_annotated_interface_mapping().await?;
-      let mapping = self
-        .ros_client
-        .check_interface_mapping(&router_addresses, mapping)
-        .await?;
-      if let Some(_) = annotations_mapping.insert(Source::Annotation, mapping) {
-        panic!(
-          "No data from annotations should have been inserted yet, annotations are treated as ephemeral."
-        )
-      };
-    } else {
-      // If not, make sure the DB does NOT contain any previously inserted mapping from annotations
-      log::info!(
-        "Making sure interfaces defined via annotation are not present since support for those is disabled."
-      );
-      self
-        .db
-        .query(r#"DELETE interfaces WHERE source == "Annotation" RETURN NONE"#)
-        .await?;
-    }
+/// One requested field that differs from a successful, unambiguous observation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldDifference {
+  field: &'static str,
+  observed: FieldValue,
+  requested: FieldValue,
+}
 
-    // Log the current state
-    if !self.mapping.is_empty() {
-      log::info!("Current interface interface mapping:");
-      let mut total_mappings: HashMap<&Source, &HashMap<Interface, Vec<Subdomain>>> =
-        HashMap::new();
-      total_mappings.extend(self.mapping.iter());
-      total_mappings.extend(annotations_mapping.iter());
-      for (source, map) in total_mappings.iter() {
-        let str_map: Vec<String> = map
-          .iter()
-          .map(|(i, s)| {
-            let s_str = s
-              .iter()
-              .map(|s| s.to_string())
-              .collect::<Vec<String>>()
-              .join(", ");
-            let i = i.name();
-            format!("{i} -> [ {s_str} ]")
-          })
-          .collect();
-        if !str_map.is_empty() {
-          log::info!("| {source} | {}", str_map.join(" | "));
-        }
-      }
-    }
+impl FieldDifference {
+  pub fn field(&self) -> &'static str {
+    self.field
+  }
 
-    // Sync with the database
-    db::sync_interface_mapping(Arc::clone(&self.db), &self.mapping).await?;
-    db::sync_interface_mapping(Arc::clone(&self.db), &annotations_mapping).await?;
-    self.sync_address_mapping().await?;
+  pub fn observed(&self) -> &FieldValue {
+    &self.observed
+  }
 
-    // Fetch domains that are enabled after all the checks
-    let enabled_subdomains: Vec<Subdomain> = self
-      .db
-      // At the moment  "WHERE enabled" is enough because it's a boolean. When used on a non-boolean value
-      // this syntax checks for existence. "== true" may appear redundant but if the database behavior changes
-      // in new versions it's safer to keep it
-      // TODO: move this to a database struct
-      .query(r#"SELECT * from type::table($st) WHERE enabled == true"#)
-      .bind(("st", Subdomain::TABLE_NAME))
-      .await?
-      .take(0)?;
+  pub fn requested(&self) -> &FieldValue {
+    &self.requested
+  }
+}
 
-    // Fetch existing records from Cloudflare and convert them to DB records
-    log::debug!("Fetching records for subdomains");
-    let existing: Vec<Box<dyn ToDNSRecord + Send>> = (&self.dns_client)
-      .to_records(&enabled_subdomains)
-      .await
-      .map_err(|e| DDNSControllerError::DNSClientError(e.to_string()))?;
+/// Defaults used only for a proposed create, never promoted into requested fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateDefaults {
+  ttl: Option<u32>,
+  proxied: Option<bool>,
+  comment: Option<String>,
+}
 
-    // And try to insert it. It's ok if it already exists!
-    let existing_to_records = self
-      .reconcile_records(existing, &enabled_subdomains)
-      .await?;
+impl CreateDefaults {
+  pub fn ttl(&self) -> Option<u32> {
+    self.ttl
+  }
 
-    let existing_string: HashSet<String> =
-      existing_to_records.iter().map(|r| r.name.clone()).collect();
+  pub fn proxied(&self) -> Option<bool> {
+    self.proxied
+  }
 
-    for r in existing_to_records {
-      /*
-        BIG TODO: if the record exists on the server AND IT'S DIFFERENT from desired, UPDATE IT!
-      */
-      let res = self.db.insert::<Option<DNSRecord>>(r.id()).content(r).await;
-      if res.is_err() {
-        eprintln!("{}", res.unwrap_err().to_string()); // TODO: handle this better
-      }
-    }
+  pub fn comment(&self) -> Option<&str> {
+    self.comment.as_deref()
+  }
+}
 
-    // Have the DNS client create non-existing records
-    let subs_to_create: Vec<&Subdomain> = enabled_subdomains
+/// Evidence and classification for one normalized name/IP-version key.
+///
+/// Includes all contributing declarations, effective desired fields and provenance,
+/// stale/unknown provider evidence, requested differences and create-only defaults.
+/// A formerly managed key has no desired record and is reported left unmanaged:
+/// neither `NoDelete=false` nor removing a declaration authorizes deletion here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordReport {
+  key: RecordKey,
+  action: RecordAction,
+  desired: Option<DesiredRecord>,
+  observed: Observation<Vec<ProviderRecord>>,
+  differences: Vec<FieldDifference>,
+  create_defaults: Option<CreateDefaults>,
+  reason: Option<String>,
+  declarations: Vec<Declaration>,
+}
+
+impl RecordReport {
+  pub fn key(&self) -> &RecordKey {
+    &self.key
+  }
+
+  pub fn action(&self) -> RecordAction {
+    self.action
+  }
+
+  pub fn desired(&self) -> Option<&DesiredRecord> {
+    self.desired.as_ref()
+  }
+
+  pub fn observed(&self) -> &Observation<Vec<ProviderRecord>> {
+    &self.observed
+  }
+
+  pub fn differences(&self) -> &[FieldDifference] {
+    &self.differences
+  }
+
+  pub fn create_defaults(&self) -> Option<&CreateDefaults> {
+    self.create_defaults.as_ref()
+  }
+
+  pub fn reason(&self) -> Option<&str> {
+    self.reason.as_deref()
+  }
+
+  pub fn declarations(&self) -> &[Declaration] {
+    &self.declarations
+  }
+}
+
+/// Deterministically ordered record classifications and deduplicated cycle warnings.
+///
+/// Equality includes declarations, desired fields/provenance/block reasons, provider
+/// observations/errors, differences, create defaults and warnings, not just actions.
+/// See [report semantics](../../../operator-guide.html#reports).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CycleReport {
+  records: Vec<RecordReport>,
+  warnings: Vec<String>,
+}
+
+impl CycleReport {
+  pub fn records(&self) -> &[RecordReport] {
+    &self.records
+  }
+
+  pub fn warnings(&self) -> &[String] {
+    &self.warnings
+  }
+
+  /// Select output by semantic state, without changing reconciliation classifications.
+  ///
+  /// No previous report, or `full=true`, prints all records. Otherwise only records
+  /// whose complete semantic value changed are printed; changed warnings also produce
+  /// output, and warning removal is explicitly announced. Identical state is silent.
+  /// Recovery after a rejected cycle is owned by the caller: pass `None` to force a
+  /// full recovery report even if it matches the last accepted state.
+  pub fn render(&self, previous: Option<&Self>, full: bool) -> String {
+    let full = full || previous.is_none();
+    let changed: Vec<_> = self
+      .records
       .iter()
-      .filter(|s| !existing_string.contains(s.name()))
-      .collect();
-
-    let mut to_create: Vec<(Subdomain, IPAddress)> = Vec::with_capacity(subs_to_create.len());
-
-    for sub in subs_to_create {
-      let address: Vec<IPAddress> = (&self.db)
-        .query(
-          r#"SELECT VALUE ->resolves_to->ip_addresses.* FROM ONLY type::thing("subdomains", $sub)"#,
-        )
-        .bind(("sub", sub.name().to_string()))
-        .await?
-        .take(0)?;
-      if address.len() > 1 {
-        log::error!(
-          "Found multiple addresses for domain {}. This shouldn't have happened.",
-          sub.name()
-        );
-        continue;
-      }
-      if address.is_empty() {
-        log::error!(
-          "Could not find address for domain {}. This shouldn't have happened.",
-          sub.name()
-        );
-        panic!("");
-        continue;
-      }
-      let address = address.get(0).unwrap().clone();
-      to_create.push((sub.clone(), address));
-    }
-
-    let created = self
-      .dns_client
-      .create(&to_create)
-      .await
-      .map_err(|e| {
-        DDNSControllerError::DNSClientError(format!("Error creating DNS records on server: {e}"))
-      })?
-      .into_iter()
-      .map(DNSRecord::from);
-
-    // write on db
-    for record in created {
-      let name = record.id().key().to_string();
-      if let Err(e) = (&self.db)
-        .create::<Option<DNSRecord>>(record.id())
-        .content(record)
-        .await
-      {
-        log::error!("Error inserting record in DB after creation on server: {e}");
-        continue;
-      }
-      log::debug!("Created Record for {} in the database.", name)
-    }
-
-    Ok(())
-  }
-
-  pub async fn r#loop(&mut self) -> Result<(), DDNSControllerError> {
-    use tokio::{
-      sync::mpsc,
-      time::{self, Duration},
-    };
-    /*
-      Listens for changes in:
-        - Subdomains (enabled only): on new Subdomains it  fetches the related IP and creates the DNS record via the DNS client (and the db). On subdomain deletion it deletes the records via the client (and in the db)
-        - IPAddresses (enabled only): On ip address change it updates records. Create => create record, Update => Update record, Disable => do nothing, Enable => check db, update if necessary
-    */
-
-    let cc_client = Arc::clone(&self.dns_client);
-    let db = Arc::clone(&self.db);
-    // tokio::spawn(async move { cclient.listen(db).await });
-
-    // Subdomains handler //
-
-    // Ip address handler //
-    let db = Arc::clone(&self.db);
-    let (ip_tx, mut ip_rx): (
-      UnboundedSender<(Action, IPAddress)>,
-      UnboundedReceiver<(Action, IPAddress)>,
-    ) = mpsc::unbounded_channel();
-    let ip_watcher = tokio::spawn(async move {
-      let mut stream: Stream<Vec<IPAddress>> =
-        db.select(IPAddress::TABLE_NAME).live().await.unwrap();
-      while let Some(data) = stream.next().await {
-        if data.is_err() {
-          log::error!(target: "DDNSClient::ip_watcher", "Unable to get updates from the DB.")
-        }
-        let data = data.unwrap();
-        ip_tx.send((data.action, data.data)).unwrap();
-      }
-    });
-
-    let db = Arc::clone(&self.db);
-    let cclient = Arc::clone(&self.dns_client);
-    tokio::spawn(async move {
-      use crate::parser;
-      while let Some(message) = ip_rx.recv().await {
-        let (action, ip_address): (Action, IPAddress) = message;
-        log::error!("Address: {}", ip_address.content());
-        let interface_name = parser::trim_escape(ip_address.id().key().to_string());
-        log::error!("Interface: {}", interface_name);
-        let subdomains: Vec<Subdomain> = db
-          .query(format!(
-            "SELECT VALUE ->handles->subdomains.* FROM type::thing({}, $interface)",
-            Interface::TABLE_NAME
-          ))
-          .bind(("interface", interface_name))
-          .await
-          .unwrap()
-          .take::<Vec<Vec<Subdomain>>>(0)
-          .unwrap()
-          .into_iter()
-          .flatten()
-          .collect();
-        log::error!("Subdomains: {:?}", subdomains);
-
-        match action {
-          Action::Create => {
-            log::info!(
-              "Creating new records [{}] with address {}",
-              subdomains
-                .iter()
-                .map(|s| s.name())
-                .collect::<Vec<&str>>()
-                .join(", "),
-              ip_address.content()
-            );
-            // let records = db.create ...
-            // cclient.create_multiple(&subdomains, &ip_address);
-            // db.create records
-          }
-
-          // The UPDATE case MUST handle the DISABLED case: if an address is disabled it must not be updated
-          Action::Update => {
-            if ip_address.enabled() {
-              log::info!(
-                "Updating IP address for records [ {} ]. New value: {}",
-                subdomains
-                  .iter()
-                  .map(|s| s.name())
-                  .collect::<Vec<&str>>()
-                  .join(", "),
-                ip_address.content()
-              );
-              // let records = db.select ...
-              // cclient.update_multiple(&subdomains, &ip_address);
-              // db.update records
-            } else {
-              log::info!(
-                "Address {} was disabled, not updating DNS records",
-                ip_address.name()
-              );
-            }
-          }
-          Action::Delete => {
-            let mut to_delete: Vec<&Subdomain> = vec![];
-
-            for sub in &subdomains {
-              log::warn!(
-                "Deleting record {} with old address {} as NoDelete=false",
-                sub,
-                ip_address.content()
-              );
-              // let record = db.select
-              if sub.delete_ok() {
-                to_delete.push(sub);
-              } // use record
-            }
-
-            if !to_delete.is_empty() {
-              // cclient.delete_multiple(&records)
-            }
-          }
-          _ => {}
-        }
-      }
-    });
-
-    loop {
-      self.sync().await?;
-      println!();
-      println!();
-      println!();
-      time::sleep(Duration::from_secs(5)).await
-    }
-  }
-
-
-  // TODO: Here or in "sync"?
-  pub async fn sync_address_mapping(&self) -> Result<(), DDNSControllerError> {
-    let interfaces: Vec<Interface> = self.db.select(Interface::TABLE_NAME).await?;
-
-    db::sync_address_mapping(
-      Arc::clone(&self.db),
-      self.ros_client.get_address_mapping(interfaces).await?,
-    )
-    .await?;
-    Ok(())
-  }
-
-  /// Builds DNSRecords starting from a response from the server.
-  /// It cannot blindly create a DNSRecord, it has to compare what's
-  /// already present with our desired configuration for that subdomain
-  async fn reconcile_records<R: ToDNSRecord + Send + ?Sized>(
-    &self,
-    srv_records: Vec<Box<R>>,
-    subdomains: &[Subdomain],
-  ) -> surrealdb::Result<Vec<DNSRecord>> {
-    let mut records: Vec<DNSRecord> = Vec::with_capacity(srv_records.len());
-    let mut subs_map: HashMap<&str, &Subdomain> =
-      subdomains.iter().map(|s| (s.name(), s)).collect();
-
-    for srv_record in srv_records {
-      let subdomain = subs_map.remove(srv_record.name()).unwrap(); // Must exist
-      let subdomain_cfg = &subdomain.config();
-      let name = subdomain.name().to_string();
-      let address: Vec<IPAddress> = self
-        .db
-        .query(
-          r#"SELECT VALUE ->resolves_to->ip_addresses.* FROM ONLY type::thing("subdomains", $s)"#,
-        )
-        .bind(("s", name))
-        .await?
-        .take(0)?;
-      // TODO: this errored once, fix
-      let address = address
-        .get(0)
-        .expect(format!("Subdomain {} must have an IP address", srv_record.name()).as_str());
-      records.push(DNSRecord {
-        id: RecordId::from(("records", subdomain.name())),
-        server_id: srv_record.id().to_string(),
-        content: address.content().to_string(),
-        comment: subdomain_cfg.and_then(|c| c.comment().and_then(|c| Some(c.to_string()))),
-        name: subdomain.name().to_string(),
-        proxied: subdomain_cfg.and_then(|c| *c.proxied()),
-        tags: srv_record.tags().clone(),
-        ttl: subdomain_cfg.and_then(|c| *c.ttl()).or(srv_record.ttl()),
-        r#type: if address.version() == 4 {
-          "A".to_string()
-        } else {
-          "AAAA".to_string()
-        },
-        no_delete: !subdomain.delete_ok(),
+      .filter(|record| {
+        full
+          || previous.is_none_or(|previous| {
+            previous.records.iter().find(|old| old.key == record.key) != Some(*record)
+          })
       })
+      .collect();
+    let warnings_changed = previous.is_none_or(|old| old.warnings != self.warnings);
+    if !full && changed.is_empty() && !warnings_changed {
+      return String::new();
     }
-    Ok(records)
+    let mut output = String::from("Read-only DNS reconciliation; all proposals are unapplied.\n");
+    if full || warnings_changed {
+      for warning in &self.warnings {
+        writeln!(output, "Warning: {warning}").expect("writing to String cannot fail");
+      }
+      if !full && self.warnings.is_empty() && warnings_changed {
+        output.push_str("Previous input/read warnings have cleared.\n");
+      }
+    }
+    if full && changed.is_empty() {
+      output.push_str("No managed or formerly managed records.\n");
+    }
+    for record in changed {
+      writeln!(
+        output,
+        "{} IPv{}: {}",
+        record.key.name, record.key.ip_version, record.action
+      )
+      .expect("writing to String cannot fail");
+      if let Some(reason) = &record.reason {
+        writeln!(output, "  Reason: {reason}").expect("writing to String cannot fail");
+      }
+      for declaration in &record.declarations {
+        writeln!(
+          output,
+          "  Declaration: {} interface={:?}, ttl={:?}, proxied={:?}, comment={:?}, NoDelete={:?}",
+          declaration.source,
+          declaration.interface,
+          declaration.ttl,
+          declaration.proxied,
+          declaration.comment,
+          declaration.no_delete
+        )
+        .expect("writing to String cannot fail");
+      }
+      if let Some(desired) = &record.desired {
+        writeln!(output, "  Desired: interface={:?}, address={:?}, ttl={:?}, proxied={:?}, comment={:?}, NoDelete={}",
+          desired.interface, desired.address, desired.ttl, desired.proxied, desired.comment, desired.no_delete)
+          .expect("writing to String cannot fail");
+        for (field, source) in &desired.sources {
+          writeln!(
+            output,
+            "  Source: {field} <- {source} declaration for {}",
+            record.key.name
+          )
+          .expect("writing to String cannot fail");
+        }
+      }
+      if let Some(error) = &record.observed.error {
+        writeln!(output, "  Provider observation stale/unknown: {error}")
+          .expect("writing to String cannot fail");
+      }
+      match &record.observed.value {
+        Some(observed) if observed.is_empty() => {
+          output.push_str("  Observed: no matching provider records.\n")
+        }
+        Some(observed) => {
+          for observed in observed {
+            writeln!(
+              output,
+              "  Observed: id={:?}, address={:?}, ttl={:?}, proxied={:?}, comment={:?}",
+              observed.provider_id,
+              observed.address,
+              observed.ttl,
+              observed.proxied,
+              observed.comment
+            )
+            .expect("writing to String cannot fail");
+          }
+        }
+        None => output.push_str("  Observed: no successful provider observation.\n"),
+      }
+      for difference in &record.differences {
+        writeln!(
+          output,
+          "  {}: observed {} -> requested {}",
+          difference.field, difference.observed, difference.requested
+        )
+        .expect("writing to String cannot fail");
+      }
+      if let Some(defaults) = &record.create_defaults {
+        writeln!(output, "  Provider create defaults (not requested settings): ttl={:?}, proxied={:?}, comment={:?}",
+          defaults.ttl, defaults.proxied, defaults.comment).expect("writing to String cannot fail");
+      }
+    }
+    output
   }
 }
 
+/// Stateful owner of accepted reconciliation snapshots, with read-only network readers.
+///
+/// Storage is updated by complete snapshots; DNS and RouterOS are never mutated.
+/// Failed validation/save leaves the controller's last accepted state and annotation
+/// baseline intact, though reads performed during that attempt cannot be undone.
+pub struct DDNSController {
+  store: Arc<dyn Store>,
+  router: Arc<dyn RouterReader>,
+  provider: Arc<dyn DNSClient>,
+  options: CycleOptions,
+  inputs: Vec<Declaration>,
+  annotations: Option<Vec<Declaration>>,
+  state: CurrentState,
+  initialized: bool,
+}
+
+impl DDNSController {
+  /// Validates current startup declarations, then loads the stored observation baseline.
+  ///
+  /// Accepts CLI/environment inputs, not historical or supplied annotation declarations.
+  /// Sorting and complete merge validation happen before storage load. Construction
+  /// performs no router/provider reads and activates no stored annotation baseline.
+  /// Current inputs replace historical inputs on the first accepted cycle; persisted
+  /// observations still support stale evidence and formerly managed reporting.
+  /// The caller owns the credential-continuity gate before constructing this controller.
+  pub async fn new(
+    store: Arc<dyn Store>,
+    router: Arc<dyn RouterReader>,
+    provider: Arc<dyn DNSClient>,
+    options: CycleOptions,
+    mut declarations: Vec<Declaration>,
+  ) -> Result<Self, DDNSControllerError> {
+    if declarations
+      .iter()
+      .any(|declaration| declaration.source == Source::Annotation)
+    {
+      return Err(DDNSControllerError::Validation(
+        "Startup declarations must be current CLI/environment inputs; annotations require a fresh successful read".into(),
+      ));
+    }
+    sort_declarations(&mut declarations);
+    merge_declarations(&declarations, options, provider.as_ref())?;
+    let state = store.load().await?;
+    Ok(Self {
+      store,
+      router,
+      provider,
+      options,
+      inputs: declarations,
+      annotations: None,
+      state,
+      initialized: false,
+    })
+  }
+
+  /// One complete finite read-only reconciliation, including a fresh provider read.
+  pub async fn sync(&mut self) -> Result<CycleReport, DDNSControllerError> {
+    self.poll(true).await
+  }
+
+  /// Router polling and periodic provider reconciliation have independent scheduling.
+  /// Input changes and the first cycle always force a provider refresh.
+  ///
+  /// Processing order is annotations, complete declaration validation/field merging,
+  /// router addresses, provider observations, classification, then snapshot save.
+  /// Any validation error rejects the whole attempt: no partial desired state,
+  /// annotation baseline or report is published. Save failure likewise prevents
+  /// in-memory publication; read failures instead become stale observations.
+  ///
+  /// A failed annotation read retains only a baseline successfully accepted in this
+  /// run, never historical annotations after restart. Dependent mappings are blocked.
+  /// Router read failure retains evidence but clears usable desired addresses.
+  /// Missing/disabled/ambiguous addresses block mappings in every strict-mode setting.
+  ///
+  /// Provider reads are forced by the first accepted cycle, changed declarations or
+  /// changed desired state, even when `refresh_provider` is false. Otherwise cached
+  /// observations remain usable between scheduled reads. Failed refreshes preserve
+  /// stale records and block proposals; successful empty reads can propose creation.
+  /// Formerly managed keys remain visible and are read, but never evaluated for deletion.
+  /// See [observation lifecycle](../../../architecture.html#observation-lifecycle).
+  pub async fn poll(&mut self, refresh_provider: bool) -> Result<CycleReport, DDNSControllerError> {
+    let mut annotations = self.annotations.clone();
+    let mut annotation_failure = None;
+    if self.options.annotations_support {
+      match self.router.annotations().await {
+        Ok(mut current) => {
+          if current
+            .iter()
+            .any(|declaration| declaration.source != Source::Annotation)
+          {
+            return Err(DDNSControllerError::Validation(
+              "Router annotations must identify their source as Annotation".into(),
+            ));
+          }
+          sort_declarations(&mut current);
+          annotations = Some(current);
+        }
+        Err(RouterReadError::Read(error)) => annotation_failure = Some(error),
+        Err(RouterReadError::Invalid(error)) => return Err(DDNSControllerError::Validation(error)),
+      }
+    }
+    let mut declarations = self.inputs.clone();
+    if let Some(annotations) = &annotations {
+      declarations.extend(annotations.iter().cloned());
+    }
+    sort_declarations(&mut declarations);
+    let (mut desired, mut warnings) =
+      merge_declarations(&declarations, self.options, self.provider.as_ref())?;
+    if let Some(error) = &annotation_failure {
+      warnings.push(format!(
+        "Annotation read failed; {}: {error}",
+        if annotations.is_some() {
+          "retaining the last successful declarations as stale"
+        } else {
+          "no current-run annotation baseline; historical annotations are not active"
+        }
+      ));
+    }
+    let router = match self.router.addresses().await {
+      Ok(snapshot) => Observation::success(snapshot),
+      Err(RouterReadError::Read(error)) => {
+        Observation::failed(self.state.router.value.clone(), error)
+      }
+      Err(RouterReadError::Invalid(error)) => return Err(DDNSControllerError::Validation(error)),
+    };
+    if let Some(error) = &router.error {
+      warnings.push(format!(
+        "Router address read failed; cached observations are stale: {error}"
+      ));
+    }
+    for record in &mut desired {
+      let mut blocked = Vec::new();
+      if let Some(error) = &router.error {
+        blocked.push(format!("Router address read failed: {error}"));
+      } else if let Some(snapshot) = &router.value {
+        if let Some(reason) = snapshot.unavailable.get(&record.interface) {
+          blocked.push(reason.clone());
+        } else if let Some(address) = snapshot.addresses.get(&record.interface) {
+          match address.parse::<std::net::Ipv4Addr>() {
+            Ok(address) => record.address = Some(address.to_string()),
+            Err(_) => blocked.push(format!(
+              "Interface {} has an invalid IPv4 address",
+              record.interface
+            )),
+          }
+        } else {
+          blocked.push(format!(
+            "Interface {} is missing or has no available IPv4 address",
+            record.interface
+          ));
+        }
+      }
+      if let Some(error) = &annotation_failure
+        && declarations.iter().any(|declaration| {
+          declaration.key == record.key && declaration.source == Source::Annotation
+        })
+      {
+        blocked.push(format!(
+          "Annotation declarations are stale after a failed read: {error}"
+        ));
+      }
+      if !blocked.is_empty() {
+        record.address = None;
+        record.blocked = Some(blocked.join("; "));
+      }
+    }
+
+    let current_keys: BTreeSet<_> = desired.iter().map(|record| record.key.clone()).collect();
+    let formerly_managed: BTreeSet<_> = self
+      .state
+      .declarations
+      .iter()
+      .map(|declaration| declaration.key.clone())
+      .chain(self.state.desired.iter().map(|record| record.key.clone()))
+      .chain(self.state.unmanaged.iter().cloned())
+      .collect();
+    let unmanaged: Vec<_> = formerly_managed
+      .difference(&current_keys)
+      .cloned()
+      .collect();
+    let keys: BTreeSet<_> = current_keys
+      .into_iter()
+      .chain(unmanaged.iter().cloned())
+      .collect();
+    let refresh_provider = refresh_provider
+      || !self.initialized
+      || declarations != self.state.declarations
+      || desired != self.state.desired;
+    let mut observations = self.state.provider.clone();
+    observations.retain(|key, _| keys.contains(key));
+    if refresh_provider {
+      for key in &keys {
+        let subdomain = Subdomain::new(key.name.clone(), String::new(), Source::CLI);
+        let observation = match self.provider.to_records(&[subdomain]).await {
+          Ok(records) => {
+            let mut records: Vec<_> = records
+              .iter()
+              .filter(|record| record.r#type() == "A")
+              .map(|record| ProviderRecord::from(record.as_ref() as &dyn crate::dns::ToDNSRecord))
+              .filter(|record| record.key == *key)
+              .collect();
+            records.sort_by(|a, b| {
+              (&a.provider_id, &a.address, a.ttl, a.proxied, &a.comment).cmp(&(
+                &b.provider_id,
+                &b.address,
+                b.ttl,
+                b.proxied,
+                &b.comment,
+              ))
+            });
+            Observation::success(records)
+          }
+          Err(error) => Observation::failed(
+            observations
+              .get(key)
+              .and_then(|observation| observation.value.clone()),
+            error.to_string(),
+          ),
+        };
+        observations.insert(key.clone(), observation);
+      }
+    }
+    let state = CurrentState {
+      declarations,
+      desired,
+      router,
+      provider: observations,
+      unmanaged,
+    };
+    let mut records = Vec::with_capacity(keys.len());
+    for key in keys {
+      let desired = state
+        .desired
+        .iter()
+        .find(|record| record.key == key)
+        .cloned();
+      let observed = state
+        .provider
+        .get(&key)
+        .cloned()
+        .unwrap_or_else(|| Observation::failed(None, "Provider has not been read"));
+      let declarations = state
+        .declarations
+        .iter()
+        .filter(|declaration| declaration.key == key)
+        .cloned()
+        .collect();
+      records.push(make_report(
+        key,
+        desired,
+        observed,
+        declarations,
+        self.provider.as_ref(),
+      ));
+    }
+    warnings.sort();
+    warnings.dedup();
+    self.store.save(&state).await?;
+    self.state = state;
+    self.annotations = annotations;
+    self.initialized = true;
+    Ok(CycleReport { records, warnings })
+  }
+}
+
+/// Stable key/source/interface ordering keeps persisted inputs and report equality
+/// independent of HashMap iteration order; higher-priority sources appear first.
+fn sort_declarations(declarations: &mut [Declaration]) {
+  declarations.sort_by(|a, b| {
+    a.key
+      .cmp(&b.key)
+      .then_with(|| b.source.cmp(&a.source))
+      .then_with(|| a.interface.cmp(&b.interface))
+  });
+}
+
+/// Validate every declaration before accepting any merged output.
+///
+/// Group by normalized key, accumulate all capability/IPv4/duplicate/interface/overlap
+/// errors, and reject the entire result if any exist. Allowed overlap chooses each
+/// explicit field independently by Annotation > CLI > Env; false and empty comments
+/// are supplied values, not omission. Provider defaults never enter desired fields.
+/// NoDelete defaults to true only after merging and is application policy, not a
+/// provider capability. Address provenance names the declaration selecting the
+/// interface; the numerical address is supplied later by the router observation.
+fn merge_declarations(
+  declarations: &[Declaration],
+  options: CycleOptions,
+  provider: &dyn DNSClient,
+) -> Result<(Vec<DesiredRecord>, Vec<String>), DDNSControllerError> {
+  let mut groups: BTreeMap<&RecordKey, Vec<&Declaration>> = BTreeMap::new();
+  let mut errors = Vec::new();
+  for declaration in declarations {
+    if declaration.key.ip_version != 4 {
+      errors.push(format!(
+        "{} uses unsupported IPv{}; this increment supports IPv4 only",
+        declaration.key.name, declaration.key.ip_version
+      ));
+    }
+    for (field, explicit) in [
+      ("ttl", declaration.ttl.is_some()),
+      ("proxied", declaration.proxied.is_some()),
+      ("comment", declaration.comment.is_some()),
+    ] {
+      if explicit && !provider.supported_fields().contains(&field) {
+        errors.push(format!(
+          "Field {field} explicitly supplied by {} for {} is unsupported by provider {}",
+          declaration.source,
+          declaration.key.name,
+          provider.provider_name()
+        ));
+      }
+    }
+    groups
+      .entry(&declaration.key)
+      .or_default()
+      .push(declaration);
+  }
+  let mut desired = Vec::with_capacity(groups.len());
+  let mut warnings = Vec::new();
+  for (key, mut declarations) in groups {
+    declarations.sort_by_key(|declaration| Reverse(declaration.source));
+    let inputs = declarations
+      .iter()
+      .map(|declaration| format!("{} on {}", declaration.source, declaration.interface))
+      .collect::<Vec<_>>()
+      .join(", ");
+    let mut sources = BTreeSet::new();
+    for declaration in &declarations {
+      if !sources.insert(declaration.source) {
+        errors.push(format!(
+          "Duplicate declaration for {} IPv{} within source {}: {inputs}",
+          key.name, key.ip_version, declaration.source
+        ));
+      }
+    }
+    let first = declarations[0];
+    if declarations
+      .iter()
+      .any(|declaration| declaration.interface != first.interface)
+    {
+      errors.push(format!(
+        "Competing interfaces for {} IPv{}: {inputs}",
+        key.name, key.ip_version
+      ));
+    }
+    if sources.len() > 1 {
+      if options.strict || !options.priority_fallback {
+        errors.push(format!(
+          "Overlapping declarations for {} IPv{}: {inputs}; {}",
+          key.name,
+          key.ip_version,
+          if options.strict {
+            "strict mode rejects cross-source overlaps"
+          } else {
+            "priority fallback is disabled"
+          }
+        ));
+      } else {
+        warnings.push(format!("Overlapping declarations for {} IPv{}: {inputs}; merging explicitly supplied fields by Annotation > CLI > Env", key.name, key.ip_version));
+      }
+    }
+    let mut record = DesiredRecord {
+      key: key.clone(),
+      interface: first.interface.clone(),
+      address: None,
+      ttl: None,
+      proxied: None,
+      comment: None,
+      no_delete: true,
+      sources: BTreeMap::from([
+        ("interface".into(), first.source),
+        ("address".into(), first.source),
+      ]),
+      blocked: None,
+    };
+    for declaration in declarations {
+      if record.ttl.is_none() && declaration.ttl.is_some() {
+        record.ttl = declaration.ttl;
+        record.sources.insert("ttl".into(), declaration.source);
+      }
+      if record.proxied.is_none() && declaration.proxied.is_some() {
+        record.proxied = declaration.proxied;
+        record.sources.insert("proxied".into(), declaration.source);
+      }
+      if record.comment.is_none() && declaration.comment.is_some() {
+        record.comment = declaration.comment.clone();
+        record.sources.insert("comment".into(), declaration.source);
+      }
+      if !record.sources.contains_key("no_delete")
+        && let Some(no_delete) = declaration.no_delete
+      {
+        record.no_delete = no_delete;
+        record
+          .sources
+          .insert("no_delete".into(), declaration.source);
+      }
+    }
+    desired.push(record);
+  }
+  if !errors.is_empty() {
+    return Err(DDNSControllerError::Validation(errors.join("; ")));
+  }
+  Ok((desired, warnings))
+}
+
+/// Classify without mutation: unmanaged first, then blocked/failed/unknown evidence,
+/// then successful empty (create) or exactly one matching record (compare).
+/// Multiple matches are ambiguous, never an arbitrary choice. Compare the address
+/// and only explicitly requested provider fields; unspecified fields remain unmanaged.
+/// Create defaults explain a proposal without becoming requests or provenance.
+fn make_report(
+  key: RecordKey,
+  desired: Option<DesiredRecord>,
+  observed: Observation<Vec<ProviderRecord>>,
+  declarations: Vec<Declaration>,
+  provider: &dyn DNSClient,
+) -> RecordReport {
+  let mut report = RecordReport {
+    key,
+    action: RecordAction::Blocked,
+    desired,
+    observed,
+    differences: Vec::new(),
+    create_defaults: None,
+    reason: None,
+    declarations,
+  };
+  let Some(desired) = &report.desired else {
+    report.action = RecordAction::LeftUnmanaged;
+    report.reason = Some("No current declaration requires this record. Provider records are left untouched; deletion evaluation is not implemented in this version.".into());
+    return report;
+  };
+  if let Some(reason) = &desired.blocked {
+    report.reason = Some(reason.clone());
+    return report;
+  }
+  if let Some(error) = &report.observed.error {
+    report.reason = Some(format!(
+      "Provider read failed; a missing record cannot be inferred: {error}"
+    ));
+    return report;
+  }
+  let Some(observed) = &report.observed.value else {
+    report.reason = Some("No successful current provider observation".into());
+    return report;
+  };
+  let Some(address) = &desired.address else {
+    report.reason = Some("No usable current IPv4 address".into());
+    return report;
+  };
+  if observed.is_empty() {
+    report.action = RecordAction::Create;
+    report.create_defaults = Some(CreateDefaults {
+      ttl: desired
+        .ttl
+        .is_none()
+        .then(|| provider.proposed_create_ttl())
+        .flatten(),
+      proxied: (desired.proxied.is_none() && provider.supported_fields().contains(&"proxied"))
+        .then_some(false),
+      comment: None,
+    });
+    return report;
+  }
+  if observed.len() != 1 {
+    report.reason = Some(format!(
+      "{} matching provider records are ambiguous; exactly one IPv4 record is supported",
+      observed.len()
+    ));
+    return report;
+  }
+  let observed = &observed[0];
+  let mut compare = |field, observed, requested| {
+    if observed != requested {
+      report.differences.push(FieldDifference {
+        field,
+        observed,
+        requested,
+      });
+    }
+  };
+  compare(
+    "address",
+    FieldValue::Text(observed.address.clone()),
+    FieldValue::Text(address.clone()),
+  );
+  if let Some(ttl) = desired.ttl {
+    compare(
+      "ttl",
+      observed.ttl.map_or(FieldValue::Absent, FieldValue::Number),
+      FieldValue::Number(ttl),
+    );
+  }
+  if let Some(proxied) = desired.proxied {
+    compare(
+      "proxied",
+      observed
+        .proxied
+        .map_or(FieldValue::Absent, FieldValue::Boolean),
+      FieldValue::Boolean(proxied),
+    );
+  }
+  if let Some(comment) = &desired.comment {
+    // Cloudflare represents an absent/cleared comment as either null or an empty string.
+    if observed.comment.as_deref().unwrap_or_default() != comment {
+      compare(
+        "comment",
+        observed
+          .comment
+          .clone()
+          .map_or(FieldValue::Absent, FieldValue::Text),
+        FieldValue::Text(comment.clone()),
+      );
+    }
+  }
+  report.action = if report.differences.is_empty() {
+    RecordAction::Unchanged
+  } else {
+    RecordAction::Update
+  };
+  report
+}
+
+/// Failure of a complete cycle or construction, never a partially accepted report.
+///
+/// Validation can be retried by a loop-mode caller; storage failure is propagated
+/// separately so it cannot be mistaken for stale network evidence.
 #[derive(Debug, Error)]
 pub enum DDNSControllerError {
-  #[error("RouterOS error: {0}")]
-  RouterOSError(crate::routeros::Error),
-  #[error("The database module returned an error: {0}")]
-  DBModuleError(db::Error),
-  #[error("Database error: {0}")]
-  DatabaseError(surrealdb::Error),
-  #[error("The DNS client returned an error: {0}")]
-  DNSClientError(String),
-  #[error("Config error: {0}")]
-  ConfigError(#[from] #[source] ConfigError)
-}
-
-
-impl From<db::Error> for DDNSControllerError {
-  fn from(value: db::Error) -> Self {
-    Self::DBModuleError(value)
-  }
-}
-impl From<crate::routeros::Error> for DDNSControllerError {
-  fn from(value: crate::routeros::Error) -> Self {
-    Self::RouterOSError(value)
-  }
-}
-impl From<surrealdb::Error> for DDNSControllerError {
-  fn from(value: Error) -> Self {
-    Self::DatabaseError(value)
-  }
+  #[error("Storage error: {0}")]
+  Storage(#[from] db::Error),
+  #[error("Invalid declarations: {0}")]
+  Validation(String),
 }

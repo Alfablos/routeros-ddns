@@ -1,114 +1,173 @@
-use clap::Parser;
-use config::{Config, ConfigError};
+//! Executable lifecycle and presentation ownership for read-only reconciliation.
+//!
+//! Startup parses ordinary configuration/current declarations, optionally dumps
+//! redacted configuration, then sets up logging/storage/read clients and checks
+//! credential continuity before constructing the controller. Zone and record reads
+//! belong to polling, not client construction. All proposals remain unapplied.
+//!
+//! See [startup](../../architecture.html#startup),
+//! [dump-config limitations](../../operator-guide.html#dump-config) and
+//! [polling/recovery](../../operator-guide.html#polling-recovery).
 
+use clap::Parser;
+use config::Config;
 use log::LevelFilter;
-use routeros_ddns::configuration::Source;
-use routeros_ddns::ddns::{DDNSController, Interface, Subdomain};
-use routeros_ddns::dns::{DNSClient, DNSProvider};
-use routeros_ddns::{CLIConfig, configuration, db, dns, routeros};
-use routeros::{ROSAuth, ROSClient};
+use routeros_ddns::db::Store;
+use routeros_ddns::ddns::state::{CredentialMetadata, Declaration};
+use routeros_ddns::ddns::{CycleOptions, CycleReport, DDNSController, DDNSControllerError};
+use routeros_ddns::routeros::{ROSAuth, ROSClient};
+use routeros_ddns::{CLIConfig, configuration, db, dns};
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
-use std::path::Path;
-use std::process;
+use std::io::Write;
 use std::str::FromStr;
 use std::sync::Arc;
-use surrealdb::{
-  Surreal,
-  engine::any::{self, Any},
-  engine::local::Mem,
-  opt::auth::{Database, Root},
-};
-use tokio::io::AsyncWriteExt;
+use tokio::time::{Duration, Instant};
 
+/// Delay after each completed loop attempt, not an exact wall-clock sampling period.
+const ROUTER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Independently requests provider checks; controller input changes can force extra reads.
+const PROVIDER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Owns startup failures, loop scheduling and report/error suppression.
+///
+/// Dump exits before database inference/validation, client creation, credential gate
+/// and annotation reads, so a successful dump does not prove normal startup succeeds.
+/// Startup errors are fatal. In loop mode only poll-time declaration validation is
+/// retried: repeated identical errors are suppressed except at debug level, and the
+/// previous-report baseline is cleared to guarantee visible recovery. One-shot
+/// validation, storage failures and output failures propagate to process exit.
+/// Router/provider read failures are represented by controller reports instead.
+///
+/// Both intervals are five seconds. Provider deadlines are set before a cycle and
+/// loop sleep happens after it, so network/storage time extends the router cadence.
+/// Debug prints complete reports every successful cycle; normal output is semantic
+/// change-only after the first report. There is no configurable interval here.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
-
   let (config, source_mapping) = configuration::parse(&cli).await?;
-
   if let Some(command) = cli.command {
     match command {
       configuration::cli::Cmd::DumpConfig { path } => {
-        let config_str = dump_config(config).await?;
-
+        let text = dump_config(config)?;
         match path {
-          None => println!("{config_str}"),
-          Some(p) => {
-            let mut config_dump = tokio::fs::OpenOptions::new()
-              .write(true)
-              .read(false)
-              .create(true)
-              .append(false)
-              .open(p)
-              .await?;
-
-            config_dump.write_all(config_str.as_bytes()).await?
-          }
+          None => println!("{text}"),
+          Some(path) => tokio::fs::write(path, text).await?,
         }
       }
     }
-    std::process::exit(0);
+    return Ok(());
   }
 
-  let log_level = &config
-    .get_string("log_level")
-    .expect("`log_level` should have a default value in the configuration!");
+  let log_level = LevelFilter::from_str(&config.get_string("log_level")?)?;
   SimpleLogger::new()
     .with_colors(true)
-    .with_level(
-      LevelFilter::from_str(log_level.as_str()).unwrap_or_else(|e| {
-        eprintln!("Failed to parse log level from value `{log_level}`: {e}");
-        std::process::exit(2)
-      }),
-    )
+    .with_level(log_level)
     .with_utc_timestamps()
     .init()?;
-
-
   let db_config: HashMap<String, String> = config
     .get_table("database")?
     .into_iter()
-    .map(|(k, v)| (k, v.to_string())) // None values?
+    .map(|(key, value)| (key, value.to_string()))
     .collect();
-  let db_config = configuration::parse_db_config(&db_config)?;
-  dbg!(&db_config);
-
-  let db = db::from_config(db_config).await?;
-
-  // ROS Client
-  let ros_auth = ROSAuth::try_from(&config)?;
-  let ros_client = ROSClient::new(ros_auth)?;
-
-  let dns_provider: &DNSProvider = &config.get::<DNSProvider>("dns.provider")?;
-
-  let dns_client: Arc<dyn DNSClient> = dns::provider_from_config(&config).await?;
-
-  let with_loop = config.get_bool("loop")
-    .expect("`loop` should have a default value in the configuration!");
-
-  let mut ddns_controller = DDNSController::new(
-    &db,
-    ros_client,
-    dns_client,
-    config,
-    source_mapping,
-  );
-
-
-  if with_loop {
-    ddns_controller
-      .r#loop()
-      .await
-      .map_err(|e| format!("Error iterating routine: {e}."))?
-  } else {
-    ddns_controller.sync().await?;
+  let store = Arc::new(db::from_config(configuration::parse_db_config(&db_config)?).await?);
+  let router = Arc::new(ROSClient::new(ROSAuth::try_from(&config)?)?);
+  let provider = dns::provider_from_config(&config).await?;
+  let options = CycleOptions::from_config(&config)?;
+  // Client construction and validation precede the credentials gate; no provider observations yet.
+  let credentials = CredentialMetadata::from_config(&config)?;
+  store
+    .check_credentials(&credentials, config.get_bool("force_credentials")?)
+    .await?;
+  let declarations = source_mapping
+    .into_values()
+    .flat_map(HashMap::into_values)
+    .flatten()
+    .map(|subdomain| Declaration::from_subdomain(&subdomain))
+    .collect();
+  let mut controller = DDNSController::new(store, router, provider, options, declarations).await?;
+  let with_loop = config.get_bool("loop")?;
+  let debug = log_level >= LevelFilter::Debug;
+  let mut previous: Option<CycleReport> = None;
+  let mut previous_error: Option<String> = None;
+  let mut next_provider_check = Instant::now();
+  loop {
+    let now = Instant::now();
+    let refresh_provider = now >= next_provider_check;
+    if refresh_provider {
+      next_provider_check = now + PROVIDER_CHECK_INTERVAL;
+    }
+    match controller.poll(refresh_provider).await {
+      Ok(report) => {
+        let output = report.render(previous.as_ref(), debug);
+        if !output.is_empty() {
+          let mut stdout = std::io::stdout().lock();
+          stdout.write_all(output.as_bytes())?;
+          stdout.flush()?;
+        }
+        previous = Some(report);
+        previous_error = None;
+      }
+      Err(error @ DDNSControllerError::Validation(_)) if with_loop => {
+        let message = error.to_string();
+        if debug || previous_error.as_ref() != Some(&message) {
+          eprintln!(
+            "Read-only reconciliation blocked by invalid configuration: {message}. No partial desired state was accepted; polling continues."
+          );
+        }
+        previous_error = Some(message);
+        // A recovery must be visible, even when the last valid report is identical.
+        previous = None;
+      }
+      Err(error) => return Err(error.into()),
+    }
+    if !with_loop {
+      return Ok(());
+    }
+    tokio::time::sleep(ROUTER_POLL_INTERVAL).await;
   }
-
-  Ok(())
 }
 
-async fn dump_config(config: Config) -> anyhow::Result<String> {
-  let object_config = config.try_deserialize::<HashMap<String, serde_json::Value>>()?;
-  serde_json::to_string_pretty(&object_config).map_err(serde_json::error::Error::into)
+/// Serializes ordinary effective configuration, not desired state or annotations,
+/// after best-effort structural redaction; this path deliberately avoids live reads.
+fn dump_config(config: Config) -> anyhow::Result<String> {
+  let mut value = config.try_deserialize::<serde_json::Value>()?;
+  redact_config(&mut value);
+  Ok(serde_json::to_string_pretty(&value)?)
+}
+
+/// Redact known credential-key patterns recursively, including the complete auth
+/// zones mapping. Parseable endpoint URLs lose userinfo, query and fragment so
+/// embedded credentials cannot appear in the dump. This is not schema validation.
+fn redact_config(value: &mut serde_json::Value) {
+  match value {
+    serde_json::Value::Object(fields) => {
+      for (key, value) in fields {
+        let key = key.to_ascii_lowercase();
+        if key.contains("password")
+          || key.contains("token")
+          || key.contains("secret")
+          || key == "key"
+          || key == "zones"
+        {
+          *value = serde_json::Value::String("[REDACTED]".into());
+        } else if key.contains("endpoint") {
+          if let Some(endpoint) = value.as_str()
+            && let Ok(mut endpoint) = url::Url::parse(endpoint)
+          {
+            let _ = endpoint.set_username("");
+            let _ = endpoint.set_password(None);
+            endpoint.set_query(None);
+            endpoint.set_fragment(None);
+            *value = serde_json::Value::String(endpoint.into());
+          }
+        } else {
+          redact_config(value);
+        }
+      }
+    }
+    serde_json::Value::Array(values) => values.iter_mut().for_each(redact_config),
+    _ => {}
+  }
 }

@@ -1,33 +1,144 @@
-use crate::configuration::Source;
-use crate::db;
-use crate::ddns::{Handles, HasIp, IPAddress, Interface, ResolvesTo, Subdomain};
-use crate::routeros::{Error as ROSError, ROSClient};
+//! Persistence for the read-only reconciliation loop.
+//!
+//! # Responsibilities and boundaries
+//!
+//! This module translates application state from [`crate::ddns::state`] into
+//! SurrealDB records. The controller uses [`Store`] rather than queries or
+//! database record IDs: it decides which declarations are current, merges source
+//! settings, marks observations stale, and computes reports. Storage preserves
+//! those decisions; it does not resolve priorities or contact a DNS provider.
+//!
+//! There are two different kinds of authentication here. [`DBAuthType`] signs in
+//! to **SurrealDB**. [`CredentialMetadata`] fingerprints the **DNS provider**
+//! credentials so a retained database is not silently reused with another
+//! account. A successful database login does not satisfy that second check.
+//!
+//! Start with the [database authentication guide](../../../operator-guide.html#database-authentication)
+//! for the selection table and complete commands. The
+//! [storage walkthrough](../../../architecture.html#storage) explains why
+//! snapshots and policy are separated. The remainder of this module documents
+//! the storage contract, schema checks and serialization details those guides
+//! rely on.
+//!
+//! # Startup and lifetime
+//!
+//! 1. Configuration validation distinguishes an explicitly requested internal
+//!    database from the implicit default; see [`DBLocation`].
+//! 2. [`from_config`] connects, authenticates when external, selects a namespace
+//!    and database, and calls [`SurrealStore::open`].
+//! 3. `open` initializes an empty database or checks the entire existing schema
+//!    without repairing it. Unknown or incompatible databases are rejected.
+//! 4. Startup calls [`Store::check_credentials`] before accepting provider
+//!    observations, then the controller loads state and saves accepted cycles.
+//!
+//! Each [`SurrealStore::memory`] call creates an isolated, temporary database.
+//! Retaining its connection permits reopening that same state in tests. External
+//! state can survive application restarts, but persisted declarations are not
+//! automatically authoritative: the controller replaces them with current
+//! CLI/environment input and a successful annotation baseline.
+//!
+//! # What is stored
+//!
+//! The selected database is dedicated to this application. Seven ordinary tables
+//! replace the old relation/event-driven model:
+//!
+//! | Table | Purpose and identity | Lifetime |
+//! | --- | --- | --- |
+//! | `ddns_schema` | `current` holds the supported schema version. | Created during initialization; never rewritten by a cycle. |
+//! | `credentials` | `current` holds provider identity, auth method and credential hashes, not secrets. | Updated only by the credential gate. |
+//! | `declarations` | One explicitly supplied declaration per `(record key, source)`. Keeps lower-priority inputs available for fallback. | Replaced by each accepted snapshot. |
+//! | `desired` | One effective target per record key, with supplying sources and any blocked reason. | Replaced by each accepted snapshot. |
+//! | `router_observation` | `current` holds the router address/unavailability snapshot and read error. | Replaced by each accepted snapshot, retaining a stale value when supplied by the controller. |
+//! | `provider_observations` | One lookup result per record key; its value is a list of actual provider records. | Replaced by each accepted snapshot, including retained observations for unmanaged keys. |
+//! | `unmanaged` | Keys previously managed but no longer requested. Enables reporting without treating them as desired. | Replaced by each accepted snapshot; not a deletion queue. |
+//!
+//! A **record key** is normalized DNS name plus IP version, not a provider's
+//! assigned record ID. Provider IDs stay inside observed [`ProviderRecord`] values.
+//! The schema can represent IP versions, but the current reconciler supports IPv4
+//! only. The collection of tables is a current snapshot, not a history of cycles.
+//! Desired values never stand in for successful observations; there is no stored
+//! "synced" flag and no trigger that applies DNS changes.
+//!
+//! # Observation and omission semantics
+//!
+//! [`Observation`] deliberately stores `value` and `error` separately:
+//!
+//! | Value | Error | Meaning |
+//! | --- | --- | --- |
+//! | Absent | Absent | No observation yet. |
+//! | Present | Absent | Successful observation; an empty provider list means no matching records. |
+//! | Absent | Present | Read failed before any successful observation. |
+//! | Present | Present | Read failed; retain the previous value as stale, not as a current target. |
+//!
+//! A provider failure must therefore never become an empty successful lookup.
+//! The private `ProviderObservation` struct below documents the row used by `load`.
+//! Optional declaration/desired settings have a different meaning: absence means
+//! "not requested", while `false` and an empty comment remain explicit requests.
+//! Defaulting or discarding those distinctions here would change reconciliation.
+//!
+//! # Consistency, tradeoffs, and maintenance
+//!
+//! [`Store::save`] replaces the five snapshot tables in one transaction rather
+//! than maintaining a second incremental reconciliation algorithm in SQL.
+//! This makes omissions remove old snapshot rows and makes a failed write roll
+//! back the replacement, at the cost of rewriting the complete state each cycle.
+//! The SQL `DELETE`s delete application state only, never provider records.
+//! [`Store::load`] reads those tables in one transaction. Credentials and schema
+//! metadata are deliberately outside the snapshot replacement.
+//!
+//! Use one application writer per selected database. Sharing the connection via
+//! `Arc` is a lifetime convenience, not a multi-writer protocol: a second writer
+//! can replace the first writer's snapshot, and credential comparison followed by
+//! update is not an atomic cross-process claim.
+//!
+//! Schema reuse is fail-closed: the version marker alone is insufficient. `open`
+//! checks table names and actual definitions, including fields, indexes, events
+//! and permissions, so a legacy cleanup event or missing uniqueness constraint
+//! cannot silently change behavior. There is no migration or automatic reset;
+//! a schema change requires an explicit compatibility decision and, for an
+//! incompatible database, a separate fresh database.
+//!
+//! Maintenance checks live in `tests/storage.rs` (round trips, rollback,
+//! compatibility and credentials) and `tests/reconciliation.rs` (cycles using a
+//! real isolated store). `scripts/smoke_readonly.py` additionally exercises retained
+//! external state through the CLI. Keep field shapes and the private database
+//! serialization structs below aligned with the application state types.
+//! Generate the adapter documentation as well as the public API with
+//! `cargo doc --no-deps --document-private-items`.
+//!
+use crate::ddns::state::{
+  CredentialMetadata, CurrentState, Observation, ProviderRecord, RecordKey,
+};
+use async_trait::async_trait;
 use clap::builder::PossibleValue;
 use clap::{Args, ValueEnum};
-use config::{Config, ConfigError, Map};
+use config::ConfigError;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::fmt::{Debug, Display, Formatter, write};
-use std::net::ToSocketAddrs;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::{Display, Formatter};
 use std::sync::Arc;
-use surrealdb::engine::any;
-use surrealdb::engine::any::Any;
-use surrealdb::error::Api;
-use surrealdb::opt::auth::{Credentials, Database, Jwt, Namespace, Root, Signin};
-use surrealdb::opt::{IntoQuery, auth as SurrealAuth};
-use surrealdb::{Action, Connection, RecordId, Response, Surreal};
-use url::quirks::username;
+use surrealdb::engine::any::{self, Any};
+use surrealdb::opt::auth::{Database, Jwt, Namespace, Root};
+use surrealdb::{Connection, Surreal};
 
+/// Namespace used by embedded stores and by external connections when omitted.
 pub const DEFAULT_NAMESPACE: &str = "ddns";
+/// Database selected within the namespace when no database name is supplied.
 pub const DEFAULT_DATABASE: &str = "ddns";
+/// Storage operations return errors to the caller; they never exit the process.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-pub trait SurrealId {
-  const TABLE_NAME: &'static str;
-  fn id(&self) -> &RecordId;
-}
-
+/// Storage location plus whether internal storage was explicitly requested.
+///
+/// Configuration validation may infer `External` from connection options when
+/// the location is `InternalDefault`. The same options conflict with an explicit
+/// `Internal` choice. Both internal variants use the same embedded engine once
+/// that validation has completed.
 #[derive(Clone, ValueEnum)]
 pub enum DBLocation {
+  /// Connect to an independently running SurrealDB service.
   External,
   // The user passed "internal" as a parameter
   Internal,
@@ -36,105 +147,106 @@ pub enum DBLocation {
 }
 
 impl DBLocation {
-  pub fn to_string(&self) -> String {
-    self.as_str().to_string()
-  }
   pub fn as_str(&self) -> &str {
-    match &self {
-      DBLocation::External => "external",
-      DBLocation::Internal => "internal",
-      DBLocation::InternalDefault => "internal-default",
+    match self {
+      Self::External => "external",
+      Self::Internal => "internal",
+      Self::InternalDefault => "internal-default",
     }
   }
 }
 
-impl std::fmt::Display for DBLocation {
+impl Display for DBLocation {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    match &self {
-      DBLocation::External => write!(f, "external"),
-      DBLocation::Internal => write!(f, "internal"),
-      DBLocation::InternalDefault => write!(f, "internal-default"),
-    }
+    f.write_str(self.as_str())
   }
 }
 
+/// SurrealDB login scope and the borrowed credentials needed for that scope.
+///
+/// Equality and ordering compare **scope only**, not usernames or passwords.
+/// The order is database < namespace < root < memory: narrower scopes need more
+/// names. Configuration validation uses it to reject a requested scope when
+/// those names are missing. This is not an ordering of credential trust.
 #[derive(Clone)]
 pub enum DBAuthType<'a> {
+  /// Embedded storage needs no sign-in and returns no authentication token.
   Memory,
+  /// Server-level credentials; namespace/database selection happens afterward.
   Root(Root<'a>),
+  /// Credentials scoped to a database within a namespace.
   Database(Database<'a>),
+  /// Credentials scoped to a namespace, not a particular database.
   Namespace(Namespace<'a>),
 }
 
 impl<'a> DBAuthType<'a> {
+  /// Infer the most specific external login scope from explicitly supplied names.
+  ///
+  /// Requires username and password for every result. A database name without
+  /// its namespace cannot identify a database-scoped user, so it falls back to
+  /// root. This only chooses a scope; it neither connects nor signs in.
   pub fn from_raw(
     database: &Option<&'a String>,
     namespace: &Option<&'a String>,
     username: &Option<&'a String>,
     password: &Option<&'a String>,
-  ) -> Result<DBAuthType<'a>, ConfigError> {
-    let username = username.ok_or(ConfigError::NotFound(
-      "A username is required when external database authentication is selected".to_string(),
-    ))?;
-    let password = password.ok_or(ConfigError::NotFound(
-      "A password is required when external database authentication is selected".to_string(),
-    ))?;
-
-    let db_auth = if let Some(database) = database {
-      if let None = namespace {
-        None
-      } else {
-        Some(DBAuthType::Database(Database {
-          namespace: namespace.unwrap(),
-          database,
-          username,
-          password,
-        }))
-      }
-    } else {
-      None
-    };
-
-    let ns_auth = namespace.and_then(|namespace| {
-      Some(DBAuthType::Namespace(Namespace {
+  ) -> std::result::Result<Self, ConfigError> {
+    // All external authentication scopes require both credentials; in-memory
+    // connections use DBAuthType::Memory and do not go through this constructor.
+    let username = username
+      .ok_or_else(|| ConfigError::NotFound("An external database username is required".into()))?;
+    let password = password
+      .ok_or_else(|| ConfigError::NotFound("An external database password is required".into()))?;
+    // Select the most specific scope supported by the supplied names: database
+    // authentication needs both a database and its namespace; a namespace alone
+    // selects namespace authentication. Without a namespace, use root credentials
+    // even if a database name was supplied, since that name cannot identify a scope.
+    Ok(match (database, namespace) {
+      (Some(database), Some(namespace)) => Self::Database(Database {
+        database,
         namespace,
         username,
         password,
-      }))
-    });
-
-    let root_auth = Some(DBAuthType::Root(Root { username, password }));
-
-    // Start from the most complete
-    for auth in [db_auth, ns_auth, root_auth] {
-      if auth.is_some() {
-        return Ok(auth.unwrap());
-      }
-    }
-
-    unreachable!()
+      }),
+      (_, Some(namespace)) => Self::Namespace(Namespace {
+        namespace,
+        username,
+        password,
+      }),
+      _ => Self::Root(Root { username, password }),
+    })
   }
-  pub fn to_string(&self) -> String {
-    self.as_str().to_string()
-  }
+  /// Configuration spelling of the scope, without exposing credential values.
   pub fn as_str(&self) -> &str {
-    match &self {
-      DBAuthType::Memory => "memory",
-      DBAuthType::Root(_) => "root",
-      DBAuthType::Database(_) => "database",
-      DBAuthType::Namespace(_) => "namespace",
-    }
-  }
-  pub async fn authenticate<C: Connection>(self, db: Arc<Surreal<C>>) -> surrealdb::Result<Jwt> {
     match self {
-      DBAuthType::Memory => Ok(Jwt::from("".to_string())),
-      DBAuthType::Root(a) => db.signin(a).await,
-      DBAuthType::Database(a) => db.signin(a).await,
-      DBAuthType::Namespace(a) => db.signin(a).await,
+      Self::Memory => "memory",
+      Self::Root(_) => "root",
+      Self::Namespace(_) => "namespace",
+      Self::Database(_) => "database",
     }
   }
-  pub fn fake_from_str(s: &'a str) -> Result<DBAuthType<'a>, String> {
-    match s {
+  /// Sign in using this scope, or skip sign-in for embedded memory storage.
+  ///
+  /// The selected namespace/database is set separately by [`from_config`].
+  pub async fn authenticate<C: Connection>(
+    self,
+    db: Arc<Surreal<C>>,
+  ) -> surrealdb::Result<Option<Jwt>> {
+    match self {
+      Self::Memory => Ok(None),
+      Self::Root(auth) => db.signin(auth).await.map(Some),
+      Self::Namespace(auth) => db.signin(auth).await.map(Some),
+      Self::Database(auth) => db.signin(auth).await.map(Some),
+    }
+  }
+  /// Construct a scope-only comparison value with empty credential fields.
+  ///
+  /// Used by configuration validation to compare a requested scope with the
+  /// scope supported by supplied names. Do not use this value to authenticate;
+  /// the empty strings are not fallback credentials.
+  pub fn fake_from_str(value: &'a str) -> std::result::Result<Self, String> {
+    match value {
       "memory" => Ok(Self::Memory),
       "root" => Ok(Self::Root(Root {
         username: "",
@@ -151,44 +263,58 @@ impl<'a> DBAuthType<'a> {
         username: "",
         password: "",
       })),
-      _ => Err("There's no such a db auth type.".to_string()),
+      _ => Err("Unknown database authentication method".into()),
+    }
+  }
+  /// Scope comparison order used by `Eq`/`Ord`; credential contents are ignored.
+  fn rank(&self) -> u8 {
+    match self {
+      Self::Database(_) => 0,
+      Self::Namespace(_) => 1,
+      Self::Root(_) => 2,
+      Self::Memory => 3,
     }
   }
 }
 
-impl DBAuthType<'_> {
-  pub fn cmp(&self, other: &Self) -> Ordering {
-    use DBAuthType::*;
-    match &self {
-      Memory => match other {
-        Memory => Ordering::Equal,
-        _ => Ordering::Greater,
-      },
-      Root(_) => match other {
-        Memory => Ordering::Less,
-        Root(_) => Ordering::Equal,
-        _ => Ordering::Greater,
-      },
-      Namespace(_) => match other {
-        Database(_) => Ordering::Greater,
-        Namespace(_) => Ordering::Equal,
-        _ => Ordering::Less,
-      },
-      Database(_) => match other {
-        Database(_) => Ordering::Equal,
-        _ => Ordering::Less,
-      },
-    }
+impl Display for DBAuthType<'_> {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+impl PartialEq for DBAuthType<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    self.rank() == other.rank()
+  }
+}
+impl Eq for DBAuthType<'_> {}
+impl PartialOrd for DBAuthType<'_> {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+impl Ord for DBAuthType<'_> {
+  fn cmp(&self, other: &Self) -> Ordering {
+    self.rank().cmp(&other.rank())
   }
 }
 
+/// Optional CLI database settings, before environment merging and validation.
+///
+/// `None` preserves omission so configuration can distinguish inferred choices
+/// from explicit requests. This type is input configuration, not persisted state.
+///
+/// This group deliberately disables Clap's automatic command descriptions:
+/// these Rustdoc paragraphs describe a Rust input type, not the whole program.
+/// The top-level CLI owns its operator-facing `--help` description.
 #[derive(Args)]
+#[command(about = None, long_about = None)]
 pub struct DBConfig {
   #[arg(long, visible_aliases = ["database-type"])]
   pub db_type: Option<DBLocation>,
   #[arg(long, visible_aliases = ["database-user", "db-username", "database-username"])]
   pub db_user: Option<String>,
-  /// Only if you want to use an external database. Possible values are "root", "namespace", "database"
+  /// Authentication scope for an external database.
   #[arg(long, visible_aliases = ["database-auth-type", "database-authentication-type"], value_parser = [PossibleValue::new("root"), PossibleValue::new("database"), PossibleValue::new("namespace")])]
   pub db_auth_type: Option<String>,
   #[arg(long, visible_aliases = ["database-endpoint"])]
@@ -201,643 +327,685 @@ pub struct DBConfig {
   pub db_namespace: Option<String>,
 }
 
-pub async fn sync_interface_mapping<C: Connection>(
-  db: Arc<Surreal<C>>,
-  mappings: &HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
-) -> Result<(), Error> {
-  use Source::*;
-  // Here we're calling ros_client.check_interface_mapping() as many times as the sources
-  // because merging sources first and then calling it would cause the loss of fine-grained logging
-  // (for example signaling when a domain is being specified more than once using a different source with a different priority)
-  // for source in [ Source::Env, Source::File, Source::CLI, Source::Annotation ] {
-  for source in [
-    Annotation, CLI, // File,
-    Env,
-  ] {
-    let interface_mapping = mappings.get(&source);
-    if interface_mapping.is_none() {
-      continue;
-    }
-    let interface_mapping = interface_mapping.unwrap();
-
-    // lowest priority first
-    for (interface, subdomains) in interface_mapping.iter() {
-      upsert_handles_mapping(Arc::clone(&db), interface, subdomains, source).await?;
-    }
-
-    let db_interfaces: Vec<Interface> = db
-      .query(r#"SELECT * FROM type::table($t) WHERE source == $s"#)
-      .bind(("t", Interface::TABLE_NAME))
-      .bind(("s", source.to_string()))
-      .await?
-      .take(0)?;
-    let new_interfaces_names_for_source = interface_mapping
-      .keys()
-      .map(|i| i.name())
-      .collect::<Vec<&str>>();
-
-    // Cleanup: we're only interested if they need to be kept or not.
-    // We can't use the whole &Interface since PartialEq would consider as different a
-    // disabled interface with the same name
-    for interface in db_interfaces {
-      if !new_interfaces_names_for_source.contains(&interface.name()) {
-        // cleanup_interface(Arc::clone(&db), interface.name().to_string())
-        //     .await?;
-        log::warn!(target: "db::sync_db", "Removing interface {} because it's no longer needed.", interface.name());
-        db.delete::<Option<Interface>>(interface.id()).await?;
-      }
-    }
-  }
-
-  Ok(())
-}
-
-pub async fn sync_address_mapping<C: Connection>(
-  db: Arc<Surreal<C>>,
-  mapping: HashMap<Interface, IPAddress>,
-) -> Result<(), Error> {
-  for (interface, address) in &mapping {
-    upsert_ip_mapping(Arc::clone(&db), interface, address).await?
-  }
-
-  let db_addresses: Vec<IPAddress> = db.select(IPAddress::TABLE_NAME).await?;
-
-  let device_addresses: Vec<&IPAddress> = mapping.values().collect();
-
-  for address in db_addresses {
-    if !device_addresses.contains(&&address) {
-      log::info!(
-        "Deleting address for interface {} because it's no longer needed",
-        address.id().key().to_string()
-      );
-      db.delete::<Option<IPAddress>>(address.id()).await?;
-    }
-  }
-
-  Ok(())
-}
-
-pub async fn upsert_handles_mapping<C: Connection>(
-  db: Arc<Surreal<C>>,
-  interface: &Interface,
-  subdomains: &Vec<Subdomain>,
-  source: Source,
-) -> surrealdb::Result<()> {
-  let if_name = interface.to_string().clone();
-
-  let query = format!(
-    "SELECT VALUE ->handles->subdomains.* FROM type::thing({}, $interface)",
-    Interface::TABLE_NAME
-  );
-  let fetched_subdomains_for_if: Vec<Subdomain> = db
-    .query(query)
-    .bind(("interface", if_name.clone()))
-    .await?
-    .take::<Vec<Vec<Subdomain>>>(0)?
-    .into_iter()
-    .flatten()
-    .filter(|s| s.source().eq(&source)) // Not filtering on DB query since interfaces might be declared via a different source
-    .collect();
-
-  // let fetched_domains_hs: HashSet<&Subdomain> = fetched_domains_for_if.into_iter().collect();
-  if !fetched_subdomains_for_if.is_empty() {
-    log::debug!(
-      "Found the following domains for interface `{}` in database while inserting new ones (source: {source}): {}",
-      &if_name,
-      &fetched_subdomains_for_if
-        .iter()
-        .map(|s| s.name())
-        .collect::<Vec<&str>>()
-        .join(", ")
-    );
-  }
-
-  // let new_domains_hs: HashSet<&Subdomain> = subdomains.into_iter().collect();
-  log::debug!(
-    "The following domains are required for interface `{}` (source: {source}): {}",
-    &if_name,
-    subdomains
-      .iter()
-      .map(|s| s.name())
-      .collect::<Vec<&str>>()
-      .join(", ")
-  );
-
-  // Delete no longer needed domains: those that are in the database but are not in this run.
-  // Only looking in a specific source
-  for fetched_subdomain in fetched_subdomains_for_if
-    .into_iter()
-    .filter(|s| s.source().eq(&source))
-  {
-    if !subdomains.contains(&fetched_subdomain) {
-      log::info!("Deleting subdomain {fetched_subdomain} since no longer needed");
-      db.delete::<Option<Subdomain>>(fetched_subdomain.id())
-        .await?;
-      log::info!(
-        "Deleting relation {interface} -> handles -> {} since no longer needed",
-        fetched_subdomain.name()
-      );
-      db.delete::<Option<Handles>>((Handles::TABLE_NAME, fetched_subdomain.name()))
-        .await?;
-      log::info!(
-        "Deleting relation {interface} -> resolves_to -> {} since no longer needed",
-        fetched_subdomain.name()
-      );
-      db.delete::<Option<ResolvesTo>>((ResolvesTo::TABLE_NAME, fetched_subdomain.name()))
-        .await?;
-    }
-  }
-
-  let existing_if: Option<Interface> = db.select((Interface::TABLE_NAME, interface.name())).await?;
-  if existing_if.is_some() {
-    let existing = existing_if.unwrap();
-    // if !(existing.source() == interface.source()) {
-    //     log::warn!("Replacing existing interface `{}` (declared via {}) with current one (declared via {})", existing.name(), existing.source(), interface.source())
-    // }
-    match interface.source().cmp(existing.source()) {
-      Ordering::Greater => {
-        log::warn!(
-          "Replacing existing interface `{}` (declared via {}) with one from a higher priority source ({})",
-          existing.name(),
-          existing.source(),
-          interface.source()
-        );
-        db.upsert::<Vec<Interface>>(Interface::TABLE_NAME)
-          .content(interface.clone())
-          .await?;
-      }
-      Ordering::Equal => {
-        if interface.eq(&existing) {
-          log::debug!("No update needed for interface `{interface}` in the database")
-        } else {
-          log::debug!(
-            "Updating interface `{interface}` in the database with one with different specs from the same source ({})",
-            interface.source()
-          );
-          db.upsert::<Vec<Interface>>(Interface::TABLE_NAME)
-            .content(interface.clone())
-            .await?;
-        }
-      }
-      Ordering::Less => {
-        // log::warn!("Refusing to update interface `{existing}` (declared via {}) in database with one from a lower priority source ({})", existing.source(), interface.source());
-        // Do nothing with the interface, but see if domains declared via lower priority source are to be inserted/updated
-      }
-    }
-  } else {
-    db.create::<Option<Interface>>(interface.id())
-      .content(interface.clone())
-      .await?;
-  }
-
-  for subdomain in subdomains {
-    let all_subdomains: HashMap<String, Subdomain> = db
-      .select::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
-      .await?
-      .into_iter()
-      .map(|s| (s.name().to_string(), s))
-      .collect();
-
-    let existing: Option<&Subdomain> = all_subdomains.get(subdomain.name());
-    if existing.is_some() {
-      let existing = existing.unwrap();
-      match subdomain.source().cmp(existing.source()) {
-        Ordering::Less => {
-          log::warn!(
-            "Refusing to replace existing subdomain `{}` for interface `{interface}` (declared via {}) with one from a lower priority source ({})",
-            existing.name(),
-            existing.source(),
-            subdomain.source()
-          );
-          continue;
-        }
-        Ordering::Equal => {
-          if subdomain.eq(&existing) {
-            log::debug!("No update needed for subdomain `{subdomain}` in the database");
-          } else {
-            log::debug!(
-              "Updating subdomain `{subdomain}` for interface `{interface}` in the database with one with different specs from the same source ({})",
-              subdomain.source()
-            );
-            db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
-              .content(subdomain.clone())
-              .await?;
-          }
-        }
-        Ordering::Greater => {
-          log::warn!(
-            "Replacing subdomain `{existing}` for interface `{interface}` (declared via {}) in database with one from a higher priority source ({})",
-            existing.source(),
-            subdomain.source()
-          );
-          db.upsert::<Vec<Subdomain>>(Subdomain::TABLE_NAME)
-            .content(subdomain.clone())
-            .await?;
-        }
-      }
-    } else {
-      db.create::<Option<Subdomain>>(subdomain.id())
-        .content(subdomain.clone())
-        .await?;
-    }
-
-    let existing_handles: Option<Handles> =
-      db.select((Handles::TABLE_NAME, subdomain.name())).await?;
-    let new_handles = Handles::new(
-      interface.id().clone(),
-      subdomain.id().clone(),
-      source.clone(),
-    );
-
-    if let Some(existing_handles) = existing_handles {
-      if existing_handles.eq(&new_handles) {
-        log::debug!("No need to create or update {existing_handles} in the database");
-        continue;
-      }
-    }
-
-    if let Some(existing) = db
-      .delete::<Option<Handles>>(("handles", subdomain.name()))
-      .await?
-    {
-      log::debug!("Deleted relation {existing}");
-    }
-
-    log::debug!("Creating relation {new_handles}");
-    db.insert::<Vec<Handles>>(())
-      .relation(vec![new_handles])
-      .await?;
-  }
-  Ok(())
-}
-
-/// Maps interfaces and subdomains to IP addresses
-// TODO: replace with event, the IPAddress must contain the interface name
-pub async fn upsert_ip_mapping<C: Connection>(
-  db: Arc<Surreal<C>>,
-  interface: &Interface,
-  address: &IPAddress,
-) -> surrealdb::Result<()> {
-  let _: Interface = db
-    .select((Interface::TABLE_NAME, interface.name()))
-    .await?
-    .unwrap(); // The interface has to exist, it's a bug otherwise
-
-  let existing_address: Option<IPAddress> = db.select(address.id()).await?;
-  if existing_address.is_some() {
-    let existing_address = existing_address.unwrap();
-    if existing_address.eq(address) && existing_address.enabled() == address.enabled() {
-      log::trace!(
-        "IP address with content `{}` on interface `{interface}` already exists, no need to update.",
-        address.content()
-      )
-    } else {
-      log::debug!(
-        "Updating IP address with content `{}` on interface `{interface}`",
-        address.content()
-      );
-      db.update::<Option<IPAddress>>(address.id())
-        .content(address.clone())
-        .await?;
-    }
-  } else {
-    log::debug!(
-      "Creating IP Address with content `{}` on interface `{interface}`",
-      address.content()
-    );
-    db.create::<Option<IPAddress>>(IPAddress::TABLE_NAME)
-      .content(address.clone())
-      .await?;
-  }
-
-  // HasIP for Interface
-  let has_ip = HasIp::new(interface, address.id());
-
-  let existing_has_ip: Option<HasIp> = db.select((HasIp::TABLE_NAME, interface.name())).await?;
-  if existing_has_ip.is_some() {
-    if existing_has_ip.unwrap().eq(&has_ip) {
-      log::trace!("No need to update relation `{has_ip}`");
-    } else {
-      db.delete::<Option<HasIp>>(has_ip.id()).await?;
-      db.insert::<Vec<HasIp>>(()).relation(vec![has_ip]).await?;
-    }
-  } else {
-    log::debug!("Creating relation `{has_ip}` in the database.");
-    db.insert::<Vec<HasIp>>(()).relation(vec![has_ip]).await?;
-  }
-
-  let interface_str = interface.name().to_string();
-  // ResolvesTo for Subdomain managed by that interface
-  let mut subdomains_for_interface = db
-    .query("SELECT VALUE ->handles->subdomains.* FROM type::thing($if_table, $interface)")
-    .bind(("if_table", Interface::TABLE_NAME))
-    .bind(("interface", interface_str))
-    .await?;
-  let subdomains_for_interface: Vec<Subdomain> = subdomains_for_interface
-    .take::<Vec<Vec<Subdomain>>>(0)?
-    .into_iter()
-    .flatten()
-    .collect();
-
-  for subdomain in subdomains_for_interface {
-    let resolves_to = subdomain.make_resolve_to(address).unwrap(); // Safe unwrap
-    if let Some(existing) = db.select::<Option<ResolvesTo>>(resolves_to.id()).await? {
-      if !resolves_to.eq(&existing) {
-        db.delete::<Option<ResolvesTo>>(existing.id()).await?;
-        log::info!("Deleted mapping {existing} from database");
-      }
-    }
-    db.insert::<Vec<ResolvesTo>>(())
-      .relation(vec![resolves_to])
-      .await?;
-  }
-
-  Ok(())
-}
-
-pub async fn init<'a, C: Connection>(
-  db: Arc<Surreal<C>>,
-  auth: DBAuthType<'a>,
-  namespace: Option<&'a str>,
-  database: Option<&'a str>,
-) -> surrealdb::Result<Jwt> {
-  let jwt = auth.clone().authenticate(Arc::clone(&db)).await?;
-
-  let namespace = namespace.unwrap_or(DEFAULT_NAMESPACE);
-  let database = database.unwrap_or(DEFAULT_DATABASE);
-
-  let mut q = db.query("BEGIN TRANSACTION");
-
-  match auth {
-    DBAuthType::Memory => {
-      log::info!("Using an in-memory database");
-      log::debug!("Using namespace {namespace}");
-      log::debug!("Using database {database}");
-      q = q
-        .query(format!("DEFINE NAMESPACE IF NOT EXISTS {namespace}"))
-        .query(format!("USE NAMESPACE {namespace}"))
-        .query(format!("DEFINE DATABASE IF NOT EXISTS {database}"))
-        .query(format!("USE DATABASE {database}"));
-    }
-    DBAuthType::Root(_) => {
-      log::info!("Using Root authentication for the external database.");
-      log::debug!("Using namespace {namespace}");
-      log::debug!("Using database {database}");
-      q = q
-        .query(format!("DEFINE NAMESPACE IF NOT EXISTS {namespace}"))
-        .query(format!("USE NAMESPACE {namespace}"))
-        .query(format!("DEFINE DATABASE IF NOT EXISTS {database}"))
-        .query(format!("USE DATABASE {database}"));
-    }
-    DBAuthType::Namespace(n) => {
-      log::info!("Using Namespace authentication for the external database.");
-      let namespace = n.namespace; // Shadows namespace
-      log::info!("Using namespace {namespace}");
-      log::info!("Using database {database}");
-      q = q
-        .query(format!("USE NAMESPACE {namespace}"))
-        .query(format!("DEFINE DATABASE IF NOT EXISTS {database}"))
-        .query(format!("USE DATABASE {database}"));
-    }
-    DBAuthType::Database(d) => {
-      log::info!("Using Database authentication for the external database.");
-      let namespace = d.namespace;
-      let database = d.database;
-      log::info!("Using namespace {namespace}");
-      log::info!("Using database {database}");
-      q = q
-        .query(format!("USE NAMESPACE {namespace}"))
-        .query(format!("USE DATABASE {database}"));
-    }
-  };
-
-  let mut q = q
-      // Records: pairs with DNSRecord
-      .query(r#"DEFINE TABLE OVERWRITE records SCHEMAFULL"#)
-      .query(r#"DEFINE FIELD OVERWRITE server_id ON TABLE records TYPE string"#)
-      .query(r#"DEFINE FIELD OVERWRITE content ON TABLE records TYPE string ASSERT $value.is_ip()"#)
-      .query(r#"DEFINE FIELD OVERWRITE name ON TABLE records TYPE string ASSERT $value.is_domain()"#)
-      .query(r#"DEFINE FIELD OVERWRITE proxied ON TABLE records TYPE option<bool>"#)
-      // TTL not optional since the code will provide a default depending on the DNS server defaults
-      .query(r#"DEFINE FIELD OVERWRITE ttl ON TABLE records TYPE number ASSERT ($value == 1 || $value in 60..=86400)"#) // TODO: this values are specific to Cloudflare, manage this though the client
-      .query(r#"DEFINE FIELD OVERWRITE comment ON TABLE records TYPE option<string>"#)
-      .query(r#"DEFINE FIELD OVERWRITE tags ON TABLE records TYPE array<string>"#)
-      .query(r#"DEFINE FIELD OVERWRITE type ON TABLE records TYPE string"#)
-      .query(r#"DEFINE FIELD OVERWRITE no_delete ON TABLE records TYPE bool"#)
-      
-  
-      // Interfaces
-      .query("DEFINE TABLE OVERWRITE interfaces SCHEMAFULL")
-      .query("DEFINE FIELD OVERWRITE name ON TABLE interfaces TYPE string")
-      .query("DEFINE FIELD OVERWRITE enabled ON TABLE interfaces TYPE bool")
-      .query(r#"DEFINE FIELD OVERWRITE source ON TABLE interfaces TYPE string ASSERT $value in [ "Annotation", "CLI", "Env", "File" ]"#)
-      
-      // Subdomains
-      .query("DEFINE TABLE OVERWRITE subdomains SCHEMAFULL")
-      .query("DEFINE FIELD OVERWRITE name ON TABLE subdomains TYPE string ASSERT $value.is_domain()")
-      .query(r#"DEFINE FIELD OVERWRITE source ON TABLE subdomains TYPE string ASSERT $value in [ "Annotation", "CLI", "Env", "File" ]"#)
-      .query("DEFINE FIELD OVERWRITE enabled ON TABLE subdomains TYPE bool")
-      .query(r#"DEFINE FIELD OVERWRITE interface ON TABLE subdomains TYPE string"#)
-      .query(r#"DEFINE FIELD OVERWRITE config ON TABLE subdomains TYPE option<object>"#)
-      .query(r#"DEFINE FIELD OVERWRITE config.comment ON TABLE subdomains TYPE option<string>"#)
-      // Cannot set default TTL since different DNS servers may have different defaults
-      .query(r#"DEFINE FIELD OVERWRITE config.ttl ON TABLE subdomains TYPE option<int>"#)
-      .query(r#"DEFINE FIELD OVERWRITE config.proxied ON TABLE subdomains TYPE option<bool>"#)
-      .query(r#"DEFINE FIELD OVERWRITE config.no_delete ON TABLE subdomains TYPE option<bool>"#)
-
-      // Handle
-      .query("DEFINE TABLE OVERWRITE handles TYPE RELATION FROM interfaces TO subdomains")
-      .query("DEFINE FIELD OVERWRITE key ON TABLE handles VALUE <string>[in, out].sort()")
-      .query("DEFINE INDEX OVERWRITE unique_handles ON TABLE handles FIELDS key UNIQUE")
-      
-      // IP Addresses
-      .query("DEFINE TABLE OVERWRITE ip_addresses SCHEMAFULL")
-      .query("DEFINE FIELD OVERWRITE content ON TABLE ip_addresses TYPE string ASSERT $value.is_ip()")
-      .query("DEFINE FIELD OVERWRITE enabled ON TABLE ip_addresses TYPE bool")
-      .query("DEFINE FIELD OVERWRITE version ON TABLE ip_addresses VALUE IF content.is_ipv4() THEN { 4 } ELSE { 6 } END")
-      
-      // HasIP
-      .query("DEFINE TABLE OVERWRITE has_ip TYPE RELATION FROM interfaces TO ip_addresses")
-      .query("DEFINE FIELD OVERWRITE key ON TABLE has_ip VALUE <string>[in, out].sort()")
-      .query("DEFINE INDEX OVERWRITE unique_has_ip ON TABLE has_ip FIELDS key UNIQUE")
-      
-      // ResolvesTo
-      .query("DEFINE TABLE OVERWRITE resolves_to TYPE RELATION FROM subdomains TO ip_addresses")
-      .query("DEFINE FIELD OVERWRITE key ON TABLE resolves_to VALUE <string>[in, out].sort()")
-      .query("DEFINE INDEX OVERWRITE unique_resolves_to ON TABLE resolves_to FIELDS key UNIQUE")
-  
-      // Events //
-      // On delete Interface => delete subdomains
-      .query(r#"
-      DEFINE EVENT OVERWRITE cleanup_interface ON TABLE interfaces WHEN $event == "DELETE" THEN {
-        LET $if_name = $before.id.id(); -- NOT .id (only returns the interface name, escaped if necessary)
-        LET $address = type::thing("ip_addresses", $if_name);
-        LET $subdomains = SELECT id FROM subdomains WHERE interface == $if_name;
-  
-        DELETE $address RETURN NONE;
-        FOR $sub in $subdomains { DELETE $sub RETURN NONE; };
-      };
-      "#)
-      // TODO: On delete subdomain => delete CFRecord
-  
-      .query("COMMIT TRANSACTION")
-      .await?;
-
-  let init_errors = q.take_errors();
-  if !init_errors.is_empty() {
-    init_errors
-      .into_iter()
-      .for_each(|(n, e)| log::error!("Database initialization error on query {}: {e}", n + 1));
-    std::process::exit(2)
-  }
-  log::info!("Successfully initialized DB");
-
-  db.use_ns(namespace).use_db(database).await?;
-
-  Ok(jwt)
-}
-
-pub async fn from_config(db_config: HashMap<String, String>) -> Result<Arc<Surreal<Any>>, Error> {
-  let db_type = db_config.get("type").expect(
-    "No database type in config while initializing the connection. This shouldn't have happened!",
-  );
-
-  let db: Arc<Surreal<Any>> = match db_type.as_str() {
-    "internal" => {
-      let db = Arc::new(any::connect("memory".to_owned()).await?);
-      let jwt = db::init(Arc::clone(&db), DBAuthType::Memory, None, None).await?;
-      db
-    }
-    "external" => {
-      let auth_type = db_config
-        .get("auth_type")
-        .expect("database.auth_type should be present anyway at this point!");
-      log::info!("User requested {auth_type} auth type for external DB.");
-
-      let endpoint = db_config.get("endpoint").ok_or(ConfigError::NotFound(
-        "An external database is being used but no endpoint was specified".to_string(),
-      ))?;
-
-      let auth = DBAuthType::from_raw(
-        &db_config.get("name"),
-        &db_config.get("namespace"),
-        &db_config.get("user"),
-        &db_config.get("password"),
-      )?;
-
-      if auth_type.ne(auth.as_str()) {
-        // The user provided a level of authentication in --db-auth-type or DATABASE_AUTH_TYPE
-        // that REQUIRES LESS INFO than those actually provided
-        // It is OK because configuration::parse_db_config() makes sure that requested authentication
-        // is proper compared to the data passed in
-        /*
-          The user runs with --db-auth-type=root but also provides --db-name and --db-namespace;
-          We'll perform Root authentication and create the namespace and the database the user provided.
-        */
-        let final_auth = match auth_type.as_str() {
-          a @ "root" => {
-            let username = db_config.get("user").unwrap().as_str(); // safe
-            let password = db_config.get("password").unwrap().as_str(); // safe
-            log::debug!("Trying to perform {} authentication agains external DB.", a);
-            DBAuthType::Root(Root { username, password })
-          }
-          a @ "namespace" => {
-            let username = db_config.get("user").unwrap().as_str(); // safe
-            let password = db_config.get("password").unwrap().as_str(); // safe
-            let namespace = db_config.get("namespace").unwrap().as_str(); // safe
-            log::debug!("Trying to perform {} authentication agains external DB.", a);
-            DBAuthType::Namespace(Namespace {
-              namespace,
-              username,
-              password,
-            })
-          }
-
-          a @ "database" => {
-            let username = db_config.get("user").unwrap().as_str(); // safe
-            let password = db_config.get("password").unwrap().as_str(); // safe
-            let namespace = db_config.get("namespace").unwrap().as_str(); // safe
-            let database = db_config.get("name").unwrap().as_str(); // safe
-            log::debug!("Trying to perform {} authentication agains external DB.", a);
-            DBAuthType::Database(Database {
-              namespace,
-              database,
-              username,
-              password,
-            })
-          }
-          _ => unreachable!(
-            "Reached an impossible authentication type during authentication build. Not possible."
-          ),
-        };
-        let db = Arc::new(any::connect(endpoint).await?);
-        let jwt = db::init(
-          Arc::clone(&db),
-          final_auth,
-          db_config.get("namespace").and_then(|s| Some(s.as_str())),
-          db_config.get("name").and_then(|s| Some(s.as_str())),
-        )
-        .await?;
-        db
-      } else {
-        // The authentication level computed is coherent with what the user asked (or with the default given, but that's for sure)
-        // We're sure that auth contains all the data required
-        let db = Arc::new(any::connect(endpoint).await?);
-        let _jwt = db::init(
-          Arc::clone(&db),
-          auth,
-          // Fixes: when requested and computed auth methods are the same it's not possible to leverage
-          // additional auth data as config
-          db_config.get("namespace").and_then(|s| Some(s.as_str())),
-          db_config.get("name").and_then(|s| Some(s.as_str())),
-        )
-        .await?;
-        db
-      }
-    }
-    v => {
-      log::error!(
-        "It should be impossible to have values other than `internal` or `external` for database.type, found {v}"
-      );
-      unreachable!()
-    }
-  };
-  Ok(db)
-}
-
-#[derive(Debug)]
+/// Connection, serialization, compatibility, and credential-gate failures.
+///
+/// Schema mismatches are refusals, not requests to reset the database.
+/// Credential diagnostics intentionally omit the supplied secrets.
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
-  DBError(surrealdb::Error),
-  ROSClientError(ROSError),
-  ConfigError(config::ConfigError),
-}
-
-impl From<ROSError> for Error {
-  fn from(value: ROSError) -> Self {
-    Self::ROSClientError(value)
-  }
+  #[error("Database error: {0}")]
+  Database(#[source] Box<surrealdb::Error>),
+  #[error("Database configuration error: {0}")]
+  Configuration(#[source] Box<ConfigError>),
+  #[error("State serialization error: {0}")]
+  Serialization(#[from] serde_json::Error),
+  #[error(
+    "Incompatible database: {0}; use a fresh, separate database (no migration or reset is performed)"
+  )]
+  IncompatibleSchema(String),
+  #[error("Invalid effective DNS authentication configuration")]
+  CredentialConfig,
+  #[error(
+    "DNS credentials changed: this may be a credential rotation or a different account. Use --force-credentials only to confirm these credentials belong with the stored state"
+  )]
+  CredentialMismatch,
+  #[error(
+    "The stored DNS provider differs from the configured provider; use a separate database. --force-credentials cannot change providers"
+  )]
+  ProviderMismatch,
 }
 
 impl From<surrealdb::Error> for Error {
-  fn from(value: surrealdb::Error) -> Self {
-    Self::DBError(value)
+  fn from(error: surrealdb::Error) -> Self {
+    Self::Database(Box::new(error))
   }
 }
-
-impl Display for Error {
-  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    match &self {
-      Error::DBError(e) => write!(f, "Database error: {e}"),
-      Error::ROSClientError(e) => write!(f, "RouterOS client error: {e}"),
-      Error::ConfigError(e) => write!(f, "Configuration error for the database: {e}"),
-    }
-  }
-}
-
 impl From<ConfigError> for Error {
-  fn from(value: ConfigError) -> Self {
-    Self::ConfigError(value)
+  fn from(error: ConfigError) -> Self {
+    Self::Configuration(Box::new(error))
   }
 }
 
-impl std::error::Error for Error {}
+/// Application-facing persistence contract, independent of SurrealDB query types.
+///
+/// The caller validates and resolves a complete [`CurrentState`] before saving.
+/// Implementations preserve optional values and keep desired/observed state
+/// separate; they do not perform source merging or provider writes.
+#[async_trait]
+pub trait Store: Send + Sync {
+  /// Read the current snapshot. A fresh store yields empty collections and an
+  /// unknown router observation, not a fabricated successful empty router read.
+  async fn load(&self) -> Result<CurrentState>;
+  /// Replace the complete snapshot atomically, leaving credentials/schema intact.
+  /// An error must not expose a partially replaced snapshot.
+  async fn save(&self, state: &CurrentState) -> Result<()>;
+  /// Compare and, on acceptance, persist provider credential metadata.
+  ///
+  /// Call before accepting provider observations. `force` acknowledges a known
+  /// credential/method change but never permits a different provider. Refusal
+  /// leaves the existing metadata and snapshot untouched.
+  async fn check_credentials(&self, credentials: &CredentialMetadata, force: bool) -> Result<()>;
+}
+
+/// SurrealDB implementation of [`Store`] using one selected namespace/database.
+///
+/// Clones share the connection and its selected state; they do not create new
+/// databases. Callers must not change that connection's selection while in use.
+#[derive(Clone)]
+pub struct SurrealStore {
+  db: Arc<Surreal<Any>>,
+}
+
+/// Version of the storage contract, checked alongside the actual definitions.
+/// Incrementing this is not a migration; unsupported versions are rejected.
+const SCHEMA_VERSION: u32 = 1;
+/// Exact allowed table set. Additional tables are rejected even if empty because
+/// this store owns a dedicated database, not a subset of a shared application's
+/// schema. See the module-level table guide for each table's purpose/lifetime.
+const TABLES: [&str; 7] = [
+  "credentials",
+  "ddns_schema",
+  "declarations",
+  "desired",
+  "provider_observations",
+  "router_observation",
+  "unmanaged",
+];
+
+/// Structural representation of the application state, not business rules.
+///
+/// Field choices:
+/// - `ddns_schema.version` identifies the expected storage contract;
+///   `credentials.provider/method/fingerprints` protect reuse across runs.
+///   Fingerprints are a map keyed by normalized zone (or `global` for global-key
+///   auth), so adding a zone does not change the identity of existing zones.
+/// - `key.name` and `key.ip_version` mirror [`RecordKey`]. SQL record IDs are
+///   derived from this key (plus source for declarations); DNS-provider IDs are
+///   data inside observation values, never the identity of a desired record.
+/// - `position` preserves the order of Rust vectors across a database round trip.
+///   It is not a timestamp, revision, or source-priority rank.
+/// - `declarations.interface/source` retain where each request came from;
+///   optional `ttl/proxied/comment/no_delete` retain exactly what it supplied.
+///   Uniqueness on `(key, source)` allows cross-source declarations but not two
+///   declarations of the same record within a source.
+/// - `desired.interface/address` is the resolved target; an absent address and
+///   `blocked` reason represent an unusable mapping rather than reusing an old IP.
+///   `sources` maps each resolved field to its supplying source. Optional provider
+///   settings still mean "not requested"; `no_delete` is required because its
+///   default has already been resolved in Rust. This does not enable deletion.
+/// - Observation `value/error` fields implement the four states in the module
+///   guide. Router `value` contains interface-to-address and unavailability maps.
+///   Provider `value` is a list: one lookup can return multiple provider records,
+///   and storing all of them avoids silently choosing one. A successful empty
+///   list differs from an absent value or failed read.
+/// - `unmanaged` stores only a key and order. The separate provider-observation
+///   table supplies any retained observed values for reporting that key.
+///
+/// `SCHEMAFULL` constrains the outer row shape. `FLEXIBLE` is limited to maps with
+/// dynamic keys and nested observation payloads; Rust types handle their internal
+/// meaning. Map value types are constrained where uniform (`fingerprints` and
+/// `sources`). Unique key indexes reinforce the one-row-per-logical-key rule.
+/// Domain normalization, IPv4 support, source precedence, and provider capability
+/// validation stay in Rust instead of being duplicated as database events.
+// Only structural constraints live here. Reconciliation and source policy stay in Rust.
+const SCHEMA: &str = r#"
+DEFINE TABLE ddns_schema TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD version ON ddns_schema TYPE int;
+DEFINE TABLE credentials TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD provider ON credentials TYPE string;
+DEFINE FIELD method ON credentials TYPE string;
+DEFINE FIELD fingerprints ON credentials FLEXIBLE TYPE object;
+DEFINE FIELD fingerprints.* ON credentials TYPE string;
+DEFINE TABLE declarations TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD position ON declarations TYPE int;
+DEFINE FIELD key ON declarations TYPE object;
+DEFINE FIELD key.name ON declarations TYPE string;
+DEFINE FIELD key.ip_version ON declarations TYPE int;
+DEFINE FIELD interface ON declarations TYPE string;
+DEFINE FIELD source ON declarations TYPE string;
+DEFINE FIELD ttl ON declarations TYPE option<int>;
+DEFINE FIELD proxied ON declarations TYPE option<bool>;
+DEFINE FIELD comment ON declarations TYPE option<string>;
+DEFINE FIELD no_delete ON declarations TYPE option<bool>;
+DEFINE INDEX declaration_key_source ON declarations FIELDS key, source UNIQUE;
+DEFINE TABLE desired TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD position ON desired TYPE int;
+DEFINE FIELD key ON desired TYPE object;
+DEFINE FIELD key.name ON desired TYPE string;
+DEFINE FIELD key.ip_version ON desired TYPE int;
+DEFINE FIELD interface ON desired TYPE string;
+DEFINE FIELD address ON desired TYPE option<string>;
+DEFINE FIELD ttl ON desired TYPE option<int>;
+DEFINE FIELD proxied ON desired TYPE option<bool>;
+DEFINE FIELD comment ON desired TYPE option<string>;
+DEFINE FIELD no_delete ON desired TYPE bool;
+DEFINE FIELD sources ON desired FLEXIBLE TYPE object;
+DEFINE FIELD sources.* ON desired TYPE string;
+DEFINE FIELD blocked ON desired TYPE option<string>;
+DEFINE INDEX desired_key ON desired FIELDS key UNIQUE;
+DEFINE TABLE router_observation TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD value ON router_observation FLEXIBLE TYPE option<object>;
+DEFINE FIELD error ON router_observation TYPE option<string>;
+DEFINE TABLE provider_observations TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD key ON provider_observations TYPE object;
+DEFINE FIELD key.name ON provider_observations TYPE string;
+DEFINE FIELD key.ip_version ON provider_observations TYPE int;
+DEFINE FIELD value ON provider_observations FLEXIBLE TYPE option<array>;
+DEFINE FIELD value.* ON provider_observations FLEXIBLE TYPE object;
+DEFINE FIELD error ON provider_observations TYPE option<string>;
+DEFINE INDEX provider_key ON provider_observations FIELDS key UNIQUE;
+DEFINE TABLE unmanaged TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD position ON unmanaged TYPE int;
+DEFINE FIELD key ON unmanaged TYPE object;
+DEFINE FIELD key.name ON unmanaged TYPE string;
+DEFINE FIELD key.ip_version ON unmanaged TYPE int;
+DEFINE INDEX unmanaged_key ON unmanaged FIELDS key UNIQUE;
+"#;
+
+/// Decoded `INFO FOR DB` / `INFO FOR TABLE` metadata, not application rows.
+///
+/// The outer key is a definition category (e.g. `tables`, `fields`, `indexes`,
+/// `events`); each inner map associates a definition name with its formatted
+/// SurrealQL definition. `open` compares these definitions with [`SCHEMA`] to
+/// detect structural drift that the stored version number cannot reveal.
+type SchemaInfo = BTreeMap<String, BTreeMap<String, String>>;
+
+impl SurrealStore {
+  /// Create a fresh embedded database and initialize it through the same schema
+  /// gate as external databases. Each call is isolated; keep the connection
+  /// alive to simulate a restart rather than calling this again.
+  pub async fn memory() -> Result<Self> {
+    let db = Arc::new(any::connect("memory").await?);
+    db.use_ns(DEFAULT_NAMESPACE)
+      .use_db(DEFAULT_DATABASE)
+      .await?;
+    Self::open(db).await
+  }
+
+  /// Open a selected connection without modifying any existing unrecognized schema or data.
+  /// Keeping this connection alive permits reopening an embedded database in tests.
+  ///
+  /// The caller must already have authenticated and selected a namespace/database.
+  /// Initialization is allowed only when no tables or other unrecognized
+  /// definitions exist; existing users/access definitions are allowed because
+  /// external database authentication may require them.
+  ///
+  /// Reuse requires the exact table set, a supported `ddns_schema:current`
+  /// version, and matching table/field/index/event definitions. All checks on an
+  /// existing database are read-only. Missing introspection results are errors,
+  /// not evidence that the database is empty.
+  ///
+  /// Definitions are compared after formatting the local schema through the
+  /// SurrealDB parser. Sets remove ordering differences, not semantic differences.
+  /// This conservative check can reject a server/SDK formatting difference or
+  /// deliberate customization; it does not attempt to prove schema equivalence.
+  /// Callers receive [`Error::IncompatibleSchema`] rather than an automatic repair.
+  pub async fn open(db: Arc<Surreal<Any>>) -> Result<Self> {
+    let mut response = db.query("INFO FOR DB;").await?.check()?;
+    let info: Option<SchemaInfo> = response.take(0)?;
+    let info = info.ok_or_else(|| {
+      Error::IncompatibleSchema("database introspection returned no result".into())
+    })?;
+    // Existing authentication definitions are legitimate in an external database.
+    if info.iter().any(|(kind, definitions)| {
+      !matches!(kind.as_str(), "tables" | "users" | "accesses") && !definitions.is_empty()
+    }) {
+      return Err(Error::IncompatibleSchema(
+        "unrecognized database definitions".into(),
+      ));
+    }
+    let tables = info.get("tables").ok_or_else(|| {
+      Error::IncompatibleSchema("database table information is unavailable".into())
+    })?;
+    if tables.is_empty() {
+      // The schema and marker must appear together or not at all. Running DEFINE
+      // only here avoids overwriting definitions in an existing/legacy database.
+      db.query("BEGIN TRANSACTION;")
+        .query(SCHEMA)
+        .query("CREATE ddns_schema:current CONTENT { version: $version };")
+        .query("COMMIT TRANSACTION;")
+        .bind(("version", SCHEMA_VERSION))
+        .await?
+        .check()?;
+    } else {
+      if tables.keys().map(String::as_str).collect::<BTreeSet<_>>() != BTreeSet::from(TABLES) {
+        return Err(Error::IncompatibleSchema(
+          "unrecognized application tables".into(),
+        ));
+      }
+      let mut response = db
+        .query("SELECT VALUE version FROM ONLY ddns_schema:current;")
+        .await?
+        .check()?;
+      let version: Option<u32> = response.take(0)?;
+      if version != Some(SCHEMA_VERSION) {
+        return Err(Error::IncompatibleSchema(
+          "missing or unsupported schema version".into(),
+        ));
+      }
+      // Collect both table definitions and their contents. Checking just names
+      // and version would miss edited fields, dropped indexes, or added events.
+      let mut actual: BTreeSet<String> = tables.values().cloned().collect();
+      for table in TABLES {
+        let mut response = db
+          .query(format!("INFO FOR TABLE {table};"))
+          .await?
+          .check()?;
+        let info: Option<SchemaInfo> = response.take(0)?;
+        let info = info.ok_or_else(|| {
+          Error::IncompatibleSchema("table introspection returned no result".into())
+        })?;
+        actual.extend(info.into_values().flat_map(BTreeMap::into_values));
+      }
+      // INFO and the parser format the same AST, including assertions and permissions.
+      // Comparing actual definitions (not only the marker) catches missing constraints/events.
+      let expected: BTreeSet<String> = surrealdb::sql::parse(SCHEMA)
+        .map_err(|error| Error::IncompatibleSchema(format!("invalid application schema: {error}")))?
+        .0
+        .0
+        .into_iter()
+        .map(|statement| statement.to_string())
+        .collect();
+      if actual != expected {
+        return Err(Error::IncompatibleSchema(
+          "actual table definitions do not match this application schema".into(),
+        ));
+      }
+    }
+    Ok(Self { db })
+  }
+}
+
+/// Read-side representation of a single `provider_observations` database row.
+///
+/// This is not another network response or a proposed DNS record. It pairs the
+/// lookup's [`RecordKey`] with the persisted [`Observation<Vec<ProviderRecord>>`]:
+/// `value` is the last successful list (possibly empty), while `error` describes
+/// a failed read and makes any retained value stale. See the module's observation
+/// state table for all combinations.
+///
+/// [`Store::load`] rebuilds the application map from these rows. The database's
+/// automatic `id` column is intentionally ignored; the explicit key is the
+/// portable application identity. Fields are explicit rather than flattened so
+/// the SurrealDB result deserializer can skip `id` without buffering its enum.
+// No #[serde(flatten)] here: flattening buffers the row into serde's Content,
+// which rejects the record-id enum in the id column that SELECT returns.
+#[derive(Deserialize)]
+struct ProviderObservation {
+  key: RecordKey,
+  value: Option<Vec<ProviderRecord>>,
+  error: Option<String>,
+}
+
+/// Read-side projection of an unmanaged row. SQL already orders by `position`;
+/// only the nested key is needed to reconstruct `CurrentState::unmanaged`.
+#[derive(Deserialize)]
+struct UnmanagedRecord {
+  key: RecordKey,
+}
+
+// The following private structs describe objects sent as query parameters, not
+// additional application models. They add database-only columns to borrowed
+// state before binding `CONTENT $row`. This avoids a SQL object-combination step
+// (the attempted object::extend operation is unavailable in the targeted engine).
+// Converting them to serde_json::Value below still allocates the bound payload;
+// borrowing here avoids first cloning all the application records as well.
+//
+// Write-side flattening only serializes our own fields, with no SurrealDB `id`.
+// It is therefore separate from the read-side representation above, where an
+// extra `id` enum must be ignored safely.
+
+/// Add a vector index beside a declaration/desired record's fields when saving.
+///
+/// `serde(flatten)` makes `{ position, key, interface, ... }`, not
+/// `{ position, row: { ... } }`, matching [`SCHEMA`] without adding storage-only
+/// `position` fields to the application's domain types.
+#[derive(Serialize)]
+struct PositionedRow<'a, T: Serialize> {
+  position: usize,
+  #[serde(flatten)]
+  row: &'a T,
+}
+
+/// Preserve input vector order as database `position` columns.
+fn positioned<T: Serialize>(rows: &[T]) -> Vec<PositionedRow<'_, T>> {
+  rows
+    .iter()
+    .enumerate()
+    .map(|(position, row)| PositionedRow { position, row })
+    .collect()
+}
+
+/// Write-side entry for the application's key-to-observation map.
+///
+/// Serialization produces `{ key, value, error }`: the map key becomes a column
+/// and the observation supplies its value/error columns. This is the counterpart
+/// of [`ProviderObservation`], not a second kind of provider observation.
+#[derive(Serialize)]
+struct ProviderObservationRow<'a> {
+  key: &'a RecordKey,
+  #[serde(flatten)]
+  observation: &'a Observation<Vec<ProviderRecord>>,
+}
+
+/// Represent each keyed lookup result as one bindable database row.
+fn provider_rows(state: &CurrentState) -> Vec<ProviderObservationRow<'_>> {
+  state
+    .provider()
+    .iter()
+    .map(|(key, observation)| ProviderObservationRow { key, observation })
+    .collect()
+}
+
+/// Write-side unmanaged key plus its position in the application's vector.
+///
+/// Unlike [`PositionedRow`], this must keep `key` nested: flattening a bare
+/// [`RecordKey`] would emit `name`/`ip_version` at the wrong level for [`SCHEMA`].
+// RecordKey flattening would inline its fields, so unmanaged keeps an explicit key column.
+#[derive(Serialize)]
+struct UnmanagedRow<'a> {
+  position: usize,
+  key: &'a RecordKey,
+}
+
+/// Preserve unmanaged-key order while leaving observation data in its own table.
+fn unmanaged_rows(state: &CurrentState) -> Vec<UnmanagedRow<'_>> {
+  state
+    .unmanaged()
+    .iter()
+    .enumerate()
+    .map(|(position, key)| UnmanagedRow { position, key })
+    .collect()
+}
+
+#[async_trait]
+impl Store for SurrealStore {
+  /// Read the five snapshot tables together; metadata is checked separately.
+  ///
+  /// Vector order comes from `position`; provider rows become a keyed map.
+  /// A missing singleton router row is expected before the first save and yields
+  /// `Observation::default()` (unknown), not an empty successful observation.
+  /// Query failures and invalid stored shapes propagate instead of looking empty.
+  async fn load(&self) -> Result<CurrentState> {
+    let mut response = self
+      .db
+      .query(
+        r#"
+      BEGIN TRANSACTION;
+      SELECT * FROM declarations ORDER BY position;
+      SELECT * FROM desired ORDER BY position;
+      SELECT * FROM ONLY router_observation:current;
+      SELECT * FROM provider_observations;
+      SELECT * FROM unmanaged ORDER BY position;
+      COMMIT TRANSACTION;
+    "#,
+      )
+      .await?
+      .check()?;
+    // Response indexes follow the five SELECT statements (transaction commands
+    // contribute no data result). ProviderObservation is the read adapter above,
+    // preserving both a last successful value and a later read error.
+    let provider: Vec<ProviderObservation> = response.take(3)?;
+    let unmanaged: Vec<UnmanagedRecord> = response.take(4)?;
+    Ok(CurrentState {
+      declarations: response.take(0)?,
+      desired: response.take(1)?,
+      router: response.take::<Option<_>>(2)?.unwrap_or_default(),
+      provider: provider
+        .into_iter()
+        .map(|row| {
+          (
+            row.key,
+            Observation {
+              value: row.value,
+              error: row.error,
+            },
+          )
+        })
+        .collect(),
+      unmanaged: unmanaged.into_iter().map(|row| row.key).collect(),
+    })
+  }
+
+  /// Replace an accepted current snapshot in a single transaction.
+  ///
+  /// Full replacement intentionally removes rows absent from the new state.
+  /// The controller, not this method, decides which stale observations and
+  /// unmanaged keys remain useful. `credentials` and `ddns_schema` are untouched.
+  /// Bound values keep names/settings out of SQL text; deterministic record IDs
+  /// and unique indexes use the same logical keys. Statement errors are checked
+  /// as well as transport errors so a rejected replacement is not reported saved.
+  async fn save(&self, state: &CurrentState) -> Result<()> {
+    self
+      .db
+      .query(
+        r#"
+      BEGIN TRANSACTION;
+      DELETE declarations;
+      DELETE desired;
+      DELETE router_observation;
+      DELETE provider_observations;
+      DELETE unmanaged;
+      FOR $row IN $declarations {
+        CREATE type::thing('declarations', { key: $row.key, source: $row.source }) CONTENT $row;
+      };
+      FOR $row IN $desired {
+        CREATE type::thing('desired', $row.key) CONTENT $row;
+      };
+      CREATE router_observation:current CONTENT $router;
+      FOR $row IN $provider {
+        CREATE type::thing('provider_observations', $row.key) CONTENT $row;
+      };
+      FOR $row IN $unmanaged {
+        CREATE type::thing('unmanaged', $row.key) CONTENT $row;
+      };
+      COMMIT TRANSACTION;
+    "#,
+      )
+      .bind((
+        "declarations",
+        serde_json::to_value(positioned(state.declarations()))?,
+      ))
+      .bind((
+        "desired",
+        serde_json::to_value(positioned(state.desired()))?,
+      ))
+      .bind(("router", serde_json::to_value(state.router())?))
+      .bind(("provider", serde_json::to_value(provider_rows(state))?))
+      .bind(("unmanaged", serde_json::to_value(unmanaged_rows(state))?))
+      .await?
+      .check()?;
+    Ok(())
+  }
+
+  /// Enforce DNS credential continuity without erasing application state.
+  ///
+  /// First use establishes metadata. A new zone is accepted, but a changed
+  /// fingerprint for a known key or an auth-method switch requires `force`.
+  /// Provider mismatch always fails before any write. When the method is
+  /// unchanged, removed zone hashes are retained so remove/re-add cannot bypass
+  /// the known-token check; a forced method switch replaces that method's map.
+  ///
+  /// Only `credentials:current` is upserted. This is an operator acknowledgement,
+  /// not proof that remote credentials are valid or identify the same account.
+  /// The read/compare/upsert sequence assumes the module's single-writer model.
+  async fn check_credentials(&self, credentials: &CredentialMetadata, force: bool) -> Result<()> {
+    let mut response = self
+      .db
+      .query("SELECT * FROM ONLY credentials:current;")
+      .await?
+      .check()?;
+    let previous: Option<CredentialMetadata> = response.take(0)?;
+    let mut accepted = credentials.clone();
+    if let Some(previous) = previous {
+      if previous.provider != credentials.provider {
+        return Err(Error::ProviderMismatch);
+      }
+      let method_changed = previous.method != credentials.method;
+      let replaced = credentials.fingerprints.iter().any(|(zone, fingerprint)| {
+        previous
+          .fingerprints
+          .get(zone)
+          .is_some_and(|stored| stored != fingerprint)
+      });
+      if (method_changed || replaced) && !force {
+        return Err(Error::CredentialMismatch);
+      }
+      if !method_changed {
+        // Remember removed zones too: re-adding a different known token still requires confirmation.
+        accepted.fingerprints = previous.fingerprints;
+        accepted
+          .fingerprints
+          .extend(credentials.fingerprints.clone());
+      }
+    }
+    self
+      .db
+      .query("UPSERT credentials:current CONTENT $credentials;")
+      .bind(("credentials", accepted))
+      .await?
+      .check()?;
+    Ok(())
+  }
+}
+
+// Config parsing lives in the storage module: it reports failures through the
+// storage error type and must not make the state module depend on storage.
+impl CredentialMetadata {
+  /// Canonical SHA256 fingerprints of the effective DNS authentication configuration.
+  ///
+  /// Input is the already merged `dns` configuration, not raw CLI/environment
+  /// values. Global-key mode hashes the JSON tuple `(provider, method, email,
+  /// key)` under `global`. Token mode hashes `(provider, method, token)` for
+  /// each normalized zone separately. JSON tuple encoding keeps component
+  /// boundaries unambiguous; source ordering never enters the bytes being hashed.
+  ///
+  /// Zone names are trimmed, lowercased, and stripped of trailing dots, with
+  /// normalization collisions rejected. Hashing each zone independently permits
+  /// additions without invalidating unchanged zones; there is no aggregate hash.
+  /// Provider identity is lowercased, but secret/email bytes are not rewritten.
+  ///
+  /// Only digests are returned for storage. These unsalted fingerprints detect
+  /// equality, not encrypt credentials or verify remote account ownership.
+  /// Malformed authentication yields a generic error to avoid echoing secrets.
+  pub fn from_config(config: &config::Config) -> Result<Self> {
+    // Never attach deserializer input/errors here: malformed auth can contain secrets.
+    let invalid = || Error::CredentialConfig;
+    let provider = config
+      .get_string("dns.provider")
+      .map_err(|_| invalid())?
+      .to_ascii_lowercase();
+    let method = config.get_string("dns.auth.type").map_err(|_| invalid())?;
+    let zones: BTreeMap<String, String> = config.get("dns.auth.zones").map_err(|_| invalid())?;
+    let mut fingerprints = BTreeMap::new();
+    match method.as_str() {
+      "global_api_key" => {
+        if zones.len() != 1 {
+          return Err(invalid());
+        }
+        let (email, key) = zones
+          .get("global")
+          .and_then(|credentials| credentials.split_once(':'))
+          .ok_or_else(invalid)?;
+        if email.is_empty() || key.is_empty() {
+          return Err(invalid());
+        }
+        let bytes = serde_json::to_vec(&(&provider, &method, email, key))?;
+        fingerprints.insert("global".into(), format!("{:x}", Sha256::digest(bytes)));
+      }
+      "api_token" => {
+        if zones.is_empty() {
+          return Err(invalid());
+        }
+        for (zone, token) in zones {
+          let zone = zone.trim().trim_end_matches('.').to_ascii_lowercase();
+          if zone.is_empty() || token.is_empty() {
+            return Err(invalid());
+          }
+          let bytes = serde_json::to_vec(&(&provider, &method, token))?;
+          if fingerprints
+            .insert(zone, format!("{:x}", Sha256::digest(bytes)))
+            .is_some()
+          {
+            return Err(invalid());
+          }
+        }
+      }
+      _ => return Err(invalid()),
+    }
+    Ok(Self::new(provider, method, fingerprints))
+  }
+}
+
+/// Connect using the merged, validated `database` configuration map.
+///
+/// Normally called after [`crate::configuration::parse_db_config`], which handles
+/// CLI/environment consistency. Missing/internal type selects isolated memory;
+/// external type requires endpoint, username and password. Explicit `auth_type`
+/// overrides inference, but namespace/database scopes still require their names.
+///
+/// Authentication scope and selected data location are separate: root credentials
+/// can select a named database, and default namespace/database names are applied
+/// to selection without fabricating the names needed for scoped authentication.
+/// Login happens before namespace/database selection and the `open` schema gate.
+///
+/// This does not check DNS credential fingerprints: startup must separately call
+/// [`Store::check_credentials`] before the first provider observation. Connection
+/// and login failures are returned without retrying or exiting the process.
+pub async fn from_config(config: HashMap<String, String>) -> Result<SurrealStore> {
+  let required = |key: &str| -> Result<&str> {
+    config
+      .get(key)
+      .map(String::as_str)
+      .ok_or_else(|| ConfigError::NotFound(format!("database.{key}")).into())
+  };
+  match config.get("type").map(String::as_str).unwrap_or("internal") {
+    "internal" | "internal-default" => SurrealStore::memory().await,
+    "external" => {
+      let username = required("user")?;
+      let password = required("password")?;
+      let namespace = config
+        .get("namespace")
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_NAMESPACE);
+      let database = config
+        .get("name")
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_DATABASE);
+      let inferred = DBAuthType::from_raw(
+        &config.get("name"),
+        &config.get("namespace"),
+        &config.get("user"),
+        &config.get("password"),
+      )?;
+      let auth = match config
+        .get("auth_type")
+        .map(String::as_str)
+        .unwrap_or(inferred.as_str())
+      {
+        "root" => DBAuthType::Root(Root { username, password }),
+        "namespace" => DBAuthType::Namespace(Namespace {
+          namespace: required("namespace")?,
+          username,
+          password,
+        }),
+        "database" => DBAuthType::Database(Database {
+          namespace: required("namespace")?,
+          database: required("name")?,
+          username,
+          password,
+        }),
+        _ => {
+          return Err(
+            ConfigError::Message("Unsupported database authentication scope".into()).into(),
+          );
+        }
+      };
+      let db = Arc::new(any::connect(required("endpoint")?).await?);
+      auth.authenticate(Arc::clone(&db)).await?;
+      db.use_ns(namespace).use_db(database).await?;
+      SurrealStore::open(db).await
+    }
+    _ => Err(ConfigError::Message("Unsupported database type".into()).into()),
+  }
+}
