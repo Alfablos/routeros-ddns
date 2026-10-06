@@ -59,9 +59,14 @@ use std::collections::HashMap;
 use std::fmt::Formatter;
 
 pub mod cli;
+
+#[cfg(test)]
+mod tests;
 use crate::parser::parse_interface_mapping;
 
 pub type Result<T> = core::result::Result<T, ConfigError>;
+
+type SourceMappings = HashMap<Source, HashMap<Interface, Vec<Subdomain>>>;
 
 /// Declaration priority: Annotation > CLI > Env.
 ///
@@ -134,7 +139,16 @@ impl Ord for Source {
 pub async fn parse(
   cli: &CLIConfig,
 ) -> Result<(Config, HashMap<Source, HashMap<Interface, Vec<Subdomain>>>)> {
-  let (env_config, env_mapping) = from_env()?;
+  parse_with_env(cli, &|key| std::env::var(key))
+}
+
+// Both ordinary settings and provider credentials use this lookup. Tests supply
+// local values; production reads the process environment without copying it.
+fn parse_with_env(
+  cli: &CLIConfig,
+  env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+) -> Result<(Config, SourceMappings)> {
+  let (env_config, env_mapping) = from_env_with(env)?;
   let (cli_config, cli_mapping) = from_cli(cli)?;
   // Ordinary configuration is resolved environment first, then explicit CLI values.
   // Declarations stay separate: the runtime resolves their fields, not whole rows.
@@ -146,6 +160,7 @@ pub async fn parse(
     "cloudflare" => crate::dns::providers::cloudflare::CloudflareProvider::<NoZones>::parse_config(
       Some(cli),
       &HashMap::new(),
+      env,
     )
     .map_err(|error| ConfigError::Message(error.to_string()))?,
     provider => {
@@ -241,10 +256,16 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
 /// conventions such as `yes` or `1`. Other string options use `std::env::var`
 /// with `.ok()`, so this function is not a blanket validator of every variable.
 ///
-/// This reads the live process environment. Callers doing independent tests
-/// should prefer isolated CLI processes instead of racing to mutate it.
+/// Tests exercise the same loading logic with a local environment lookup,
+/// without mutating process-global variables or spawning the executable.
 pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
-  let mapping = match std::env::var("INTERFACE_MAPPING") {
+  from_env_with(&|key| std::env::var(key))
+}
+
+fn from_env_with(
+  env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+) -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
+  let mapping = match env("INTERFACE_MAPPING") {
     Ok(mapping) => parse_interface_mapping(&[mapping], Source::Env).map_err(|error| {
       ConfigError::Message(format!("Unable to parse INTERFACE_MAPPING: {error}"))
     })?,
@@ -256,40 +277,40 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
     }
   };
   let config = Config::builder()
-    .set_override_option("dns.provider", std::env::var("DNS_PROVIDER").ok())?
-    .set_override_option("dns.endpoint", std::env::var("DNS_ENDPOINT").ok())?
-    .set_override_option("log_level", std::env::var("LOG_LEVEL").ok())?
+    .set_override_option("dns.provider", env("DNS_PROVIDER").ok())?
+    .set_override_option("dns.endpoint", env("DNS_ENDPOINT").ok())?
+    .set_override_option("log_level", env("LOG_LEVEL").ok())?
     .set_override_option(
       "routeros_authentication.routeros_endpoint",
-      std::env::var("ROUTEROS_ENDPOINT").ok(),
+      env("ROUTEROS_ENDPOINT").ok(),
     )?
     .set_override_option(
       "routeros_authentication.routeros_user",
-      std::env::var("ROUTEROS_USER").ok(),
+      env("ROUTEROS_USER").ok(),
     )?
     .set_override_option(
       "routeros_authentication.routeros_password",
-      std::env::var("ROUTEROS_PASSWORD").ok(),
+      env("ROUTEROS_PASSWORD").ok(),
     )?
     .set_override_option(
       "annotations_support",
-      parse_boolean_env("IGNORE_ANNOTATIONS")?.map(|v| !v),
+      parse_boolean_env("IGNORE_ANNOTATIONS", env)?.map(|v| !v),
     )?
-    .set_override_option("loop", parse_boolean_env("LOOP")?)?
-    .set_override_option("strict", parse_boolean_env("STRICT")?)?
-    .set_override_option("priority_fallback", parse_boolean_env("PRIORITY_FALLBACK")?)?
-    .set_override_option("database.type", std::env::var("DATABASE_TYPE").ok())?
-    .set_override_option("database.user", std::env::var("DATABASE_USER").ok())?
-    .set_override_option("database.endpoint", std::env::var("DATABASE_ENDPOINT").ok())?
-    .set_override_option("database.password", std::env::var("DATABASE_PASSWORD").ok())?
+    .set_override_option("loop", parse_boolean_env("LOOP", env)?)?
+    .set_override_option("strict", parse_boolean_env("STRICT", env)?)?
+    .set_override_option("priority_fallback", parse_boolean_env("PRIORITY_FALLBACK", env)?)?
+    .set_override_option("database.type", env("DATABASE_TYPE").ok())?
+    .set_override_option("database.user", env("DATABASE_USER").ok())?
+    .set_override_option("database.endpoint", env("DATABASE_ENDPOINT").ok())?
+    .set_override_option("database.password", env("DATABASE_PASSWORD").ok())?
     .set_override_option(
       "database.namespace",
-      std::env::var("DATABASE_NAMESPACE").ok(),
+      env("DATABASE_NAMESPACE").ok(),
     )?
-    .set_override_option("database.name", std::env::var("DATABASE_NAME").ok())?
+    .set_override_option("database.name", env("DATABASE_NAME").ok())?
     .set_override_option(
       "database.auth_type",
-      std::env::var("DATABASE_AUTH_TYPE").ok(),
+      env("DATABASE_AUTH_TYPE").ok(),
     )?;
   Ok((config.build()?, mapping))
 }
@@ -467,8 +488,11 @@ pub fn check_config(config: &Config) -> Result<()> {
   Ok(())
 }
 
-fn parse_boolean_env(key: &str) -> Result<Option<bool>> {
-  match std::env::var(key) {
+fn parse_boolean_env(
+  key: &str,
+  env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+) -> Result<Option<bool>> {
+  match env(key) {
     Ok(value) => value.parse().map(Some).map_err(|_| {
       ConfigError::Message(format!(
         "Cannot parse {value} as bool for environment variable {key}"

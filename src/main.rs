@@ -171,3 +171,66 @@ fn redact_config(value: &mut serde_json::Value) {
     _ => {}
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::{Value, json};
+
+  #[test]
+  fn configuration_dump_removes_credentials_without_erasing_ordinary_settings() {
+    for (method, credentials) in [
+      ("global_api_key", json!({"global": "operator@example.com:global-key-secret"})),
+      ("api_token", json!({"example.com": "zone-token-secret"})),
+    ] {
+      let config = Config::builder()
+        .add_source(config::File::from_str(
+          &json!({
+            "dns": {
+              "provider": "cloudflare",
+              "endpoint": "https://api.example.com/client/v4",
+              "auth": {"type": method, "zones": credentials}
+            },
+            "routeros_authentication": {
+              "routeros_user": "operator",
+              "routeros_password": "router-password-secret",
+              "routeros_endpoint": "https://url-user:url-password@router.example.com/rest?token=url-token#url-secret"
+            },
+            "database": {
+              "type": "external",
+              "auth_type": "root",
+              "user": "database-user",
+              "password": "database-password-secret",
+              "endpoint": "ws://db-user:db-password@db.example.com:8000?token=db-token#db-secret"
+            },
+            "strict": false,
+            "loop": true
+          }).to_string(),
+          config::FileFormat::Json,
+        ))
+        .build()
+        .unwrap();
+      let output = dump_config(config).unwrap();
+      for secret in [
+        "global-key-secret", "zone-token-secret", "operator@example.com",
+        "router-password-secret", "database-password-secret",
+        "url-user", "url-password", "url-token", "url-secret",
+        "db-user", "db-password", "db-token", "db-secret",
+      ] {
+        assert!(!output.contains(secret), "configuration dump exposed {secret}");
+      }
+      let redacted: Value = serde_json::from_str(&output).unwrap();
+      assert_eq!(redacted["dns"]["provider"], "cloudflare");
+      assert_eq!(redacted["dns"]["auth"]["type"], method);
+      assert_eq!(redacted["dns"]["endpoint"], "https://api.example.com/client/v4");
+      assert_eq!(redacted["routeros_authentication"]["routeros_user"], "operator");
+      assert_eq!(redacted["routeros_authentication"]["routeros_endpoint"], "https://router.example.com/rest");
+      let database_endpoint = url::Url::parse(redacted["database"]["endpoint"].as_str().unwrap()).unwrap();
+      assert_eq!(database_endpoint.host_str(), Some("db.example.com"));
+      assert_eq!(database_endpoint.port(), Some(8000));
+      assert_eq!(redacted["database"]["user"], "database-user");
+      assert_eq!(redacted["strict"], false);
+      assert_eq!(redacted["loop"], true);
+    }
+  }
+}

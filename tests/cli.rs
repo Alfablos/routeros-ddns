@@ -21,7 +21,7 @@ struct Request {
   headers: BTreeMap<String, String>,
 }
 
-struct Endpoint {
+struct RouterOSEndpoint {
   address: SocketAddr,
   requests: RefCell<Vec<Request>>,
   incoming: mpsc::Receiver<Request>,
@@ -29,7 +29,7 @@ struct Endpoint {
   thread: Option<JoinHandle<()>>,
 }
 
-impl Endpoint {
+impl RouterOSEndpoint {
   fn new(annotation: &str, records: Vec<Value>, provider_failure: bool) -> Self {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -177,7 +177,7 @@ impl Endpoint {
   }
 }
 
-impl Drop for Endpoint {
+impl Drop for RouterOSEndpoint {
   fn drop(&mut self) {
     self.stop.store(true, Ordering::Release);
     let _ = TcpStream::connect(self.address);
@@ -206,7 +206,7 @@ struct Invocation {
 }
 
 fn invoke(
-  endpoint: &Endpoint,
+  endpoint: &RouterOSEndpoint,
   token: bool,
   arguments: &[&str],
   environment: &[(&str, &str)],
@@ -332,7 +332,7 @@ fn assert_difference(output: &str, name: &str, field: &str, observed: &str, requ
 
 #[test]
 fn global_key_reports_preserved_settings_explicit_differences_and_missing_records_without_writes() {
-  let endpoint = Endpoint::new(
+  let endpoint = RouterOSEndpoint::new(
     "",
     vec![
       record("keep.example.com", TARGET, 300, true, "provider-owned"),
@@ -417,7 +417,7 @@ fn global_key_reports_preserved_settings_explicit_differences_and_missing_record
 
 #[test]
 fn zone_token_cli_reads_are_authenticated_and_explicit_matching_settings_remain_unchanged() {
-  let endpoint = Endpoint::new(
+  let endpoint = RouterOSEndpoint::new(
     "",
     vec![record("home.example.com", TARGET, 60, false, "")],
     false,
@@ -446,7 +446,7 @@ fn zone_token_cli_reads_are_authenticated_and_explicit_matching_settings_remain_
 
 #[test]
 fn field_priority_merges_annotation_cli_and_environment_without_discarding_other_domains() {
-  let endpoint = Endpoint::new(
+  let endpoint = RouterOSEndpoint::new(
     "@ddns(home.example.com<proxied=true>,annotation.example.com)",
     vec![
       record("home.example.com", TARGET, 300, false, "old-comment"),
@@ -514,7 +514,7 @@ fn field_priority_merges_annotation_cli_and_environment_without_discarding_other
 #[test]
 fn strict_and_disabled_fallback_reject_identical_source_overlap() {
   for arguments in [vec![], vec!["--strict=false", "--priority-fallback=false"]] {
-    let endpoint = Endpoint::new("@ddns(home.example.com)", vec![], false);
+    let endpoint = RouterOSEndpoint::new("@ddns(home.example.com)", vec![], false);
     let mut arguments = arguments;
     arguments.extend(["--mapping", "wan:home.example.com"]);
     let result = invoke(&endpoint, false, &arguments, &[]);
@@ -532,44 +532,29 @@ fn strict_and_disabled_fallback_reject_identical_source_overlap() {
 }
 
 #[test]
-fn invalid_explicit_fields_duplicates_and_competing_interfaces_fail_without_provider_requests() {
-  for (arguments, tokens) in [
-    (
-      vec!["--mapping", "wan:home.example.com<unsupported=false>"],
-      vec!["unsupported", "home.example.com"],
-    ),
-    (
-      vec![
-        "--mapping",
-        "wan:home.example.com",
-        "--mapping",
-        "wan:HOME.EXAMPLE.COM.",
-      ],
-      vec!["duplicate", "home.example.com"],
-    ),
-    (
-      vec!["--strict=false", "--mapping", "other:home.example.com"],
-      vec!["wan", "other", "home.example.com"],
-    ),
-  ] {
-    let endpoint = Endpoint::new("@ddns(home.example.com)", vec![], false);
-    let result = invoke(&endpoint, true, &arguments, &[]);
-    assert!(
-      !result.status.success(),
-      "invalid input was accepted: {}",
-      result.output
-    );
-    assert_tokens(&result.output, &tokens);
-    assert!(
-      endpoint.provider_requests().is_empty(),
-      "invalid input reached the provider"
-    );
-  }
+fn competing_interfaces_fail_without_provider_requests() {
+  let endpoint = RouterOSEndpoint::new("@ddns(home.example.com)", vec![], false);
+  let result = invoke(
+    &endpoint,
+    true,
+    &["--strict=false", "--mapping", "other:home.example.com"],
+    &[],
+  );
+  assert!(
+    !result.status.success(),
+    "invalid input was accepted: {}",
+    result.output
+  );
+  assert_tokens(&result.output, &["wan", "other", "home.example.com"]);
+  assert!(
+    endpoint.provider_requests().is_empty(),
+    "invalid input reached the provider"
+  );
 }
 
 #[test]
 fn failed_provider_read_is_blocked_not_a_proposed_create() {
-  let endpoint = Endpoint::new("", vec![], true);
+  let endpoint = RouterOSEndpoint::new("", vec![], true);
   let result = invoke(
     &endpoint,
     false,
@@ -595,58 +580,4 @@ fn failed_provider_read_is_blocked_not_a_proposed_create() {
     result.output
   );
   endpoint.assert_read_only();
-}
-
-#[test]
-fn configuration_dump_redacts_both_auth_modes_and_database_password_without_http_reads() {
-  for token in [false, true] {
-    let endpoint = Endpoint::new("", vec![], false);
-    let result = invoke(
-      &endpoint,
-      token,
-      &["dump-config"],
-      &[
-        ("DATABASE_TYPE", "external"),
-        ("DATABASE_AUTH_TYPE", "root"),
-        ("DATABASE_ENDPOINT", "ws://127.0.0.1:1"),
-        ("DATABASE_USER", "dump-user"),
-        ("DATABASE_PASSWORD", "dump-db-secret-never-log"),
-      ],
-    );
-    assert!(result.status.success(), "{}", result.output);
-    assert!(
-      !result.output.contains("dump-db-secret-never-log"),
-      "database password exposed"
-    );
-    let configuration: Value = serde_json::from_str(&result.output).unwrap();
-    assert_eq!(configuration["dns"]["provider"], "cloudflare");
-    assert!(
-      endpoint.provider_requests().is_empty(),
-      "configuration dump performed provider reads"
-    );
-  }
-}
-
-#[test]
-fn database_scope_hints_cannot_silently_select_memory_storage() {
-  for (arguments, environment) in [
-    (vec!["--db-auth-type", "namespace"], vec![]),
-    (vec![], vec![("DATABASE_AUTH_TYPE", "database")]),
-    (
-      vec!["--db-type", "internal", "--db-auth-type", "root"],
-      vec![],
-    ),
-  ] {
-    let endpoint = Endpoint::new("", vec![], false);
-    let result = invoke(&endpoint, false, &arguments, &environment);
-    assert!(
-      !result.status.success(),
-      "database authentication options were ignored: {}",
-      result.output
-    );
-    assert!(
-      endpoint.incoming.try_iter().next().is_none(),
-      "invalid database configuration reached RouterOS or the provider"
-    );
-  }
 }

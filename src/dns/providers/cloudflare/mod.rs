@@ -21,8 +21,11 @@ pub(crate) struct CloudflareProvider<Z: Zone> {
   _phantom: PhantomData<Z>,
 }
 
-fn environment_credentials(name: &str) -> Result<Option<String>, DNSProviderError> {
-  match std::env::var(name) {
+fn environment_credentials(
+  name: &str,
+  env: &impl Fn(&str) -> Result<String, VarError>,
+) -> Result<Option<String>, DNSProviderError> {
+  match env(name) {
     Ok(value) => Ok(Some(value)),
     Err(VarError::NotPresent) => Ok(None),
     Err(VarError::NotUnicode(_)) => Err(invalid_auth("Credentials must be valid UTF-8")),
@@ -50,9 +53,10 @@ impl<Z: Zone> ConfigBuilder for CloudflareProvider<Z> {
   fn parse_config(
     cli_config: Option<&CLIConfig>,
     _mappings: &HashMap<Interface, Vec<Subdomain>>,
+    env: &impl Fn(&str) -> Result<String, VarError>,
   ) -> crate::dns::providers::Result<AuthData> {
-    let env_global = environment_credentials("DNS_PROVIDER_GLOBAL_API_KEY_MAPPING")?;
-    let env_tokens = environment_credentials("DNS_PROVIDER_API_TOKEN_MAPPING")?;
+    let env_global = environment_credentials("DNS_PROVIDER_GLOBAL_API_KEY_MAPPING", env)?;
+    let env_tokens = environment_credentials("DNS_PROVIDER_API_TOKEN_MAPPING", env)?;
     let cli_auth = cli_config.and_then(|config| config.provider_auth.as_ref());
     let cli_global = cli_auth.and_then(|auth| auth.global_api_key_credentials.as_deref());
     let cli_tokens = cli_auth

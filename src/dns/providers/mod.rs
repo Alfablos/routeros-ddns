@@ -15,6 +15,7 @@ pub trait ConfigBuilder {
   fn parse_config(
     cli_config: Option<&CLIConfig>,
     mappings: &HashMap<Interface, Vec<Subdomain>>,
+    env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
   ) -> Result<AuthData>;
 }
 
