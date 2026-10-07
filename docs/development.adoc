@@ -19,6 +19,8 @@ Each test owns its data and controls its readers; a passing run must not depend 
 Configuration tests construct CLI structs and call the real assembly with a local environment lookup; config-dump tests call serialization/redaction directly.
 The storage tests cover persistence and database reuse; reconciliation tests exercise finite cycles with isolated storage; the remaining CLI tests exercise reconciliation output and HTTP requests through the executable.
 
+Keep dependency features explicit. With `reqwest` 0.13, `RequestBuilder::query` requires the `query` feature; Cloudflare uses it to send `page` and `per_page`. The `json` feature does not enable it. With `sha2` 0.11, credential fingerprints use `base16ct::HexDisplay` to keep the existing lowercase hexadecimal format.
+
 [#testing-strategy]
 == What the tests prove, and why
 
