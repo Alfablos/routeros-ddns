@@ -1,164 +1,98 @@
+mod support;
+
 use serde_json::{Value, json};
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::Read;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
+use support::{Request, TestServer};
 
 const ROUTER_PASSWORD: &str = "cli-router-secret-never-log";
 const GLOBAL_KEY: &str = "cli-global-secret-never-log";
 const ZONE_TOKEN: &str = "cli-zone-secret-never-log";
 const TARGET: &str = "198.51.100.10";
 
-#[derive(Clone, Debug)]
-struct Request {
-  method: String,
-  path: String,
-  headers: BTreeMap<String, String>,
-}
-
 struct RouterOSEndpoint {
-  address: SocketAddr,
-  requests: RefCell<Vec<Request>>,
-  incoming: mpsc::Receiver<Request>,
-  stop: Arc<AtomicBool>,
-  thread: Option<JoinHandle<()>>,
+  server: TestServer,
 }
 
 impl RouterOSEndpoint {
   fn new(annotation: &str, records: Vec<Value>, provider_failure: bool) -> Self {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let (collected, incoming) = mpsc::channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopping = Arc::clone(&stop);
     let annotation = annotation.to_owned();
-    let thread = thread::spawn(move || {
-      for connection in listener.incoming() {
-        let mut stream = connection.unwrap();
-        if stopping.load(Ordering::Acquire) {
-          break;
-        }
-        stream
-          .set_read_timeout(Some(Duration::from_secs(5)))
-          .unwrap();
-        stream
-          .set_write_timeout(Some(Duration::from_secs(5)))
-          .unwrap();
-        let mut bytes = Vec::new();
-        let mut chunk = [0; 1024];
-        while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
-          let count = stream.read(&mut chunk).unwrap();
-          if count == 0 {
-            break;
-          }
-          bytes.extend_from_slice(&chunk[..count]);
-          assert!(bytes.len() < 65536, "unbounded HTTP request headers");
-        }
-        let text = String::from_utf8(bytes).unwrap();
-        let mut lines = text.lines();
-        let mut first = lines.next().unwrap().split_whitespace();
-        let method = first.next().unwrap().to_owned();
-        let path = first.next().unwrap().to_owned();
-        let headers = lines
-          .take_while(|line| !line.is_empty())
-          .filter_map(|line| line.split_once(':'))
-          .map(|(key, value)| (key.to_ascii_lowercase(), value.trim().to_owned()))
+    let server = TestServer::http(move |request| {
+      let url = request.url();
+      if request.method != "GET" {
+        (405, json!({"error": "only read requests are allowed"}))
+      } else if url.path() == "/rest/interface" {
+        (
+          200,
+          json!([{ ".id": "*1", "name": "wan", "disabled": "false", "comment": annotation }]),
+        )
+      } else if url.path() == "/rest/ip/address" {
+        (
+          200,
+          json!([{ ".id": "*2", "interface": "wan", "disabled": "false", "address": format!("{TARGET}/24") }]),
+        )
+      } else if url.path() == "/client/v4/zones" {
+        let names: Vec<_> = url
+          .query_pairs()
+          .filter(|(key, _)| key == "name" || key == "name.equal")
+          .map(|(_, value)| value.into_owned())
           .collect();
-        collected
-          .send(Request {
-            method: method.clone(),
-            path: path.clone(),
-            headers,
-          })
-          .unwrap();
-        let url = url::Url::parse(&format!("http://localhost{path}")).unwrap();
-        let (status, body) = if method != "GET" {
-          (405, json!({"error": "only read requests are allowed"}))
-        } else if url.path() == "/rest/interface" {
+        let zones = [
+          json!({ "id": "zone-example", "name": "example.com" }),
+          json!({ "id": "zone-unrelated", "name": "example.technology" }),
+        ];
+        (
+          200,
+          cloudflare(json!(
+            zones
+              .into_iter()
+              .filter(|zone| {
+                names.is_empty() || names.iter().any(|name| zone["name"] == name.as_str())
+              })
+              .collect::<Vec<_>>()
+          )),
+        )
+      } else if url.path() == "/client/v4/zones/zone-example/dns_records" {
+        if provider_failure {
           (
-            200,
-            json!([{ ".id": "*1", "name": "wan", "disabled": "false", "comment": annotation }]),
+            503,
+            json!({"success": false, "errors": [{"code": 1000, "message": "controlled read failure"}], "result": null}),
           )
-        } else if url.path() == "/rest/ip/address" {
-          (
-            200,
-            json!([{ ".id": "*2", "interface": "wan", "disabled": "false", "address": format!("{TARGET}/24") }]),
-          )
-        } else if url.path() == "/client/v4/zones" {
+        } else {
           let names: Vec<_> = url
             .query_pairs()
-            .filter(|(key, _)| key == "name" || key == "name.equal")
+            .filter(|(key, _)| key == "name" || key == "name.exact")
             .map(|(_, value)| value.into_owned())
             .collect();
-          let zones = [
-            json!({ "id": "zone-example", "name": "example.com" }),
-            json!({ "id": "zone-unrelated", "name": "example.technology" }),
-          ];
-          (
-            200,
-            cloudflare(json!(
-              zones
-                .into_iter()
-                .filter(|zone| {
-                  names.is_empty() || names.iter().any(|name| zone["name"] == name.as_str())
-                })
-                .collect::<Vec<_>>()
-            )),
-          )
-        } else if url.path() == "/client/v4/zones/zone-example/dns_records" {
-          if provider_failure {
-            (
-              503,
-              json!({"success": false, "errors": [{"code": 1000, "message": "controlled read failure"}], "result": null}),
-            )
-          } else {
-            let names: Vec<_> = url
-              .query_pairs()
-              .filter(|(key, _)| key == "name" || key == "name.exact")
-              .map(|(_, value)| value.into_owned())
-              .collect();
-            let selected: Vec<_> = records
-              .iter()
-              .filter(|record| {
-                names.is_empty() || names.iter().any(|name| record["name"] == name.as_str())
-              })
-              .cloned()
-              .collect();
-            (200, cloudflare(json!(selected)))
-          }
-        } else {
-          (404, json!({"error": "unexpected controlled endpoint path"}))
-        };
-        let body = body.to_string();
-        write!(stream, "HTTP/1.1 {status} Controlled\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+          let selected: Vec<_> = records
+            .iter()
+            .filter(|record| {
+              names.is_empty() || names.iter().any(|name| record["name"] == name.as_str())
+            })
+            .cloned()
+            .collect();
+          (200, cloudflare(json!(selected)))
+        }
+      } else {
+        (404, json!({"error": "unexpected controlled endpoint path"}))
       }
     });
-    Self {
-      address,
-      requests: RefCell::new(Vec::new()),
-      incoming,
-      stop,
-      thread: Some(thread),
-    }
+    Self { server }
   }
 
   fn base(&self) -> String {
-    format!("http://{}", self.address)
+    self.server.base()
   }
 
   fn provider_requests(&self) -> Vec<Request> {
-    self.requests.borrow_mut().extend(self.incoming.try_iter());
     self
-      .requests
-      .borrow()
-      .iter()
+      .server
+      .requests()
+      .into_iter()
       .filter(|request| request.path.starts_with("/client/v4/"))
-      .cloned()
       .collect()
   }
 
@@ -174,19 +108,6 @@ impl RouterOSEndpoint {
       requests.iter().all(|request| request.method == "GET"),
       "provider mutation attempted: {requests:?}"
     );
-  }
-}
-
-impl Drop for RouterOSEndpoint {
-  fn drop(&mut self) {
-    self.stop.store(true, Ordering::Release);
-    let _ = TcpStream::connect(self.address);
-    if let Some(thread) = self.thread.take() {
-      let result = thread.join();
-      if !thread::panicking() {
-        result.unwrap();
-      }
-    }
   }
 }
 
@@ -221,6 +142,7 @@ fn invoke(
       "cloudflare",
       "--routeros-endpoint",
       &endpoint.base(),
+      "--allow-ros-http",
       "--routeros-user",
       "smoke",
       "--routeros-password",

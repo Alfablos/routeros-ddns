@@ -50,6 +50,10 @@ Keep the individual layers' responsibilities visible:
 |Matching normal/preview reports through real RouterOS and Cloudflare clients; create/update/unchanged/blocked/left-unmanaged outcomes, settings omission, repeated reads, annotation removal, source isolation and GET-only provider traffic.
 |Clap parsing, process exit/polling behavior or an external server's authentication setup.
 
+|`tests/routeros_transport.rs`
+|Real RouterOS client requests over local TLS: private-CA trust, hostname/IP matching, expired/self-signed/unrelated certificates, explicit exceptions, no HTTP downgrade, and stale observation/recovery across certificate changes.
+|The certificates or network configuration of a deployed router.
+
 |`tests/cli.rs`
 |Actual reconciliation exit/output and authenticated HTTP requests against controlled local endpoints, including provider methods and competing declarations.
 |Production TLS trust, Cloudflare permissions, every pagination/error payload, or an external server's authentication setup.
@@ -80,8 +84,13 @@ This boundary choice follows https://antoniogalanti.atlassian.net/browse/RD-9[RD
 
 === Boundaries still requiring separate evidence
 
-The fixtures do not establish live Cloudflare account permissions, external database user provisioning or certificate trust. The existing HTTP cases do not exhaustively cover every multi-page/malformed Cloudflare response or concrete RouterOS multi-address payload. Do not infer those proofs from a green suite.
-The inherited RouterOS certificate-verification bypass remains tracked by https://antoniogalanti.atlassian.net/browse/RD-18[RD-18], not fixed by this verification strategy.
+The fixtures do not establish live Cloudflare account permissions, external database user provisioning or the correctness of a deployed router's certificate setup. The existing HTTP cases do not exhaustively cover every multi-page/malformed Cloudflare response or concrete RouterOS multi-address payload. Do not infer those proofs from a green suite.
+
+RouterOS TLS regression tests use the real `ROSClient` against a shared Axum/axum-server fixture in `tests/support/mod.rs`. The CLI and preview tests use the same fixture instead of parsing HTTP bytes. Each server binds an ephemeral loopback port, signals readiness and shuts down independently of the test's async runtime. TLS fixtures use HTTP/1 with connection closure so certificate changes cause a new handshake rather than reusing an existing HTTP/2 connection.
+
+The PEM certificates and test-only server keys are in `tests/assets/`. link:../tests/assets/generate.sh[`generate.sh`] records how to regenerate them with OpenSSL; generation is not part of the test run. Valid certificates have a fixed long validity window, while the expired fixture is already expired. No fixture CA is installed in the machine's trust store. Never use these public test keys for a real service.
+
+Run the targeted checks with `cargo test --test routeros_transport` and `cargo test --lib configuration::tests`. The configuration tests cover the complete transport matrix in both strict modes, merged-source conflicts, explicit false overrides and bare flags immediately before `preview`.
 
 When changing one of those behaviors, add a case at the highest practical boundary that reproduces the failure: real HTTP decoding for a response-format bug, the storage API for persistence, or a complete cycle for merge/lifecycle behavior. Use a smaller helper-only test only when it exposes an otherwise hard-to-diagnose behavior.
 

@@ -126,7 +126,7 @@ impl Ord for Source {
 /// CLI values override environment values only when supplied. Provider auth has
 /// its own merge rules (for example, CLI tokens override matching environment
 /// zones); unsupported providers and invalid source mappings return errors.
-/// [`check_config`] checks required table presence, not full client validity.
+/// [`check_config`] checks required tables and the effective RouterOS transport.
 ///
 /// The returned map contains CLI and environment sources, including empty
 /// mappings. An empty current source is authoritative at startup, not a request
@@ -223,6 +223,9 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
     .map_err(|error| ConfigError::Message(format!("Unable to parse CLI mappings: {error}")))?;
   let mut config = Config::builder()
     .set_override("routeros_authentication", IndexMap::from(&cli.ros_config))?
+    .set_override_option("routeros_transport.allow_http", cli.ros_config.allow_ros_http)?
+    .set_override_option("routeros_transport.skip_tls_verify", cli.ros_config.skip_ros_tls_verify)?
+    .set_override_option("routeros_transport.ca_cert", cli.ros_config.ros_ca_cert.clone())?
     .set_override_option("dns.provider", cli.provider.clone())?
     .set_override_option("dns.endpoint", cli.dns_endpoint.clone())?
     .set_override_option(
@@ -292,6 +295,27 @@ fn from_env_with(
     .set_override_option(
       "routeros_authentication.routeros_password",
       env("ROUTEROS_PASSWORD").ok(),
+    )?
+    .set_override_option(
+      "routeros_transport.allow_http",
+      parse_boolean_env("ROUTEROS_ALLOW_HTTP", env)?,
+    )?
+    .set_override_option(
+      "routeros_transport.skip_tls_verify",
+      parse_boolean_env("ROUTEROS_SKIP_TLS_VERIFY", env)?,
+    )?
+    .set_override_option(
+      "routeros_transport.ca_cert",
+      match env("ROUTEROS_CA_CERT") {
+        Ok(path) if path.trim().is_empty() => {
+          return Err(ConfigError::Message(
+            "--ros-ca-cert / ROUTEROS_CA_CERT must not be empty".into(),
+          ));
+        }
+        Ok(path) => Some(path),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => return Err(ConfigError::Message("ROUTEROS_CA_CERT is not valid Unicode".into())),
+      },
     )?
     .set_override_option(
       "annotations_support",
@@ -470,11 +494,11 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
   Ok(db_config_cloned)
 }
 
-/// Require the configuration tables used by later authentication construction.
+/// Require authentication tables and validate the effective RouterOS transport.
 ///
-/// This is only a shape check for `routeros_authentication` and `dns.auth`.
-/// It does not validate individual fields, call [`parse_db_config`], check
-/// credentials remotely, or prove a reconciliation cycle can run.
+/// Transport errors are fatal regardless of strict mode. This does not load CA
+/// files, call [`parse_db_config`], check credentials remotely, or prove a
+/// reconciliation cycle can run.
 pub fn check_config(config: &Config) -> Result<()> {
   if config.get_table("routeros_authentication").is_err() {
     log::error!("Unable to get table for routeros_authentication");
@@ -485,6 +509,8 @@ pub fn check_config(config: &Config) -> Result<()> {
     log::error!("Unable to get table for dns.auth");
     return Err(ConfigError::NotFound("dns.auth".to_string()));
   }
+
+  crate::routeros::ROSTransport::from_config(config)?;
 
   Ok(())
 }

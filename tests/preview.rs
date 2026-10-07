@@ -1,3 +1,5 @@
+mod support;
+
 use config::Config;
 use parking_lot::Mutex;
 use routeros_ddns::configuration::Source;
@@ -8,14 +10,10 @@ use routeros_ddns::ddns::{
   SubdomainConfig,
 };
 use routeros_ddns::dns;
-use routeros_ddns::routeros::{ROSAuth, ROSClient};
+use routeros_ddns::routeros::{ROSAuth, ROSClient, ROSTransport};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use support::TestServer;
 use surrealdb::Surreal;
 use surrealdb::engine::any::{self, Any};
 
@@ -42,115 +40,62 @@ impl Responses {
   }
 }
 
-#[derive(Clone, Debug)]
-struct Request {
-  method: String,
-  path: String,
-}
-
-/// Blocking accept is woken explicitly on drop; HTTP deadlines bound failures,
-/// not successful test sequencing. No polling, subprocesses or timing sleeps.
 struct Endpoint {
-  address: SocketAddr,
+  server: TestServer,
   responses: Arc<Mutex<Responses>>,
-  requests: Arc<Mutex<Vec<Request>>>,
-  stop: Arc<AtomicBool>,
-  thread: Option<JoinHandle<()>>,
 }
 
 impl Endpoint {
   fn new(responses: Responses) -> Self {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
     let responses = Arc::new(Mutex::new(responses));
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let stop = Arc::new(AtomicBool::new(false));
     let server_responses = responses.clone();
-    let server_requests = requests.clone();
-    let stopping = stop.clone();
-    let thread = thread::spawn(move || {
-      for connection in listener.incoming() {
-        let mut stream = connection.unwrap();
-        if stopping.load(Ordering::Acquire) {
-          break;
-        }
-        stream
-          .set_read_timeout(Some(Duration::from_secs(5)))
-          .unwrap();
-        stream
-          .set_write_timeout(Some(Duration::from_secs(5)))
-          .unwrap();
-        let mut bytes = Vec::new();
-        let mut chunk = [0; 1024];
-        while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
-          let count = stream.read(&mut chunk).unwrap();
-          assert_ne!(count, 0, "request ended before HTTP headers");
-          bytes.extend_from_slice(&chunk[..count]);
-          assert!(bytes.len() < 65536, "unbounded HTTP headers");
-        }
-        let text = String::from_utf8(bytes).unwrap();
-        let mut first = text.lines().next().unwrap().split_whitespace();
-        let method = first.next().unwrap().to_owned();
-        let path = first.next().unwrap().to_owned();
-        server_requests.lock().push(Request {
-          method: method.clone(),
-          path: path.clone(),
-        });
-        let url = url::Url::parse(&format!("http://localhost{path}")).unwrap();
-        let responses = server_responses.lock().clone();
-        let (status, body) = if method != "GET" {
-          (405, json!({"error": "mutations are forbidden"}))
-        } else {
-          match url.path() {
-            "/rest/interface" => (
-              200,
-              json!([{".id": "*1", "name": "wan",
-              "disabled": "false", "comment": responses.annotation}]),
-            ),
-            "/rest/ip/address" => (200, json!(responses.addresses)),
-            "/client/v4/zones" => (
-              200,
-              cloudflare(json!([
-                {"id": "zone-example", "name": "example.com"}
-              ])),
-            ),
-            "/client/v4/zones/zone-example/dns_records" if responses.provider_failure => (
-              503,
-              json!({"success": false, "errors": [{"code": 1000}], "result": null}),
-            ),
-            "/client/v4/zones/zone-example/dns_records" => {
-              let names: Vec<_> = url
-                .query_pairs()
-                .filter(|(key, _)| key == "name" || key == "name.exact")
-                .map(|(_, value)| value.into_owned())
-                .collect();
-              let selected: Vec<_> = responses
-                .records
-                .into_iter()
-                .filter(|record| {
-                  names.is_empty() || names.iter().any(|name| record["name"] == name.as_str())
-                })
-                .collect();
-              (200, cloudflare(json!(selected)))
-            }
-            _ => (404, json!({"error": "unexpected fixture path"})),
+    let server = TestServer::http(move |request| {
+      let url = request.url();
+      let responses = server_responses.lock().clone();
+      if request.method != "GET" {
+        (405, json!({"error": "mutations are forbidden"}))
+      } else {
+        match url.path() {
+          "/rest/interface" => (
+            200,
+            json!([{".id": "*1", "name": "wan",
+            "disabled": "false", "comment": responses.annotation}]),
+          ),
+          "/rest/ip/address" => (200, json!(responses.addresses)),
+          "/client/v4/zones" => (
+            200,
+            cloudflare(json!([
+              {"id": "zone-example", "name": "example.com"}
+            ])),
+          ),
+          "/client/v4/zones/zone-example/dns_records" if responses.provider_failure => (
+            503,
+            json!({"success": false, "errors": [{"code": 1000}], "result": null}),
+          ),
+          "/client/v4/zones/zone-example/dns_records" => {
+            let names: Vec<_> = url
+              .query_pairs()
+              .filter(|(key, _)| key == "name" || key == "name.exact")
+              .map(|(_, value)| value.into_owned())
+              .collect();
+            let selected: Vec<_> = responses
+              .records
+              .into_iter()
+              .filter(|record| {
+                names.is_empty() || names.iter().any(|name| record["name"] == name.as_str())
+              })
+              .collect();
+            (200, cloudflare(json!(selected)))
           }
-        };
-        let body = body.to_string();
-        write!(stream, "HTTP/1.1 {status} Controlled\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+          _ => (404, json!({"error": "unexpected fixture path"})),
+        }
       }
     });
-    Self {
-      address,
-      responses,
-      requests,
-      stop,
-      thread: Some(thread),
-    }
+    Self { server, responses }
   }
 
   fn base(&self) -> String {
-    format!("http://{}", self.address)
+    self.server.base()
   }
 
   fn config(&self, secret: &str) -> Config {
@@ -176,11 +121,10 @@ impl Endpoint {
     declarations: Vec<Declaration>,
   ) -> DDNSController {
     let router = Arc::new(
-      ROSClient::new(ROSAuth::new(
-        self.base(),
-        "fixture".into(),
-        "router-secret".into(),
-      ))
+      ROSClient::new(
+        ROSAuth::new(self.base(), "fixture".into(), "router-secret".into()),
+        ROSTransport::Http,
+      )
       .unwrap(),
     );
     let provider = dns::provider_from_config(&self.config("provider-secret"))
@@ -198,7 +142,7 @@ impl Endpoint {
   }
 
   fn assert_read_only(&self) {
-    let requests = self.requests.lock();
+    let requests = self.server.requests();
     let provider: Vec<_> = requests
       .iter()
       .filter(|request| request.path.starts_with("/client/v4/"))
@@ -217,19 +161,6 @@ impl Endpoint {
       requests.iter().all(|request| request.method == "GET"),
       "router mutation attempted: {requests:?}"
     );
-  }
-}
-
-impl Drop for Endpoint {
-  fn drop(&mut self) {
-    self.stop.store(true, Ordering::Release);
-    let _ = TcpStream::connect(self.address);
-    if let Some(thread) = self.thread.take() {
-      let result = thread.join();
-      if !thread::panicking() {
-        result.unwrap();
-      }
-    }
   }
 }
 

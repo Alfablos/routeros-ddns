@@ -9,6 +9,10 @@
 //! stored state and credential fingerprints. It leaves the persistent source
 //! unchanged and defaults to one cycle; an explicit loop setting still wins.
 //!
+//! RouterOS transport conflicts fail during configuration parsing in either strict
+//! mode. Client construction loads additional CA roots before opening storage;
+//! HTTP/unverified-TLS warnings go to stderr once, regardless of the log filter.
+//!
 //! See [startup](../../architecture.html#startup),
 //! [dump-config limitations](../../operator-guide.html#dump-config) and
 //! [polling/recovery](../../operator-guide.html#polling-recovery).
@@ -19,7 +23,7 @@ use log::LevelFilter;
 use routeros_ddns::db::Store;
 use routeros_ddns::ddns::state::{CredentialMetadata, Declaration};
 use routeros_ddns::ddns::{CycleOptions, CycleReport, DDNSController, DDNSControllerError};
-use routeros_ddns::routeros::{ROSAuth, ROSClient};
+use routeros_ddns::routeros::{ROSAuth, ROSClient, ROSTransport};
 use routeros_ddns::{CLIConfig, configuration, db, dns};
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
@@ -35,8 +39,9 @@ const PROVIDER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Owns startup failures, loop scheduling and report/error suppression.
 ///
-/// Dump exits before database inference/validation, client creation, credential gate
-/// and annotation reads, so a successful dump does not prove normal startup succeeds.
+/// Dump checks the RouterOS transport matrix but exits before CA loading, database
+/// inference/validation, client creation, credential gate and annotation reads.
+/// A successful dump therefore does not prove normal startup succeeds.
 /// Startup errors are fatal. In loop mode only poll-time declaration validation is
 /// retried: repeated identical errors are suppressed except at debug level, and the
 /// previous-report baseline is cleared to guarantee visible recovery. One-shot
@@ -66,6 +71,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_level(log_level)
     .with_utc_timestamps()
     .init()?;
+  let transport = ROSTransport::from_config(&config)?;
+  let warning = match &transport {
+    ROSTransport::Verified { .. } => None,
+    ROSTransport::Unverified => Some(
+      "RouterOS TLS certificate verification is disabled. An attacker could impersonate the router.",
+    ),
+    ROSTransport::Http => Some(
+      "RouterOS uses plain HTTP. Credentials and responses are sent without TLS encryption.",
+    ),
+  };
+  let router = Arc::new(ROSClient::new(ROSAuth::try_from(&config)?, transport)?);
+  if let Some(warning) = warning {
+    eprintln!("WARNING: {warning}");
+  }
   let db_config: HashMap<String, String> = config
     .get_table("database")?
     .into_iter()
@@ -78,7 +97,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   } else {
     db::from_config(db_config).await?
   });
-  let router = Arc::new(ROSClient::new(ROSAuth::try_from(&config)?)?);
   let provider = dns::provider_from_config(&config).await?;
   let options = CycleOptions::from_config(&config)?;
   // Client construction and validation precede the credentials gate; no provider observations yet.
