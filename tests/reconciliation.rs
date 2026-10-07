@@ -1,5 +1,6 @@
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use routeros_ddns::configuration::Source;
@@ -43,19 +44,11 @@ struct Router {
 #[async_trait]
 impl RouterReader for Router {
   async fn annotations(&self) -> Result<Vec<Declaration>, RouterReadError> {
-    self
-      .annotations
-      .lock()
-      .expect("controlled reader lock poisoned")
-      .read()
+    self.annotations.lock().read()
   }
 
   async fn addresses(&self) -> Result<RouterSnapshot, RouterReadError> {
-    self
-      .addresses
-      .lock()
-      .expect("controlled reader lock poisoned")
-      .read()
+    self.addresses.lock().read()
   }
 }
 
@@ -128,12 +121,7 @@ impl DNSClient for Provider {
     &self,
     _subdomains: &[Subdomain],
   ) -> dns::Result<Vec<Box<dyn ToDNSRecord + Send>>> {
-    match self
-      .response
-      .lock()
-      .expect("controlled reader lock poisoned")
-      .clone()
-    {
+    match self.response.lock().clone() {
       Ok(records) => Ok(
         records
           .into_iter()
@@ -192,19 +180,11 @@ impl Fixture {
   }
 
   fn annotations(&self, declarations: Vec<Declaration>) {
-    *self
-      .router
-      .annotations
-      .lock()
-      .expect("controlled reader lock poisoned") = Reply::Value(declarations);
+    *self.router.annotations.lock() = Reply::Value(declarations);
   }
 
   fn records(&self, records: Vec<DNSRecord>) {
-    *self
-      .provider
-      .response
-      .lock()
-      .expect("controlled reader lock poisoned") = Ok(records);
+    *self.provider.response.lock() = Ok(records);
   }
 
   async fn cycle(&self, controller: &mut DDNSController) -> (CycleReport, CurrentState) {
@@ -725,11 +705,7 @@ async fn unavailable_and_missing_addresses_recover_without_stopping_strict_mode_
     bare(HOME, Source::CLI),
     declaration(OTHER, "backup", Source::CLI, None, None, None, None),
   ];
-  *fixture
-    .router
-    .addresses
-    .lock()
-    .expect("controlled reader lock poisoned") =
+  *fixture.router.addresses.lock() =
     Reply::Value(snapshot(&[("wan", ADDRESS), ("backup", ADDRESS)], &[]));
   fixture.records(vec![
     DNSRecord::new(HOME, ADDRESS, None, None, None),
@@ -742,11 +718,7 @@ async fn unavailable_and_missing_addresses_recover_without_stopping_strict_mode_
   let (initial, _) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&initial, HOME).action(), RecordAction::Unchanged);
 
-  *fixture
-    .router
-    .addresses
-    .lock()
-    .expect("controlled reader lock poisoned") = Reply::Value(snapshot(
+  *fixture.router.addresses.lock() = Reply::Value(snapshot(
     &[("backup", ADDRESS)],
     &[("wan", "interface disabled")],
   ));
@@ -763,22 +735,13 @@ async fn unavailable_and_missing_addresses_recover_without_stopping_strict_mode_
   assert_eq!(result(&disabled, OTHER).action(), RecordAction::Unchanged);
   assert_eq!(state.declarations().len(), inputs.len());
 
-  *fixture
-    .router
-    .addresses
-    .lock()
-    .expect("controlled reader lock poisoned") =
-    Reply::Value(snapshot(&[("backup", ADDRESS)], &[]));
+  *fixture.router.addresses.lock() = Reply::Value(snapshot(&[("backup", ADDRESS)], &[]));
   let (missing, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&missing, HOME).action(), RecordAction::Blocked);
   assert_eq!(desired(&state, HOME).address(), None);
   assert_eq!(result(&missing, OTHER).action(), RecordAction::Unchanged);
 
-  *fixture
-    .router
-    .addresses
-    .lock()
-    .expect("controlled reader lock poisoned") =
+  *fixture.router.addresses.lock() =
     Reply::Value(snapshot(&[("wan", OLD_ADDRESS), ("backup", ADDRESS)], &[]));
   let (recovered, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&recovered, HOME).action(), RecordAction::Update);
@@ -790,11 +753,7 @@ async fn unavailable_and_missing_addresses_recover_without_stopping_strict_mode_
 #[tokio::test]
 async fn router_failures_preserve_stale_observations_but_never_reuse_old_targets() {
   let fixture = Fixture::new().await;
-  *fixture
-    .router
-    .addresses
-    .lock()
-    .expect("controlled reader lock poisoned") = Reply::Read("router offline");
+  *fixture.router.addresses.lock() = Reply::Read("router offline");
   let mut controller = fixture
     .controller(CycleOptions::default(), vec![bare(HOME, Source::CLI)])
     .await
@@ -805,32 +764,20 @@ async fn router_failures_preserve_stale_observations_but_never_reuse_old_targets
   assert!(state.router().error().is_some());
   assert_eq!(desired(&state, HOME).address(), None);
 
-  *fixture
-    .router
-    .addresses
-    .lock()
-    .expect("controlled reader lock poisoned") = Reply::Value(snapshot(&[("wan", ADDRESS)], &[]));
+  *fixture.router.addresses.lock() = Reply::Value(snapshot(&[("wan", ADDRESS)], &[]));
   let (recovered, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&recovered, HOME).action(), RecordAction::Create);
   assert!(state.router().error().is_none());
   let successful = state.router().value().unwrap().clone();
 
-  *fixture
-    .router
-    .addresses
-    .lock()
-    .expect("controlled reader lock poisoned") = Reply::Read("router offline again");
+  *fixture.router.addresses.lock() = Reply::Read("router offline again");
   let (failed, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&failed, HOME).action(), RecordAction::Blocked);
   assert_eq!(state.router().value(), Some(&successful));
   assert!(state.router().error().is_some());
   assert_eq!(desired(&state, HOME).address(), None);
 
-  *fixture
-    .router
-    .addresses
-    .lock()
-    .expect("controlled reader lock poisoned") = Reply::Value(snapshot(&[], &[]));
+  *fixture.router.addresses.lock() = Reply::Value(snapshot(&[], &[]));
   let (absent, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&absent, HOME).action(), RecordAction::Blocked);
   assert!(state.router().error().is_none());
@@ -841,11 +788,7 @@ async fn router_failures_preserve_stale_observations_but_never_reuse_old_targets
 #[tokio::test]
 async fn provider_failures_are_not_absence_and_keep_the_last_successful_observation() {
   let fixture = Fixture::new().await;
-  *fixture
-    .provider
-    .response
-    .lock()
-    .expect("controlled reader lock poisoned") = Err("provider offline");
+  *fixture.provider.response.lock() = Err("provider offline");
   let mut controller = fixture
     .controller(CycleOptions::default(), vec![bare(HOME, Source::CLI)])
     .await
@@ -865,11 +808,7 @@ async fn provider_failures_are_not_absence_and_keep_the_last_successful_observat
   let (recovered, _) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&recovered, HOME).action(), RecordAction::Unchanged);
   let successful = result(&recovered, HOME).observed().value().unwrap().clone();
-  *fixture
-    .provider
-    .response
-    .lock()
-    .expect("controlled reader lock poisoned") = Err("provider offline again");
+  *fixture.provider.response.lock() = Err("provider offline again");
   let (failed, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&failed, HOME).action(), RecordAction::Blocked);
   assert_eq!(result(&failed, HOME).observed().value(), Some(&successful));
@@ -887,11 +826,7 @@ async fn provider_failures_are_not_absence_and_keep_the_last_successful_observat
 #[tokio::test]
 async fn annotation_failures_do_not_establish_or_erase_a_successful_baseline() {
   let fixture = Fixture::new().await;
-  *fixture
-    .router
-    .annotations
-    .lock()
-    .expect("controlled reader lock poisoned") = Reply::Read("annotations offline");
+  *fixture.router.annotations.lock() = Reply::Read("annotations offline");
   let mut controller = fixture
     .controller(CycleOptions::default(), vec![bare(OTHER, Source::CLI)])
     .await
@@ -904,11 +839,7 @@ async fn annotation_failures_do_not_establish_or_erase_a_successful_baseline() {
   fixture.annotations(vec![bare(HOME, Source::Annotation)]);
   let (baseline, _) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&baseline, HOME).action(), RecordAction::Create);
-  *fixture
-    .router
-    .annotations
-    .lock()
-    .expect("controlled reader lock poisoned") = Reply::Read("annotations offline again");
+  *fixture.router.annotations.lock() = Reply::Read("annotations offline again");
   let (failed, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&failed, HOME).action(), RecordAction::Blocked);
   assert!(
@@ -946,28 +877,16 @@ async fn invalid_snapshots_never_partially_replace_the_accepted_state() {
   assert!(message.contains(HOME));
   assert_eq!(fixture.store.load().await.unwrap(), accepted);
 
-  *fixture
-    .router
-    .annotations
-    .lock()
-    .expect("controlled reader lock poisoned") = Reply::Invalid("unknown annotation option");
+  *fixture.router.annotations.lock() = Reply::Invalid("unknown annotation option");
   validation(controller.sync().await.unwrap_err());
   assert_eq!(fixture.store.load().await.unwrap(), accepted);
 
   fixture.annotations(vec![bare(OTHER, Source::Annotation)]);
-  *fixture
-    .router
-    .addresses
-    .lock()
-    .expect("controlled reader lock poisoned") = Reply::Invalid("multiple IPv4 addresses for wan");
+  *fixture.router.addresses.lock() = Reply::Invalid("multiple IPv4 addresses for wan");
   validation(controller.sync().await.unwrap_err());
   assert_eq!(fixture.store.load().await.unwrap(), accepted);
 
-  *fixture
-    .router
-    .addresses
-    .lock()
-    .expect("controlled reader lock poisoned") = Reply::Value(snapshot(&[("wan", ADDRESS)], &[]));
+  *fixture.router.addresses.lock() = Reply::Value(snapshot(&[("wan", ADDRESS)], &[]));
   let (recovered, state) = fixture.cycle(&mut controller).await;
   assert_eq!(state.declarations(), &[bare(OTHER, Source::Annotation)]);
   assert_eq!(result(&recovered, OTHER).action(), RecordAction::Create);
@@ -1125,11 +1044,7 @@ async fn restart_replaces_old_cli_environment_and_annotations_using_the_same_sto
   assert_eq!(old_state.desired().len(), 4);
   drop(original);
 
-  *fixture
-    .router
-    .annotations
-    .lock()
-    .expect("controlled reader lock poisoned") = Reply::Read("no trusted annotation baseline yet");
+  *fixture.router.annotations.lock() = Reply::Read("no trusted annotation baseline yet");
   let current = declaration(
     HOME,
     "wan",
@@ -1177,4 +1092,143 @@ async fn restart_replaces_old_cli_environment_and_annotations_using_the_same_sto
   }
   assert_eq!(desired(&state, HOME).proxied(), None);
   assert!(baseline.warnings().is_empty());
+}
+
+#[tokio::test]
+async fn reports_show_startup_changes_and_debug_without_claiming_proposals_were_applied() {
+  let fixture = Fixture::new().await;
+  fixture.records(vec![DNSRecord::new(HOME, OLD_ADDRESS, None, None, None)]);
+  let mut controller = fixture
+    .controller(
+      CycleOptions::default(),
+      vec![bare(HOME, Source::CLI), bare(OTHER, Source::CLI)],
+    )
+    .await
+    .unwrap();
+  let (first, _) = fixture.cycle(&mut controller).await;
+  let startup = first.render(None, false);
+  for name in [HOME, OTHER] {
+    assert!(startup.contains(name));
+  }
+  assert!(startup.contains(OLD_ADDRESS));
+  assert!(startup.contains(ADDRESS));
+  assert!(startup.contains("read-only") || startup.contains("Read-only"));
+  assert!(startup.contains("unapplied"));
+  assert_eq!(result(&first, HOME).action(), RecordAction::Update);
+  assert_eq!(result(&first, OTHER).action(), RecordAction::Create);
+
+  let (repeated, _) = fixture.cycle(&mut controller).await;
+  assert!(repeated.render(Some(&first), false).is_empty());
+  let debug = repeated.render(Some(&first), true);
+  for name in [HOME, OTHER] {
+    assert!(debug.contains(name));
+  }
+  assert!(debug.contains(OLD_ADDRESS));
+  assert!(debug.contains(ADDRESS));
+  assert!(debug.contains("unapplied"));
+  assert!(
+    debug
+      .lines()
+      .any(|line| line.starts_with(HOME) && line.contains("update"))
+  );
+  assert!(
+    debug
+      .lines()
+      .any(|line| line.starts_with(OTHER) && line.contains("create"))
+  );
+  assert_eq!(result(&repeated, HOME).action(), RecordAction::Update);
+  assert_eq!(result(&repeated, OTHER).action(), RecordAction::Create);
+
+  fixture.records(vec![DNSRecord::new(HOME, ADDRESS, None, None, None)]);
+  let (changed, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&changed, HOME).action(), RecordAction::Unchanged);
+  assert_eq!(result(&changed, OTHER).action(), RecordAction::Create);
+  let output = changed.render(Some(&repeated), false);
+  assert!(output.contains(HOME));
+  assert!(!output.contains(OTHER));
+}
+
+#[tokio::test]
+async fn silent_reports_do_not_stop_polling_or_saving_router_observations() {
+  let fixture = Fixture::new().await;
+  let mut controller = fixture
+    .controller(CycleOptions::default(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (first, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&first, HOME).action(), RecordAction::Create);
+
+  // An unrelated interface changes the stored observation, not the DNS report.
+  *fixture.router.addresses.lock() =
+    Reply::Value(snapshot(&[("wan", ADDRESS), ("lan", "192.0.2.99")], &[]));
+  let quiet = controller.poll(false).await.unwrap();
+  assert!(quiet.render(Some(&first), false).is_empty());
+  let saved = fixture.store.load().await.unwrap();
+  assert_eq!(
+    saved
+      .router()
+      .value()
+      .unwrap()
+      .addresses()
+      .get("lan")
+      .map(String::as_str),
+    Some("192.0.2.99")
+  );
+  assert_eq!(desired(&saved, HOME).address(), Some(ADDRESS));
+
+  // A later scheduled provider read must still find a manually created record.
+  fixture.records(vec![DNSRecord::new(HOME, OLD_ADDRESS, None, None, None)]);
+  let (drift, saved) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&drift, HOME).action(), RecordAction::Update);
+  assert!(drift.render(Some(&quiet), false).contains(OLD_ADDRESS));
+  assert_eq!(
+    saved.provider()[&RecordKey::new(HOME, 4)].value().unwrap()[0].address(),
+    OLD_ADDRESS
+  );
+
+  // Router address changes are read even between scheduled provider refreshes.
+  *fixture.router.addresses.lock() = Reply::Value(snapshot(&[("wan", OLD_ADDRESS)], &[]));
+  let changed = controller.poll(false).await.unwrap();
+  assert_eq!(result(&changed, HOME).action(), RecordAction::Unchanged);
+  assert!(changed.render(Some(&drift), false).contains(HOME));
+  let saved = fixture.store.load().await.unwrap();
+  assert_eq!(desired(&saved, HOME).address(), Some(OLD_ADDRESS));
+  assert!(
+    !saved
+      .router()
+      .value()
+      .unwrap()
+      .addresses()
+      .contains_key("lan")
+  );
+}
+
+#[tokio::test]
+async fn warnings_are_reported_once_and_recovery_is_visible_without_record_changes() {
+  let fixture = Fixture::new().await;
+  let mut controller = fixture
+    .controller(CycleOptions::default(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (healthy, _) = fixture.cycle(&mut controller).await;
+  *fixture.router.annotations.lock() = Reply::Read("annotations offline");
+  let (failed, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(failed.records(), healthy.records());
+  assert!(!failed.warnings().is_empty());
+  let warning = failed.render(Some(&healthy), false);
+  for reason in failed.warnings() {
+    assert!(warning.contains(reason));
+  }
+  assert!(!warning.contains(HOME));
+  let (repeated, _) = fixture.cycle(&mut controller).await;
+  assert!(repeated.render(Some(&failed), false).is_empty());
+
+  fixture.annotations(Vec::new());
+  let (recovered, _) = fixture.cycle(&mut controller).await;
+  assert!(recovered.warnings().is_empty());
+  assert_eq!(recovered.records(), healthy.records());
+  let recovery = recovered.render(Some(&repeated), false);
+  assert!(!recovery.is_empty());
+  assert!(!recovery.contains(HOME));
+  assert!(recovered.render(Some(&healthy), false).is_empty());
 }

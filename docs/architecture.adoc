@@ -9,7 +9,7 @@ This guide follows the data through startup and a complete reconciliation cycle.
 
 The application reads real RouterOS and Cloudflare data, writes real application state to SurrealDB, and reports proposed DNS changes. It never sends DNS-provider create, update or delete requests. A proposed update is not a simulated successful update: unless the operator or another system changes Cloudflare, the next observation can still require that same update.
 
-“Read-only” applies to the DNS provider, not to the database. Replacing a database snapshot legitimately inserts, updates and deletes application rows. That must not be confused with deleting DNS records. The HTTP smoke check therefore inspects requests to the provider rather than prohibiting all database writes.
+“Read-only” applies to the DNS provider, not to the database. Replacing a database snapshot legitimately inserts, updates and deletes application rows. That must not be confused with deleting DNS records. The HTTP tests therefore inspect requests to the provider rather than prohibiting all database writes.
 
 The first phase supports Cloudflare A records and one IPv4 address per interface. Record keys include IP version so a future extension does not have to replace record identity, but that representation does not implement IPv6 discovery. Deletion authorization, provider mutation, history, housekeeping, migration, multiple writers and a full request retry/rate-limit subsystem remain excluded. See xref:operator-guide.adoc#limitations[the operational limitations] before interpreting a broader design note as delivered behavior.
 

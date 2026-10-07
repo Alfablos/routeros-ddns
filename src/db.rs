@@ -99,10 +99,12 @@
 //! incompatible database, a separate fresh database.
 //!
 //! Maintenance checks live in `tests/storage.rs` (round trips, rollback,
-//! compatibility and credentials) and `tests/reconciliation.rs` (cycles using a
-//! real isolated store). `scripts/smoke_readonly.py` additionally exercises retained
-//! external state through the CLI. Keep field shapes and the private database
-//! serialization structs below aligned with the application state types.
+//! compatibility, retained-state reopening and credentials) and
+//! `tests/reconciliation.rs` (cycles using a real isolated store). Startup tests
+//! also check that rejected credentials leave retained state unchanged.
+//! External server authentication needs a separate deployment check.
+//! Keep field shapes and the private database serialization structs below aligned
+//! with the application state types.
 //! Generate the adapter documentation as well as the public API with
 //! `cargo doc --no-deps --document-private-items`.
 //!

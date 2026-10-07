@@ -17,7 +17,7 @@ cargo test
 These automated tests need no live credentials or external services.
 Each test owns its data and controls its readers; a passing run must not depend on the operator's exported credentials or another test's database.
 Configuration tests construct CLI structs and call the real assembly with a local environment lookup; config-dump tests call serialization/redaction directly.
-The storage tests cover persistence and database reuse; reconciliation tests exercise finite cycles with isolated storage; the remaining CLI tests exercise reconciliation output and HTTP requests through the executable.
+The storage tests cover persistence and database reuse; reconciliation tests exercise finite cycles and report selection; HTTP tests call the real clients directly. Startup tests call the same preparation function as `main`. None of these tests launches the executable.
 
 Keep dependency features explicit. With `reqwest` 0.13, `RequestBuilder::query` requires the `query` feature; Cloudflare uses it to send `page` and `per_page`. The `json` feature does not enable it. With `sha2` 0.11, credential fingerprints use `base16ct::HexDisplay` to keep the existing lowercase hexadecimal format.
 
@@ -39,7 +39,7 @@ Keep the individual layers' responsibilities visible:
 |Clap argument parsing, remote credential permissions or database connectivity.
 
 |`tests/reconciliation.rs`
-|Source merge/provenance, omission and explicit values, validation rejection, drift, failure/recovery, restart baselines and retirement across finite cycles.
+|Source merge/provenance, omission and explicit values, validation rejection, drift, failure/recovery, restart baselines, retirement, startup/debug/change-only reports, and continued polling and storage updates when output is silent.
 |Whether the concrete HTTP client uses only GET, or whether a real RouterOS response is decoded correctly.
 
 |`tests/storage.rs`
@@ -54,16 +54,16 @@ Keep the individual layers' responsibilities visible:
 |Real RouterOS client requests over local TLS: private-CA trust, hostname/IP matching, expired/self-signed/unrelated certificates, explicit exceptions, no HTTP downgrade, and stale observation/recovery across certificate changes.
 |The certificates or network configuration of a deployed router.
 
-|`tests/cli.rs`
-|Actual reconciliation exit/output and authenticated HTTP requests against controlled local endpoints, including provider methods and competing declarations.
-|Production TLS trust, Cloudflare permissions, every pagination/error payload, or an external server's authentication setup.
+|`tests/http.rs`
+|Global-key/token authentication, real RouterOS and Cloudflare reads, drift, failure/recovery, missing records and declaration removal. Reports and stored snapshots exclude credentials; recorded requests must be GET-only.
+|Process exit/logging behavior, Cloudflare permissions, every pagination/error payload, or an external server's authentication setup.
 
-|`scripts/smoke_readonly.py`
-|The actual continuous process, real polling cadence, quiet/debug/recovery output and provider method boundary; optionally retained external storage.
-|A complete provider integration certification or production deployment readiness.
+|Startup tests in `src/main.rs`
+|Rejected credentials leave retained state/fingerprints unchanged and make no network requests. Accepted forced replacement preserves old observations when the first provider read after restart fails.
+|External database connection/authentication or process scheduling.
 |===
 
-The distinction between a controlled reader and a controlled HTTP endpoint matters. A reader returning a canned record can prove how the controller reacts, but cannot prove that the real provider implementation does not send a POST. The direct preview tests observe methods at the actual HTTP boundary, including when a record is missing, differs, or is no longer managed. They call the Rust clients and controller directly, use real isolated SurrealDB stores, and do not spawn the binary or a Python runner. The existing CLI tests and smoke script also exercise HTTP.
+The distinction between a controlled reader and a controlled HTTP endpoint matters. A reader returning a canned record can prove how the controller reacts, but cannot prove that the real provider implementation does not send a POST. The HTTP and preview tests record requests from the real clients, including when a record is missing, differs, or is no longer managed. They use real isolated SurrealDB stores and do not spawn the binary or a Python runner.
 
 For restart tests, keep the same test database connection/state and construct a new controller. Creating a new empty in-memory database only proves fresh startup, not reopening. A normal production in-memory run remains stateless across process restarts; test retention does not change that promise.
 
@@ -74,11 +74,11 @@ Configuration tests supply values through the same lookup used by the production
 The config-dump test checks that ordinary settings survive while global keys, zone tokens, passwords and URL credentials disappear; it does not pin human-readable replacement text.
 
 Run just these tests with `cargo test --lib configuration::tests` and `cargo test --bin rosddns`.
-This migration is tracked by https://antoniogalanti.atlassian.net/browse/RD-21[RD-21]. The remaining reconciliation subprocess tests and Python smoke runner are unchanged here; their direct-Rust replacement belongs to https://antoniogalanti.atlassian.net/browse/RD-22[RD-22].
+https://antoniogalanti.atlassian.net/browse/RD-21[RD-21] moved configuration checks to direct Rust calls. https://antoniogalanti.atlassian.net/browse/RD-22[RD-22] replaces the remaining reconciliation subprocess tests and the Python smoke runner with direct Rust behavior tests.
 
 Run preview's direct HTTP and storage regressions with `cargo test --test preview --test storage`. The configuration suite also checks preview's one-cycle default and explicit CLI/environment loop overrides.
 
-Finite-cycle tests pass refresh requests explicitly and avoid real-time sleeps. They should be deterministic and safe to run together. The supplemental smoke script intentionally uses the executable's actual cadence; its deadlines detect a stuck process rather than establish timing guarantees.
+Finite-cycle tests pass refresh requests explicitly and do not wait for the five-second polling interval. Each fixture owns its database and loopback server, so tests can run together.
 
 This boundary choice follows https://antoniogalanti.atlassian.net/browse/RD-9[RD-9's accepted testing decisions]. Earlier discussion of fake-store application tests is not the delivered primary cycle boundary. See link:generated/routeros_ddns/db/trait.Store.html[`Store`], link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`] and the xref:architecture.adoc#cycle[cycle walkthrough] for the contracts the tests protect.
 
@@ -86,7 +86,7 @@ This boundary choice follows https://antoniogalanti.atlassian.net/browse/RD-9[RD
 
 The fixtures do not establish live Cloudflare account permissions, external database user provisioning or the correctness of a deployed router's certificate setup. The existing HTTP cases do not exhaustively cover every multi-page/malformed Cloudflare response or concrete RouterOS multi-address payload. Do not infer those proofs from a green suite.
 
-RouterOS TLS regression tests use the real `ROSClient` against a shared Axum/axum-server fixture in `tests/support/mod.rs`. The CLI and preview tests use the same fixture instead of parsing HTTP bytes. Each server binds an ephemeral loopback port, signals readiness and shuts down independently of the test's async runtime. TLS fixtures use HTTP/1 with connection closure so certificate changes cause a new handshake rather than reusing an existing HTTP/2 connection.
+RouterOS TLS regression tests use the real `ROSClient` against a shared Axum/axum-server fixture in `tests/support/mod.rs`. The HTTP, startup and preview tests use the same fixture instead of parsing HTTP bytes. Each server binds an ephemeral loopback port, signals readiness and shuts down independently of the test's async runtime. TLS fixtures use HTTP/1 with connection closure so certificate changes cause a new handshake rather than reusing an existing HTTP/2 connection.
 
 The PEM certificates and test-only server keys are in `tests/assets/`. link:../tests/assets/generate.sh[`generate.sh`] records how to regenerate them with OpenSSL; generation is not part of the test run. Valid certificates have a fixed long validity window, while the expired fixture is already expired. No fixture CA is installed in the machine's trust store. Never use these public test keys for a real service.
 
@@ -95,37 +95,97 @@ Run the targeted checks with `cargo test --test routeros_transport` and `cargo t
 When changing one of those behaviors, add a case at the highest practical boundary that reproduces the failure: real HTTP decoding for a response-format bug, the storage API for persistence, or a complete cycle for merge/lifecycle behavior. Use a smaller helper-only test only when it exposes an otherwise hard-to-diagnose behavior.
 
 [#smoke-check]
-== Read-only CLI smoke check
+== Direct read-only checks and manual deployment checks
 
-Build the executable first with `cargo build`.
-
-For preview, run `rosddns <options> preview --loop=false` against controlled local RouterOS/Cloudflare endpoints, then `rosddns <options> preview --loop=true` and interrupt after observing repeated cycles. Use `--log-level debug` before the subcommand to print every accepted cycle. Exercise `dry-run` and `diff` as well. Check the HTTP fixture's request log for GET-only DNS traffic, rather than relying on the report's wording.
-
-With a dedicated external SurrealDB 2.x test server, seed state using the normal one-cycle command. Save the application table contents and schema, change a declaration, and preview with replacement credentials plus `--force-credentials`. Compare the source afterward: both state and original credential fingerprints must be unchanged, and the normal command must still refuse those replacement credentials without force. Also preview an absent location and check that it created no namespace/database. Exercise root, namespace and database logins separately. This is a manual executable check, not a subprocess-based Rust test.
-
-The existing smoke runner below covers the normal command, not these preview-specific checks.
-Cargo may use a configured target directory outside the repository, so resolve the binary rather than assuming `target/debug/rosddns`:
+Run the replacement checks without Python, a built executable, live credentials or an external database:
 
 [source,shell]
 ----
-binary="$(cargo metadata --format-version 1 --no-deps | jq -r '.target_directory')/debug/rosddns"
-python3 scripts/smoke_readonly.py "$binary"
+cargo test --bin rosddns --test reconciliation --test http --test preview --test storage
 ----
 
-The smoke script drives the real binary against controlled RouterOS/Cloudflare endpoints and verifies that every outgoing provider request is a GET.
-It needs Python 3; the path-resolution command also needs `jq`.
+The table maps the removed runner's checks to their Rust coverage. Existing tests are reused rather than copied.
 
-With a dedicated external SurrealDB 2.x test endpoint, also exercise retained-database restart, credential, schema-compatibility, and provider-mismatch scenarios:
+[cols="2,3"]
+|===
+|Former smoke check |Rust coverage
+
+|Initial create/update/unchanged results, field priority and explicit differences
+|`merges_each_explicit_field_and_persists_its_source`, `updates_report_each_requested_difference_and_remain_unapplied`, and the preview tests.
+
+|Full startup report, quiet repeats, debug repeats and proposals still unapplied
+|`reports_show_startup_changes_and_debug_without_claiming_proposals_were_applied`.
+
+|Polling and persistence continue while output is silent
+|`silent_reports_do_not_stop_polling_or_saving_router_observations`; an unrelated interface change is saved without producing a DNS report, then later router/provider changes are detected.
+
+|Address unavailable/recovery, RouterOS/provider failures, stale values and provider drift
+|The existing reconciliation failure/recovery tests and `real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_then_removal`.
+
+|Annotation removal restores lower-priority fields and leaves the old record unmanaged
+|`live_removal_restores_lower_fields_then_leaves_the_last_record_unmanaged`, plus HTTP and preview removal cases.
+
+|Retained restart, unchanged credentials, omitted mappings and observations
+|`fresh_and_compatible_reopen_preserve_distinct_snapshot_values` and `restart_replaces_old_cli_environment_and_annotations_using_the_same_store`.
+
+|Credential addition/removal/rotation, method/provider changes, refusal without state changes, forced reuse and secret-free fingerprints
+|`credentials_add_remove_rotate_and_reopen_without_resetting_state` and `global_method_changes_require_confirmation_and_provider_changes_never_allow_it` check credential rules and compare all application tables after refusals. `forced_credential_restart_keeps_retained_values_when_first_provider_read_fails` reopens a populated database, accepts replacement credentials, and checks that the first failed provider read retains the old observation, declarations and desired values while reporting blocked.
+
+|Invalid forced credentials fail before stored fingerprints change; rejected startup makes no provider record requests
+|`refused_startup_preserves_retained_state_and_credentials_without_network_reads` calls the production preparation function with a reopened database.
+
+|Unrecognized or incompatible database is not reset
+|`populated_unrecognized_database_is_rejected_without_mutation`, `compatible_marker_does_not_hide_structural_drift`, and `incompatible_version_does_not_reset_retained_state`.
+
+|Real provider requests are read-only; secrets do not appear in reports or stored state
+|HTTP and preview tests record actual requests, including missing/different/removed records. Startup, config-dump and storage tests cover their respective error and credential outputs.
+|===
+
+These retained-state tests reopen the same embedded database. They do not prove external WebSocket connectivity, server authentication, operating-system process restarts, log output, or the executable's five-second schedule. Earlier smoke-run reports remain historical evidence; they are not results from this suite.
+
+For a deployment check, build with `cargo build` and use a dedicated RouterOS/Cloudflare fixture and SurrealDB 2.x test service, never production credentials. With the normal one-cycle command, save state, stop the process, and restart against the same database. Check unchanged-credential reuse, omitted declarations, changed credentials with and without force, and an incompatible database. Rejected startup must leave the database unchanged and make no provider record requests. Also check that invalid forced credentials do not change stored fingerprints.
+
+For preview, seed state with the normal command, save the application tables and schema, then preview changed declarations and replacement credentials with `--force-credentials`. The source must remain unchanged, and the normal command must still refuse those replacement credentials without force. Preview an absent location and check that it creates no namespace/database. Exercise root, namespace and database logins separately.
+
+To check the executable's output and schedule, run `rosddns <options> preview --loop=false`, then `preview --loop=true` and interrupt after repeated cycles. Normal output must suppress identical reports without stopping reads; `--log-level debug` must show each accepted cycle. Exercise `dry-run` and `diff` too. Inspect the fixture request log for GET-only DNS traffic rather than relying on the report's wording.
+
+=== Local SurrealDB 2.7.0 fixture
+
+The repository's `docker-compose.yml` starts SurrealDB 2.7.0 on `127.0.0.1:8000`, with root credentials `root` / `password`. A named volume retains state across container restarts and `docker compose down`. This is a local test service with publicly known passwords, not a production configuration.
 
 [source,shell]
 ----
-python3 scripts/smoke_readonly.py "$binary" \
-  --db-endpoint ws://surreal:8000 \
-  --db-user smoke --db-password smoke-password
+docker compose up -d --wait
+sh tests/assets/setup-surrealdb.sh
 ----
 
-Use test credentials and a test database service, not production infrastructure.
-This external run supplements the isolated automated suite; it is not required to run that suite.
+The setup script needs `curl` and `jq`. It creates the default namespace `ddns` and database `ddns`, plus these users:
+
+[cols="1,1,1"]
+|===
+|Authentication scope |Username |Password
+|`root` |`root` |`password`
+|`namespace` |`ns_user` |`password`
+|`database` |`db_user` |`password`
+|===
+
+The scoped users have `OWNER` rights within their scope so the application can create its schema. The script creates no application tables or records. It can run again without resetting users, passwords or application state.
+
+Use `DATABASE_NAMESPACE` and `DATABASE_NAME` to test other locations. Names can contain letters, digits, underscores and hyphens:
+
+[source,shell]
+----
+DATABASE_NAMESPACE=fixture-ns DATABASE_NAME=fixture-db \
+  sh tests/assets/setup-surrealdb.sh
+----
+
+For the application, select `--db-type external --db-endpoint ws://127.0.0.1:8000`, the desired `--db-auth-type`, and the matching `--db-user` / `--db-password`. Supply `--db-namespace` for namespace authentication, and both `--db-namespace` and `--database` for database authentication. Root authentication uses `ddns` / `ddns` when those names are omitted; pass both explicitly to select another location.
+
+Set `SURREALDB_PORT` for both Compose and the setup script if port 8000 is occupied. For example, use `SURREALDB_PORT=18080 docker compose up -d --wait` and `SURREALDB_PORT=18080 sh tests/assets/setup-surrealdb.sh`; the application endpoint then becomes `ws://127.0.0.1:18080`.
+
+Stop the fixture with `docker compose down`. To discard all fixture data and users, use `docker compose down --volumes`; this is destructive.
+
+The container runs as root to write the fresh named volume. This OS user is separate from SurrealDB's root authentication scope. See the official https://surrealdb.com/docs/running/docker[Docker instructions] and https://surrealdb.com/docs/reference/query-language/statements/define/user[scoped user definitions].
 
 [#documentation]
 == Build guides and Rustdoc together

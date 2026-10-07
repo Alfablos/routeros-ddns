@@ -131,6 +131,18 @@ async fn application_contents(db: &Surreal<Any>) -> Vec<String> {
     .collect()
 }
 
+async fn reject_credentials_without_mutation(
+  store: &SurrealStore,
+  db: &Surreal<Any>,
+  incoming: &CredentialMetadata,
+  force: bool,
+) -> Error {
+  let before = application_contents(db).await;
+  let error = store.check_credentials(incoming, force).await.unwrap_err();
+  assert_eq!(application_contents(db).await, before);
+  error
+}
+
 #[tokio::test]
 async fn fresh_and_compatible_reopen_preserve_distinct_snapshot_values() {
   let db = connection().await;
@@ -287,7 +299,7 @@ async fn credentials_add_remove_rotate_and_reopen_without_resetting_state() {
     "api_token",
     json!({"other.test": "rotated-token"}),
   );
-  assert!(store.check_credentials(&changed, false).await.is_err());
+  reject_credentials_without_mutation(&store, &db, &changed, false).await;
   store.check_credentials(&added, false).await.unwrap();
   store.check_credentials(&changed, true).await.unwrap();
   drop(store);
@@ -309,7 +321,8 @@ async fn credentials_add_remove_rotate_and_reopen_without_resetting_state() {
 
 #[tokio::test]
 async fn global_method_changes_require_confirmation_and_provider_changes_never_allow_it() {
-  let store = SurrealStore::memory().await.unwrap();
+  let db = connection().await;
+  let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
   let expected = state();
   store.save(&expected).await.unwrap();
   let original = credentials(
@@ -323,10 +336,8 @@ async fn global_method_changes_require_confirmation_and_provider_changes_never_a
     "global_api_key",
     json!({"global": "two@example.com:first-key"}),
   );
-  let error = store
-    .check_credentials(&changed, false)
+  let error = reject_credentials_without_mutation(&store, &db, &changed, false)
     .await
-    .unwrap_err()
     .to_string();
   assert!(!error.contains("first-key"));
   store.check_credentials(&changed, true).await.unwrap();
@@ -335,19 +346,22 @@ async fn global_method_changes_require_confirmation_and_provider_changes_never_a
     "global_api_key",
     json!({"global": "two@example.com:rotated-key"}),
   );
-  assert!(store.check_credentials(&rotated, false).await.is_err());
+  reject_credentials_without_mutation(&store, &db, &rotated, false).await;
   store.check_credentials(&rotated, true).await.unwrap();
   let token = credentials("cloudflare", "api_token", json!({"example.com": "token"}));
-  assert!(store.check_credentials(&token, false).await.is_err());
+  reject_credentials_without_mutation(&store, &db, &token, false).await;
   store.check_credentials(&token, true).await.unwrap();
   let other = CredentialMetadata::new(
     "another-provider",
     token.method(),
     token.fingerprints().clone(),
   );
-  assert!(store.check_credentials(&other, true).await.is_err());
-  store.check_credentials(&token, false).await.unwrap();
-  assert_eq!(store.load().await.unwrap(), expected);
+  reject_credentials_without_mutation(&store, &db, &other, false).await;
+  reject_credentials_without_mutation(&store, &db, &other, true).await;
+  drop(store);
+  let reopened = SurrealStore::open(Arc::clone(&db)).await.unwrap();
+  reopened.check_credentials(&token, false).await.unwrap();
+  assert_eq!(reopened.load().await.unwrap(), expected);
 }
 
 #[tokio::test]

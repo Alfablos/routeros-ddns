@@ -9,7 +9,7 @@ These guides and Rustdoc describe the same application at different depths. A sh
 * xref:../README.adoc[Project overview and quick start]
 * xref:operator-guide.adoc[Operator guide] — inputs, complete source-merging examples, validation, authentication, reports, polling and troubleshooting.
 * xref:architecture.adoc[Architecture and reconciliation decisions] — why the state is separated, startup and cycle order, failure handling, persistence and provider-read responsibilities.
-* xref:development.adoc[Contributor guide] — testing decisions, automated checks, actual CLI smoke runs and the combined documentation build.
+* xref:development.adoc[Contributor guide] — direct Rust tests, separate deployment checks and the combined documentation build.
 * link:flow.svg[Sequence diagram] — a compact view of the runtime flow; link:basic_flow.md[Mermaid source].
 * link:generated/routeros_ddns/index.html[Generated library documentation] and link:generated/rosddns/index.html[generated executable documentation].
 
@@ -66,7 +66,7 @@ Each row now has a process explanation and a more detailed implementation contra
 |link:generated/rosddns/fn.dump_config.html[`dump_config`] and link:generated/rosddns/fn.redact_config.html[`redact_config`]
 
 |Why use these test boundaries?
-|xref:development.adoc#testing-strategy[Testing strategy] and xref:development.adoc#smoke-check[actual CLI smoke]
+|xref:development.adoc#testing-strategy[Testing strategy] and xref:development.adoc#smoke-check[coverage inventory and deployment checks]
 |link:generated/routeros_ddns/db/trait.Store.html[`Store`] and link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[finite-cycle contract]
 |===
 
