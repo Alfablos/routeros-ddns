@@ -114,6 +114,7 @@ use clap::builder::PossibleValue;
 use clap::{Args, ValueEnum};
 use config::ConfigError;
 use serde::{Deserialize, Serialize};
+use base16ct::HexDisplay;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -949,7 +950,8 @@ impl CredentialMetadata {
           return Err(invalid());
         }
         let bytes = serde_json::to_vec(&(&provider, &method, email, key))?;
-        fingerprints.insert("global".into(), format!("{:x}", Sha256::digest(bytes)));
+        let hex = HexDisplay(&Sha256::digest(bytes));
+        fingerprints.insert("global".into(), format!("{:x}", hex));
       }
       "api_token" => {
         if zones.is_empty() {
@@ -961,8 +963,9 @@ impl CredentialMetadata {
             return Err(invalid());
           }
           let bytes = serde_json::to_vec(&(&provider, &method, token))?;
+          let hex = HexDisplay(&Sha256::digest(bytes));
           if fingerprints
-            .insert(zone, format!("{:x}", Sha256::digest(bytes)))
+            .insert(zone, format!("{:x}", hex))
             .is_some()
           {
             return Err(invalid());
