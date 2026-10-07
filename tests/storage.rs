@@ -1,13 +1,13 @@
 use config::{Config, File, FileFormat};
 use routeros_ddns::configuration::Source;
-use routeros_ddns::db::{Store, SurrealStore};
+use routeros_ddns::db::{self, Error, Store, SurrealStore};
 use routeros_ddns::ddns::state::{
   CredentialMetadata, CurrentState, Declaration, DesiredRecord, Observation, ProviderRecord,
   RecordKey, RouterSnapshot,
 };
 use routeros_ddns::ddns::{Subdomain, SubdomainConfig};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use surrealdb::{
   Surreal, Value as SurrealValue,
@@ -97,6 +97,40 @@ async fn database_contents(db: &Surreal<Any>) -> Value {
   json!({ "schema": schema.to_string(), "rows": rows.to_string() })
 }
 
+async fn database_catalogs(db: &Surreal<Any>) -> Value {
+  let mut response = db
+    .query("INFO FOR ROOT; INFO FOR NS; INFO FOR DB;")
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+  let namespaces: SurrealValue = response.take((0, "namespaces")).unwrap();
+  let namespace: SurrealValue = response.take(1).unwrap();
+  let database: SurrealValue = response.take(2).unwrap();
+  json!({
+    "namespaces": namespaces.to_string(),
+    "namespace": namespace.to_string(),
+    "database": database.to_string(),
+  })
+}
+
+async fn application_contents(db: &Surreal<Any>) -> Vec<String> {
+  let mut response = db
+    .query(
+      "SELECT * FROM ddns_schema; SELECT * FROM credentials; \
+       SELECT * FROM declarations; SELECT * FROM desired; \
+       SELECT * FROM router_observation; SELECT * FROM provider_observations; \
+       SELECT * FROM unmanaged;",
+    )
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+  (0..7)
+    .map(|index| response.take::<SurrealValue>(index).unwrap().to_string())
+    .collect()
+}
+
 #[tokio::test]
 async fn fresh_and_compatible_reopen_preserve_distinct_snapshot_values() {
   let db = connection().await;
@@ -133,6 +167,10 @@ async fn populated_unrecognized_database_is_rejected_without_mutation() {
     .unwrap();
   let before = database_contents(&db).await;
   assert!(SurrealStore::open(Arc::clone(&db)).await.is_err());
+  assert!(matches!(
+    SurrealStore::preview(Arc::clone(&db)).await,
+    Err(Error::IncompatibleSchema(_))
+  ));
   assert_eq!(database_contents(&db).await, before);
 }
 
@@ -154,6 +192,10 @@ async fn compatible_marker_does_not_hide_structural_drift() {
     .take(0)
     .unwrap();
   assert!(SurrealStore::open(Arc::clone(&db)).await.is_err());
+  assert!(matches!(
+    SurrealStore::preview(Arc::clone(&db)).await,
+    Err(Error::IncompatibleSchema(_))
+  ));
   let after: SurrealValue = db
     .query("INFO FOR TABLE desired;")
     .await
@@ -176,6 +218,12 @@ async fn incompatible_version_does_not_reset_retained_state() {
     .check()
     .unwrap();
   assert!(SurrealStore::open(Arc::clone(&db)).await.is_err());
+  let before = application_contents(&db).await;
+  assert!(matches!(
+    SurrealStore::preview(Arc::clone(&db)).await,
+    Err(Error::IncompatibleSchema(_))
+  ));
+  assert_eq!(application_contents(&db).await, before);
   let version: Option<u32> = db
     .query("SELECT VALUE version FROM ONLY ddns_schema:current;")
     .await
@@ -318,4 +366,226 @@ async fn effective_auth_order_and_zone_spelling_do_not_change_fingerprints() {
   let store = SurrealStore::memory().await.unwrap();
   store.check_credentials(&first, false).await.unwrap();
   store.check_credentials(&second, false).await.unwrap();
+}
+
+#[tokio::test]
+async fn preview_of_empty_source_does_not_initialize_schema_or_catalogs() {
+  let db = connection().await;
+  let before = database_catalogs(&db).await;
+  let preview = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
+  assert_eq!(preview.load().await.unwrap(), CurrentState::default());
+  preview.save(&state()).await.unwrap();
+  let original = credentials(
+    "cloudflare",
+    "api_token",
+    json!({"example.com": "first-token"}),
+  );
+  let rotated = credentials(
+    "cloudflare",
+    "api_token",
+    json!({"example.com": "rotated-token"}),
+  );
+  preview.check_credentials(&original, false).await.unwrap();
+  preview.check_credentials(&rotated, true).await.unwrap();
+  assert_eq!(database_catalogs(&db).await, before);
+}
+
+#[tokio::test]
+async fn preview_copies_snapshot_and_fingerprints_without_retaining_source_connection() {
+  let db = connection().await;
+  let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
+  let expected = state();
+  let original = credentials(
+    "cloudflare",
+    "api_token",
+    json!({"example.com": "first-token", "retained.test": "retained-token"}),
+  );
+  let subset = credentials(
+    "cloudflare",
+    "api_token",
+    json!({"example.com": "first-token"}),
+  );
+  store.save(&expected).await.unwrap();
+  store.check_credentials(&original, false).await.unwrap();
+  store.check_credentials(&subset, false).await.unwrap();
+  let before = application_contents(&db).await;
+  let catalogs = database_catalogs(&db).await;
+  let references = Arc::strong_count(&db);
+  let preview = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
+  assert_eq!(Arc::strong_count(&db), references);
+  assert_eq!(preview.load().await.unwrap(), expected);
+  // A retained zone must still require force even when omitted from the last run.
+  let changed = credentials(
+    "cloudflare",
+    "api_token",
+    json!({"retained.test": "different-token"}),
+  );
+  assert!(matches!(
+    preview.check_credentials(&changed, false).await,
+    Err(Error::CredentialMismatch)
+  ));
+  let other = CredentialMetadata::new(
+    "another-provider",
+    original.method(),
+    original.fingerprints().clone(),
+  );
+  assert!(matches!(
+    preview.check_credentials(&other, true).await,
+    Err(Error::ProviderMismatch)
+  ));
+  preview.save(&CurrentState::default()).await.unwrap();
+  assert_eq!(preview.load().await.unwrap(), CurrentState::default());
+  assert_eq!(store.load().await.unwrap(), expected);
+  assert_eq!(application_contents(&db).await, before);
+  assert_eq!(database_catalogs(&db).await, catalogs);
+  // Each preview is fresh, not a shared singleton or a clone of the first.
+  let second = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
+  assert_eq!(second.load().await.unwrap(), expected);
+  drop(store);
+  drop(db);
+  assert_eq!(second.load().await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn forced_preview_rotations_and_zone_additions_do_not_change_original_credentials() {
+  let db = connection().await;
+  let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
+  store.save(&state()).await.unwrap();
+  let original = credentials(
+    "cloudflare",
+    "api_token",
+    json!({"example.com": "first-token"}),
+  );
+  store.check_credentials(&original, false).await.unwrap();
+  let before = application_contents(&db).await;
+  let preview = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
+  let added = credentials(
+    "cloudflare",
+    "api_token",
+    json!({"example.com": "first-token", "other.test": "second-token"}),
+  );
+  preview.check_credentials(&added, false).await.unwrap();
+  let rotated = credentials(
+    "cloudflare",
+    "api_token",
+    json!({"example.com": "rotated-token", "other.test": "rotated-second-token"}),
+  );
+  assert!(matches!(
+    preview.check_credentials(&rotated, false).await,
+    Err(Error::CredentialMismatch)
+  ));
+  preview.check_credentials(&rotated, true).await.unwrap();
+  preview.check_credentials(&rotated, false).await.unwrap();
+  assert!(matches!(
+    store.check_credentials(&rotated, false).await,
+    Err(Error::CredentialMismatch)
+  ));
+  assert_eq!(application_contents(&db).await, before);
+  let global = credentials(
+    "cloudflare",
+    "global_api_key",
+    json!({"global": "one@example.com:global-key"}),
+  );
+  assert!(matches!(
+    preview.check_credentials(&global, false).await,
+    Err(Error::CredentialMismatch)
+  ));
+  preview.check_credentials(&global, true).await.unwrap();
+  preview.check_credentials(&global, false).await.unwrap();
+  assert!(matches!(
+    store.check_credentials(&global, false).await,
+    Err(Error::CredentialMismatch)
+  ));
+  assert_eq!(application_contents(&db).await, before);
+  store.check_credentials(&original, false).await.unwrap();
+}
+
+#[tokio::test]
+async fn preview_from_internal_config_returns_independent_real_stores() {
+  let first = db::preview_from_config(HashMap::new()).await.unwrap();
+  first.save(&state()).await.unwrap();
+  let second = db::preview_from_config(HashMap::from([("type".into(), "internal-default".into())]))
+    .await
+    .unwrap();
+  assert_eq!(second.load().await.unwrap(), CurrentState::default());
+  assert_eq!(first.load().await.unwrap(), state());
+}
+
+#[tokio::test]
+async fn preview_propagates_unselected_source_errors_without_creating_a_namespace() {
+  let db = Arc::new(any::connect("memory").await.unwrap());
+  let before: SurrealValue = db
+    .query("INFO FOR ROOT;")
+    .await
+    .unwrap()
+    .take((0, "namespaces"))
+    .unwrap();
+  assert!(SurrealStore::preview(Arc::clone(&db)).await.is_err());
+  let after: SurrealValue = db
+    .query("INFO FOR ROOT;")
+    .await
+    .unwrap()
+    .take((0, "namespaces"))
+    .unwrap();
+  assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn preview_of_existing_empty_database_preserves_authentication_definitions() {
+  let db = connection().await;
+  db.query(
+    "DEFINE NAMESPACE storage_test; DEFINE DATABASE storage_test; \
+     DEFINE USER reader ON DATABASE PASSWORD 'storage-test-password' ROLES VIEWER;",
+  )
+  .await
+  .unwrap()
+  .check()
+  .unwrap();
+  let before = database_catalogs(&db).await;
+  let preview = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
+  assert_eq!(preview.load().await.unwrap(), CurrentState::default());
+  preview.save(&state()).await.unwrap();
+  assert_eq!(database_catalogs(&db).await, before);
+}
+
+#[tokio::test]
+async fn preview_and_normal_config_reject_the_same_invalid_connection_options() {
+  for options in [
+    HashMap::from([("type".into(), "unsupported".into())]),
+    HashMap::from([("type".into(), "external".into())]),
+    HashMap::from([
+      ("type".into(), "external".into()),
+      ("user".into(), "user".into()),
+      ("password".into(), "password".into()),
+      ("auth_type".into(), "namespace".into()),
+    ]),
+    HashMap::from([
+      ("type".into(), "external".into()),
+      ("user".into(), "user".into()),
+      ("password".into(), "password".into()),
+      ("namespace".into(), "storage_test".into()),
+      ("auth_type".into(), "database".into()),
+    ]),
+    HashMap::from([
+      ("type".into(), "external".into()),
+      ("user".into(), "user".into()),
+      ("password".into(), "password".into()),
+      ("auth_type".into(), "unsupported".into()),
+    ]),
+    HashMap::from([
+      ("type".into(), "external".into()),
+      ("user".into(), "user".into()),
+      ("password".into(), "password".into()),
+    ]),
+  ] {
+    let normal = match db::from_config(options.clone()).await {
+      Err(error) => error.to_string(),
+      Ok(_) => panic!("invalid normal connection options were accepted"),
+    };
+    let preview = match db::preview_from_config(options).await {
+      Err(error) => error.to_string(),
+      Ok(_) => panic!("invalid preview connection options were accepted"),
+    };
+    assert_eq!(preview, normal);
+  }
 }

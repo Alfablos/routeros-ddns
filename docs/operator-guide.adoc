@@ -25,10 +25,35 @@ cargo run --package routeros_ddns --bin rosddns -- <options> dump-config
 
 The binary is `rosddns`. Resolve Cargo's build directory with `cargo metadata --format-version 1 --no-deps | jq -r '.target_directory'`; the binary is then under `debug/rosddns` or `release/rosddns`. Examples use documentation-only names, addresses and credential placeholders. Replace placeholders locally; do not paste actual secrets into shared tickets, shell transcripts or reports.
 
+[#preview]
+== Preview without changing stored state
+
+Use `preview` to see what the current configuration and observations would produce. `dry-run` and `diff` are aliases for the same command. All three use the normal validation, source merging, provider reads and comparison code.
+
+[source,shell]
+----
+# Preview once, even if the environment contains LOOP=true
+cargo run --package routeros_ddns --bin rosddns -- <options> preview --loop=false
+
+# Keep previewing until interrupted
+cargo run --package routeros_ddns --bin rosddns -- <options> preview --loop=true
+
+# After reviewing the preview, start the normal command
+cargo run --package routeros_ddns --bin rosddns -- <same-options>
+----
+
+Preview runs once by default. An explicit `LOOP=true` or `--loop=true` enables polling; the CLI value wins over the environment. Put application options before the subcommand. `--loop` is the exception: it works before or after it.
+
+Preview never changes DNS or the configured persistent database. With external storage, it reads the saved state and credential fingerprints into a separate in-memory database. Polls update only that copy, which disappears when the process exits. Preview does not create a missing namespace/database, initialize an empty source, or repair an incompatible schema. Connection, login and schema errors still fail startup.
+
+The usual credential check still applies. `--force-credentials` can accept replacement credentials for the preview's copy, but it does not change the original fingerprints. A later normal run must still confirm the replacement.
+
+The report describes what was observed during that preview. It is not a saved plan, and another run may see different inputs or DNS records. Preview never switches itself into a writing mode. The normal command currently also leaves DNS unchanged, but saves accepted snapshots to its configured database; there is no DNS-writing command in this release.
+
 [#configuration-sources]
 == Configuration sources
 
-Ordinary configuration is assembled from built-in defaults, then environment variables, then explicitly supplied CLI values. For example, `ROUTEROS_USER=reader` replaces the default `admin`, and `--routeros-user another-reader` replaces the environment value. An omitted CLI option does not erase the environment value. Defaults include an empty RouterOS password, annotations enabled, INFO logging, looping enabled, strict mode enabled, priority fallback enabled, and implicit internal storage. There is no default RouterOS endpoint or DNS-provider selection: supply the endpoint and select `cloudflare`, as well as provider authentication.
+Ordinary configuration is assembled from built-in defaults, then environment variables, then explicitly supplied CLI values. For example, `ROUTEROS_USER=reader` replaces the default `admin`, and `--routeros-user another-reader` replaces the environment value. An omitted CLI option does not erase the environment value. Defaults include an empty RouterOS password, annotations enabled, INFO logging, looping enabled except for preview, strict mode enabled, priority fallback enabled, and implicit internal storage. There is no default RouterOS endpoint or DNS-provider selection: supply the endpoint and select `cloudflare`, as well as provider authentication.
 
 Record declarations are deliberately different. `INTERFACE_MAPPING` and repeatable `--interface-mapping` values are parsed into separate environment and CLI declarations, not a single overwritten mapping. RouterOS annotations are a third declaration source read during polling. Keeping each declaration means the application can explain which source supplied each requested field and can reveal a lower-priority field later if a higher-priority declaration stops supplying it. An annotation cannot change general settings such as the database endpoint, credentials or logging level.
 
@@ -272,10 +297,12 @@ For example: zone `example.com` initially uses token A, is removed from configur
 
 Use `--force-credentials` only after checking that replacement credentials belong with the stored provider/account state. Force updates credential metadata while keeping declarations, desired state and observations; it is not a reset, a provider-write permission, a schema bypass or a guarantee that new credentials have adequate access. It cannot fix missing credentials, invalid client configuration or an incompatible database. See link:generated/routeros_ddns/ddns/state/struct.CredentialMetadata.html[`CredentialMetadata`], link:generated/routeros_ddns/db/struct.SurrealStore.html#method.check_credentials[`SurrealStore::check_credentials`], and xref:architecture.adoc#startup[startup ordering].
 
+In <<preview>>, force changes only the temporary copy. The configured persistent database remains unchanged.
+
 [#reports]
 == Reading reconciliation reports
 
-The first accepted cycle prints a full report. At debug or trace logging, every accepted cycle prints a full report. Otherwise output is change-only, while reads and persistence continue. Quiet output is therefore not evidence that polling stopped or that an unapplied proposal was executed.
+The first accepted cycle prints a full report. At debug or trace logging, every accepted cycle prints a full report. Otherwise output is change-only, while reads and snapshot saves continue. Preview saves only to its temporary in-memory copy. Quiet output is therefore not evidence that polling stopped or that an unapplied proposal was executed.
 
 [cols="2,4",options="header"]
 |===
@@ -377,7 +404,7 @@ There is no `FORCE_CREDENTIALS` environment equivalent: confirmation uses the CL
 [#cli-reference]
 == Command-line reference and compatibility aliases
 
-The canonical mapping option is `--interface-mapping`, not `--mapping`; the latter remains an alias. The table includes compatibility aliases, including the historical misspelling `--database-passord`. Prefer canonical names in new service definitions. Use `--help` for top-level syntax and `dump-config --help` for that subcommand. Ordinary CLI values override corresponding environment values; declaration and token-map exceptions are explained above.
+The canonical mapping option is `--interface-mapping`, not `--mapping`; the latter remains an alias. The table includes compatibility aliases, including the historical misspelling `--database-passord`. Prefer canonical names in new service definitions. Use `--help` for top-level syntax, `preview --help` for preview, and `dump-config --help` for configuration inspection. Ordinary CLI values override corresponding environment values; declaration and token-map exceptions are explained above.
 
 [cols="2,3,3",options="header"]
 |===
@@ -394,7 +421,7 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--strict` |Boolean; true |Optional value; bare flag means true. Use `--strict=false` to disable.
 |`--priority-fallback` |Boolean; true |Optional value; bare flag means true.
 |`--force-credentials` |Presence flag; false |No value and no environment equivalent; confirms continuity, not provider mutation.
-|`--loop` |Boolean; true |Value required; `--loop=false` runs one cycle.
+|`--loop` |Boolean; false for preview, true otherwise |Value required; `--loop=false` runs one cycle. Works before or after the subcommand.
 |`--log-level` |Log level; INFO |`-v`, `--verbosity`; `-v debug`, not a repeatable verbosity counter.
 |`--db-type` |`internal`, `external`; compatibility `internal-default` |`--database-type`; `internal-default` keeps implicit-default external inference rather than asserting internal storage.
 |`--db-endpoint` |`ws://` or `wss://` URL |`--database-endpoint`.
@@ -407,6 +434,8 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |===
 
 The `dump-config` subcommand accepts `--path PATH` or `-o PATH`; without it JSON goes to stdout. It has no `--output` alias. Put application options before the subcommand, as in <<dump-config>>. See link:generated/routeros_ddns/configuration/cli/struct.CLIConfig.html[`CLIConfig`], link:generated/routeros_ddns/routeros/struct.RouterOSCliConfig.html[`RouterOSCliConfig`], and link:generated/routeros_ddns/db/struct.DBConfig.html[`DBConfig`].
+
+The `preview` subcommand has aliases `dry-run` and `diff`. They have identical behavior and accept `--loop`. See <<preview>> for examples and the database-isolation rules.
 
 [#limitations]
 == Deliberate current limits and deferred work

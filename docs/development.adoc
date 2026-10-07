@@ -41,8 +41,12 @@ Keep the individual layers' responsibilities visible:
 |Whether the concrete HTTP client uses only GET, or whether a real RouterOS response is decoded correctly.
 
 |`tests/storage.rs`
-|Round trips, atomic replacement, fresh/compatible/incompatible opening, retained-state reopening and credential continuity through `Store`.
+|Round trips, atomic replacement, fresh/compatible/incompatible opening, retained-state reopening and credential continuity through `Store`; preview copies state and fingerprints without changing the source.
 |Whether the executable constructs the right clients or explains results correctly.
+
+|`tests/preview.rs`
+|Matching normal/preview reports through real RouterOS and Cloudflare clients; create/update/unchanged/blocked/left-unmanaged outcomes, settings omission, repeated reads, annotation removal, source isolation and GET-only provider traffic.
+|Clap parsing, process exit/polling behavior or an external server's authentication setup.
 
 |`tests/cli.rs`
 |Actual reconciliation exit/output and authenticated HTTP requests against controlled local endpoints, including provider methods and competing declarations.
@@ -53,7 +57,7 @@ Keep the individual layers' responsibilities visible:
 |A complete provider integration certification or production deployment readiness.
 |===
 
-The distinction between a controlled reader and a controlled HTTP endpoint matters. A reader returning a canned record can prove how the controller reacts, but cannot prove that the real provider implementation does not send a POST. The CLI tests and smoke script therefore observe methods at the actual HTTP boundary, including when a record is missing, differs, or is no longer managed.
+The distinction between a controlled reader and a controlled HTTP endpoint matters. A reader returning a canned record can prove how the controller reacts, but cannot prove that the real provider implementation does not send a POST. The direct preview tests observe methods at the actual HTTP boundary, including when a record is missing, differs, or is no longer managed. They call the Rust clients and controller directly, use real isolated SurrealDB stores, and do not spawn the binary or a Python runner. The existing CLI tests and smoke script also exercise HTTP.
 
 For restart tests, keep the same test database connection/state and construct a new controller. Creating a new empty in-memory database only proves fresh startup, not reopening. A normal production in-memory run remains stateless across process restarts; test retention does not change that promise.
 
@@ -65,6 +69,8 @@ The config-dump test checks that ordinary settings survive while global keys, zo
 
 Run just these tests with `cargo test --lib configuration::tests` and `cargo test --bin rosddns`.
 This migration is tracked by https://antoniogalanti.atlassian.net/browse/RD-21[RD-21]. The remaining reconciliation subprocess tests and Python smoke runner are unchanged here; their direct-Rust replacement belongs to https://antoniogalanti.atlassian.net/browse/RD-22[RD-22].
+
+Run preview's direct HTTP and storage regressions with `cargo test --test preview --test storage`. The configuration suite also checks preview's one-cycle default and explicit CLI/environment loop overrides.
 
 Finite-cycle tests pass refresh requests explicitly and avoid real-time sleeps. They should be deterministic and safe to run together. The supplemental smoke script intentionally uses the executable's actual cadence; its deadlines detect a stuck process rather than establish timing guarantees.
 
@@ -81,6 +87,12 @@ When changing one of those behaviors, add a case at the highest practical bounda
 == Read-only CLI smoke check
 
 Build the executable first with `cargo build`.
+
+For preview, run `rosddns <options> preview --loop=false` against controlled local RouterOS/Cloudflare endpoints, then `rosddns <options> preview --loop=true` and interrupt after observing repeated cycles. Use `--log-level debug` before the subcommand to print every accepted cycle. Exercise `dry-run` and `diff` as well. Check the HTTP fixture's request log for GET-only DNS traffic, rather than relying on the report's wording.
+
+With a dedicated external SurrealDB 2.x test server, seed state using the normal one-cycle command. Save the application table contents and schema, change a declaration, and preview with replacement credentials plus `--force-credentials`. Compare the source afterward: both state and original credential fingerprints must be unchanged, and the normal command must still refuse those replacement credentials without force. Also preview an absent location and check that it created no namespace/database. Exercise root, namespace and database logins separately. This is a manual executable check, not a subprocess-based Rust test.
+
+The existing smoke runner below covers the normal command, not these preview-specific checks.
 Cargo may use a configured target directory outside the repository, so resolve the binary rather than assuming `target/debug/rosddns`:
 
 [source,shell]

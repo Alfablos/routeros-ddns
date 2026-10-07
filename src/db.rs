@@ -541,6 +541,53 @@ impl SurrealStore {
   /// deliberate customization; it does not attempt to prove schema equivalence.
   /// Callers receive [`Error::IncompatibleSchema`] rather than an automatic repair.
   pub async fn open(db: Arc<Surreal<Any>>) -> Result<Self> {
+    if !Self::has_compatible_schema(&db).await? {
+      // The schema and marker must appear together or not at all.
+      db.query("BEGIN TRANSACTION;")
+        .query(SCHEMA)
+        .query("CREATE ddns_schema:current CONTENT { version: $version };")
+        .query("COMMIT TRANSACTION;")
+        .bind(("version", SCHEMA_VERSION))
+        .await?
+        .check()?;
+    }
+    Ok(Self { db })
+  }
+
+  /// Copy a selected source into a fresh in-memory store without writing to it.
+  ///
+  /// Empty sources stay empty, including their schema and namespace/database
+  /// definitions. Existing sources pass the same read-only compatibility gate
+  /// as [`Self::open`]; incompatible schema and read failures are returned
+  /// without repair. The snapshot and credential fingerprints are copied, so
+  /// [`Store::check_credentials`] enforces the usual continuity rules on the
+  /// result, but saves and forced replacements affect only its isolated database.
+  ///
+  /// The source must already be authenticated and selected. Its connection is
+  /// not retained by the returned store. Copying assumes the same single-writer
+  /// model as normal startup; it is not a backup of a concurrently changing DB.
+  pub async fn preview(db: Arc<Surreal<Any>>) -> Result<Self> {
+    if !Self::has_compatible_schema(&db).await? {
+      return Self::memory().await;
+    }
+    let source = Self { db };
+    let state = source.load().await?;
+    let mut response = source
+      .db
+      .query("SELECT * FROM ONLY credentials:current;")
+      .await?
+      .check()?;
+    let credentials: Option<CredentialMetadata> = response.take(0)?;
+    let preview = Self::memory().await?;
+    preview.save(&state).await?;
+    if let Some(credentials) = credentials {
+      preview.check_credentials(&credentials, false).await?;
+    }
+    Ok(preview)
+  }
+
+  /// Read-only schema gate: `false` means empty, `true` means compatible.
+  async fn has_compatible_schema(db: &Surreal<Any>) -> Result<bool> {
     let mut response = db.query("INFO FOR DB;").await?.check()?;
     let info: Option<SchemaInfo> = response.take(0)?;
     let info = info.ok_or_else(|| {
@@ -558,61 +605,52 @@ impl SurrealStore {
       Error::IncompatibleSchema("database table information is unavailable".into())
     })?;
     if tables.is_empty() {
-      // The schema and marker must appear together or not at all. Running DEFINE
-      // only here avoids overwriting definitions in an existing/legacy database.
-      db.query("BEGIN TRANSACTION;")
-        .query(SCHEMA)
-        .query("CREATE ddns_schema:current CONTENT { version: $version };")
-        .query("COMMIT TRANSACTION;")
-        .bind(("version", SCHEMA_VERSION))
-        .await?
-        .check()?;
-    } else {
-      if tables.keys().map(String::as_str).collect::<BTreeSet<_>>() != BTreeSet::from(TABLES) {
-        return Err(Error::IncompatibleSchema(
-          "unrecognized application tables".into(),
-        ));
-      }
-      let mut response = db
-        .query("SELECT VALUE version FROM ONLY ddns_schema:current;")
-        .await?
-        .check()?;
-      let version: Option<u32> = response.take(0)?;
-      if version != Some(SCHEMA_VERSION) {
-        return Err(Error::IncompatibleSchema(
-          "missing or unsupported schema version".into(),
-        ));
-      }
-      // Collect both table definitions and their contents. Checking just names
-      // and version would miss edited fields, dropped indexes, or added events.
-      let mut actual: BTreeSet<String> = tables.values().cloned().collect();
-      for table in TABLES {
-        let mut response = db
-          .query(format!("INFO FOR TABLE {table};"))
-          .await?
-          .check()?;
-        let info: Option<SchemaInfo> = response.take(0)?;
-        let info = info.ok_or_else(|| {
-          Error::IncompatibleSchema("table introspection returned no result".into())
-        })?;
-        actual.extend(info.into_values().flat_map(BTreeMap::into_values));
-      }
-      // INFO and the parser format the same AST, including assertions and permissions.
-      // Comparing actual definitions (not only the marker) catches missing constraints/events.
-      let expected: BTreeSet<String> = surrealdb::sql::parse(SCHEMA)
-        .map_err(|error| Error::IncompatibleSchema(format!("invalid application schema: {error}")))?
-        .0
-        .0
-        .into_iter()
-        .map(|statement| statement.to_string())
-        .collect();
-      if actual != expected {
-        return Err(Error::IncompatibleSchema(
-          "actual table definitions do not match this application schema".into(),
-        ));
-      }
+      return Ok(false);
     }
-    Ok(Self { db })
+    if tables.keys().map(String::as_str).collect::<BTreeSet<_>>() != BTreeSet::from(TABLES) {
+      return Err(Error::IncompatibleSchema(
+        "unrecognized application tables".into(),
+      ));
+    }
+    let mut response = db
+      .query("SELECT VALUE version FROM ONLY ddns_schema:current;")
+      .await?
+      .check()?;
+    let version: Option<u32> = response.take(0)?;
+    if version != Some(SCHEMA_VERSION) {
+      return Err(Error::IncompatibleSchema(
+        "missing or unsupported schema version".into(),
+      ));
+    }
+    // Collect both table definitions and their contents. Checking just names
+    // and version would miss edited fields, dropped indexes, or added events.
+    let mut actual: BTreeSet<String> = tables.values().cloned().collect();
+    for table in TABLES {
+      let mut response = db
+        .query(format!("INFO FOR TABLE {table};"))
+        .await?
+        .check()?;
+      let info: Option<SchemaInfo> = response.take(0)?;
+      let info = info.ok_or_else(|| {
+        Error::IncompatibleSchema("table introspection returned no result".into())
+      })?;
+      actual.extend(info.into_values().flat_map(BTreeMap::into_values));
+    }
+    // INFO and the parser format the same AST, including assertions and permissions.
+    // Comparing actual definitions (not only the marker) catches missing constraints/events.
+    let expected: BTreeSet<String> = surrealdb::sql::parse(SCHEMA)
+      .map_err(|error| Error::IncompatibleSchema(format!("invalid application schema: {error}")))?
+      .0
+      .0
+      .into_iter()
+      .map(|statement| statement.to_string())
+      .collect();
+    if actual != expected {
+      return Err(Error::IncompatibleSchema(
+        "actual table definitions do not match this application schema".into(),
+      ));
+    }
+    Ok(true)
   }
 }
 
@@ -953,6 +991,38 @@ impl CredentialMetadata {
 /// [`Store::check_credentials`] before the first provider observation. Connection
 /// and login failures are returned without retrying or exiting the process.
 pub async fn from_config(config: HashMap<String, String>) -> Result<SurrealStore> {
+  match connect_from_config(&config, false).await? {
+    Some(db) => SurrealStore::open(db).await,
+    None => SurrealStore::memory().await,
+  }
+}
+
+/// Create an isolated preview store using the normal connection/auth defaults.
+///
+/// Compatible persisted state and credential fingerprints seed the returned
+/// in-memory store; an empty or absent source stays unmodified. Root logins
+/// inspect namespace and database catalogs before selecting them, and namespace
+/// logins inspect the database catalog. Database-scoped login already requires
+/// both locations to exist. Missing locations yield an empty preview only when
+/// catalog introspection positively confirms absence; permission, connection,
+/// authentication and malformed-introspection failures propagate.
+///
+/// No schema initialization, snapshot save or credential replacement is issued
+/// against the configured source. Call [`Store::check_credentials`] on the
+/// result before observing providers; even forced changes remain isolated.
+pub async fn preview_from_config(config: HashMap<String, String>) -> Result<SurrealStore> {
+  match connect_from_config(&config, true).await? {
+    Some(db) => SurrealStore::preview(db).await,
+    None => SurrealStore::memory().await,
+  }
+}
+
+/// Connect and authenticate once, optionally guarding selection against creation.
+/// `None` means internal storage or a positively absent read-only source.
+async fn connect_from_config(
+  config: &HashMap<String, String>,
+  read_only: bool,
+) -> Result<Option<Arc<Surreal<Any>>>> {
   let required = |key: &str| -> Result<&str> {
     config
       .get(key)
@@ -960,7 +1030,7 @@ pub async fn from_config(config: HashMap<String, String>) -> Result<SurrealStore
       .ok_or_else(|| ConfigError::NotFound(format!("database.{key}")).into())
   };
   match config.get("type").map(String::as_str).unwrap_or("internal") {
-    "internal" | "internal-default" => SurrealStore::memory().await,
+    "internal" | "internal-default" => Ok(None),
     "external" => {
       let username = required("user")?;
       let password = required("password")?;
@@ -1002,10 +1072,40 @@ pub async fn from_config(config: HashMap<String, String>) -> Result<SurrealStore
         }
       };
       let db = Arc::new(any::connect(required("endpoint")?).await?);
+      let root_scope = matches!(&auth, DBAuthType::Root(_));
+      let namespace_scope = matches!(&auth, DBAuthType::Namespace(_));
       auth.authenticate(Arc::clone(&db)).await?;
+      if read_only {
+        if root_scope {
+          if !has_definition(&db, "INFO FOR ROOT;", "namespaces", namespace).await? {
+            return Ok(None);
+          }
+          db.use_ns(namespace).await?;
+        }
+        if (root_scope || namespace_scope)
+          && !has_definition(&db, "INFO FOR NS;", "databases", database).await?
+        {
+          return Ok(None);
+        }
+      }
       db.use_ns(namespace).use_db(database).await?;
-      SurrealStore::open(db).await
+      Ok(Some(db))
     }
     _ => Err(ConfigError::Message("Unsupported database type".into()).into()),
   }
+}
+
+/// Inspect a catalog without treating missing metadata or query errors as empty.
+async fn has_definition(
+  db: &Surreal<Any>,
+  query: &str,
+  category: &str,
+  name: &str,
+) -> Result<bool> {
+  let mut response = db.query(query).await?.check()?;
+  let definitions: Option<BTreeMap<String, String>> = response.take((0, category))?;
+  let definitions = definitions.ok_or_else(|| {
+    Error::IncompatibleSchema(format!("{category} introspection returned no result"))
+  })?;
+  Ok(definitions.contains_key(name))
 }

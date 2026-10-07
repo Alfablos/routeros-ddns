@@ -29,6 +29,8 @@ cargo run --package routeros_ddns --bin rosddns -- \
   --mapping "ether1:home.example.com<ttl=300;comment=home>"
 ----
 
+Append `preview` to run one read-only comparison without changing the configured persistent database. `dry-run` and `diff` are aliases. Preview uses a temporary copy of saved state and credential fingerprints; it never applies DNS changes. Use `preview --loop=false` to force one cycle if `LOOP=true` is set, or `preview --loop=true` to keep watching. See xref:{doc-guides}/operator-guide.adoc#preview[preview usage and guarantees].
+
 == Documentation
 
 Generate the documentation with `just docs` inside `nix develop` (or run `nix develop -c just docs`), then open `README.html`.

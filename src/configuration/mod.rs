@@ -153,6 +153,7 @@ fn parse_with_env(
   // Ordinary configuration is resolved environment first, then explicit CLI values.
   // Declarations stay separate: the runtime resolves their fields, not whole rows.
   let config = defaults()
+    .set_default("loop", !matches!(cli.command, Some(cli::Cmd::Preview)))?
     .add_source(env_config)
     .add_source(cli_config)
     .build()?;

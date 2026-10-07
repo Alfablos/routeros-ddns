@@ -33,3 +33,6 @@ async-trait = "0.1"
 thiserror = { version = "2", default-features = false, features = ["std"] }
 anyhow = { version = "1", default-features = false, features = ["std"] }
 sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+parking_lot = { version = "0.12", default-features = false }

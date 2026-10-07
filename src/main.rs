@@ -5,6 +5,10 @@
 //! credential continuity before constructing the controller. Zone and record reads
 //! belong to polling, not client construction. All proposals remain unapplied.
 //!
+//! `preview` (`dry-run`/`diff`) uses the same controller with an isolated copy of
+//! stored state and credential fingerprints. It leaves the persistent source
+//! unchanged and defaults to one cycle; an explicit loop setting still wins.
+//!
 //! See [startup](../../architecture.html#startup),
 //! [dump-config limitations](../../operator-guide.html#dump-config) and
 //! [polling/recovery](../../operator-guide.html#polling-recovery).
@@ -47,15 +51,11 @@ const PROVIDER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
   let (config, source_mapping) = configuration::parse(&cli).await?;
-  if let Some(command) = cli.command {
-    match command {
-      configuration::cli::Cmd::DumpConfig { path } => {
-        let text = dump_config(config)?;
-        match path {
-          None => println!("{text}"),
-          Some(path) => tokio::fs::write(path, text).await?,
-        }
-      }
+  if let Some(configuration::cli::Cmd::DumpConfig { path }) = &cli.command {
+    let text = dump_config(config)?;
+    match path {
+      None => println!("{text}"),
+      Some(path) => tokio::fs::write(path, text).await?,
     }
     return Ok(());
   }
@@ -71,7 +71,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .into_iter()
     .map(|(key, value)| (key, value.to_string()))
     .collect();
-  let store = Arc::new(db::from_config(configuration::parse_db_config(&db_config)?).await?);
+  let preview = matches!(cli.command, Some(configuration::cli::Cmd::Preview));
+  let db_config = configuration::parse_db_config(&db_config)?;
+  let store = Arc::new(if preview {
+    db::preview_from_config(db_config).await?
+  } else {
+    db::from_config(db_config).await?
+  });
   let router = Arc::new(ROSClient::new(ROSAuth::try_from(&config)?)?);
   let provider = dns::provider_from_config(&config).await?;
   let options = CycleOptions::from_config(&config)?;
@@ -87,6 +93,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .map(|subdomain| Declaration::from_subdomain(&subdomain))
     .collect();
   let mut controller = DDNSController::new(store, router, provider, options, declarations).await?;
+  if preview {
+    println!(
+      "Preview: no DNS changes are applied; the persistent database is unchanged. Results describe current observations, not a saved execution plan."
+    );
+  }
   let with_loop = config.get_bool("loop")?;
   let debug = log_level >= LevelFilter::Debug;
   let mut previous: Option<CycleReport> = None;

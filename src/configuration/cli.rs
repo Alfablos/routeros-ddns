@@ -37,8 +37,8 @@ pub struct CLIConfig {
   pub force_credentials: bool,
   #[command(flatten)]
   pub db_config: db::DBConfig,
-  /// Keep polling in read-only mode. Set to `false` for one reconciliation cycle.
-  #[arg(long, value_name = "BOOLEAN")]
+  /// Keep polling. Defaults to false for preview, true without a subcommand.
+  #[arg(long, value_name = "BOOLEAN", global = true)]
   pub r#loop: Option<bool>,
   #[command(subcommand)]
   pub command: Option<Cmd>,
@@ -46,6 +46,9 @@ pub struct CLIConfig {
 
 #[derive(Subcommand, Clone)]
 pub enum Cmd {
+  /// Show proposed DNS changes without changing DNS or the persistent database.
+  #[command(visible_aliases = ["dry-run", "diff"])]
+  Preview,
   /// Dump configuration with credentials redacted to stdout (default) or a file.
   DumpConfig {
     /// The path where to save the JSON configuration

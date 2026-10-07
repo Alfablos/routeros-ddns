@@ -168,6 +168,25 @@ fn explicit_booleans_override_environment_in_both_directions() {
 }
 
 #[test]
+fn preview_runs_once_unless_looping_is_explicitly_requested() {
+  let mut cli = authenticated_cli();
+  cli.command = Some(super::cli::Cmd::Preview);
+  let (config, _) = parse_with_env(&cli, &environment(&[])).unwrap();
+  assert!(!config.get_bool("loop").unwrap());
+
+  let (config, _) = parse_with_env(&cli, &environment(&[("LOOP", "true")])).unwrap();
+  assert!(config.get_bool("loop").unwrap());
+
+  cli.r#loop = Some(false);
+  let (config, _) = parse_with_env(&cli, &environment(&[("LOOP", "true")])).unwrap();
+  assert!(!config.get_bool("loop").unwrap());
+
+  cli.r#loop = Some(true);
+  let (config, _) = parse_with_env(&cli, &environment(&[("LOOP", "false")])).unwrap();
+  assert!(config.get_bool("loop").unwrap());
+}
+
+#[test]
 fn declarations_keep_source_and_omission_until_runtime_merging() {
   let mut cli = authenticated_cli();
   cli.interface_mapping = vec![
