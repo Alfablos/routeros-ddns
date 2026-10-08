@@ -36,7 +36,7 @@ or `nix run github:someuser/trustme -- <command>`) without my explicit consent.
 
 == Development Commands
 
-Run `just` or `just --list` to list recipes. Assume you're running on NixOS before issuing commands.
+Run `just` or `just --list` to list recipes.
 
 <!-- graft:start -->
 == Graft — repo context graph
