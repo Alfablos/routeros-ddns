@@ -1,3 +1,4 @@
+[[routeros-ddns]]
 = RouterOS DDNS
 :doc-guides: docs
 
