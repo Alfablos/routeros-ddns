@@ -39,7 +39,7 @@ Keep the individual layers' responsibilities visible:
 |Clap argument parsing, remote credential permissions or database connectivity.
 
 |`tests/reconciliation.rs`
-|Source merge/provenance, omission and explicit values, validation rejection, failed saves, drift, failure/recovery, restart baselines, retirement, startup/debug/change-only reports, and continued polling and storage updates when output is silent.
+|Source merge/provenance, omission and explicit values, validation rejection, failed saves, drift, failure/recovery, restart baselines, retirement, startup/debug/change-only reports, quiet order-only input changes, visible blocked-reason/recovery/retirement changes, and continued polling and storage updates when output is silent.
 |Whether the concrete HTTP client uses only GET, or whether a real RouterOS response is decoded correctly.
 
 |`tests/storage.rs`
@@ -73,6 +73,11 @@ The database must keep the previous data. When the next cycle cannot read commen
 A separate test rejects the first save of a run, then fails the next comment read. The rejected annotations must stay inactive while an independent CLI declaration still works.
 These checks protect the controller's behavior after a storage error; the storage tests separately check transaction rollback.
 Run both save-failure cases with `cargo test --test reconciliation save_failure_`.
+
+The change-only report tests protect what the operator sees between cycles.
+`reordered_declarations_and_provider_records_keep_reports_equal_and_quiet` reverses the annotations and the two provider records for one name, then restarts on the same store with reversed CLI/environment inputs. The reports and saved declarations must stay equal, normal output must stay empty, and the two records must stay one blocked, ambiguous result.
+The unavailable-address and live-removal tests check that a changed blocked reason, the recovered action and the left-unmanaged explanation reach the output, and that an identical next cycle prints nothing.
+These checks look for names, addresses, reasons and the typed action's text, not line positions or complete sentences.
 
 Test consumer-visible behavior, not SQL text, private field layout, internal forwarding/call order, or exact human-readable wording. For example, an invalid cycle should leave the last accepted snapshot unchanged; a missing provider record should produce a create proposal without any provider mutation; a changed requested comment should produce the right field difference. These survive ordinary internal refactoring and catch plausible operator-visible regressions.
 
@@ -121,7 +126,7 @@ The table maps the removed runner's checks to their Rust coverage. Existing test
 |`merges_each_explicit_field_and_persists_its_source`, `updates_report_each_requested_difference_and_remain_unapplied`, and the preview tests.
 
 |Full startup report, quiet repeats, debug repeats and proposals still unapplied
-|`reports_show_startup_changes_and_debug_without_claiming_proposals_were_applied`.
+|`reports_show_startup_changes_and_debug_without_claiming_proposals_were_applied`; `reordered_declarations_and_provider_records_keep_reports_equal_and_quiet` keeps order-only changes quiet.
 
 |Polling and persistence continue while output is silent
 |`silent_reports_do_not_stop_polling_or_saving_router_observations`; an unrelated interface change is saved without producing a DNS report, then later router/provider changes are detected.

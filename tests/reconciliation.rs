@@ -776,12 +776,30 @@ async fn unavailable_and_missing_addresses_recover_without_stopping_strict_mode_
   assert!(desired(&state, HOME).blocked().is_some());
   assert_eq!(result(&disabled, OTHER).action(), RecordAction::Unchanged);
   assert_eq!(state.declarations().len(), inputs.len());
+  let output = disabled.render(Some(&initial), false);
+  assert!(output.contains(HOME));
+  assert!(output.contains("interface disabled"));
+  assert!(!output.contains(OTHER));
+  let (repeated, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(repeated, disabled);
+  assert!(repeated.render(Some(&disabled), false).is_empty());
 
+  // Only the reason changes: the action stays blocked and the target stays unusable.
   *fixture.router.addresses.lock() = Reply::Value(snapshot(&[("backup", ADDRESS)], &[]));
   let (missing, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&missing, HOME).action(), RecordAction::Blocked);
   assert_eq!(desired(&state, HOME).address(), None);
   assert_eq!(result(&missing, OTHER).action(), RecordAction::Unchanged);
+  let reason = result(&missing, HOME).reason().unwrap();
+  assert_ne!(Some(reason), result(&disabled, HOME).reason());
+  let output = missing.render(Some(&repeated), false);
+  assert!(output.contains(HOME));
+  assert!(output.contains(reason));
+  assert!(!output.contains("interface disabled"));
+  assert!(!output.contains(OTHER));
+  let (repeated, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(repeated, missing);
+  assert!(repeated.render(Some(&missing), false).is_empty());
 
   *fixture.router.addresses.lock() =
     Reply::Value(snapshot(&[("wan", OLD_ADDRESS), ("backup", ADDRESS)], &[]));
@@ -790,6 +808,15 @@ async fn unavailable_and_missing_addresses_recover_without_stopping_strict_mode_
   assert_eq!(desired(&state, HOME).address(), Some(OLD_ADDRESS));
   assert!(desired(&state, HOME).blocked().is_none());
   assert_eq!(result(&recovered, OTHER).action(), RecordAction::Unchanged);
+  let output = recovered.render(Some(&repeated), false);
+  assert!(output.contains(HOME));
+  assert!(output.contains(&RecordAction::Update.to_string()));
+  assert!(output.contains(OLD_ADDRESS));
+  assert!(!output.contains(reason));
+  assert!(!output.contains(OTHER));
+  let (repeated, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(repeated, recovered);
+  assert!(repeated.render(Some(&recovered), false).is_empty());
 }
 
 #[tokio::test]
@@ -1119,6 +1146,17 @@ async fn live_removal_restores_lower_fields_then_leaves_the_last_record_unmanage
       .provider()
       .contains_key(&RecordKey::new("unrelated.example.com", 4))
   );
+  // The operator sees the retirement, why the provider record stays, and that
+  // deletion was not considered.
+  let output = removed.render(Some(&initial), false).to_lowercase();
+  assert!(output.contains(OTHER));
+  assert!(output.contains(&RecordAction::LeftUnmanaged.to_string()));
+  assert!(output.contains("untouched"));
+  assert!(output.contains("deletion"));
+  assert!(output.contains("not implemented"));
+  let (repeated, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(repeated, removed);
+  assert!(repeated.render(Some(&removed), false).is_empty());
 
   fixture.records(vec![DNSRecord::new(
     OTHER,
@@ -1272,16 +1310,9 @@ async fn reports_show_startup_changes_and_debug_without_claiming_proposals_were_
   assert!(debug.contains(OLD_ADDRESS));
   assert!(debug.contains(ADDRESS));
   assert!(debug.contains("unapplied"));
-  assert!(
-    debug
-      .lines()
-      .any(|line| line.starts_with(HOME) && line.contains("update"))
-  );
-  assert!(
-    debug
-      .lines()
-      .any(|line| line.starts_with(OTHER) && line.contains("create"))
-  );
+  for action in [RecordAction::Update, RecordAction::Create] {
+    assert!(debug.contains(&action.to_string()));
+  }
   assert_eq!(result(&repeated, HOME).action(), RecordAction::Update);
   assert_eq!(result(&repeated, OTHER).action(), RecordAction::Create);
 
@@ -1292,6 +1323,72 @@ async fn reports_show_startup_changes_and_debug_without_claiming_proposals_were_
   let output = changed.render(Some(&repeated), false);
   assert!(output.contains(HOME));
   assert!(!output.contains(OTHER));
+}
+
+#[tokio::test]
+async fn reordered_declarations_and_provider_records_keep_reports_equal_and_quiet() {
+  let fixture = Fixture::new().await;
+  let annotations = vec![
+    declaration(
+      HOME,
+      "wan",
+      Source::Annotation,
+      Some(120),
+      None,
+      Some("annotation"),
+      None,
+    ),
+    declaration(
+      OTHER,
+      "wan",
+      Source::Annotation,
+      None,
+      None,
+      Some("other"),
+      None,
+    ),
+  ];
+  // Two provider records for HOME make its observation ambiguous.
+  let records = vec![
+    DNSRecord::new(HOME, ADDRESS, Some(120), None, Some("annotation")),
+    DNSRecord::new(HOME, OLD_ADDRESS, Some(120), None, Some("annotation")),
+    DNSRecord::new(OTHER, ADDRESS, None, None, Some("other")),
+  ];
+  let inputs = vec![
+    declaration(HOME, "wan", Source::CLI, Some(60), None, None, None),
+    declaration(HOME, "wan", Source::Env, None, Some(false), None, None),
+    bare(OTHER, Source::CLI),
+  ];
+  fixture.annotations(annotations.clone());
+  fixture.records(records.clone());
+  let mut controller = fixture
+    .controller(fallback(), inputs.clone())
+    .await
+    .unwrap();
+  let (first, first_state) = fixture.cycle(&mut controller).await;
+  let ambiguous = result(&first, HOME);
+  assert_eq!(ambiguous.action(), RecordAction::Blocked);
+  assert!(ambiguous.reason().unwrap().contains("ambiguous"));
+  assert_eq!(ambiguous.observed().value().unwrap().len(), 2);
+  assert_eq!(result(&first, OTHER).action(), RecordAction::Unchanged);
+  assert!(!first.warnings().is_empty());
+
+  fixture.annotations(annotations.iter().rev().cloned().collect());
+  fixture.records(records.iter().rev().cloned().collect());
+  let (reordered, state) = fixture.cycle(&mut controller).await;
+  assert_eq!(reordered, first);
+  assert_eq!(state.declarations(), first_state.declarations());
+  assert!(reordered.render(Some(&first), false).is_empty());
+
+  // Startup inputs are permuted by a new controller on the same retained store.
+  let mut controller = fixture
+    .controller(fallback(), inputs.iter().rev().cloned().collect())
+    .await
+    .unwrap();
+  let (restarted, state) = fixture.cycle(&mut controller).await;
+  assert_eq!(restarted, first);
+  assert_eq!(state.declarations(), first_state.declarations());
+  assert!(restarted.render(Some(&reordered), false).is_empty());
 }
 
 #[tokio::test]
