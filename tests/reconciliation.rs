@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use routeros_ddns::configuration::Source;
-use routeros_ddns::db::{Store, SurrealStore};
+use routeros_ddns::db::{self, Store, SurrealStore};
 use routeros_ddns::ddns::state::{
-  CurrentState, Declaration, DesiredRecord, RecordKey, RouterSnapshot,
+  CredentialMetadata, CurrentState, Declaration, DesiredRecord, RecordKey, RouterSnapshot,
 };
 use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, DDNSControllerError, FieldValue, RecordAction,
@@ -140,6 +140,48 @@ impl DNSClient for Provider {
   }
   fn proposed_create_ttl(&self) -> Option<u32> {
     Some(1)
+  }
+}
+
+struct SaveFailureStore {
+  inner: Arc<SurrealStore>,
+  reject: Mutex<bool>,
+}
+
+impl SaveFailureStore {
+  fn new(inner: Arc<SurrealStore>) -> Self {
+    Self {
+      inner,
+      reject: Mutex::new(false),
+    }
+  }
+
+  fn reject_saves(&self, reject: bool) {
+    *self.reject.lock() = reject;
+  }
+}
+
+#[async_trait]
+impl Store for SaveFailureStore {
+  async fn load(&self) -> db::Result<CurrentState> {
+    self.inner.load().await
+  }
+
+  async fn save(&self, state: &CurrentState) -> db::Result<()> {
+    if *self.reject.lock() {
+      return Err(db::Error::IncompatibleSchema(
+        "test store rejects saves".into(),
+      ));
+    }
+    self.inner.save(state).await
+  }
+
+  async fn check_credentials(
+    &self,
+    credentials: &CredentialMetadata,
+    force: bool,
+  ) -> db::Result<()> {
+    self.inner.check_credentials(credentials, force).await
   }
 }
 
@@ -897,6 +939,110 @@ async fn invalid_snapshots_never_partially_replace_the_accepted_state() {
 }
 
 #[tokio::test]
+async fn save_failure_keeps_previous_cycle_data() {
+  let fixture = Fixture::new().await;
+  let accepted_annotation =
+    declaration(HOME, "wan", Source::Annotation, Some(300), None, None, None);
+  fixture.annotations(vec![accepted_annotation.clone()]);
+  fixture.records(vec![DNSRecord::new(HOME, ADDRESS, Some(300), None, None)]);
+  let store = Arc::new(SaveFailureStore::new(fixture.store.clone()));
+  let mut controller = DDNSController::new(
+    store.clone(),
+    fixture.router.clone(),
+    fixture.provider.clone(),
+    CycleOptions::default(),
+    Vec::new(),
+  )
+  .await
+  .unwrap();
+
+  let accepted_report = controller.poll(true).await.unwrap();
+  let accepted = fixture.store.load().await.unwrap();
+  let accepted_record = result(&accepted_report, HOME);
+  let key = RecordKey::new(HOME, 4);
+  assert_eq!(accepted_record.action(), RecordAction::Unchanged);
+  assert_eq!(
+    accepted.declarations(),
+    std::slice::from_ref(&accepted_annotation)
+  );
+  assert_eq!(accepted_record.declarations(), accepted.declarations());
+  assert_eq!(accepted_record.desired(), Some(desired(&accepted, HOME)));
+  assert_eq!(desired(&accepted, HOME).ttl(), Some(300));
+  assert_eq!(desired(&accepted, HOME).address(), Some(ADDRESS));
+  assert_eq!(
+    accepted.router().value(),
+    Some(&snapshot(&[("wan", ADDRESS)], &[]))
+  );
+  assert!(accepted.router().error().is_none());
+  assert_eq!(accepted_record.observed(), &accepted.provider()[&key]);
+  let accepted_dns = accepted_record.observed().value().unwrap();
+  assert_eq!(accepted_dns.len(), 1);
+  assert_eq!(accepted_dns[0].address(), ADDRESS);
+  assert_eq!(accepted_dns[0].ttl(), Some(300));
+  assert!(accepted_record.observed().error().is_none());
+
+  fixture.annotations(vec![declaration(
+    HOME,
+    "wan",
+    Source::Annotation,
+    Some(600),
+    None,
+    None,
+    None,
+  )]);
+  fixture.records(vec![DNSRecord::new(
+    HOME,
+    OLD_ADDRESS,
+    Some(600),
+    None,
+    None,
+  )]);
+  *fixture.router.addresses.lock() = Reply::Value(snapshot(&[("wan", OLD_ADDRESS)], &[]));
+  store.reject_saves(true);
+  assert!(matches!(
+    controller.poll(true).await.unwrap_err(),
+    DDNSControllerError::Storage(_)
+  ));
+  assert_eq!(fixture.store.load().await.unwrap(), accepted);
+
+  store.reject_saves(false);
+  *fixture.router.annotations.lock() = Reply::Read("annotations offline");
+  *fixture.router.addresses.lock() = Reply::Read("router addresses offline");
+  *fixture.provider.response.lock() = Err("provider offline");
+  let stale_report = controller.poll(true).await.unwrap();
+  let stale = fixture.store.load().await.unwrap();
+  let stale_record = result(&stale_report, HOME);
+  assert_eq!(stale_record.action(), RecordAction::Blocked);
+  assert!(!stale_report.warnings().is_empty());
+  assert_eq!(stale.declarations(), &[accepted_annotation]);
+  assert_eq!(stale_record.declarations(), stale.declarations());
+  assert_eq!(stale_record.desired(), Some(desired(&stale, HOME)));
+  assert_eq!(desired(&stale, HOME).ttl(), Some(300));
+  assert_eq!(
+    desired(&stale, HOME).sources().get("ttl"),
+    Some(&Source::Annotation)
+  );
+  assert_eq!(desired(&stale, HOME).address(), None);
+  assert!(desired(&stale, HOME).blocked().is_some());
+  assert_eq!(
+    stale.router().value(),
+    Some(&snapshot(&[("wan", ADDRESS)], &[]))
+  );
+  assert!(stale.router().error().is_some());
+  assert_eq!(stale_record.observed(), &stale.provider()[&key]);
+  assert_eq!(
+    stale_record.observed().value(),
+    accepted.provider()[&key].value()
+  );
+  let stale_dns = stale_record.observed().value().unwrap();
+  assert_eq!(stale_dns.len(), 1);
+  assert_eq!(stale_dns[0].address(), ADDRESS);
+  assert_eq!(stale_dns[0].ttl(), Some(300));
+  assert!(stale_record.observed().error().is_some());
+  assert!(stale.unmanaged().is_empty());
+}
+
+#[tokio::test]
 async fn live_removal_restores_lower_fields_then_leaves_the_last_record_unmanaged() {
   let fixture = Fixture::new().await;
   fixture.annotations(vec![
@@ -1231,4 +1377,76 @@ async fn warnings_are_reported_once_and_recovery_is_visible_without_record_chang
   assert!(!recovery.is_empty());
   assert!(!recovery.contains(HOME));
   assert!(recovered.render(Some(&healthy), false).is_empty());
+}
+
+#[tokio::test]
+async fn save_failure_on_first_cycle_does_not_activate_rejected_annotations() {
+  let fixture = Fixture::new().await;
+  let initial = fixture.store.load().await.unwrap();
+  let annotation = declaration(HOME, "wan", Source::Annotation, Some(600), None, None, None);
+  let cli = bare(OTHER, Source::CLI);
+  let home = RecordKey::new(HOME, 4);
+  fixture.annotations(vec![annotation.clone()]);
+  fixture.records(vec![
+    DNSRecord::new(HOME, ADDRESS, Some(600), None, None),
+    DNSRecord::new(OTHER, OLD_ADDRESS, None, None, None),
+  ]);
+  let store = Arc::new(SaveFailureStore::new(fixture.store.clone()));
+  let mut controller = DDNSController::new(
+    store.clone(),
+    fixture.router.clone(),
+    fixture.provider.clone(),
+    CycleOptions::default(),
+    vec![cli.clone()],
+  )
+  .await
+  .unwrap();
+
+  store.reject_saves(true);
+  assert!(matches!(
+    controller.sync().await.unwrap_err(),
+    DDNSControllerError::Storage(_)
+  ));
+  assert_eq!(fixture.store.load().await.unwrap(), initial);
+
+  // A failed first save must not provide annotations for a later failed read.
+  store.reject_saves(false);
+  *fixture.router.annotations.lock() = Reply::Read("annotations offline");
+  let (failed_read, state) = fixture.cycle(&mut controller).await;
+  assert!(!failed_read.warnings().is_empty());
+  assert_eq!(state.declarations(), std::slice::from_ref(&cli));
+  assert_eq!(failed_read.records().len(), 1);
+  assert!(
+    failed_read
+      .records()
+      .iter()
+      .all(|record| record.key() != &home)
+  );
+  assert_eq!(
+    result(&failed_read, OTHER).declarations(),
+    std::slice::from_ref(&cli)
+  );
+  assert_eq!(result(&failed_read, OTHER).action(), RecordAction::Update);
+  assert_eq!(state.desired().len(), 1);
+  assert_eq!(desired(&state, OTHER).address(), Some(ADDRESS));
+  assert!(!state.provider().contains_key(&home));
+  assert!(state.unmanaged().is_empty());
+  assert!(result(&failed_read, OTHER).observed().value().is_some());
+
+  // The same annotation becomes active after its first successful save.
+  fixture.annotations(vec![annotation.clone()]);
+  let (accepted, state) = fixture.cycle(&mut controller).await;
+  assert!(accepted.warnings().is_empty());
+  assert_eq!(state.declarations().len(), 2);
+  assert!(state.declarations().contains(&cli));
+  assert!(state.declarations().contains(&annotation));
+  assert_eq!(result(&accepted, HOME).action(), RecordAction::Unchanged);
+  assert_eq!(result(&accepted, HOME).declarations(), &[annotation]);
+  assert_eq!(desired(&state, HOME).ttl(), Some(600));
+  assert_eq!(
+    desired(&state, HOME).sources().get("ttl"),
+    Some(&Source::Annotation)
+  );
+  assert!(state.provider().get(&home).unwrap().value().is_some());
+  assert!(state.unmanaged().is_empty());
 }

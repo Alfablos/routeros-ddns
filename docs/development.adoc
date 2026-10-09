@@ -39,7 +39,7 @@ Keep the individual layers' responsibilities visible:
 |Clap argument parsing, remote credential permissions or database connectivity.
 
 |`tests/reconciliation.rs`
-|Source merge/provenance, omission and explicit values, validation rejection, drift, failure/recovery, restart baselines, retirement, startup/debug/change-only reports, and continued polling and storage updates when output is silent.
+|Source merge/provenance, omission and explicit values, validation rejection, failed saves, drift, failure/recovery, restart baselines, retirement, startup/debug/change-only reports, and continued polling and storage updates when output is silent.
 |Whether the concrete HTTP client uses only GET, or whether a real RouterOS response is decoded correctly.
 
 |`tests/storage.rs`
@@ -66,6 +66,13 @@ Keep the individual layers' responsibilities visible:
 The distinction between a controlled reader and a controlled HTTP endpoint matters. A reader returning a canned record can prove how the controller reacts, but cannot prove that the real provider implementation does not send a POST. The HTTP and preview tests record requests from the real clients, including when a record is missing, differs, or is no longer managed. They use real isolated SurrealDB stores and do not spawn the binary or a Python runner.
 
 For restart tests, keep the same test database connection/state and construct a new controller. Creating a new empty in-memory database only proves fresh startup, not reopening. A normal production in-memory run remains stateless across process restarts; test retention does not change that promise.
+
+The save-failure tests use a small wrapper around the real in-memory store to reject a selected save.
+After a successful cycle with an annotation TTL of 300, they read a changed TTL of 600 and changed DNS records, then make saving fail.
+The database must keep the previous data. When the next cycle cannot read comments or DNS records, the same controller must retain TTL 300 and the previously saved observations as stale.
+A separate test rejects the first save of a run, then fails the next comment read. The rejected annotations must stay inactive while an independent CLI declaration still works.
+These checks protect the controller's behavior after a storage error; the storage tests separately check transaction rollback.
+Run both save-failure cases with `cargo test --test reconciliation save_failure_`.
 
 Test consumer-visible behavior, not SQL text, private field layout, internal forwarding/call order, or exact human-readable wording. For example, an invalid cycle should leave the last accepted snapshot unchanged; a missing provider record should produce a create proposal without any provider mutation; a changed requested comment should produce the right field difference. These survive ordinary internal refactoring and catch plausible operator-visible regressions.
 
