@@ -1,3 +1,4 @@
+[[routeros-ddns]]
 = RouterOS DDNS
 :doc-guides: docs
 
@@ -8,7 +9,7 @@ image::{doc-guides}/flow.svg[Read-only reconciliation flow]
 [WARNING]
 This is an in-progress refactoring checkpoint, not a production-ready sync tool. It deliberately does **not** write to DNS providers, evaluate or execute deletions, keep change history, migrate old databases, or support IPv6.
 
-RouterOS HTTPS certificate verification is currently disabled; HTTPS alone does not protect against an impersonated router. See xref:{doc-guides}/operator-guide.adoc#transport-security[transport security] before supplying credentials.
+RouterOS verifies HTTPS certificates by default. Plain HTTP requires `--allow-ros-http`; HTTPS without certificate verification requires `--skip-ros-tls-verify`. For a private CA, use `--ros-ca-cert PATH` instead of disabling verification. See xref:{doc-guides}/operator-guide.adoc#routeros-transport-matrix[the transport compatibility matrix].
 
 == How it works
 
@@ -22,12 +23,14 @@ RouterOS HTTPS certificate verification is currently disabled; HTTPS alone does 
 [source,shell]
 ----
 cargo run --package routeros_ddns --bin rosddns -- \
-  --routeros-endpoint http://10.0.100.1:8000 \
+  --routeros-endpoint https://router.example.com \
   --routeros-user admin --routeros-password secret \
   --provider cloudflare \
   --global-credentials "you@example.com:your-api-key" \
   --mapping "ether1:home.example.com<ttl=300;comment=home>"
 ----
+
+Append `preview` to run one read-only comparison without changing the configured persistent database. `dry-run` and `diff` are aliases. Preview uses a temporary copy of saved state and credential fingerprints; it never applies DNS changes. Use `preview --loop=false` to force one cycle if `LOOP=true` is set, or `preview --loop=true` to keep watching. See xref:{doc-guides}/operator-guide.adoc#preview[preview usage and guarantees].
 
 == Documentation
 

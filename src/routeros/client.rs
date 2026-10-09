@@ -5,7 +5,7 @@
 //! See [polling recovery](../../../../operator-guide.html#polling-recovery) and
 //! [transport security](../../../../operator-guide.html#transport-security).
 
-use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH};
+use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH, ROSTransport};
 use crate::ddns::state::{Declaration, RouterSnapshot};
 use crate::ddns::{Interface, RouterReadError, RouterReader, Subdomain};
 use crate::routeros::Error;
@@ -24,8 +24,8 @@ use std::time::Duration;
 
 /// A read-only RouterOS REST client; all requests use GET.
 ///
-/// Inherited security limitation: HTTPS certificate verification is disabled.
-/// This is not fixed by the read-only boundary; use a trusted transport/network.
+/// HTTPS verifies server identity by default. The caller must explicitly select
+/// unverified TLS or plain HTTP; neither is an automatic fallback.
 #[derive(Debug)]
 pub struct ROSClient {
   endpoint: String,
@@ -35,10 +35,14 @@ pub struct ROSClient {
 impl ROSClient {
   /// Builds Basic authentication with a sensitive header and a 30-second timeout.
   ///
-  /// Trims the endpoint's trailing slash; HTTPS endpoints restrict request schemes
-  /// but still accept invalid certificates. No custom redirect or retry policy is
-  /// installed here. Construction performs no requests and does not verify reachability.
-  pub fn new(ros_auth: ROSAuth) -> Result<Self, Error> {
+  /// Validates the endpoint/transport pair and loads any additional PEM CA roots
+  /// before requests. Additional roots preserve normal trust and hostname checks.
+  /// Invalid settings or unreadable/malformed CA files are construction errors.
+  /// HTTPS-only remains enforced on redirects, including in unverified mode.
+  /// Runtime TLS failures follow the normal recoverable read-error path.
+  /// Construction does not connect or verify server reachability.
+  pub fn new(ros_auth: ROSAuth, transport: ROSTransport) -> Result<Self, Error> {
+    transport.validate_endpoint(ros_auth.endpoint())?;
     let endpoint = ros_auth.endpoint().trim_end_matches('/').to_owned();
     let credentials =
       BASE64_STANDARD.encode(format!("{}:{}", ros_auth.username(), ros_auth.password()));
@@ -47,11 +51,33 @@ impl ROSClient {
     auth_header.set_sensitive(true);
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, auth_header);
-    let client = HttpClient::builder()
-      .https_only(endpoint.starts_with("https://"))
-      .danger_accept_invalid_certs(true)
+    let mut builder = HttpClient::builder()
+      .https_only(!matches!(transport, ROSTransport::Http))
       .default_headers(headers)
-      .timeout(Duration::from_secs(30))
+      .timeout(Duration::from_secs(30));
+    match transport {
+      ROSTransport::Verified {
+        ca_cert: Some(path),
+      } => {
+        let pem = std::fs::read(&path).map_err(|error| {
+          Error::TransportConfig(format!("Unable to read --ros-ca-cert: {error}"))
+        })?;
+        let certificates = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| {
+          Error::TransportConfig("--ros-ca-cert must contain valid PEM certificates".into())
+        })?;
+        if certificates.is_empty() {
+          return Err(Error::TransportConfig(
+            "--ros-ca-cert contains no PEM certificates".into(),
+          ));
+        }
+        builder = builder.tls_certs_merge(certificates);
+      }
+      ROSTransport::Unverified => {
+        builder = builder.tls_danger_accept_invalid_certs(true);
+      }
+      ROSTransport::Verified { ca_cert: None } | ROSTransport::Http => {}
+    }
+    let client = builder
       .build()
       .map_err(|error| Error::HTTPClientBuildError(error.to_string()))?;
     Ok(Self { endpoint, client })

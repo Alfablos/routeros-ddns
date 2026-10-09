@@ -5,12 +5,15 @@
 .devenv
 .devenv.flake.nix
 
+*.json
+
 *.drawio
 *.drawio.bkp
 
 *.md
 !README.md
-!README.adoc
+!AGENTS.md
+!COLLABORATION_GUIDELINES.md
 
 Caddyfile
 markdown.html
@@ -23,5 +26,3 @@ node_modules/
 *.html
 docs/generated
 
-# scripts
-scripts

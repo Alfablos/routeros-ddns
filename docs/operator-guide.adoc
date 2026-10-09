@@ -5,7 +5,7 @@ This guide describes the current application: a read-only polling reconciler for
 
 See xref:index.adoc[the documentation index] for navigation and xref:development.adoc#documentation[the contributor guide] for the documentation build. Run `just docs` inside `nix develop`: guides are rendered under `docs/`, and generated Rustdoc lives under `docs/generated/`. The links below use that local layout, not a separately hosted service.
 
-CAUTION: Only Cloudflare, IPv4, and one usable address per interface are supported. Create, update, and delete proposals are not provider writes. No option enables a hidden mutating mode. Also read <<transport-security>> before supplying credentials: RouterOS certificate verification is currently disabled.
+CAUTION: Only Cloudflare, IPv4, and one usable address per interface are supported. Create, update, and delete proposals are not provider writes. No option enables a hidden mutating mode. Read <<transport-security>> before supplying credentials: RouterOS verifies HTTPS by default, and insecure connections require explicit permission.
 
 == Running
 
@@ -25,10 +25,35 @@ cargo run --package routeros_ddns --bin rosddns -- <options> dump-config
 
 The binary is `rosddns`. Resolve Cargo's build directory with `cargo metadata --format-version 1 --no-deps | jq -r '.target_directory'`; the binary is then under `debug/rosddns` or `release/rosddns`. Examples use documentation-only names, addresses and credential placeholders. Replace placeholders locally; do not paste actual secrets into shared tickets, shell transcripts or reports.
 
+[#preview]
+== Preview without changing stored state
+
+Use `preview` to see what the current configuration and observations would produce. `dry-run` and `diff` are aliases for the same command. All three use the normal validation, source merging, provider reads and comparison code.
+
+[source,shell]
+----
+# Preview once, even if the environment contains LOOP=true
+cargo run --package routeros_ddns --bin rosddns -- <options> preview --loop=false
+
+# Keep previewing until interrupted
+cargo run --package routeros_ddns --bin rosddns -- <options> preview --loop=true
+
+# After reviewing the preview, start the normal command
+cargo run --package routeros_ddns --bin rosddns -- <same-options>
+----
+
+Preview runs once by default. An explicit `LOOP=true` or `--loop=true` enables polling; the CLI value wins over the environment. Put application options before the subcommand. `--loop` is the exception: it works before or after it.
+
+Preview never changes DNS or the configured persistent database. With external storage, it reads the saved state and credential fingerprints into a separate in-memory database. Polls update only that copy, which disappears when the process exits. Preview does not create a missing namespace/database, initialize an empty source, or repair an incompatible schema. Connection, login and schema errors still fail startup.
+
+The usual credential check still applies. `--force-credentials` can accept replacement credentials for the preview's copy, but it does not change the original fingerprints. A later normal run must still confirm the replacement.
+
+The report describes what was observed during that preview. It is not a saved plan, and another run may see different inputs or DNS records. Preview never switches itself into a writing mode. The normal command currently also leaves DNS unchanged, but saves accepted snapshots to its configured database; there is no DNS-writing command in this release.
+
 [#configuration-sources]
 == Configuration sources
 
-Ordinary configuration is assembled from built-in defaults, then environment variables, then explicitly supplied CLI values. For example, `ROUTEROS_USER=reader` replaces the default `admin`, and `--routeros-user another-reader` replaces the environment value. An omitted CLI option does not erase the environment value. Defaults include an empty RouterOS password, annotations enabled, INFO logging, looping enabled, strict mode enabled, priority fallback enabled, and implicit internal storage. There is no default RouterOS endpoint or DNS-provider selection: supply the endpoint and select `cloudflare`, as well as provider authentication.
+Ordinary configuration is assembled from built-in defaults, then environment variables, then explicitly supplied CLI values. For example, `ROUTEROS_USER=reader` replaces the default `admin`, and `--routeros-user another-reader` replaces the environment value. An omitted CLI option does not erase the environment value. Defaults include an empty RouterOS password, annotations enabled, INFO logging, looping enabled except for preview, strict mode enabled, priority fallback enabled, and implicit internal storage. There is no default RouterOS endpoint or DNS-provider selection: supply the endpoint and select `cloudflare`, as well as provider authentication.
 
 Record declarations are deliberately different. `INTERFACE_MAPPING` and repeatable `--interface-mapping` values are parsed into separate environment and CLI declarations, not a single overwritten mapping. RouterOS annotations are a third declaration source read during polling. Keeping each declaration means the application can explain which source supplied each requested field and can reveal a lower-priority field later if a higher-priority declaration stops supplying it. An annotation cannot change general settings such as the database endpoint, credentials or logging level.
 
@@ -272,10 +297,12 @@ For example: zone `example.com` initially uses token A, is removed from configur
 
 Use `--force-credentials` only after checking that replacement credentials belong with the stored provider/account state. Force updates credential metadata while keeping declarations, desired state and observations; it is not a reset, a provider-write permission, a schema bypass or a guarantee that new credentials have adequate access. It cannot fix missing credentials, invalid client configuration or an incompatible database. See link:generated/routeros_ddns/ddns/state/struct.CredentialMetadata.html[`CredentialMetadata`], link:generated/routeros_ddns/db/struct.SurrealStore.html#method.check_credentials[`SurrealStore::check_credentials`], and xref:architecture.adoc#startup[startup ordering].
 
+In <<preview>>, force changes only the temporary copy. The configured persistent database remains unchanged.
+
 [#reports]
 == Reading reconciliation reports
 
-The first accepted cycle prints a full report. At debug or trace logging, every accepted cycle prints a full report. Otherwise output is change-only, while reads and persistence continue. Quiet output is therefore not evidence that polling stopped or that an unapplied proposal was executed.
+The first accepted cycle prints a full report. At debug or trace logging, every accepted cycle prints a full report. Otherwise output is change-only, while reads and snapshot saves continue. Preview saves only to its temporary in-memory copy. Quiet output is therefore not evidence that polling stopped or that an unapplied proposal was executed.
 
 [cols="2,4",options="header"]
 |===
@@ -327,20 +354,61 @@ cargo run --package routeros_ddns --bin rosddns -- <options> dump-config --path 
 # -o is the short form of --path
 ----
 
-The command emits pretty JSON to stdout or the selected file. It runs ordinary configuration/declaration parsing and provider credential parsing, so those errors can still stop it. It then exits *before* database inference/validation and connection, client construction, the credential-continuity gate, controller construction, or RouterOS annotation/address and provider reads. Consequently it is not a dry-run reconciliation, does not show merged annotation desired state, and is not proof that normal startup will succeed. An implicit database type may still appear as `internal-default`, and a conflicting explicit-internal/external-option combination can be dumped even though normal startup rejects it.
+The command emits pretty JSON to stdout or the selected file. It runs ordinary configuration/declaration parsing, provider credential parsing and the RouterOS transport compatibility check, so those errors can still stop it. It then exits *before* loading a RouterOS CA file, database inference/validation and connection, client construction, the credential-continuity gate, controller construction, or RouterOS annotation/address and provider reads. Consequently it is not a dry-run reconciliation, does not show merged annotation desired state, and is not proof that normal startup will succeed. An implicit database type may still appear as `internal-default`, and a conflicting explicit-internal/external-option combination can be dumped even though normal startup rejects it.
 
 Redaction replaces password/token/secret/key fields and the provider `zones` credential map with `[REDACTED]`. Parsed endpoint URLs have userinfo, query and fragment removed. This protects the recognized configuration representation, not arbitrary prose, shell history, malformed endpoint strings that cannot be parsed as URLs, or secrets embedded in other non-secret fields such as paths/usernames. Review a dump before sharing it. A written dump is an inspection artifact, not a supported configuration-file input. See link:generated/routeros_ddns/configuration/cli/enum.Cmd.html[`Cmd::DumpConfig`] and xref:architecture.adoc#startup[the early-exit startup boundary].
 
 [#transport-security]
 == Transport security, endpoints and timeouts
 
-WARNING: The RouterOS client currently uses `danger_accept_invalid_certs(true)`. HTTPS therefore does *not* establish verified RouterOS server identity: invalid/self-signed certificates are accepted. Fixing this is deferred in https://antoniogalanti.atlassian.net/browse/RD-18[RD-18], not delivered by the current reconciliation phase. Do not describe the present transport as production-ready TLS.
+RouterOS uses HTTP Basic authentication and GETs `/rest/interface` and `/rest/ip/address` relative to the supplied endpoint. Supply an absolute HTTP(S) server base URL with a host, for example `https://router.example.invalid`, not a base already ending in `/rest`. Trailing slashes are trimmed.
 
-RouterOS uses HTTP Basic authentication and GETs `/rest/interface` and `/rest/ip/address` relative to the supplied endpoint. Supply the server base URL, for example `https://router.example.invalid`, not a base already ending in `/rest`. Trailing slashes are trimmed. The RouterOS builder sets HTTPS-only when the configured endpoint begins with `https://`, but does not supply the Cloudflare client's stricter endpoint validation or disable redirects explicitly. Do not assume credential-bearing endpoint components, query/fragment components or redirect behavior have the same guarantees as the provider client. Keep endpoint values simple and use a controlled network; plaintext HTTP exposes credentials to network observers.
+HTTPS verifies the certificate's trust, validity period and hostname by default. An IP-address endpoint must match an IP address in the certificate's subject alternative names. Neither certificate failures nor redirects cause a fallback from HTTPS to HTTP.
 
-Cloudflare defaults to `https://api.cloudflare.com/client/v4/`. `--dns-endpoint`/`DNS_ENDPOINT` overrides that HTTP(S) base URL, chiefly for controlled fixtures. It must have a host and no embedded username/password, query or fragment; a base path is allowed. The client appends a slash and resolves `zones` under that base. It disables redirects and uses normal certificate verification rather than RouterOS's bypass. An HTTP override is accepted but forfeits encryption for provider credentials; never point an override at an untrusted service.
+[#routeros-transport-matrix]
+=== RouterOS flag compatibility
 
-Both HTTP clients have a 30-second request timeout. This is not a 30-second whole-cycle deadline: multiple record/page requests and storage operations can extend a cycle. There is no timeout CLI option and no custom HTTP retry/backoff. External DB transport is separately selected with `ws://`/`wss://`; the RouterOS certificate bypass is not a general statement about that DB connection. Read-only provider behavior limits mutations, not credential disclosure or query-volume risks. See link:generated/routeros_ddns/routeros/client/struct.ROSClient.html#method.new[`ROSClient::new`], xref:architecture.adoc#provider-reads[provider client construction and reads], and <<limitations>>.
+These are the *only* valid combinations. The table describes enabled flags; an explicit `=false` means disabled.
+
+[cols="1,2,3",options="header"]
+|===
+|Endpoint |Transport flags |Behavior
+|HTTPS |None |Verify using normal system trust roots.
+|HTTPS |`--ros-ca-cert PATH` only |Verify using normal trust roots plus the supplied PEM CA certificate(s). Hostname checks remain enabled.
+|HTTPS |`--skip-ros-tls-verify` only |Keep TLS encryption, but do not verify the server certificate. Warn once at startup.
+|HTTP |`--allow-ros-http` only |Permit plain HTTP. Warn once at startup.
+|===
+
+Every other combination is a fatal configuration error, in both strict and non-strict mode. This includes a CA together with skipped verification, TLS options with HTTP, and `--allow-ros-http` with HTTPS. Missing HTTP permission is also an error. Startup stops with a non-zero exit status before any RouterOS request; it does not ignore an option or retry an invalid combination.
+
+The check runs after CLI/environment merging. Environment names are `ROUTEROS_CA_CERT`, `ROUTEROS_SKIP_TLS_VERIFY`, and `ROUTEROS_ALLOW_HTTP`; the two booleans default to false. A bare boolean flag means true; use `--skip-ros-tls-verify=false` or `--allow-ros-http=false` to override an environment value. Explicit CLI boolean values require `=`. Unset an inherited CA path before choosing skipped verification or HTTP; an empty path is an error, not a way to clear it.
+
+An empty or whitespace-only `ROUTEROS_CA_CERT` is invalid even if a CLI path would replace it. Remove the environment variable instead of setting it to an empty value.
+
+Warnings go to stderr once per process startup, including when the log level is `off`. Skipping verification lets an attacker impersonate the router. Plain HTTP also lets a network observer read the username, password and responses. These options affect RouterOS only, never Cloudflare or the external database.
+
+=== Trusting a private CA
+
+Obtain the CA certificate through a trusted channel and save it as a PEM file. Supply the *public certificate*, not the CA's private key. For example:
+
+[source,shell]
+----
+rosddns <other-options> \
+  --routeros-endpoint https://router.example.invalid \
+  --ros-ca-cert /etc/rosddns/router-ca.pem preview
+----
+
+The file may contain multiple PEM certificates. The application adds them to the normal trust roots; it does not modify the machine's trust store. An unreadable file, an invalid certificate, or a file containing no certificates stops startup. The file is loaded once when constructing the client; restart after changing it.
+
+When replacing the router's certificate, retain the correct hostname/IP names and a trusted issuing CA. For a CA change, distribute the new CA certificate first, restart the application with the updated CA file, then replace the router certificate. Remove old CA trust when it is no longer needed. Connections already established are not reverified on every HTTP request; the new certificate is checked on new TLS connections.
+
+If TLS fails, check the endpoint name, certificate names, validity dates, system clock and issuing CA. Do not solve a hostname mismatch by adding an unrelated CA. `--skip-ros-tls-verify` is an explicit insecure exception, not automatic recovery. Read-time TLS failures use the normal polling failure path: cached observations remain stale, old addresses are not reused as current targets, and a later poll can recover. This differs from an invalid flag combination or CA file, which stops startup.
+
+=== Provider and database connections
+
+Cloudflare defaults to `https://api.cloudflare.com/client/v4/`. `--dns-endpoint`/`DNS_ENDPOINT` overrides that HTTP(S) base URL, chiefly for controlled fixtures. It must have a host and no embedded username/password, query or fragment; a base path is allowed. The client appends a slash and resolves `zones` under that base. It disables redirects and uses normal certificate verification. An HTTP override is still accepted and forfeits encryption for provider credentials; never point an override at an untrusted service. Provider-specific transport permission flags are separate planned work and are not implemented by RD-18.
+
+Both HTTP clients have a 30-second request timeout. This is not a 30-second whole-cycle deadline: multiple record/page requests and storage operations can extend a cycle. There is no timeout CLI option and no custom HTTP retry/backoff. External DB transport is separately selected with `ws://`/`wss://`. Read-only provider behavior limits mutations, not credential disclosure or query-volume risks. See link:generated/routeros_ddns/routeros/enum.ROSTransport.html[`ROSTransport`], link:generated/routeros_ddns/routeros/client/struct.ROSClient.html#method.new[`ROSClient::new`], and <<limitations>>.
 
 [#environment-reference]
 == Environment reference
@@ -354,6 +422,9 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`ROUTEROS_ENDPOINT` |RouterOS server base URL |Required for a normal run; no default.
 |`ROUTEROS_USER` |Basic-auth username |`admin`.
 |`ROUTEROS_PASSWORD` |Basic-auth password |Empty string.
+|`ROUTEROS_ALLOW_HTTP` |Boolean; permit plain HTTP |`false`; only valid with an HTTP endpoint and no TLS options.
+|`ROUTEROS_SKIP_TLS_VERIFY` |Boolean; skip certificate verification |`false`; HTTPS only, incompatible with a CA path.
+|`ROUTEROS_CA_CERT` |Path to additional PEM CA certificates |Unset; HTTPS only, incompatible with either insecure option.
 |`IGNORE_ANNOTATIONS` |Boolean; true disables annotations |`false` (annotations enabled).
 |`DNS_PROVIDER` |Provider name |Supply `cloudflare`; no implicit provider selection.
 |`DNS_ENDPOINT` |Cloudflare HTTP(S) API base URL |Cloudflare v4 URL in <<transport-security>>.
@@ -377,7 +448,7 @@ There is no `FORCE_CREDENTIALS` environment equivalent: confirmation uses the CL
 [#cli-reference]
 == Command-line reference and compatibility aliases
 
-The canonical mapping option is `--interface-mapping`, not `--mapping`; the latter remains an alias. The table includes compatibility aliases, including the historical misspelling `--database-passord`. Prefer canonical names in new service definitions. Use `--help` for top-level syntax and `dump-config --help` for that subcommand. Ordinary CLI values override corresponding environment values; declaration and token-map exceptions are explained above.
+The canonical mapping option is `--interface-mapping`, not `--mapping`; the latter remains an alias. The table includes compatibility aliases, including the historical misspelling `--database-passord`. Prefer canonical names in new service definitions. Use `--help` for top-level syntax, `preview --help` for preview, and `dump-config --help` for configuration inspection. Ordinary CLI values override corresponding environment values; declaration and token-map exceptions are explained above.
 
 [cols="2,3,3",options="header"]
 |===
@@ -385,6 +456,9 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--routeros-endpoint` |Server base URL; no default |`--ros-endpoint`.
 |`--routeros-user` |String; `admin` |`--routeros-username`, `--ros-user`, `--ros-username`.
 |`--routeros-password` |String; empty |`--routeros-pass`, `--ros-pass`, `--ros-password`.
+|`--allow-ros-http` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. HTTP only; see <<routeros-transport-matrix>>.
+|`--skip-ros-tls-verify` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. HTTPS only, no custom CA.
+|`--ros-ca-cert` |PEM certificate path |Adds RouterOS trust roots without disabling hostname checks; HTTPS only.
 |`--ignore-annotations` |Boolean; false |`--no-annotations`; supply an explicit value, e.g. `--ignore-annotations=true`.
 |`--provider` |`cloudflare`; supply explicitly |`-p`, `--dns-provider`.
 |`--dns-endpoint` |HTTP(S) base URL |No compatibility alias.
@@ -394,7 +468,7 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--strict` |Boolean; true |Optional value; bare flag means true. Use `--strict=false` to disable.
 |`--priority-fallback` |Boolean; true |Optional value; bare flag means true.
 |`--force-credentials` |Presence flag; false |No value and no environment equivalent; confirms continuity, not provider mutation.
-|`--loop` |Boolean; true |Value required; `--loop=false` runs one cycle.
+|`--loop` |Boolean; false for preview, true otherwise |Value required; `--loop=false` runs one cycle. Works before or after the subcommand.
 |`--log-level` |Log level; INFO |`-v`, `--verbosity`; `-v debug`, not a repeatable verbosity counter.
 |`--db-type` |`internal`, `external`; compatibility `internal-default` |`--database-type`; `internal-default` keeps implicit-default external inference rather than asserting internal storage.
 |`--db-endpoint` |`ws://` or `wss://` URL |`--database-endpoint`.
@@ -408,6 +482,8 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 
 The `dump-config` subcommand accepts `--path PATH` or `-o PATH`; without it JSON goes to stdout. It has no `--output` alias. Put application options before the subcommand, as in <<dump-config>>. See link:generated/routeros_ddns/configuration/cli/struct.CLIConfig.html[`CLIConfig`], link:generated/routeros_ddns/routeros/struct.RouterOSCliConfig.html[`RouterOSCliConfig`], and link:generated/routeros_ddns/db/struct.DBConfig.html[`DBConfig`].
 
+The `preview` subcommand has aliases `dry-run` and `diff`. They have identical behavior and accept `--loop`. See <<preview>> for examples and the database-isolation rules.
+
 [#limitations]
 == Deliberate current limits and deferred work
 
@@ -418,6 +494,6 @@ This phase implements real reads, declaration/desired/observed separation, curre
 * Provider-owned rate limiting, bounded retries/backoff or special 429 handling. Polling recovery is the current mechanism.
 * Database migration/reset, alternate storage backends, or concurrent writers to one application database.
 * IPv6, multiple addresses per interface, interface failover, or additional DNS providers.
-* The verified RouterOS TLS configuration work tracked by RD-18, or any general production-readiness claim.
+* Automatic certificate provisioning or renewal, provider-specific transport permission flags, or any general production-readiness claim.
 
 These are explicit boundaries, not features implied by a stored field, a proposed action, or a ticket's existence. See xref:architecture.adoc#current-scope[current scope] and xref:architecture.adoc#decisions[decision rationale] for how the first-phase implementation fits the longer-term direction.

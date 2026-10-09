@@ -1,0 +1,81 @@
+= Repository Guidelines
+
+== Project Overview
+
+xref:./README.adoc#routeros_ddns[`routeros_ddns`] (Rust edition 2024) is an async DDNS updater that syncs MikroTik RouterOS interface IP addresses to Cloudflare A records. Desired subdomains come from xref:./docs/architecture.adoc#declarations[CLI flags, env vars, or `@ddns(...)` annotations] inside RouterOS interface comments. State is persisted in SurrealDB (in-memory or external) with multiple authentication variants. Runs as a one-shot sync (`sync()`) or a 5s polling loop with a SurrealDB live-query watcher (`loop()`). Can run anywhere, including MikroTik routerboards with container support. Per README.adoc: heavy refactoring in progress, not production-ready.
+
+== Development Environment
+
+* **use the maintained project environment**
+* **make missing dependencies visible**
+* **permit temporary diagnostic tools without turning them into project dependencies**
+
+Use the development shell defined in `flake.nix` for project commands.
+The `.envrc` loads it through direnv. If it is not active, run
+`nix develop --inputs-from . --command <command>` from the repository root
+(with `--inputs-from .` you're using the project's locked nixpkgs).
+
+If a required command is missing inside the devShell, report the missing
+tool and explain whether it belongs in the project's development dependencies.
+_Discuss the addition before changing the shell_. **Do not hide the missing
+dependency** by substituting an ad-hoc `nix shell` or `nix run` invocation.
+
+For a temporary diagnostic unrelated to the project's dependencies, an
+ad-hoc nixpkgs tool is allowed, for example, facing a DNS resolution error
+while working on an unrelated project, you are allowed to run commands
+like `nix shell nixpkgs#busybox --command nslookup <hostname>`.
+State the tool and purpose before running it.
+For example, a DNS lookup used to investigate a connectivity failure does
+not by itself justify adding a DNS utility to the devShell.
+
+Use the project flake for its development environment and official nixpkgs
+for temporary tools. Do not execute other flakes through `nix develop`,
+`nix shell` or `nix run`. *Never** run installables or create shells
+from installables that are not nixpkgs (E.g.: `nix shell github:someuser/trustme --command <command>`
+or `nix run github:someuser/trustme -- <command>`) without my explicit consent.
+
+== Development Commands
+
+Run `just` or `just --list` to list recipes.
+
+<!-- graft:start -->
+== Graft — repo context graph
+
+This repo is indexed in `graft/`: small linked markdown nodes that explain each
+system and carry exact file:line spans, kept in sync with the code through git.
+
+For ANY task here — understanding how something works, finding where code lives,
+or scoping a change — get context from the graph before grepping or opening
+source files. Re-ask freely (it's cheap) and reuse literal identifiers you
+already have (symbol, error string, file name) as the query. New to this repo?
+Run `graft map` first — a token-budgeted orientation (dir clusters, hubs,
+hotspots), no LLM, no key.
+
+- Run `graft ask "<your question>" --source` → ranked nodes with the relevant
+  code spans inlined (each hit's ≤8-line crux by default; `--full` for whole
+  definitions when the crux isn't enough). Match the tool to the task shape:
+  for understanding or editing, the top node IS the answer — cite its
+  `covers:` file:line spans and edit straight from `--source`. For
+  exhaustive tasks ("every occurrence / every caller of this pattern"), ranked
+  results are top-N, not complete — run `graft grep "<literal>"` instead
+  (exhaustive over indexed files, grouped by enclosing symbol), falling back
+  to raw `grep -rn` only for unindexed files.
+- `graft skeleton <file>` → every definition's signature + span, ~10× cheaper
+  than reading the file; use it to skim an API surface.
+- `graft callers <symbol>` gives precomputed, exact edges — who calls this.
+  Add `--direction out` for what it calls, or `--depth N` to walk
+  transitively for the full blast radius. For structural questions, skip
+  ranking and use this directly.
+- Or browse: `graft/INDEX.md` lists every node; follow the links.
+- Monorepos and folders of multiple repos rank fairly across sub-projects —
+  hits carry `[scope/]` labels naming which one they're from. Narrow with
+  `graft ask "<task>" --in <scope>/` once you know where you're working.
+
+If a returned span is truncated ("+N more lines"), open the file at that exact
+range before finalizing. Only open source files when a node genuinely lacks a
+needed detail, and then at the exact file:line the node points to — never
+re-read whole files.
+
+After big code changes, refresh the graph with `graft build` (deterministic,
+no API key, $0).
+<!-- graft:end -->

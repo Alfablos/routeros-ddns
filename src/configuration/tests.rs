@@ -12,6 +12,9 @@ fn cli() -> CLIConfig {
       routeros_user: None,
       routeros_password: None,
       ignore_annotations: None,
+      allow_ros_http: None,
+      skip_ros_tls_verify: None,
+      ros_ca_cert: None,
     },
     provider: None,
     dns_endpoint: None,
@@ -53,6 +56,7 @@ fn environment<'a>(
       .iter()
       .find(|(name, _)| *name == key)
       .map(|(_, value)| (*value).to_owned())
+      .or_else(|| (key == "ROUTEROS_ENDPOINT").then(|| "https://router.example.com".into()))
       .ok_or(VarError::NotPresent)
   }
 }
@@ -71,6 +75,331 @@ fn assert_message<T>(result: Result<T>, subjects: &[&str]) {
   for subject in subjects {
     assert!(error.contains(subject), "missing {subject:?} in {error:?}");
   }
+}
+
+#[test]
+fn routeros_http_without_permission_is_rejected_regardless_of_strict_mode() {
+  for strict in ["true", "false"] {
+    assert_message(
+      parse_with_env(
+        &authenticated_cli(),
+        &environment(&[
+          ("ROUTEROS_ENDPOINT", "http://router.example.com"),
+          ("STRICT", strict),
+        ]),
+      ),
+      &["http", "allow-ros-http"],
+    );
+  }
+}
+#[test]
+fn routeros_transport_matrix_is_validated_after_source_merging() {
+  use crate::routeros::ROSTransport;
+
+  for strict in ["true", "false"] {
+    for scheme in ["https", "http"] {
+      for allow_http in [false, true] {
+        for skip_tls_verify in [false, true] {
+          for ca_cert in [false, true] {
+            let endpoint = format!("{scheme}://router.example.com");
+            let mut values = vec![
+              ("ROUTEROS_ENDPOINT", endpoint.as_str()),
+              ("STRICT", strict),
+              (
+                "ROUTEROS_ALLOW_HTTP",
+                if allow_http { "true" } else { "false" },
+              ),
+              (
+                "ROUTEROS_SKIP_TLS_VERIFY",
+                if skip_tls_verify { "true" } else { "false" },
+              ),
+            ];
+            if ca_cert {
+              values.push(("ROUTEROS_CA_CERT", "router-ca.pem"));
+            }
+            let result = parse_with_env(&authenticated_cli(), &environment(&values));
+            let valid = matches!(
+              (scheme, allow_http, skip_tls_verify, ca_cert),
+              ("https", false, false, false)
+                | ("https", false, false, true)
+                | ("https", false, true, false)
+                | ("http", true, false, false)
+            );
+            if valid {
+              let (config, _) = result.unwrap();
+              match ROSTransport::from_config(&config).unwrap() {
+                ROSTransport::Verified { ca_cert: path } => {
+                  assert_eq!(scheme, "https");
+                  assert!(!skip_tls_verify);
+                  assert_eq!(path, ca_cert.then(|| "router-ca.pem".into()));
+                }
+                ROSTransport::Unverified => assert!(skip_tls_verify),
+                ROSTransport::Http => assert_eq!(scheme, "http"),
+              }
+            } else {
+              assert!(
+                result.is_err(),
+                "accepted {scheme}, allow_http={allow_http}, skip_tls_verify={skip_tls_verify}, ca_cert={ca_cert}, strict={strict}"
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn routeros_transport_conflicts_across_cli_and_environment_are_fatal() {
+  for strict in [true, false] {
+    let mut cli = authenticated_cli();
+    cli.strict = Some(strict);
+    cli.ros_config.ros_ca_cert = Some("cli-ca.pem".into());
+    assert_message(
+      parse_with_env(&cli, &environment(&[("ROUTEROS_SKIP_TLS_VERIFY", "true")])),
+      &["skip-ros-tls-verify", "ros-ca-cert"],
+    );
+    cli.ros_config.ros_ca_cert = None;
+    cli.ros_config.skip_ros_tls_verify = Some(true);
+    assert_message(
+      parse_with_env(&cli, &environment(&[("ROUTEROS_CA_CERT", "env-ca.pem")])),
+      &["skip-ros-tls-verify", "ros-ca-cert"],
+    );
+    cli.ros_config.skip_ros_tls_verify = None;
+    cli.ros_config.allow_ros_http = Some(true);
+    for (key, value, option) in [
+      ("ROUTEROS_SKIP_TLS_VERIFY", "true", "skip-ros-tls-verify"),
+      ("ROUTEROS_CA_CERT", "env-ca.pem", "ros-ca-cert"),
+    ] {
+      assert_message(
+        parse_with_env(
+          &cli,
+          &environment(&[
+            ("ROUTEROS_ENDPOINT", "http://router.example.com"),
+            (key, value),
+          ]),
+        ),
+        &["allow-ros-http", option],
+      );
+    }
+  }
+}
+
+#[test]
+fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
+  use crate::routeros::ROSTransport;
+
+  let mut cli = authenticated_cli();
+  let values = [("ROUTEROS_SKIP_TLS_VERIFY", "true")];
+  let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
+  assert!(matches!(
+    ROSTransport::from_config(&config).unwrap(),
+    ROSTransport::Unverified
+  ));
+  cli.ros_config.skip_ros_tls_verify = Some(false);
+  let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
+  assert!(matches!(
+    ROSTransport::from_config(&config).unwrap(),
+    ROSTransport::Verified { ca_cert: None }
+  ));
+
+  let values = [
+    ("ROUTEROS_ENDPOINT", "http://router.example.com"),
+    ("ROUTEROS_ALLOW_HTTP", "true"),
+  ];
+  let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
+  assert!(matches!(
+    ROSTransport::from_config(&config).unwrap(),
+    ROSTransport::Http
+  ));
+  cli.ros_config.allow_ros_http = Some(false);
+  assert_message(
+    parse_with_env(&cli, &environment(&values)),
+    &["allow-ros-http"],
+  );
+
+  cli.ros_config.allow_ros_http = None;
+  cli.ros_config.ros_ca_cert = Some("cli-ca.pem".into());
+  let (config, _) =
+    parse_with_env(&cli, &environment(&[("ROUTEROS_CA_CERT", "env-ca.pem")])).unwrap();
+  assert!(
+    matches!(ROSTransport::from_config(&config).unwrap(), ROSTransport::Verified { ca_cert: Some(path) } if path == std::path::Path::new("cli-ca.pem"))
+  );
+}
+
+#[test]
+fn routeros_transport_rejects_invalid_booleans_urls_and_empty_ca_paths() {
+  for key in ["ROUTEROS_ALLOW_HTTP", "ROUTEROS_SKIP_TLS_VERIFY"] {
+    for value in ["yes", "1", "", "TRUE"] {
+      let mut cli = authenticated_cli();
+      cli.ros_config.allow_ros_http = Some(false);
+      cli.ros_config.skip_ros_tls_verify = Some(false);
+      assert_message(
+        parse_with_env(&cli, &environment(&[(key, value)])),
+        &[&key.to_lowercase(), "bool"],
+      );
+    }
+  }
+  for endpoint in [
+    "",
+    "router.example.com",
+    "/rest",
+    "ftp://router.example.com",
+    "https://",
+    "http://:80",
+    "mailto:router@example.com",
+  ] {
+    assert_message(
+      parse_with_env(
+        &authenticated_cli(),
+        &environment(&[("ROUTEROS_ENDPOINT", endpoint)]),
+      ),
+      &["routeros_endpoint", "http", "host"],
+    );
+  }
+  for path in ["", "   "] {
+    assert_message(
+      parse_with_env(
+        &authenticated_cli(),
+        &environment(&[("ROUTEROS_CA_CERT", path)]),
+      ),
+      &["ros-ca-cert", "empty"],
+    );
+    let mut cli = authenticated_cli();
+    cli.ros_config.ros_ca_cert = Some(path.into());
+    assert_message(
+      parse_with_env(&cli, &environment(&[])),
+      &["ros-ca-cert", "empty"],
+    );
+  }
+}
+
+#[test]
+fn routeros_invalid_environment_ca_cannot_be_hidden_by_cli() {
+  for strict in [true, false] {
+    for path in ["", "   "] {
+      let mut cli = authenticated_cli();
+      cli.strict = Some(strict);
+      cli.ros_config.ros_ca_cert = Some("valid-cli-ca.pem".into());
+      assert!(parse_with_env(&cli, &environment(&[("ROUTEROS_CA_CERT", path)])).is_err());
+    }
+  }
+}
+
+#[test]
+fn routeros_cli_transport_flags_accept_bare_and_explicit_false_values() {
+  use clap::Parser;
+
+  let omitted = CLIConfig::try_parse_from(["ddns"]).unwrap();
+  assert_eq!(omitted.ros_config.allow_ros_http, None);
+  assert_eq!(omitted.ros_config.skip_ros_tls_verify, None);
+  for (suffix, expected) in [("", true), ("=true", true), ("=false", false)] {
+    let allow = format!("--allow-ros-http{suffix}");
+    let parsed = CLIConfig::try_parse_from(["ddns", allow.as_str(), "preview"]).unwrap();
+    assert_eq!(parsed.ros_config.allow_ros_http, Some(expected));
+    let skip = format!("--skip-ros-tls-verify{suffix}");
+    let parsed = CLIConfig::try_parse_from(["ddns", skip.as_str(), "preview"]).unwrap();
+    assert_eq!(parsed.ros_config.skip_ros_tls_verify, Some(expected));
+  }
+  let parsed = CLIConfig::try_parse_from(["ddns", "--ros-ca-cert", "router-ca.pem"]).unwrap();
+  assert_eq!(
+    parsed.ros_config.ros_ca_cert.as_deref(),
+    Some("router-ca.pem")
+  );
+  for flag in ["--allow-ros-http=yes", "--skip-ros-tls-verify=1"] {
+    assert!(CLIConfig::try_parse_from(["ddns", flag]).is_err());
+  }
+}
+
+#[test]
+fn routeros_transport_direct_config_rejects_invalid_option_types_and_missing_endpoint() {
+  use crate::routeros::ROSTransport;
+
+  assert_message(
+    ROSTransport::from_config(&Config::default()),
+    &["routeros_endpoint"],
+  );
+  for (key, option) in [
+    ("routeros_transport.allow_http", "allow-ros-http"),
+    ("routeros_transport.skip_tls_verify", "skip-ros-tls-verify"),
+  ] {
+    for value in ["yes", "1", "", "TRUE"] {
+      let config = Config::builder()
+        .set_override(
+          "routeros_authentication.routeros_endpoint",
+          "https://router.example.com",
+        )
+        .unwrap()
+        .set_override(key, value)
+        .unwrap()
+        .build()
+        .unwrap();
+      assert_message(ROSTransport::from_config(&config), &[option, "bool"]);
+    }
+    let config = Config::builder()
+      .set_override(
+        "routeros_authentication.routeros_endpoint",
+        "https://router.example.com",
+      )
+      .unwrap()
+      .set_override(key, 1)
+      .unwrap()
+      .build()
+      .unwrap();
+    assert_message(ROSTransport::from_config(&config), &[option, "bool"]);
+  }
+  let config = Config::builder()
+    .set_override(
+      "routeros_authentication.routeros_endpoint",
+      "https://router.example.com",
+    )
+    .unwrap()
+    .set_override("routeros_transport.ca_cert", 1)
+    .unwrap()
+    .build()
+    .unwrap();
+  assert_message(ROSTransport::from_config(&config), &["ros-ca-cert", "path"]);
+}
+
+#[test]
+fn routeros_transport_uses_parsed_scheme_without_exposing_credentials() {
+  use crate::routeros::ROSTransport;
+
+  let (config, _) = parse_with_env(
+    &authenticated_cli(),
+    &environment(&[("ROUTEROS_ENDPOINT", "HTTPS://router.example.com")]),
+  )
+  .unwrap();
+  assert!(matches!(
+    ROSTransport::from_config(&config).unwrap(),
+    ROSTransport::Verified { .. }
+  ));
+  assert!(
+    ROSTransport::default()
+      .validate_endpoint("http://router.example.com")
+      .is_err()
+  );
+  assert!(
+    ROSTransport::Unverified
+      .validate_endpoint("http://router.example.com")
+      .is_err()
+  );
+  assert!(
+    ROSTransport::Http
+      .validate_endpoint("https://router.example.com")
+      .is_err()
+  );
+  assert!(
+    ROSTransport::default()
+      .validate_endpoint("https://user:secret@router.example.com/rest?query=value#fragment")
+      .is_ok()
+  );
+  let error = ROSTransport::Http
+    .validate_endpoint("https://user:secret@router.example.com")
+    .unwrap_err()
+    .to_string();
+  assert!(!error.contains("user"));
+  assert!(!error.contains("secret"));
 }
 
 #[test]
@@ -165,6 +494,25 @@ fn explicit_booleans_override_environment_in_both_directions() {
     assert_eq!(overridden.get_bool("annotations_support").unwrap(), value);
     assert!(overridden.get_bool("force_credentials").unwrap());
   }
+}
+
+#[test]
+fn preview_runs_once_unless_looping_is_explicitly_requested() {
+  let mut cli = authenticated_cli();
+  cli.command = Some(super::cli::Cmd::Preview);
+  let (config, _) = parse_with_env(&cli, &environment(&[])).unwrap();
+  assert!(!config.get_bool("loop").unwrap());
+
+  let (config, _) = parse_with_env(&cli, &environment(&[("LOOP", "true")])).unwrap();
+  assert!(config.get_bool("loop").unwrap());
+
+  cli.r#loop = Some(false);
+  let (config, _) = parse_with_env(&cli, &environment(&[("LOOP", "true")])).unwrap();
+  assert!(!config.get_bool("loop").unwrap());
+
+  cli.r#loop = Some(true);
+  let (config, _) = parse_with_env(&cli, &environment(&[("LOOP", "false")])).unwrap();
+  assert!(config.get_bool("loop").unwrap());
 }
 
 #[test]
@@ -454,6 +802,9 @@ fn invalid_unicode_is_rejected_for_mappings_booleans_and_credentials() {
     "STRICT",
     "PRIORITY_FALLBACK",
     "IGNORE_ANNOTATIONS",
+    "ROUTEROS_ALLOW_HTTP",
+    "ROUTEROS_SKIP_TLS_VERIFY",
+    "ROUTEROS_CA_CERT",
     "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
     "DNS_PROVIDER_API_TOKEN_MAPPING",
   ] {

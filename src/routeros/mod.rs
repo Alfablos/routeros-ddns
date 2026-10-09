@@ -7,12 +7,14 @@ mod address;
 mod auth;
 mod client;
 mod interface;
+mod transport;
 
 const ROS_API_INTERFACE_PATH: &str = "/rest/interface";
 const ROS_API_ADDRESS_PATH: &str = "/rest/ip/address";
 
 pub use auth::ROSAuth;
 pub use client::ROSClient;
+pub use transport::ROSTransport;
 
 #[derive(Args)]
 #[group(multiple = true)]
@@ -25,6 +27,15 @@ pub struct RouterOSCliConfig {
   pub routeros_password: Option<String>,
   #[arg(long, value_name = "BOOLEAN", aliases = ["no-annotations"])]
   pub ignore_annotations: Option<bool>,
+  /// Permit plaintext HTTP to RouterOS (incompatible with TLS options).
+  #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+  pub allow_ros_http: Option<bool>,
+  /// Disable RouterOS certificate verification (HTTPS only).
+  #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+  pub skip_ros_tls_verify: Option<bool>,
+  /// Add a PEM CA certificate to the normal RouterOS trust roots (HTTPS only).
+  #[arg(long, value_name = "PATH")]
+  pub ros_ca_cert: Option<String>,
 }
 
 impl From<&RouterOSCliConfig> for IndexMap<String, String> {
@@ -45,6 +56,8 @@ impl From<&RouterOSCliConfig> for IndexMap<String, String> {
 
 #[derive(Debug, Error)]
 pub enum Error {
+  #[error("Invalid RouterOS transport configuration: {0}")]
+  TransportConfig(String),
   #[error("Failed to {method} {url}: {source}")]
   HTTPClientError {
     source: reqwest::Error,

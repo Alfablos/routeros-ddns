@@ -1,0 +1,28 @@
+# Local test service only: all users have publicly known credentials.
+services:
+  surrealdb:
+    image: surrealdb/surrealdb:v2.7.0
+    # A fresh named volume is root-owned.
+    user: root
+    command:
+      - start
+      - --bind
+      - 0.0.0.0:8000
+      - --user
+      - root
+      - --pass
+      - password
+      - rocksdb:/data/ddns.db
+    ports:
+      - "127.0.0.1:${SURREALDB_PORT:-8000}:8000"
+    volumes:
+      - surrealdb-data:/data
+    healthcheck:
+      test: ["CMD", "/surreal", "isready", "--endpoint", "http://127.0.0.1:8000"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+
+volumes:
+  surrealdb-data:

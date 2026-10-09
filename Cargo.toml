@@ -13,23 +13,29 @@ path = "src/main.rs"
 
 
 [dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "http2", "rustls"] }
 url = { version = "2.5", default-features = false }
 serde_json = { version = "1", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
-clap = { version = "4.5.48", default-features = false, features = ["derive", "std", "help", "usage", "suggestions"] }
+clap = { version = "4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "suggestions"] }
 config = { version = "0.15", default-features = false, features = ["convert-case", "preserve_order", "json"] }
-indexmap = { version = "2.11", default-features = false }
+indexmap = { version = "2.14", default-features = false }
 simple_logger = { version = "5", default-features = false, features = ["colors", "timestamps"] }
-log = "0.4.22"
-regex = { version = "1.12", default-features = false }
-base64 = { version = "0.22.1", default-features = true }
-serde = { version = "1.0.228", features = ["derive"] }
+log = "0.4.34"
+regex = { version = "1.13", default-features = false }
+base64 = { version = "0.23.1", default-features = true }
+serde = { version = "1.0.229", features = ["derive"] }
 ipnetwork = { version = "0.21", default-features = false }
-lazy_static = { version = "1", default-features = false }
-surrealdb = { version = "2", default-features = false, features = ["kv-mem", "protocol-ws"] }
+surrealdb = { version = "2.7.0", default-features = false, features = ["kv-mem", "protocol-ws"] }
 futures = { version = "0.3", default-features = false }
 async-trait = "0.1"
 thiserror = { version = "2", default-features = false, features = ["std"] }
 anyhow = { version = "1", default-features = false, features = ["std"] }
-sha2 = { version = "0.10", default-features = false }
+base16ct = "1.0.0"
+sha2 = { version = "0.11", default-features = false }
+
+[dev-dependencies]
+parking_lot = { version = "0.12", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum-server = { version = "0.8", default-features = false, features = ["tls-rustls"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "time"] }

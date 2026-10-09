@@ -5,6 +5,14 @@
 //! credential continuity before constructing the controller. Zone and record reads
 //! belong to polling, not client construction. All proposals remain unapplied.
 //!
+//! `preview` (`dry-run`/`diff`) uses the same controller with an isolated copy of
+//! stored state and credential fingerprints. It leaves the persistent source
+//! unchanged and defaults to one cycle; an explicit loop setting still wins.
+//!
+//! RouterOS transport conflicts fail during configuration parsing in either strict
+//! mode. Client construction loads additional CA roots before opening storage;
+//! HTTP/unverified-TLS warnings go to stderr once, regardless of the log filter.
+//!
 //! See [startup](../../architecture.html#startup),
 //! [dump-config limitations](../../operator-guide.html#dump-config) and
 //! [polling/recovery](../../operator-guide.html#polling-recovery).
@@ -15,7 +23,7 @@ use log::LevelFilter;
 use routeros_ddns::db::Store;
 use routeros_ddns::ddns::state::{CredentialMetadata, Declaration};
 use routeros_ddns::ddns::{CycleOptions, CycleReport, DDNSController, DDNSControllerError};
-use routeros_ddns::routeros::{ROSAuth, ROSClient};
+use routeros_ddns::routeros::{ROSAuth, ROSClient, ROSTransport};
 use routeros_ddns::{CLIConfig, configuration, db, dns};
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
@@ -31,8 +39,9 @@ const PROVIDER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Owns startup failures, loop scheduling and report/error suppression.
 ///
-/// Dump exits before database inference/validation, client creation, credential gate
-/// and annotation reads, so a successful dump does not prove normal startup succeeds.
+/// Dump checks the RouterOS transport matrix but exits before CA loading, database
+/// inference/validation, client creation, credential gate and annotation reads.
+/// A successful dump therefore does not prove normal startup succeeds.
 /// Startup errors are fatal. In loop mode only poll-time declaration validation is
 /// retried: repeated identical errors are suppressed except at debug level, and the
 /// previous-report baseline is cleared to guarantee visible recovery. One-shot
@@ -47,15 +56,11 @@ const PROVIDER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
   let (config, source_mapping) = configuration::parse(&cli).await?;
-  if let Some(command) = cli.command {
-    match command {
-      configuration::cli::Cmd::DumpConfig { path } => {
-        let text = dump_config(config)?;
-        match path {
-          None => println!("{text}"),
-          Some(path) => tokio::fs::write(path, text).await?,
-        }
-      }
+  if let Some(configuration::cli::Cmd::DumpConfig { path }) = &cli.command {
+    let text = dump_config(config)?;
+    match path {
+      None => println!("{text}"),
+      Some(path) => tokio::fs::write(path, text).await?,
     }
     return Ok(());
   }
@@ -66,27 +71,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_level(log_level)
     .with_utc_timestamps()
     .init()?;
+  let transport = ROSTransport::from_config(&config)?;
+  let warning = match &transport {
+    ROSTransport::Verified { .. } => None,
+    ROSTransport::Unverified => Some(
+      "RouterOS TLS certificate verification is disabled. An attacker could impersonate the router.",
+    ),
+    ROSTransport::Http => Some(
+      "RouterOS uses plain HTTP. Credentials and responses are sent without TLS encryption.",
+    ),
+  };
+  let router = Arc::new(ROSClient::new(ROSAuth::try_from(&config)?, transport)?);
+  if let Some(warning) = warning {
+    eprintln!("WARNING: {warning}");
+  }
   let db_config: HashMap<String, String> = config
     .get_table("database")?
     .into_iter()
     .map(|(key, value)| (key, value.to_string()))
     .collect();
-  let store = Arc::new(db::from_config(configuration::parse_db_config(&db_config)?).await?);
-  let router = Arc::new(ROSClient::new(ROSAuth::try_from(&config)?)?);
-  let provider = dns::provider_from_config(&config).await?;
-  let options = CycleOptions::from_config(&config)?;
-  // Client construction and validation precede the credentials gate; no provider observations yet.
-  let credentials = CredentialMetadata::from_config(&config)?;
-  store
-    .check_credentials(&credentials, config.get_bool("force_credentials")?)
-    .await?;
+  let preview = matches!(cli.command, Some(configuration::cli::Cmd::Preview));
+  let db_config = configuration::parse_db_config(&db_config)?;
+  let store = Arc::new(if preview {
+    db::preview_from_config(db_config).await?
+  } else {
+    db::from_config(db_config).await?
+  });
   let declarations = source_mapping
     .into_values()
     .flat_map(HashMap::into_values)
     .flatten()
     .map(|subdomain| Declaration::from_subdomain(&subdomain))
     .collect();
-  let mut controller = DDNSController::new(store, router, provider, options, declarations).await?;
+  let mut controller = prepare_controller(&config, store, router, declarations).await?;
+  if preview {
+    println!(
+      "Preview: no DNS changes are applied; the persistent database is unchanged. Results describe current observations, not a saved execution plan."
+    );
+  }
   let with_loop = config.get_bool("loop")?;
   let debug = log_level >= LevelFilter::Debug;
   let mut previous: Option<CycleReport> = None;
@@ -128,6 +150,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::sleep(ROUTER_POLL_INTERVAL).await;
   }
 }
+
+/// Build and validate the provider before accepting credential changes.
+///
+/// No RouterOS or provider observations are made until the returned controller is polled.
+async fn prepare_controller(
+  config: &Config,
+  store: Arc<db::SurrealStore>,
+  router: Arc<ROSClient>,
+  declarations: Vec<Declaration>,
+) -> Result<DDNSController, Box<dyn std::error::Error>> {
+  let provider = dns::provider_from_config(config).await?;
+  let options = CycleOptions::from_config(config)?;
+  let credentials = CredentialMetadata::from_config(config)?;
+  store
+    .check_credentials(&credentials, config.get_bool("force_credentials")?)
+    .await?;
+  Ok(DDNSController::new(store, router, provider, options, declarations).await?)
+}
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 /// Serializes ordinary effective configuration, not desired state or annotations,
 /// after best-effort structural redaction; this path deliberately avoids live reads.
@@ -231,6 +275,202 @@ mod tests {
       assert_eq!(redacted["database"]["user"], "database-user");
       assert_eq!(redacted["strict"], false);
       assert_eq!(redacted["loop"], true);
+    }
+  }
+
+  fn startup_config(endpoint: &str, method: &str, zones: Value, force: bool) -> Config {
+    Config::builder()
+      .add_source(config::File::from_str(
+        &json!({
+          "dns": {
+            "provider": "cloudflare",
+            "endpoint": format!("{endpoint}/client/v4"),
+            "auth": {"type": method, "zones": zones}
+          },
+          "strict": true,
+          "priority_fallback": true,
+          "annotations_support": false,
+          "force_credentials": force
+        }).to_string(),
+        config::FileFormat::Json,
+      ))
+      .build()
+      .unwrap()
+  }
+
+  #[tokio::test]
+  async fn refused_startup_preserves_retained_state_and_credentials_without_network_reads() {
+    use routeros_ddns::configuration::Source;
+    use routeros_ddns::ddns::Subdomain;
+    use routeros_ddns::ddns::state::{
+      CurrentState, DesiredRecord, Observation, ProviderRecord, RecordKey,
+    };
+
+    let endpoint = support::TestServer::http(|_| (500, json!({"unexpected": "request"})));
+    let original = startup_config(
+      &endpoint.base(),
+      "global_api_key",
+      json!({"global": "operator@example.com:original-secret"}),
+      false,
+    );
+    let original_credentials = CredentialMetadata::from_config(&original).unwrap();
+    let key = RecordKey::new("home.example.com", 4);
+    let declaration = Declaration::from_subdomain(&Subdomain::new(
+      "home.example.com".into(), "wan".into(), Source::CLI,
+    ));
+    let retained = CurrentState::new(
+      vec![declaration.clone()],
+      vec![DesiredRecord::new(key.clone(), "wan").with_address(Some("192.0.2.10".into()))],
+      Observation::default(),
+      std::collections::BTreeMap::from([(
+        key.clone(),
+        Observation::failed(
+          Some(vec![ProviderRecord::new(key, "record-home", "192.0.2.20")]),
+          "provider unavailable",
+        ),
+      )]),
+      Vec::new(),
+    );
+
+    // Test the production preparation function, not a test copy of startup order.
+    for (method, zones, force, saved_provider) in [
+      ("global_api_key", json!({"global": "operator@example.com:replacement-secret"}), false, "cloudflare"),
+      ("api_token", json!({"example.com": "token-secret"}), false, "cloudflare"),
+      ("global_api_key", json!({"global": "operator@example.com:invalid\u{7f}secret"}), true, "cloudflare"),
+      ("global_api_key", json!({"global": "operator@example.com:original-secret"}), true, "other-provider"),
+    ] {
+      let connection = Arc::new(surrealdb::engine::any::connect("memory").await.unwrap());
+      connection.use_ns("startup_test").use_db("startup_test").await.unwrap();
+      let store = Arc::new(db::SurrealStore::open(Arc::clone(&connection)).await.unwrap());
+      let saved_credentials = CredentialMetadata::new(
+        saved_provider, original_credentials.method(), original_credentials.fingerprints().clone(),
+      );
+      store.save(&retained).await.unwrap();
+      store.check_credentials(&saved_credentials, false).await.unwrap();
+      drop(store);
+      let store = Arc::new(db::SurrealStore::open(Arc::clone(&connection)).await.unwrap());
+      let before: surrealdb::Value = connection
+        .query("SELECT * FROM credentials;").await.unwrap().take(0).unwrap();
+      let router = Arc::new(ROSClient::new(
+        ROSAuth::new(endpoint.base(), "fixture".into(), "router-secret".into()),
+        ROSTransport::Http,
+      ).unwrap());
+      let config = startup_config(&endpoint.base(), method, zones, force);
+      let error = match prepare_controller(
+        &config, Arc::clone(&store), router, vec![declaration.clone()],
+      ).await {
+        Ok(_) => panic!("startup accepted incompatible or invalid credentials"),
+        Err(error) => error.to_string(),
+      };
+      assert_eq!(store.load().await.unwrap(), retained);
+      let after: surrealdb::Value = connection
+        .query("SELECT * FROM credentials;").await.unwrap().take(0).unwrap();
+      assert_eq!(after, before);
+      assert!(endpoint.requests().is_empty());
+      for secret in [
+        "original-secret", "replacement-secret", "token-secret", "invalid\u{7f}secret",
+        "operator@example.com", "router-secret",
+      ] {
+        assert!(!error.contains(secret));
+        assert!(!after.to_string().contains(secret));
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn forced_credential_restart_keeps_retained_values_when_first_provider_read_fails() {
+    use routeros_ddns::configuration::Source;
+    use routeros_ddns::ddns::{RecordAction, Subdomain};
+    use routeros_ddns::ddns::state::RecordKey;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let provider_failed = Arc::new(AtomicBool::new(false));
+    let failed = Arc::clone(&provider_failed);
+    let endpoint = support::TestServer::http(move |request| {
+      if request.method != "GET" {
+        return (405, json!({"error": "mutations forbidden"}));
+      }
+      let result = match request.path.as_str() {
+        "/rest/interface" => return (200, json!([{
+          ".id": "*1", "name": "wan", "disabled": "false", "comment": ""
+        }])),
+        "/rest/ip/address" => return (200, json!([{
+          ".id": "*2", "interface": "wan", "disabled": "false", "address": "192.0.2.10/24"
+        }])),
+        "/client/v4/zones" => json!([{"id": "example", "name": "example.com"}]),
+        "/client/v4/zones/example/dns_records" if failed.load(Ordering::Relaxed) => {
+          return (503, json!({"success": false, "errors": [], "result": null}));
+        }
+        "/client/v4/zones/example/dns_records" => json!([{
+          "id": "home-record", "name": "home.example.com", "type": "A",
+          "content": "192.0.2.20", "ttl": 300, "proxied": false, "tags": []
+        }]),
+        _ => return (404, json!({"error": "unexpected fixture path"})),
+      };
+      (200, json!({
+        "success": true, "errors": [], "messages": [], "result": result,
+        "result_info": {"page": 1, "total_pages": 1, "per_page": 100, "count": 1, "total_count": 1}
+      }))
+    });
+    let config = startup_config(
+      &endpoint.base(), "global_api_key",
+      json!({"global": "operator@example.com:original-secret"}), false,
+    );
+    let rotated = startup_config(
+      &endpoint.base(), "global_api_key",
+      json!({"global": "operator@example.com:replacement-secret"}), true,
+    );
+    let router = || Arc::new(ROSClient::new(
+      ROSAuth::new(endpoint.base(), "fixture".into(), "router-secret".into()),
+      ROSTransport::Http,
+    ).unwrap());
+    let declaration = Declaration::from_subdomain(&Subdomain::new(
+      "home.example.com".into(), "wan".into(), Source::CLI,
+    ));
+    let connection = Arc::new(surrealdb::engine::any::connect("memory").await.unwrap());
+    connection.use_ns("restart_test").use_db("restart_test").await.unwrap();
+    let store = Arc::new(db::SurrealStore::open(Arc::clone(&connection)).await.unwrap());
+    let mut original = prepare_controller(
+      &config, Arc::clone(&store), router(), vec![declaration.clone()],
+    ).await.unwrap();
+    let report = original.sync().await.unwrap();
+    assert_eq!(report.records()[0].action(), RecordAction::Update);
+    let retained = store.load().await.unwrap();
+    drop(original);
+    drop(store);
+
+    provider_failed.store(true, Ordering::Relaxed);
+    let start = endpoint.requests().len();
+    let store = Arc::new(db::SurrealStore::open(connection).await.unwrap());
+    let mut restarted = prepare_controller(
+      &rotated, Arc::clone(&store), router(), vec![declaration],
+    ).await.unwrap();
+    let report = restarted.sync().await.unwrap();
+    let record = &report.records()[0];
+    assert_eq!(record.action(), RecordAction::Blocked);
+    assert!(record.differences().is_empty());
+    let key = RecordKey::new("home.example.com", 4);
+    assert_eq!(record.observed().value(), retained.provider()[&key].value());
+    assert_eq!(record.observed().value().unwrap()[0].address(), "192.0.2.20");
+    assert!(record.observed().error().is_some());
+    let saved = store.load().await.unwrap();
+    assert_eq!(saved.declarations(), retained.declarations());
+    assert_eq!(saved.desired(), retained.desired());
+    assert_eq!(saved.provider()[&key], *record.observed());
+    let old_credentials = CredentialMetadata::from_config(&config).unwrap();
+    let new_credentials = CredentialMetadata::from_config(&rotated).unwrap();
+    assert!(store.check_credentials(&old_credentials, false).await.is_err());
+    store.check_credentials(&new_credentials, false).await.unwrap();
+    let requests = endpoint.requests();
+    assert!(requests.iter().all(|request| request.method == "GET"));
+    assert!(requests[start..].iter().any(|request| {
+      request.path.ends_with("/dns_records")
+        && request.headers.get("x-auth-key").map(String::as_str) == Some("replacement-secret")
+    }));
+    for output in [report.render(None, false), serde_json::to_string(&saved).unwrap()] {
+      for secret in ["original-secret", "replacement-secret", "router-secret"] {
+        assert!(!output.contains(secret));
+      }
     }
   }
 }

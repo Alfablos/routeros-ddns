@@ -35,6 +35,15 @@ run := "cargo run --package routeros_ddns --bin rosddns"
 default:
   @ just --list
 
+help:
+  {{ run }} -- --help
+
+help-preview:
+  {{ run }} -- preview --help
+
+help-dump-config:
+  {{ run }} -- dump-config --help
+  
 # Build executable
 build:
   cargo build
@@ -64,7 +73,7 @@ run-dump:
     --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
     --api-token-credentials {{ cloudflare_api_token_mapping }} \
     --db-endpoint {{ database_endpoint }} \
-    --database-auth-type root \
+    --database-auth-type {{ database_auth_type }} \
     --database-user {{ database_user }} \
     --database-password {{ database_password }} \
     --database-namespace {{ database_namespace }} \
@@ -239,6 +248,34 @@ run-cli-internal-noloop:
     --api-token-credentials {{ cloudflare_api_token_mapping }} \
     --log-level debug \
     --loop false
+
+run-cli-internal-preview:
+  #!/usr/bin/env bash
+  set -euxo pipefail
+  unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
+  unset CLOUDFLARE_API_TOKEN_MAPPING
+  unset ROUTEROS_USER
+  unset ROUTEROS_PASSWORD
+  unset ROUTEROS_ENDPOINT
+  unset DATABASE_ENDPOINT
+  unset DATABASE_USER
+  unset DATABASE_PASSWORD
+  unset DATABASE_NAMESPACE
+  unset DATABASE_NAME
+  unset DATABASE_AUTH_TYPE
+  unset DATABASE_TYPE
+  unset IGNORE_ANNOTATIONS
+  unset LOG_LEVEL
+  unset CONFIG_FILE
+  unset INTERFACE_MAPPING
+
+  {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
+    --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
+    --dns-provider {{ dns_provider }} \
+    --api-token-credentials {{ cloudflare_api_token_mapping }} \
+    --log-level debug \
+    --loop false \
+    preview
 
 
 run-env:
