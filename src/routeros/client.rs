@@ -12,7 +12,6 @@ use crate::routeros::Error;
 use crate::routeros::address::ROSIpAddress;
 use crate::routeros::auth::ROSAuth;
 use crate::routeros::interface::ROSInterface;
-use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
@@ -143,7 +142,6 @@ impl ROSClient {
   }
 }
 
-#[async_trait]
 impl RouterReader for ROSClient {
   /// Annotation parse errors and duplicate interface names are invalid input;
   /// transport/status/deserialization errors are recoverable read failures.

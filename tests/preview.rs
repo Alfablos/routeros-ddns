@@ -119,7 +119,7 @@ impl Endpoint {
     &self,
     store: Arc<SurrealStore>,
     declarations: Vec<Declaration>,
-  ) -> DDNSController {
+  ) -> DDNSController<SurrealStore, ROSClient> {
     let router = Arc::new(
       ROSClient::new(
         ROSAuth::new(self.base(), "fixture".into(), "router-secret".into()),
@@ -221,7 +221,11 @@ async fn pair(
   db: Arc<Surreal<Any>>,
   state: &CurrentState,
   declarations: Vec<Declaration>,
-) -> (DDNSController, DDNSController, Arc<SurrealStore>) {
+) -> (
+  DDNSController<SurrealStore, ROSClient>,
+  DDNSController<SurrealStore, ROSClient>,
+  Arc<SurrealStore>,
+) {
   let preview = Arc::new(SurrealStore::preview(db).await.unwrap());
   assert_eq!(&preview.load().await.unwrap(), state);
   let normal = Arc::new(SurrealStore::memory().await.unwrap());

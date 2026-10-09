@@ -159,7 +159,7 @@ async fn prepare_controller(
   store: Arc<db::SurrealStore>,
   router: Arc<ROSClient>,
   declarations: Vec<Declaration>,
-) -> Result<DDNSController, Box<dyn std::error::Error>> {
+) -> Result<DDNSController<db::SurrealStore, ROSClient>, Box<dyn std::error::Error>> {
   let provider = dns::provider_from_config(config).await?;
   let options = CycleOptions::from_config(config)?;
   let credentials = CredentialMetadata::from_config(config)?;

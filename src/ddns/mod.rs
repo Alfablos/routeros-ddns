@@ -12,7 +12,6 @@
 use crate::configuration::Source;
 use crate::db::{self, Store};
 use crate::dns::DNSClient;
-use async_trait::async_trait;
 use config::Config;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,13 +32,15 @@ use state::{
 /// An implementation must distinguish a failed read from successfully discovering
 /// an unavailable interface. The latter belongs in the returned snapshot and blocks
 /// only dependent mappings; it does not reject the entire cycle.
-#[async_trait]
+///
+/// Methods return `Send` futures so that a controller generic over the reader can
+/// run on a multi-threaded runtime. Implementations can use `async fn`.
 pub trait RouterReader: Send + Sync {
   /// Reads the complete current annotation declarations, all with annotation provenance.
   /// An empty successful result removes the previous current-run annotation baseline.
-  async fn annotations(&self) -> Result<Vec<Declaration>, RouterReadError>;
+  fn annotations(&self) -> impl Future<Output = Result<Vec<Declaration>, RouterReadError>> + Send;
   /// Reads current IPv4 availability, including per-interface unavailability reasons.
-  async fn addresses(&self) -> Result<RouterSnapshot, RouterReadError>;
+  fn addresses(&self) -> impl Future<Output = Result<RouterSnapshot, RouterReadError>> + Send;
 }
 
 /// Separates recoverable observation failure from invalid live declarations.
@@ -390,9 +391,12 @@ impl CycleReport {
 /// Storage is updated by complete snapshots; DNS and RouterOS are never mutated.
 /// Failed validation/save leaves the controller's last accepted state and annotation
 /// baseline intact, though reads performed during that attempt cannot be undone.
-pub struct DDNSController {
-  store: Arc<dyn Store>,
-  router: Arc<dyn RouterReader>,
+///
+/// Generic over the store `S` and the RouterOS reader `R` (static dispatch). Both
+/// are held in an `Arc` so that the caller can keep a handle to the same instance.
+pub struct DDNSController<S, R> {
+  store: Arc<S>,
+  router: Arc<R>,
   provider: Arc<dyn DNSClient>,
   options: CycleOptions,
   inputs: Vec<Declaration>,
@@ -401,7 +405,7 @@ pub struct DDNSController {
   initialized: bool,
 }
 
-impl DDNSController {
+impl<S: Store, R: RouterReader> DDNSController<S, R> {
   /// Validates current startup declarations, then loads the stored observation baseline.
   ///
   /// Accepts CLI/environment inputs, not historical or supplied annotation declarations.
@@ -411,8 +415,8 @@ impl DDNSController {
   /// observations still support stale evidence and formerly managed reporting.
   /// The caller owns the credential-continuity gate before constructing this controller.
   pub async fn new(
-    store: Arc<dyn Store>,
-    router: Arc<dyn RouterReader>,
+    store: Arc<S>,
+    router: Arc<R>,
     provider: Arc<dyn DNSClient>,
     options: CycleOptions,
     mut declarations: Vec<Declaration>,

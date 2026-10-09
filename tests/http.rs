@@ -95,7 +95,7 @@ impl Endpoint {
     options: CycleOptions,
     declarations: Vec<Declaration>,
     store: Arc<SurrealStore>,
-  ) -> DDNSController {
+  ) -> DDNSController<SurrealStore, ROSClient> {
     let (method, zone, credential) = if token {
       ("api_token", "example.com", ZONE_TOKEN.to_owned())
     } else {
@@ -197,7 +197,10 @@ fn result<'a>(report: &'a CycleReport, name: &str) -> &'a RecordReport {
     .unwrap()
 }
 
-async fn cycle(controller: &mut DDNSController, store: &SurrealStore) -> CycleReport {
+async fn cycle(
+  controller: &mut DDNSController<SurrealStore, ROSClient>,
+  store: &SurrealStore,
+) -> CycleReport {
   let report = controller.sync().await.unwrap();
   let rendered = report.render(None, true);
   let persisted = serde_json::to_string(&store.load().await.unwrap()).unwrap();

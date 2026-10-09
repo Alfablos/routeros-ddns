@@ -41,7 +41,6 @@ struct Router {
   addresses: Mutex<Reply<RouterSnapshot>>,
 }
 
-#[async_trait]
 impl RouterReader for Router {
   async fn annotations(&self) -> Result<Vec<Declaration>, RouterReadError> {
     self.annotations.lock().read()
@@ -161,7 +160,6 @@ impl SaveFailureStore {
   }
 }
 
-#[async_trait]
 impl Store for SaveFailureStore {
   async fn load(&self) -> db::Result<CurrentState> {
     self.inner.load().await
@@ -210,7 +208,7 @@ impl Fixture {
     &self,
     options: CycleOptions,
     declarations: Vec<Declaration>,
-  ) -> Result<DDNSController, DDNSControllerError> {
+  ) -> Result<DDNSController<SurrealStore, Router>, DDNSControllerError> {
     DDNSController::new(
       self.store.clone(),
       self.router.clone(),
@@ -229,7 +227,10 @@ impl Fixture {
     *self.provider.response.lock() = Ok(records);
   }
 
-  async fn cycle(&self, controller: &mut DDNSController) -> (CycleReport, CurrentState) {
+  async fn cycle<S: Store>(
+    &self,
+    controller: &mut DDNSController<S, Router>,
+  ) -> (CycleReport, CurrentState) {
     let report = controller.sync().await.unwrap();
     let state = self.store.load().await.unwrap();
     for record in report.records() {

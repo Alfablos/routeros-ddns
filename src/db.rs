@@ -111,7 +111,6 @@
 use crate::ddns::state::{
   CredentialMetadata, CurrentState, Observation, ProviderRecord, RecordKey,
 };
-use async_trait::async_trait;
 use clap::builder::PossibleValue;
 use clap::{Args, ValueEnum};
 use config::ConfigError;
@@ -374,20 +373,26 @@ impl From<ConfigError> for Error {
 /// The caller validates and resolves a complete [`CurrentState`] before saving.
 /// Implementations preserve optional values and keep desired/observed state
 /// separate; they do not perform source merging or provider writes.
-#[async_trait]
+///
+/// Methods return `Send` futures so that a controller generic over the store can
+/// run on a multi-threaded runtime. Implementations can use `async fn`.
 pub trait Store: Send + Sync {
   /// Read the current snapshot. A fresh store yields empty collections and an
   /// unknown router observation, not a fabricated successful empty router read.
-  async fn load(&self) -> Result<CurrentState>;
+  fn load(&self) -> impl Future<Output = Result<CurrentState>> + Send;
   /// Replace the complete snapshot atomically, leaving credentials/schema intact.
   /// An error must not expose a partially replaced snapshot.
-  async fn save(&self, state: &CurrentState) -> Result<()>;
+  fn save(&self, state: &CurrentState) -> impl Future<Output = Result<()>> + Send;
   /// Compare and, on acceptance, persist provider credential metadata.
   ///
   /// Call before accepting provider observations. `force` acknowledges a known
   /// credential/method change but never permits a different provider. Refusal
   /// leaves the existing metadata and snapshot untouched.
-  async fn check_credentials(&self, credentials: &CredentialMetadata, force: bool) -> Result<()>;
+  fn check_credentials(
+    &self,
+    credentials: &CredentialMetadata,
+    force: bool,
+  ) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// SurrealDB implementation of [`Store`] using one selected namespace/database.
@@ -759,7 +764,6 @@ fn unmanaged_rows(state: &CurrentState) -> Vec<UnmanagedRow<'_>> {
     .collect()
 }
 
-#[async_trait]
 impl Store for SurrealStore {
   /// Read the five snapshot tables together; metadata is checked separately.
   ///
