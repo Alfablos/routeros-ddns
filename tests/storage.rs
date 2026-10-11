@@ -2,7 +2,7 @@ use config::{Config, File, FileFormat};
 use routeros_ddns::configuration::Source;
 use routeros_ddns::db::{self, Error, Store, SurrealStore};
 use routeros_ddns::ddns::state::{
-  CredentialMetadata, CurrentState, Declaration, DesiredRecord, Observation, ProviderRecord,
+  CurrentState, Declaration, DesiredRecord, Observation, ProviderMetadata, ProviderRecord,
   RecordKey, RouterSnapshot,
 };
 use routeros_ddns::ddns::{Subdomain, SubdomainConfig};
@@ -72,7 +72,10 @@ fn state() -> CurrentState {
   )
 }
 
-fn credentials(provider: &str, method: &str, zones: Value) -> CredentialMetadata {
+// `ProviderMetadata::from_config` ignores the zone and secret inputs on purpose (the
+// provider validates them), so tests that vary them prove that credential changes are
+// accepted, not that secrets are compared.
+fn credentials(provider: &str, method: &str, zones: Value) -> ProviderMetadata {
   let config = Config::builder()
     .add_source(File::from_str(
       &json!({"dns": {"provider": provider, "auth": {"type": method, "zones": zones}}}).to_string(),
@@ -80,7 +83,16 @@ fn credentials(provider: &str, method: &str, zones: Value) -> CredentialMetadata
     ))
     .build()
     .unwrap();
-  CredentialMetadata::from_config(&config).unwrap()
+  ProviderMetadata::from_config(&config).unwrap()
+}
+
+async fn credentials_row(db: &Surreal<Any>) -> Value {
+  db.query("SELECT provider, method, fingerprints FROM ONLY credentials:current;")
+    .await
+    .unwrap()
+    .take::<Option<Value>>(0)
+    .unwrap()
+    .unwrap()
 }
 
 async fn database_contents(db: &Surreal<Any>) -> Value {
@@ -131,14 +143,13 @@ async fn application_contents(db: &Surreal<Any>) -> Vec<String> {
     .collect()
 }
 
-async fn reject_credentials_without_mutation(
+async fn reject_provider_without_mutation(
   store: &SurrealStore,
   db: &Surreal<Any>,
-  incoming: &CredentialMetadata,
-  force: bool,
+  incoming: &ProviderMetadata,
 ) -> Error {
   let before = application_contents(db).await;
-  let error = store.check_credentials(incoming, force).await.unwrap_err();
+  let error = store.check_provider(incoming).await.unwrap_err();
   assert_eq!(application_contents(db).await, before);
   error
 }
@@ -275,7 +286,7 @@ async fn invalid_snapshot_rolls_back_all_tables() {
 }
 
 #[tokio::test]
-async fn credentials_add_remove_rotate_and_reopen_without_resetting_state() {
+async fn credential_additions_removals_and_rotations_are_accepted_without_resetting_state() {
   let db = connection().await;
   let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
   let expected = state();
@@ -285,27 +296,26 @@ async fn credentials_add_remove_rotate_and_reopen_without_resetting_state() {
     "api_token",
     json!({"Example.COM.": "first-token"}),
   );
-  store.check_credentials(&original, false).await.unwrap();
-  store.check_credentials(&original, false).await.unwrap();
+  store.check_provider(&original).await.unwrap();
+  store.check_provider(&original).await.unwrap();
   let added = credentials(
     "cloudflare",
     "api_token",
     json!({"example.com": "first-token", "other.test": "second-token"}),
   );
-  store.check_credentials(&added, false).await.unwrap();
-  store.check_credentials(&original, false).await.unwrap();
+  store.check_provider(&added).await.unwrap();
+  store.check_provider(&original).await.unwrap();
   let changed = credentials(
     "cloudflare",
     "api_token",
     json!({"other.test": "rotated-token"}),
   );
-  reject_credentials_without_mutation(&store, &db, &changed, false).await;
-  store.check_credentials(&added, false).await.unwrap();
-  store.check_credentials(&changed, true).await.unwrap();
+  store.check_provider(&changed).await.unwrap();
+  store.check_provider(&added).await.unwrap();
   drop(store);
   let reopened = SurrealStore::open(Arc::clone(&db)).await.unwrap();
-  reopened.check_credentials(&changed, false).await.unwrap();
-  assert!(reopened.check_credentials(&added, false).await.is_err());
+  reopened.check_provider(&changed).await.unwrap();
+  reopened.check_provider(&added).await.unwrap();
   assert_eq!(reopened.load().await.unwrap(), expected);
   let stored: SurrealValue = db
     .query("SELECT * FROM credentials;")
@@ -320,7 +330,7 @@ async fn credentials_add_remove_rotate_and_reopen_without_resetting_state() {
 }
 
 #[tokio::test]
-async fn global_method_changes_require_confirmation_and_provider_changes_never_allow_it() {
+async fn method_changes_are_accepted_and_provider_changes_are_refused() {
   let db = connection().await;
   let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
   let expected = state();
@@ -330,42 +340,39 @@ async fn global_method_changes_require_confirmation_and_provider_changes_never_a
     "global_api_key",
     json!({"global": "one@example.com:first-key"}),
   );
-  store.check_credentials(&original, false).await.unwrap();
+  store.check_provider(&original).await.unwrap();
   let changed = credentials(
     "cloudflare",
     "global_api_key",
     json!({"global": "two@example.com:first-key"}),
   );
-  let error = reject_credentials_without_mutation(&store, &db, &changed, false)
-    .await
-    .to_string();
-  assert!(!error.contains("first-key"));
-  store.check_credentials(&changed, true).await.unwrap();
+  store.check_provider(&changed).await.unwrap();
   let rotated = credentials(
     "cloudflare",
     "global_api_key",
     json!({"global": "two@example.com:rotated-key"}),
   );
-  reject_credentials_without_mutation(&store, &db, &rotated, false).await;
-  store.check_credentials(&rotated, true).await.unwrap();
+  store.check_provider(&rotated).await.unwrap();
+  assert_eq!(credentials_row(&db).await["method"], "global_api_key");
   let token = credentials("cloudflare", "api_token", json!({"example.com": "token"}));
-  reject_credentials_without_mutation(&store, &db, &token, false).await;
-  store.check_credentials(&token, true).await.unwrap();
-  let other = CredentialMetadata::new(
-    "another-provider",
-    token.method(),
-    token.fingerprints().clone(),
-  );
-  reject_credentials_without_mutation(&store, &db, &other, false).await;
-  reject_credentials_without_mutation(&store, &db, &other, true).await;
+  store.check_provider(&token).await.unwrap();
+  assert_eq!(credentials_row(&db).await["method"], "api_token");
+  store.check_provider(&rotated).await.unwrap();
+  assert_eq!(credentials_row(&db).await["method"], "global_api_key");
+  store.check_provider(&token).await.unwrap();
+  let other = ProviderMetadata::new("another-provider", token.method());
+  let error = reject_provider_without_mutation(&store, &db, &other).await;
+  assert!(matches!(error, Error::ProviderMismatch));
+  assert_eq!(credentials_row(&db).await["provider"], "cloudflare");
+  assert_eq!(credentials_row(&db).await["method"], "api_token");
   drop(store);
   let reopened = SurrealStore::open(Arc::clone(&db)).await.unwrap();
-  reopened.check_credentials(&token, false).await.unwrap();
+  reopened.check_provider(&token).await.unwrap();
   assert_eq!(reopened.load().await.unwrap(), expected);
 }
 
 #[tokio::test]
-async fn effective_auth_order_and_zone_spelling_do_not_change_fingerprints() {
+async fn provider_name_case_and_credentials_do_not_change_provider_metadata() {
   let first = credentials(
     "CloudFlare",
     "api_token",
@@ -377,9 +384,73 @@ async fn effective_auth_order_and_zone_spelling_do_not_change_fingerprints() {
     json!({"other.test": "b", "example.com": "a"}),
   );
   assert_eq!(first, second);
+  assert_eq!(first.provider(), "cloudflare");
   let store = SurrealStore::memory().await.unwrap();
-  store.check_credentials(&first, false).await.unwrap();
-  store.check_credentials(&second, false).await.unwrap();
+  store.check_provider(&first).await.unwrap();
+  store.check_provider(&second).await.unwrap();
+}
+
+#[tokio::test]
+async fn new_database_records_provider_and_method_with_empty_placeholder() {
+  let db = connection().await;
+  let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
+  let token = credentials(
+    "cloudflare",
+    "api_token",
+    json!({"example.com": "token-secret"}),
+  );
+  store.check_provider(&token).await.unwrap();
+  let row = credentials_row(&db).await;
+  assert_eq!(
+    row,
+    json!({"provider": "cloudflare", "method": "api_token", "fingerprints": {}})
+  );
+  assert!(!row.to_string().contains("token-secret"));
+}
+
+#[tokio::test]
+async fn legacy_credential_hashes_are_ignored_and_cleared() {
+  let db = connection().await;
+  let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
+  let expected = state();
+  store.save(&expected).await.unwrap();
+  db.query(
+    "UPSERT credentials:current CONTENT { provider: 'cloudflare', method: 'api_token', \
+     fingerprints: { 'example.com': 'abc' } };",
+  )
+  .await
+  .unwrap()
+  .check()
+  .unwrap();
+  assert_eq!(
+    credentials_row(&db).await["fingerprints"],
+    json!({"example.com": "abc"})
+  );
+  let preview = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
+  assert_eq!(preview.load().await.unwrap(), expected);
+  let another = ProviderMetadata::new("another-provider", "api_token");
+  assert!(matches!(
+    preview.check_provider(&another).await,
+    Err(Error::ProviderMismatch)
+  ));
+  assert_eq!(
+    credentials_row(&db).await["fingerprints"],
+    json!({"example.com": "abc"})
+  );
+  let token = credentials(
+    "cloudflare",
+    "api_token",
+    json!({"example.com": "new-token"}),
+  );
+  store.check_provider(&token).await.unwrap();
+  assert_eq!(
+    credentials_row(&db).await,
+    json!({"provider": "cloudflare", "method": "api_token", "fingerprints": {}})
+  );
+  let other = ProviderMetadata::new("another-provider", "api_token");
+  let error = reject_provider_without_mutation(&store, &db, &other).await;
+  assert!(matches!(error, Error::ProviderMismatch));
+  assert_eq!(store.load().await.unwrap(), expected);
 }
 
 #[tokio::test]
@@ -399,13 +470,13 @@ async fn preview_of_empty_source_does_not_initialize_schema_or_catalogs() {
     "api_token",
     json!({"example.com": "rotated-token"}),
   );
-  preview.check_credentials(&original, false).await.unwrap();
-  preview.check_credentials(&rotated, true).await.unwrap();
+  preview.check_provider(&original).await.unwrap();
+  preview.check_provider(&rotated).await.unwrap();
   assert_eq!(database_catalogs(&db).await, before);
 }
 
 #[tokio::test]
-async fn preview_copies_snapshot_and_fingerprints_without_retaining_source_connection() {
+async fn preview_copies_snapshot_and_provider_without_retaining_source_connection() {
   let db = connection().await;
   let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
   let expected = state();
@@ -420,31 +491,18 @@ async fn preview_copies_snapshot_and_fingerprints_without_retaining_source_conne
     json!({"example.com": "first-token"}),
   );
   store.save(&expected).await.unwrap();
-  store.check_credentials(&original, false).await.unwrap();
-  store.check_credentials(&subset, false).await.unwrap();
+  store.check_provider(&original).await.unwrap();
+  store.check_provider(&subset).await.unwrap();
   let before = application_contents(&db).await;
   let catalogs = database_catalogs(&db).await;
   let references = Arc::strong_count(&db);
   let preview = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
   assert_eq!(Arc::strong_count(&db), references);
   assert_eq!(preview.load().await.unwrap(), expected);
-  // A retained zone must still require force even when omitted from the last run.
-  let changed = credentials(
-    "cloudflare",
-    "api_token",
-    json!({"retained.test": "different-token"}),
-  );
+  // The copied provider name still refuses a different provider in the preview.
+  let other = ProviderMetadata::new("another-provider", original.method());
   assert!(matches!(
-    preview.check_credentials(&changed, false).await,
-    Err(Error::CredentialMismatch)
-  ));
-  let other = CredentialMetadata::new(
-    "another-provider",
-    original.method(),
-    original.fingerprints().clone(),
-  );
-  assert!(matches!(
-    preview.check_credentials(&other, true).await,
+    preview.check_provider(&other).await,
     Err(Error::ProviderMismatch)
   ));
   preview.save(&CurrentState::default()).await.unwrap();
@@ -461,7 +519,7 @@ async fn preview_copies_snapshot_and_fingerprints_without_retaining_source_conne
 }
 
 #[tokio::test]
-async fn forced_preview_rotations_and_zone_additions_do_not_change_original_credentials() {
+async fn preview_credential_changes_do_not_change_original_credentials_row() {
   let db = connection().await;
   let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
   store.save(&state()).await.unwrap();
@@ -470,7 +528,7 @@ async fn forced_preview_rotations_and_zone_additions_do_not_change_original_cred
     "api_token",
     json!({"example.com": "first-token"}),
   );
-  store.check_credentials(&original, false).await.unwrap();
+  store.check_provider(&original).await.unwrap();
   let before = application_contents(&db).await;
   let preview = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
   let added = credentials(
@@ -478,40 +536,22 @@ async fn forced_preview_rotations_and_zone_additions_do_not_change_original_cred
     "api_token",
     json!({"example.com": "first-token", "other.test": "second-token"}),
   );
-  preview.check_credentials(&added, false).await.unwrap();
+  preview.check_provider(&added).await.unwrap();
   let rotated = credentials(
     "cloudflare",
     "api_token",
     json!({"example.com": "rotated-token", "other.test": "rotated-second-token"}),
   );
-  assert!(matches!(
-    preview.check_credentials(&rotated, false).await,
-    Err(Error::CredentialMismatch)
-  ));
-  preview.check_credentials(&rotated, true).await.unwrap();
-  preview.check_credentials(&rotated, false).await.unwrap();
-  assert!(matches!(
-    store.check_credentials(&rotated, false).await,
-    Err(Error::CredentialMismatch)
-  ));
+  preview.check_provider(&rotated).await.unwrap();
   assert_eq!(application_contents(&db).await, before);
   let global = credentials(
     "cloudflare",
     "global_api_key",
     json!({"global": "one@example.com:global-key"}),
   );
-  assert!(matches!(
-    preview.check_credentials(&global, false).await,
-    Err(Error::CredentialMismatch)
-  ));
-  preview.check_credentials(&global, true).await.unwrap();
-  preview.check_credentials(&global, false).await.unwrap();
-  assert!(matches!(
-    store.check_credentials(&global, false).await,
-    Err(Error::CredentialMismatch)
-  ));
+  preview.check_provider(&global).await.unwrap();
   assert_eq!(application_contents(&db).await, before);
-  store.check_credentials(&original, false).await.unwrap();
+  assert_eq!(credentials_row(&db).await["method"], "api_token");
 }
 
 #[tokio::test]

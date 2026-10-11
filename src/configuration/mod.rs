@@ -28,13 +28,13 @@
 //!
 //! # Authentication has two owners
 //!
-//! Provider credential parsing builds the effective `dns.auth` value. The
-//! storage credential gate later fingerprints that value to check continuity
-//! with retained observations; it does not prove remote account ownership.
+//! Provider credential parsing builds the effective `dns.auth` value; the
+//! provider decides on every call whether those credentials grant access. The
+//! storage provider check compares only the provider name with the one stored
+//! with retained observations; it reads no secrets.
 //! [`parse_db_config`] instead determines the **SurrealDB** storage mode and
 //! login scope. [`crate::db::from_config`] uses those validated options to
-//! connect and sign in. Neither database login nor `--force-credentials`
-//! substitutes for the other check.
+//! connect and sign in. A database login does not replace provider access.
 //!
 //! # Defaults and explicit requests
 //!
@@ -208,20 +208,17 @@ pub fn defaults() -> Cbuilder<DefaultState> {
     .expect("Bad default value for `strict` setting. This is a bug.")
     .set_default("priority_fallback", true)
     .expect("Bad default value for `priority_fallback` setting. This is a bug.")
-    .set_default("force_credentials", false)
-    .expect("Bad default value for `force_credentials` setting. This is a bug.")
 }
 
 /// Parse explicit CLI options and this source's mappings without reading peers.
 ///
 /// Optional booleans stay optional: an omitted CLI option is not `false` and
-/// must not override the environment. `force_credentials` is a one-way flag;
-/// only its presence installs an override. Database choices remain raw until
+/// must not override the environment. Database choices remain raw until
 /// [`parse_db_config`] sees the result of environment/CLI merging.
 pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
   let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)
     .map_err(|error| ConfigError::Message(format!("Unable to parse CLI mappings: {error}")))?;
-  let mut config = Config::builder()
+  let config = Config::builder()
     .set_override("routeros_authentication", IndexMap::from(&cli.ros_config))?
     .set_override_option("routeros_transport.allow_http", cli.ros_config.allow_ros_http)?
     .set_override_option("routeros_transport.skip_tls_verify", cli.ros_config.skip_ros_tls_verify)?
@@ -246,9 +243,6 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
     .set_override_option("database.namespace", cli.db_config.db_namespace.clone())?
     .set_override_option("database.name", cli.db_config.database.clone())?
     .set_override_option("database.auth_type", cli.db_config.db_auth_type.clone())?;
-  if cli.force_credentials {
-    config = config.set_override("force_credentials", true)?;
-  }
   Ok((config.build()?, mapping))
 }
 
@@ -389,7 +383,7 @@ fn from_env_with(
 ///
 /// Presence here is not a guarantee that credentials are nonempty, valid at the
 /// server, authorized to create schema, or appropriate for the chosen account.
-/// No DNS-provider credential continuity check happens here.
+/// No DNS-provider check happens here.
 ///
 /// # Errors and precondition
 ///

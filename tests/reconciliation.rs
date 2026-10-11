@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use routeros_ddns::configuration::Source;
 use routeros_ddns::db::{self, Store, SurrealStore};
 use routeros_ddns::ddns::state::{
-  CredentialMetadata, CurrentState, Declaration, DesiredRecord, RecordKey, RouterSnapshot,
+  CurrentState, Declaration, DesiredRecord, ProviderMetadata, RecordKey, RouterSnapshot,
 };
 use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, DDNSControllerError, FieldValue, RecordAction,
@@ -174,12 +174,8 @@ impl Store for SaveFailureStore {
     self.inner.save(state).await
   }
 
-  async fn check_credentials(
-    &self,
-    credentials: &CredentialMetadata,
-    force: bool,
-  ) -> db::Result<()> {
-    self.inner.check_credentials(credentials, force).await
+  async fn check_provider(&self, provider: &ProviderMetadata) -> db::Result<()> {
+    self.inner.check_provider(provider).await
   }
 }
 

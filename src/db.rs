@@ -9,9 +9,9 @@
 //! those decisions; it does not resolve priorities or contact a DNS provider.
 //!
 //! There are two different kinds of authentication here. [`DBAuthType`] signs in
-//! to **SurrealDB**. [`CredentialMetadata`] fingerprints the **DNS provider**
-//! credentials so a retained database is not silently reused with another
-//! account. A successful database login does not satisfy that second check.
+//! to **SurrealDB**. **DNS provider** credentials are not checked here: the
+//! provider decides access on every call. [`ProviderMetadata`] is compared only by
+//! provider name, so a retained database is not reused with a different provider.
 //!
 //! Start with the [database authentication guide](../../../operator-guide.html#database-authentication)
 //! for the selection table and complete commands. The
@@ -28,7 +28,7 @@
 //!    and database, and calls [`SurrealStore::open`].
 //! 3. `open` initializes an empty database or checks the entire existing schema
 //!    without repairing it. Unknown or incompatible databases are rejected.
-//! 4. Startup calls [`Store::check_credentials`] before accepting provider
+//! 4. Startup calls [`Store::check_provider`] before accepting provider
 //!    observations, then the controller loads state and saves accepted cycles.
 //!
 //! Each [`SurrealStore::memory`] call creates an isolated, temporary database.
@@ -45,7 +45,7 @@
 //! | Table | Purpose and identity | Lifetime |
 //! | --- | --- | --- |
 //! | `ddns_schema` | `current` holds the supported schema version. | Created during initialization; never rewritten by a cycle. |
-//! | `credentials` | `current` holds provider identity, auth method and credential hashes, not secrets. | Updated only by the credential gate. |
+//! | `credentials` | `current` holds provider identity and auth method (plus an empty version 1 `fingerprints` placeholder), not secrets. | Updated only by the provider check. |
 //! | `declarations` | One explicitly supplied declaration per `(record key, source)`. Keeps lower-priority inputs available for fallback. | Replaced by each accepted snapshot. |
 //! | `desired` | One effective target per record key, with supplying sources and any blocked reason. | Replaced by each accepted snapshot. |
 //! | `router_observation` | `current` holds the router address/unavailability snapshot and read error. | Replaced by each accepted snapshot, retaining a stale value when supplied by the controller. |
@@ -83,13 +83,13 @@
 //! This makes omissions remove old snapshot rows and makes a failed write roll
 //! back the replacement, at the cost of rewriting the complete state each cycle.
 //! The SQL `DELETE`s delete application state only, never provider records.
-//! [`Store::load`] reads those tables in one transaction. Credentials and schema
+//! [`Store::load`] reads those tables in one transaction. Provider and schema
 //! metadata are deliberately outside the snapshot replacement.
 //!
 //! Use one application writer per selected database. Sharing the connection via
 //! `Arc` is a lifetime convenience, not a multi-writer protocol: a second writer
-//! can replace the first writer's snapshot, and credential comparison followed by
-//! update is not an atomic cross-process claim.
+//! can replace the first writer's snapshot, and the provider comparison followed
+//! by update is not an atomic cross-process claim.
 //!
 //! Schema reuse is fail-closed: the version marker alone is insufficient. `open`
 //! checks table names and actual definitions, including fields, indexes, events
@@ -99,9 +99,10 @@
 //! incompatible database, a separate fresh database.
 //!
 //! Maintenance checks live in `tests/storage.rs` (round trips, rollback,
-//! compatibility, retained-state reopening and credentials) and
+//! compatibility, retained-state reopening and the provider check) and
 //! `tests/reconciliation.rs` (cycles using a real isolated store). Startup tests
-//! also check that rejected credentials leave retained state unchanged.
+//! also check that credential changes keep retained state and that a refused
+//! startup leaves it unchanged.
 //! External server authentication needs a separate deployment check.
 //! Keep field shapes and the private database serialization structs below aligned
 //! with the application state types.
@@ -109,14 +110,12 @@
 //! `cargo doc --no-deps --document-private-items`.
 //!
 use crate::ddns::state::{
-  CredentialMetadata, CurrentState, Observation, ProviderRecord, RecordKey,
+  CurrentState, Observation, ProviderMetadata, ProviderRecord, RecordKey,
 };
 use clap::builder::PossibleValue;
 use clap::{Args, ValueEnum};
 use config::ConfigError;
 use serde::{Deserialize, Serialize};
-use base16ct::HexDisplay;
-use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Display, Formatter};
@@ -329,10 +328,10 @@ pub struct DBConfig {
   pub db_namespace: Option<String>,
 }
 
-/// Connection, serialization, compatibility, and credential-gate failures.
+/// Connection, serialization, compatibility, and provider-check failures.
 ///
 /// Schema mismatches are refusals, not requests to reset the database.
-/// Credential diagnostics intentionally omit the supplied secrets.
+/// Configuration diagnostics intentionally omit the supplied secrets.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
   #[error("Database error: {0}")]
@@ -348,11 +347,7 @@ pub enum Error {
   #[error("Invalid effective DNS authentication configuration")]
   CredentialConfig,
   #[error(
-    "DNS credentials changed: this may be a credential rotation or a different account. Use --force-credentials only to confirm these credentials belong with the stored state"
-  )]
-  CredentialMismatch,
-  #[error(
-    "The stored DNS provider differs from the configured provider; use a separate database. --force-credentials cannot change providers"
+    "The stored DNS provider differs from the configured provider; use a separate database"
   )]
   ProviderMismatch,
 }
@@ -380,18 +375,17 @@ pub trait Store: Send + Sync {
   /// Read the current snapshot. A fresh store yields empty collections and an
   /// unknown router observation, not a fabricated successful empty router read.
   fn load(&self) -> impl Future<Output = Result<CurrentState>> + Send;
-  /// Replace the complete snapshot atomically, leaving credentials/schema intact.
+  /// Replace the complete snapshot atomically, leaving provider/schema metadata intact.
   /// An error must not expose a partially replaced snapshot.
   fn save(&self, state: &CurrentState) -> impl Future<Output = Result<()>> + Send;
-  /// Compare and, on acceptance, persist provider credential metadata.
+  /// Refuse a different stored provider and, on acceptance, persist the metadata.
   ///
-  /// Call before accepting provider observations. `force` acknowledges a known
-  /// credential/method change but never permits a different provider. Refusal
-  /// leaves the existing metadata and snapshot untouched.
-  fn check_credentials(
+  /// Call before accepting provider observations. Credential changes (rotation,
+  /// another token, a method change) need no confirmation; only the provider
+  /// name is compared. Refusal leaves the existing metadata and snapshot untouched.
+  fn check_provider(
     &self,
-    credentials: &CredentialMetadata,
-    force: bool,
+    provider: &ProviderMetadata,
   ) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -424,9 +418,10 @@ const TABLES: [&str; 7] = [
 ///
 /// Field choices:
 /// - `ddns_schema.version` identifies the expected storage contract;
-///   `credentials.provider/method/fingerprints` protect reuse across runs.
-///   Fingerprints are a map keyed by normalized zone (or `global` for global-key
-///   auth), so adding a zone does not change the identity of existing zones.
+///   `credentials.provider` refuses reuse with a different provider.
+///   `credentials.method/fingerprints` are version 1 columns kept only for schema
+///   validity: the method is written but not compared, and `fingerprints` is
+///   always written empty until a version 2 migration (RD-49) drops both.
 /// - `key.name` and `key.ip_version` mirror [`RecordKey`]. SQL record IDs are
 ///   derived from this key (plus source for declarations); DNS-provider IDs are
 ///   data inside observation values, never the identity of a desired record.
@@ -451,8 +446,9 @@ const TABLES: [&str; 7] = [
 ///
 /// `SCHEMAFULL` constrains the outer row shape. `FLEXIBLE` is limited to maps with
 /// dynamic keys and nested observation payloads; Rust types handle their internal
-/// meaning. Map value types are constrained where uniform (`fingerprints` and
-/// `sources`). Unique key indexes reinforce the one-row-per-logical-key rule.
+/// meaning. Map value types are constrained where uniform (`sources`, and the
+/// empty version 1 `fingerprints` placeholder). Unique key indexes reinforce the
+/// one-row-per-logical-key rule.
 /// Domain normalization, IPv4 support, source precedence, and provider capability
 /// validation stay in Rust instead of being duplicated as database events.
 // Only structural constraints live here. Reconciliation and source policy stay in Rust.
@@ -567,9 +563,9 @@ impl SurrealStore {
   /// Empty sources stay empty, including their schema and namespace/database
   /// definitions. Existing sources pass the same read-only compatibility gate
   /// as [`Self::open`]; incompatible schema and read failures are returned
-  /// without repair. The snapshot and credential fingerprints are copied, so
-  /// [`Store::check_credentials`] enforces the usual continuity rules on the
-  /// result, but saves and forced replacements affect only its isolated database.
+  /// without repair. The snapshot and provider metadata are copied, so
+  /// [`Store::check_provider`] refuses a different provider on the result, but
+  /// saves and metadata updates affect only its isolated database.
   ///
   /// The source must already be authenticated and selected. Its connection is
   /// not retained by the returned store. Copying assumes the same single-writer
@@ -585,11 +581,11 @@ impl SurrealStore {
       .query("SELECT * FROM ONLY credentials:current;")
       .await?
       .check()?;
-    let credentials: Option<CredentialMetadata> = response.take(0)?;
+    let provider: Option<ProviderMetadata> = response.take(0)?;
     let preview = Self::memory().await?;
     preview.save(&state).await?;
-    if let Some(credentials) = credentials {
-      preview.check_credentials(&credentials, false).await?;
+    if let Some(provider) = provider {
+      preview.check_provider(&provider).await?;
     }
     Ok(preview)
   }
@@ -863,51 +859,35 @@ impl Store for SurrealStore {
     Ok(())
   }
 
-  /// Enforce DNS credential continuity without erasing application state.
+  /// Refuse a different stored provider without erasing application state.
   ///
-  /// First use establishes metadata. A new zone is accepted, but a changed
-  /// fingerprint for a known key or an auth-method switch requires `force`.
-  /// Provider mismatch always fails before any write. When the method is
-  /// unchanged, removed zone hashes are retained so remove/re-add cannot bypass
-  /// the known-token check; a forced method switch replaces that method's map.
+  /// First use records the provider name. Later calls compare only that name;
+  /// a mismatch fails before any write. Credential changes need no
+  /// confirmation because the provider decides access on every call.
   ///
-  /// Only `credentials:current` is upserted. This is an operator acknowledgement,
-  /// not proof that remote credentials are valid or identify the same account.
-  /// The read/compare/upsert sequence assumes the module's single-writer model.
-  async fn check_credentials(&self, credentials: &CredentialMetadata, force: bool) -> Result<()> {
+  /// Only `credentials:current` is upserted. The read/compare/upsert sequence
+  /// assumes the module's single-writer model; it is not a multi-writer claim.
+  async fn check_provider(&self, provider: &ProviderMetadata) -> Result<()> {
     let mut response = self
       .db
       .query("SELECT * FROM ONLY credentials:current;")
       .await?
       .check()?;
-    let previous: Option<CredentialMetadata> = response.take(0)?;
-    let mut accepted = credentials.clone();
-    if let Some(previous) = previous {
-      if previous.provider != credentials.provider {
-        return Err(Error::ProviderMismatch);
-      }
-      let method_changed = previous.method != credentials.method;
-      let replaced = credentials.fingerprints.iter().any(|(zone, fingerprint)| {
-        previous
-          .fingerprints
-          .get(zone)
-          .is_some_and(|stored| stored != fingerprint)
-      });
-      if (method_changed || replaced) && !force {
-        return Err(Error::CredentialMismatch);
-      }
-      if !method_changed {
-        // Remember removed zones too: re-adding a different known token still requires confirmation.
-        accepted.fingerprints = previous.fingerprints;
-        accepted
-          .fingerprints
-          .extend(credentials.fingerprints.clone());
-      }
+    // A version 1 row can still hold non-empty `fingerprints`; serde ignores them.
+    let previous: Option<ProviderMetadata> = response.take(0)?;
+    if previous.is_some_and(|previous| previous.provider != provider.provider) {
+      return Err(Error::ProviderMismatch);
     }
+    // Schema version 1 still defines `method` and `fingerprints`. Write the method
+    // and an empty `fingerprints` object as a placeholder until a version 2
+    // migration (RD-49) drops both columns.
     self
       .db
-      .query("UPSERT credentials:current CONTENT $credentials;")
-      .bind(("credentials", accepted))
+      .query(
+        "UPSERT credentials:current CONTENT { provider: $provider, method: $method, fingerprints: {} };",
+      )
+      .bind(("provider", provider.provider.clone()))
+      .bind(("method", provider.method.clone()))
       .await?
       .check()?;
     Ok(())
@@ -916,71 +896,23 @@ impl Store for SurrealStore {
 
 // Config parsing lives in the storage module: it reports failures through the
 // storage error type and must not make the state module depend on storage.
-impl CredentialMetadata {
-  /// Canonical SHA256 fingerprints of the effective DNS authentication configuration.
+impl ProviderMetadata {
+  /// Provider name and auth method of the effective DNS configuration.
   ///
-  /// Input is the already merged `dns` configuration, not raw CLI/environment
-  /// values. Global-key mode hashes the JSON tuple `(provider, method, email,
-  /// key)` under `global`. Token mode hashes `(provider, method, token)` for
-  /// each normalized zone separately. JSON tuple encoding keeps component
-  /// boundaries unambiguous; source ordering never enters the bytes being hashed.
-  ///
-  /// Zone names are trimmed, lowercased, and stripped of trailing dots, with
-  /// normalization collisions rejected. Hashing each zone independently permits
-  /// additions without invalidating unchanged zones; there is no aggregate hash.
-  /// Provider identity is lowercased, but secret/email bytes are not rewritten.
-  ///
-  /// Only digests are returned for storage. These unsalted fingerprints detect
-  /// equality, not encrypt credentials or verify remote account ownership.
-  /// Malformed authentication yields a generic error to avoid echoing secrets.
+  /// Input is the already merged `dns` configuration. The provider name is
+  /// lowercased. Secrets and zones are not read here:
+  /// [`crate::dns::provider_from_config`] validates them before startup calls
+  /// this. A missing provider or method, or an unknown method, yields a generic
+  /// error.
   pub fn from_config(config: &config::Config) -> Result<Self> {
     // Never attach deserializer input/errors here: malformed auth can contain secrets.
     let invalid = || Error::CredentialConfig;
-    let provider = config
-      .get_string("dns.provider")
-      .map_err(|_| invalid())?
-      .to_ascii_lowercase();
+    let provider = config.get_string("dns.provider").map_err(|_| invalid())?;
     let method = config.get_string("dns.auth.type").map_err(|_| invalid())?;
-    let zones: BTreeMap<String, String> = config.get("dns.auth.zones").map_err(|_| invalid())?;
-    let mut fingerprints = BTreeMap::new();
     match method.as_str() {
-      "global_api_key" => {
-        if zones.len() != 1 {
-          return Err(invalid());
-        }
-        let (email, key) = zones
-          .get("global")
-          .and_then(|credentials| credentials.split_once(':'))
-          .ok_or_else(invalid)?;
-        if email.is_empty() || key.is_empty() {
-          return Err(invalid());
-        }
-        let bytes = serde_json::to_vec(&(&provider, &method, email, key))?;
-        let hex = HexDisplay(&Sha256::digest(bytes));
-        fingerprints.insert("global".into(), format!("{:x}", hex));
-      }
-      "api_token" => {
-        if zones.is_empty() {
-          return Err(invalid());
-        }
-        for (zone, token) in zones {
-          let zone = zone.trim().trim_end_matches('.').to_ascii_lowercase();
-          if zone.is_empty() || token.is_empty() {
-            return Err(invalid());
-          }
-          let bytes = serde_json::to_vec(&(&provider, &method, token))?;
-          let hex = HexDisplay(&Sha256::digest(bytes));
-          if fingerprints
-            .insert(zone, format!("{:x}", hex))
-            .is_some()
-          {
-            return Err(invalid());
-          }
-        }
-      }
-      _ => return Err(invalid()),
+      "global_api_key" | "api_token" => Ok(Self::new(provider, method)),
+      _ => Err(invalid()),
     }
-    Ok(Self::new(provider, method, fingerprints))
   }
 }
 
@@ -996,8 +928,8 @@ impl CredentialMetadata {
 /// to selection without fabricating the names needed for scoped authentication.
 /// Login happens before namespace/database selection and the `open` schema gate.
 ///
-/// This does not check DNS credential fingerprints: startup must separately call
-/// [`Store::check_credentials`] before the first provider observation. Connection
+/// This does not check the stored DNS provider: startup must separately call
+/// [`Store::check_provider`] before the first provider observation. Connection
 /// and login failures are returned without retrying or exiting the process.
 pub async fn from_config(config: HashMap<String, String>) -> Result<SurrealStore> {
   match connect_from_config(&config, false).await? {
@@ -1008,7 +940,7 @@ pub async fn from_config(config: HashMap<String, String>) -> Result<SurrealStore
 
 /// Create an isolated preview store using the normal connection/auth defaults.
 ///
-/// Compatible persisted state and credential fingerprints seed the returned
+/// Compatible persisted state and provider metadata seed the returned
 /// in-memory store; an empty or absent source stays unmodified. Root logins
 /// inspect namespace and database catalogs before selecting them, and namespace
 /// logins inspect the database catalog. Database-scoped login already requires
@@ -1016,9 +948,9 @@ pub async fn from_config(config: HashMap<String, String>) -> Result<SurrealStore
 /// catalog introspection positively confirms absence; permission, connection,
 /// authentication and malformed-introspection failures propagate.
 ///
-/// No schema initialization, snapshot save or credential replacement is issued
-/// against the configured source. Call [`Store::check_credentials`] on the
-/// result before observing providers; even forced changes remain isolated.
+/// No schema initialization, snapshot save or provider metadata update is issued
+/// against the configured source. Call [`Store::check_provider`] on the
+/// result before observing providers; its metadata update remains isolated.
 pub async fn preview_from_config(config: HashMap<String, String>) -> Result<SurrealStore> {
   match connect_from_config(&config, true).await? {
     Some(db) => SurrealStore::preview(db).await,

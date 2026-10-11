@@ -23,7 +23,6 @@ fn cli() -> CLIConfig {
     interface_mapping: Vec::new(),
     strict: None,
     priority_fallback: None,
-    force_credentials: false,
     db_config: DBConfig {
       db_type: None,
       db_user: None,
@@ -486,13 +485,26 @@ fn explicit_booleans_override_environment_in_both_directions() {
     cli.strict = Some(!value);
     cli.priority_fallback = Some(!value);
     cli.ros_config.ignore_annotations = Some(!value);
-    cli.force_credentials = true;
     let (overridden, _) = parse_with_env(&cli, &environment(&values)).unwrap();
     for key in ["loop", "strict", "priority_fallback"] {
       assert_eq!(overridden.get_bool(key).unwrap(), !value, "{key}");
     }
     assert_eq!(overridden.get_bool("annotations_support").unwrap(), value);
-    assert!(overridden.get_bool("force_credentials").unwrap());
+  }
+}
+
+#[test]
+fn removed_credential_confirmation_option_is_rejected() {
+  use clap::Parser;
+
+  for args in [
+    vec!["ddns", "--force-credentials"],
+    vec!["ddns", "preview", "--force-credentials"],
+  ] {
+    let Err(error) = CLIConfig::try_parse_from(args.iter().copied()) else {
+      panic!("clap accepted {args:?}");
+    };
+    assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
   }
 }
 

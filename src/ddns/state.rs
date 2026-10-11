@@ -16,7 +16,7 @@
 //! | [`Observation`] | Was a read successful, unknown, or failed with an optional stale value? | A successful empty result just because no current value is usable. |
 //! | [`RouterSnapshot`] | Which interfaces have usable addresses, and which are unavailable? | Active declarations or a fallback cache of usable targets after failure. |
 //! | [`CurrentState`] | What is the complete current reconciliation snapshot? | An event log, work queue, or history of past cycles. |
-//! | [`CredentialMetadata`] | Which provider credentials have been accepted for this database? | Raw secrets or proof of remote account ownership. |
+//! | [`ProviderMetadata`] | Which DNS provider does this database's stored state belong to? | Raw secrets, proof of account ownership, or permission to call the provider. |
 //!
 //! # Ownership and validation
 //!
@@ -27,7 +27,7 @@
 //!
 //! Parsing validates declarations; the controller rejects duplicate/conflicting
 //! inputs, merges explicitly supplied fields, and resolves current observations.
-//! [`crate::db`] handles storage layout, compatibility, and credential reuse.
+//! [`crate::db`] handles storage layout, compatibility, and the provider check.
 //! The types here can represent intermediate or inconsistent values, so creating
 //! or deserializing a value is not proof that a reconciliation cycle accepted it.
 //! Derived deserialization also bypasses constructor normalization.
@@ -648,59 +648,41 @@ mod provider_observations {
   }
 }
 
-/// Persistable identity of the DNS credentials accepted for a database.
+/// Identity of the DNS provider whose stored state this database holds.
 ///
 /// This is separate from [`CurrentState`] so saving a reconciliation snapshot
-/// cannot overwrite the credential gate. It stores provider/method names and
-/// SHA-256 fingerprints, never authentication tokens or the global key itself.
+/// cannot overwrite the provider check. [`crate::db::Store::check_provider`]
+/// compares only `provider`: stored provider settings have no meaning for
+/// another provider, so a different provider is refused.
 ///
-/// In global-key mode, the map has a `global` entry covering provider, method,
-/// email, and key. In token mode, normalized zones have independent entries
-/// covering provider, method, and token, so adding a zone need not invalidate
-/// existing zones. [`Self::from_config`] in the storage module performs that
-/// canonical encoding; [`crate::db::Store::check_credentials`] compares/accepts
-/// it and can retain hashes of removed zones to detect later replacements.
-///
-/// Fingerprints test equality, not account ownership or remote credential
-/// validity. Use a separate database for a different provider/account and follow
-/// the explicit credential-reuse policy documented in [`crate::db`].
+/// `method` is recorded only to keep the version 1 `credentials.method` column
+/// valid; it is not compared and stores no secret. This value stores no
+/// credential data, proves no account ownership, and grants no provider access:
+/// the provider decides access on every call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CredentialMetadata {
+pub struct ProviderMetadata {
   /// Provider identity, lowercased by the constructor.
   pub(crate) provider: String,
   /// Authentication method name; no secret data belongs in this field.
   pub(crate) method: String,
-  /// `global` or normalized-zone key to a digest, not to the raw credential.
-  pub(crate) fingerprints: BTreeMap<String, String>,
 }
 
-impl CredentialMetadata {
-  /// Assemble already-computed metadata, lowercasing only the provider name.
+impl ProviderMetadata {
+  /// Assemble metadata, lowercasing only the provider name.
   ///
-  /// Does not hash values, normalize map keys, validate digest contents, or verify
-  /// method names. Callers must never pass raw secrets in the fingerprint map.
-  /// Normal startup should use [`Self::from_config`] to construct canonical hashes.
-  pub fn new(
-    provider: impl Into<String>,
-    method: impl Into<String>,
-    fingerprints: BTreeMap<String, String>,
-  ) -> Self {
+  /// Does not verify method names. Normal startup uses [`Self::from_config`].
+  pub fn new(provider: impl Into<String>, method: impl Into<String>) -> Self {
     Self {
       provider: provider.into().to_ascii_lowercase(),
       method: method.into(),
-      fingerprints,
     }
   }
-  /// Accepted provider identity, compared separately from credential fingerprints.
+  /// Provider identity compared by the provider check.
   pub fn provider(&self) -> &str {
     &self.provider
   }
-  /// Authentication method identity used to detect a method switch.
+  /// Authentication method name, recorded but not compared.
   pub fn method(&self) -> &str {
     &self.method
-  }
-  /// Per-credential hashes, potentially including previously accepted removed zones.
-  pub fn fingerprints(&self) -> &BTreeMap<String, String> {
-    &self.fingerprints
   }
 }

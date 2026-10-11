@@ -32,9 +32,6 @@ pub struct CLIConfig {
   /// Merge explicitly supplied fields by source priority in non-strict mode (default: true).
   #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true")]
   pub priority_fallback: Option<bool>,
-  /// Confirm replacement credentials belong with this database's stored state.
-  #[arg(long)]
-  pub force_credentials: bool,
   #[command(flatten)]
   pub db_config: db::DBConfig,
   /// Keep polling. Defaults to false for preview, true without a subcommand.

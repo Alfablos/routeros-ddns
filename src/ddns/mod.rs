@@ -413,7 +413,7 @@ impl<S: Store, R: RouterReader> DDNSController<S, R> {
   /// performs no router/provider reads and activates no stored annotation baseline.
   /// Current inputs replace historical inputs on the first accepted cycle; persisted
   /// observations still support stale evidence and formerly managed reporting.
-  /// The caller owns the credential-continuity gate before constructing this controller.
+  /// The caller owns the stored-provider check before constructing this controller.
   pub async fn new(
     store: Arc<S>,
     router: Arc<R>,

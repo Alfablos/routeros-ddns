@@ -2,11 +2,11 @@
 //!
 //! Startup parses ordinary configuration/current declarations, optionally dumps
 //! redacted configuration, then sets up logging/storage/read clients and checks
-//! credential continuity before constructing the controller. Zone and record reads
+//! the stored provider name before constructing the controller. Zone and record reads
 //! belong to polling, not client construction. All proposals remain unapplied.
 //!
 //! `preview` (`dry-run`/`diff`) uses the same controller with an isolated copy of
-//! stored state and credential fingerprints. It leaves the persistent source
+//! stored state and provider metadata. It leaves the persistent source
 //! unchanged and defaults to one cycle; an explicit loop setting still wins.
 //!
 //! RouterOS transport conflicts fail during configuration parsing in either strict
@@ -21,7 +21,7 @@ use clap::Parser;
 use config::Config;
 use log::LevelFilter;
 use routeros_ddns::db::Store;
-use routeros_ddns::ddns::state::{CredentialMetadata, Declaration};
+use routeros_ddns::ddns::state::{Declaration, ProviderMetadata};
 use routeros_ddns::ddns::{CycleOptions, CycleReport, DDNSController, DDNSControllerError};
 use routeros_ddns::routeros::{ROSAuth, ROSClient, ROSTransport};
 use routeros_ddns::{CLIConfig, configuration, db, dns};
@@ -40,7 +40,7 @@ const PROVIDER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Owns startup failures, loop scheduling and report/error suppression.
 ///
 /// Dump checks the RouterOS transport matrix but exits before CA loading, database
-/// inference/validation, client creation, credential gate and annotation reads.
+/// inference/validation, client creation, provider check and annotation reads.
 /// A successful dump therefore does not prove normal startup succeeds.
 /// Startup errors are fatal. In loop mode only poll-time declaration validation is
 /// retried: repeated identical errors are suppressed except at debug level, and the
@@ -151,7 +151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   }
 }
 
-/// Build and validate the provider before accepting credential changes.
+/// Build and validate the provider before checking the stored provider name.
 ///
 /// No RouterOS or provider observations are made until the returned controller is polled.
 async fn prepare_controller(
@@ -162,10 +162,8 @@ async fn prepare_controller(
 ) -> Result<DDNSController<db::SurrealStore, ROSClient>, Box<dyn std::error::Error>> {
   let provider = dns::provider_from_config(config).await?;
   let options = CycleOptions::from_config(config)?;
-  let credentials = CredentialMetadata::from_config(config)?;
-  store
-    .check_credentials(&credentials, config.get_bool("force_credentials")?)
-    .await?;
+  let metadata = ProviderMetadata::from_config(config)?;
+  store.check_provider(&metadata).await?;
   Ok(DDNSController::new(store, router, provider, options, declarations).await?)
 }
 
@@ -278,7 +276,7 @@ mod tests {
     }
   }
 
-  fn startup_config(endpoint: &str, method: &str, zones: Value, force: bool) -> Config {
+  fn startup_config(endpoint: &str, method: &str, zones: Value) -> Config {
     Config::builder()
       .add_source(config::File::from_str(
         &json!({
@@ -289,8 +287,7 @@ mod tests {
           },
           "strict": true,
           "priority_fallback": true,
-          "annotations_support": false,
-          "force_credentials": force
+          "annotations_support": false
         }).to_string(),
         config::FileFormat::Json,
       ))
@@ -307,13 +304,6 @@ mod tests {
     };
 
     let endpoint = support::TestServer::http(|_| (500, json!({"unexpected": "request"})));
-    let original = startup_config(
-      &endpoint.base(),
-      "global_api_key",
-      json!({"global": "operator@example.com:original-secret"}),
-      false,
-    );
-    let original_credentials = CredentialMetadata::from_config(&original).unwrap();
     let key = RecordKey::new("home.example.com", 4);
     let declaration = Declaration::from_subdomain(&Subdomain::new(
       "home.example.com".into(), "wan".into(), Source::CLI,
@@ -333,20 +323,16 @@ mod tests {
     );
 
     // Test the production preparation function, not a test copy of startup order.
-    for (method, zones, force, saved_provider) in [
-      ("global_api_key", json!({"global": "operator@example.com:replacement-secret"}), false, "cloudflare"),
-      ("api_token", json!({"example.com": "token-secret"}), false, "cloudflare"),
-      ("global_api_key", json!({"global": "operator@example.com:invalid\u{7f}secret"}), true, "cloudflare"),
-      ("global_api_key", json!({"global": "operator@example.com:original-secret"}), true, "other-provider"),
+    // Only an invalid secret (refused by provider construction) and a provider change are refused.
+    for (zones, saved_provider, expected) in [
+      (json!({"global": "operator@example.com:invalid\u{7f}secret"}), "cloudflare", "Credentials contain invalid HTTP header characters"),
+      (json!({"global": "operator@example.com:original-secret"}), "other-provider", "stored DNS provider differs"),
     ] {
       let connection = Arc::new(surrealdb::engine::any::connect("memory").await.unwrap());
       connection.use_ns("startup_test").use_db("startup_test").await.unwrap();
       let store = Arc::new(db::SurrealStore::open(Arc::clone(&connection)).await.unwrap());
-      let saved_credentials = CredentialMetadata::new(
-        saved_provider, original_credentials.method(), original_credentials.fingerprints().clone(),
-      );
       store.save(&retained).await.unwrap();
-      store.check_credentials(&saved_credentials, false).await.unwrap();
+      store.check_provider(&ProviderMetadata::new(saved_provider, "global_api_key")).await.unwrap();
       drop(store);
       let store = Arc::new(db::SurrealStore::open(Arc::clone(&connection)).await.unwrap());
       let before: surrealdb::Value = connection
@@ -355,22 +341,20 @@ mod tests {
         ROSAuth::new(endpoint.base(), "fixture".into(), "router-secret".into()),
         ROSTransport::Http,
       ).unwrap());
-      let config = startup_config(&endpoint.base(), method, zones, force);
+      let config = startup_config(&endpoint.base(), "global_api_key", zones);
       let error = match prepare_controller(
         &config, Arc::clone(&store), router, vec![declaration.clone()],
       ).await {
-        Ok(_) => panic!("startup accepted incompatible or invalid credentials"),
+        Ok(_) => panic!("startup accepted an invalid secret or a different provider"),
         Err(error) => error.to_string(),
       };
+      assert!(error.contains(expected), "unexpected error: {error}");
       assert_eq!(store.load().await.unwrap(), retained);
       let after: surrealdb::Value = connection
         .query("SELECT * FROM credentials;").await.unwrap().take(0).unwrap();
       assert_eq!(after, before);
       assert!(endpoint.requests().is_empty());
-      for secret in [
-        "original-secret", "replacement-secret", "token-secret", "invalid\u{7f}secret",
-        "operator@example.com", "router-secret",
-      ] {
+      for secret in ["original-secret", "invalid\u{7f}secret", "operator@example.com", "router-secret"] {
         assert!(!error.contains(secret));
         assert!(!after.to_string().contains(secret));
       }
@@ -378,7 +362,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn forced_credential_restart_keeps_retained_values_when_first_provider_read_fails() {
+  async fn rotated_credential_restart_keeps_retained_values_when_first_provider_read_fails() {
     use routeros_ddns::configuration::Source;
     use routeros_ddns::ddns::{RecordAction, Subdomain};
     use routeros_ddns::ddns::state::RecordKey;
@@ -414,11 +398,11 @@ mod tests {
     });
     let config = startup_config(
       &endpoint.base(), "global_api_key",
-      json!({"global": "operator@example.com:original-secret"}), false,
+      json!({"global": "operator@example.com:original-secret"}),
     );
     let rotated = startup_config(
       &endpoint.base(), "global_api_key",
-      json!({"global": "operator@example.com:replacement-secret"}), true,
+      json!({"global": "operator@example.com:replacement-secret"}),
     );
     let router = || Arc::new(ROSClient::new(
       ROSAuth::new(endpoint.base(), "fixture".into(), "router-secret".into()),
@@ -441,7 +425,7 @@ mod tests {
 
     provider_failed.store(true, Ordering::Relaxed);
     let start = endpoint.requests().len();
-    let store = Arc::new(db::SurrealStore::open(connection).await.unwrap());
+    let store = Arc::new(db::SurrealStore::open(Arc::clone(&connection)).await.unwrap());
     let mut restarted = prepare_controller(
       &rotated, Arc::clone(&store), router(), vec![declaration],
     ).await.unwrap();
@@ -457,19 +441,130 @@ mod tests {
     assert_eq!(saved.declarations(), retained.declarations());
     assert_eq!(saved.desired(), retained.desired());
     assert_eq!(saved.provider()[&key], *record.observed());
-    let old_credentials = CredentialMetadata::from_config(&config).unwrap();
-    let new_credentials = CredentialMetadata::from_config(&rotated).unwrap();
-    assert!(store.check_credentials(&old_credentials, false).await.is_err());
-    store.check_credentials(&new_credentials, false).await.unwrap();
+    let row: Value = connection
+      .query("SELECT provider, method, fingerprints FROM ONLY credentials:current;")
+      .await.unwrap().take::<Option<Value>>(0).unwrap().unwrap();
+    assert_eq!(row, json!({"provider": "cloudflare", "method": "global_api_key", "fingerprints": {}}));
     let requests = endpoint.requests();
     assert!(requests.iter().all(|request| request.method == "GET"));
     assert!(requests[start..].iter().any(|request| {
       request.path.ends_with("/dns_records")
         && request.headers.get("x-auth-key").map(String::as_str) == Some("replacement-secret")
     }));
-    for output in [report.render(None, false), serde_json::to_string(&saved).unwrap()] {
+    for output in [report.render(None, false), serde_json::to_string(&saved).unwrap(), row.to_string()] {
       for secret in ["original-secret", "replacement-secret", "router-secret"] {
         assert!(!output.contains(secret));
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn credential_changes_restart_without_confirmation_and_keep_retained_state() {
+    use routeros_ddns::configuration::Source;
+    use routeros_ddns::ddns::Subdomain;
+    use routeros_ddns::ddns::state::{
+      CurrentState, DesiredRecord, Observation, ProviderRecord, RecordKey,
+    };
+
+    let endpoint = support::TestServer::http(|_| (500, json!({"unexpected": "request"})));
+    let key = RecordKey::new("home.example.com", 4);
+    let declaration = Declaration::from_subdomain(&Subdomain::new(
+      "home.example.com".into(),
+      "wan".into(),
+      Source::CLI,
+    ));
+    let retained = CurrentState::new(
+      vec![declaration.clone()],
+      vec![DesiredRecord::new(key.clone(), "wan").with_address(Some("192.0.2.10".into()))],
+      Observation::default(),
+      std::collections::BTreeMap::from([(
+        key.clone(),
+        Observation::success(vec![ProviderRecord::new(key, "record-home", "192.0.2.20")]),
+      )]),
+      Vec::new(),
+    );
+    let token_a = ("api_token", json!({"example.com": "token-a-secret"}));
+    let token_b = ("api_token", json!({"example.com": "token-b-secret"}));
+    let global = (
+      "global_api_key",
+      json!({"global": "operator@example.com:global-secret"}),
+    );
+    let router = || {
+      Arc::new(
+        ROSClient::new(
+          ROSAuth::new(endpoint.base(), "fixture".into(), "router-secret".into()),
+          ROSTransport::Http,
+        )
+        .unwrap(),
+      )
+    };
+
+    for (first, second) in [
+      (token_a.clone(), token_b.clone()),
+      (global.clone(), token_a.clone()),
+      (token_a.clone(), global.clone()),
+    ] {
+      let connection = Arc::new(surrealdb::engine::any::connect("memory").await.unwrap());
+      connection
+        .use_ns("rotation_test")
+        .use_db("rotation_test")
+        .await
+        .unwrap();
+      let store = Arc::new(
+        db::SurrealStore::open(Arc::clone(&connection))
+          .await
+          .unwrap(),
+      );
+      store.save(&retained).await.unwrap();
+      let config = startup_config(&endpoint.base(), first.0, first.1.clone());
+      drop(
+        prepare_controller(
+          &config,
+          Arc::clone(&store),
+          router(),
+          vec![declaration.clone()],
+        )
+        .await
+        .unwrap(),
+      );
+      drop(store);
+
+      let store = Arc::new(
+        db::SurrealStore::open(Arc::clone(&connection))
+          .await
+          .unwrap(),
+      );
+      let config = startup_config(&endpoint.base(), second.0, second.1.clone());
+      drop(
+        prepare_controller(
+          &config,
+          Arc::clone(&store),
+          router(),
+          vec![declaration.clone()],
+        )
+        .await
+        .unwrap(),
+      );
+      assert_eq!(store.load().await.unwrap(), retained);
+      assert!(endpoint.requests().is_empty());
+      let row: Value = connection
+        .query("SELECT provider, method, fingerprints FROM ONLY credentials:current;")
+        .await
+        .unwrap()
+        .take::<Option<Value>>(0)
+        .unwrap()
+        .unwrap();
+      assert_eq!(
+        row,
+        json!({"provider": "cloudflare", "method": second.0, "fingerprints": {}})
+      );
+      for secret in [
+        "token-a-secret",
+        "token-b-secret",
+        "global-secret",
+        "operator@example.com",
+      ] {
+        assert!(!row.to_string().contains(secret));
       }
     }
   }

@@ -21,7 +21,7 @@ sequenceDiagram
 
     %% config
     rect rgb(191, 223, 255)
-    note right of main: Config (CLI + environment, credentials kept as secrets, only fingerprints stored)
+    note right of main: Config (CLI + environment, credentials kept as secrets, never stored)
     main->>config: configuration::parse(cli)
     config->>main: config + current CLI/environment declarations
     end
@@ -45,8 +45,8 @@ sequenceDiagram
     main->>router: ROSClient::new(auth)
     main->>provider: provider_from_config()
     end
-    main->>store: check_credentials(fingerprints, --force-credentials)
-    note over store: provider mismatch is refused even when forced
+    main->>store: check_provider(provider name)
+    note over store: a different provider is refused
     store->>main: stored state reusable
 
     %% reconciliation cycle

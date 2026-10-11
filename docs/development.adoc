@@ -19,7 +19,7 @@ Each test owns its data and controls its readers; a passing run must not depend 
 Configuration tests construct CLI structs and call the real assembly with a local environment lookup; config-dump tests call serialization/redaction directly.
 The storage tests cover persistence and database reuse; reconciliation tests exercise finite cycles and report selection; HTTP tests call the real clients directly. Startup tests call the same preparation function as `main`. None of these tests launches the executable.
 
-Keep dependency features explicit. With `reqwest` 0.13, `RequestBuilder::query` requires the `query` feature; Cloudflare uses it to send `page` and `per_page`. The `json` feature does not enable it. With `sha2` 0.11, credential fingerprints use `base16ct::HexDisplay` to keep the existing lowercase hexadecimal format.
+Keep dependency features explicit. With `reqwest` 0.13, `RequestBuilder::query` requires the `query` feature; Cloudflare uses it to send `page` and `per_page`. The `json` feature does not enable it.
 
 [#testing-strategy]
 == What the tests prove, and why
@@ -43,7 +43,7 @@ Keep the individual layers' responsibilities visible:
 |Whether the concrete HTTP client uses only GET, or whether a real RouterOS response is decoded correctly.
 
 |`tests/storage.rs`
-|Round trips, atomic replacement, fresh/compatible/incompatible opening, retained-state reopening and credential continuity through `Store`; preview copies state and fingerprints without changing the source.
+|Round trips, atomic replacement, fresh/compatible/incompatible opening, retained-state reopening and the provider check through `Store`; preview copies state and provider metadata without changing the source.
 |Whether the executable constructs the right clients or explains results correctly.
 
 |`tests/preview.rs`
@@ -59,7 +59,7 @@ Keep the individual layers' responsibilities visible:
 |Process exit/logging behavior, Cloudflare permissions, every pagination/error payload, or an external server's authentication setup.
 
 |Startup tests in `src/main.rs`
-|Rejected credentials leave retained state/fingerprints unchanged and make no network requests. Accepted forced replacement preserves old observations when the first provider read after restart fails.
+|Invalid provider credentials and a provider change leave retained state and the `credentials` row unchanged and make no network requests. Rotated credentials are accepted without confirmation and preserve old observations when the first provider read after restart fails.
 |External database connection/authentication or process scheduling.
 |===
 
@@ -140,10 +140,10 @@ The table maps the removed runner's checks to their Rust coverage. Existing test
 |Retained restart, unchanged credentials, omitted mappings and observations
 |`fresh_and_compatible_reopen_preserve_distinct_snapshot_values` and `restart_replaces_old_cli_environment_and_annotations_using_the_same_store`.
 
-|Credential addition/removal/rotation, method/provider changes, refusal without state changes, forced reuse and secret-free fingerprints
-|`credentials_add_remove_rotate_and_reopen_without_resetting_state` and `global_method_changes_require_confirmation_and_provider_changes_never_allow_it` check credential rules and compare all application tables after refusals. `forced_credential_restart_keeps_retained_values_when_first_provider_read_fails` reopens a populated database, accepts replacement credentials, and checks that the first failed provider read retains the old observation, declarations and desired values while reporting blocked.
+|Credential addition/removal/rotation, method changes, provider refusal without state changes, secret-free provider metadata and removal of the confirmation option
+|In `tests/storage.rs`, `credential_additions_removals_and_rotations_are_accepted_without_resetting_state` and `method_changes_are_accepted_and_provider_changes_are_refused` check that credential changes are accepted, and the second test also compares all application tables after the provider refusal. `provider_name_case_and_credentials_do_not_change_provider_metadata`, `new_database_records_provider_and_method_with_empty_placeholder` and `legacy_credential_hashes_are_ignored_and_cleared` check the stored metadata; the last test also covers the preview copy of a legacy row. `preview_copies_snapshot_and_provider_without_retaining_source_connection`, `preview_credential_changes_do_not_change_original_credentials_row` and `preview_of_empty_source_does_not_initialize_schema_or_catalogs` check preview. In `src/main.rs`, `credential_changes_restart_without_confirmation_and_keep_retained_state` accepts token rotation and method switches in both directions through the production preparation function, and `rotated_credential_restart_keeps_retained_values_when_first_provider_read_fails` reopens a populated database, accepts replacement credentials, and checks that the first failed provider read retains the old observation, declarations and desired values while reporting blocked. In `src/configuration/tests.rs`, `removed_credential_confirmation_option_is_rejected` checks that clap rejects `--force-credentials`.
 
-|Invalid forced credentials fail before stored fingerprints change; rejected startup makes no provider record requests
+|Invalid provider credentials and a provider change fail before the `credentials` row changes; rejected startup makes no provider record requests
 |`refused_startup_preserves_retained_state_and_credentials_without_network_reads` calls the production preparation function with a reopened database.
 
 |Unrecognized or incompatible database is not reset
@@ -155,9 +155,9 @@ The table maps the removed runner's checks to their Rust coverage. Existing test
 
 These retained-state tests reopen the same embedded database. They do not prove external WebSocket connectivity, server authentication, operating-system process restarts, log output, or the executable's five-second schedule. Earlier smoke-run reports remain historical evidence; they are not results from this suite.
 
-For a deployment check, build with `cargo build` and use a dedicated RouterOS/Cloudflare fixture and SurrealDB 2.x test service, never production credentials. With the normal one-cycle command, save state, stop the process, and restart against the same database. Check unchanged-credential reuse, omitted declarations, changed credentials with and without force, and an incompatible database. Rejected startup must leave the database unchanged and make no provider record requests. Also check that invalid forced credentials do not change stored fingerprints.
+For a deployment check, build with `cargo build` and use a dedicated RouterOS/Cloudflare fixture and SurrealDB 2.x test service, never production credentials. With the normal one-cycle command, save state, stop the process, and restart against the same database. Check unchanged-credential reuse, omitted declarations, changed credentials without any option, a provider change and an incompatible database. Rejected startup must leave the database unchanged and make no provider record requests. Also check that invalid provider credentials do not change the `credentials` row.
 
-For preview, seed state with the normal command, save the application tables and schema, then preview changed declarations and replacement credentials with `--force-credentials`. The source must remain unchanged, and the normal command must still refuse those replacement credentials without force. Preview an absent location and check that it creates no namespace/database. Exercise root, namespace and database logins separately.
+For preview, seed state with the normal command, save the application tables and schema, then preview changed declarations and replacement credentials. Preview needs no option for them. The source must remain unchanged, and the normal command must also accept the replacement credentials. Preview an absent location and check that it creates no namespace/database. Exercise root, namespace and database logins separately.
 
 To check the executable's output and schedule, run `rosddns <options> preview --loop=false`, then `preview --loop=true` and interrupt after repeated cycles. Normal output must suppress identical reports without stopping reads; `--log-level debug` must show each accepted cycle. Exercise `dry-run` and `diff` too. Inspect the fixture request log for GET-only DNS traffic rather than relying on the report's wording.
 

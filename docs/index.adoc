@@ -41,9 +41,9 @@ Each row now has a process explanation and a more detailed implementation contra
 |xref:operator-guide.adoc#database-authentication[Inference, overrides and complete commands]
 |link:generated/routeros_ddns/configuration/fn.parse_db_config.html[`parse_db_config`], link:generated/routeros_ddns/db/enum.DBAuthType.html[`DBAuthType`] and link:generated/routeros_ddns/db/fn.from_config.html[`from_config`]
 
-|What does credential replacement mean for retained state?
-|xref:operator-guide.adoc#credential-continuity[Credential continuity] and xref:architecture.adoc#storage[storage ownership]
-|link:generated/routeros_ddns/db/trait.Store.html#tymethod.check_credentials[`Store::check_credentials`] and link:generated/routeros_ddns/ddns/state/struct.CredentialMetadata.html[`CredentialMetadata`]
+|What happens to retained state when credentials or the provider change?
+|xref:operator-guide.adoc#credential-changes[Credential changes and provider changes] and xref:architecture.adoc#storage[storage ownership]
+|link:generated/routeros_ddns/db/trait.Store.html#tymethod.check_provider[`Store::check_provider`] and link:generated/routeros_ddns/ddns/state/struct.ProviderMetadata.html[`ProviderMetadata`]
 
 |How do restart, removal and failed observations differ?
 |xref:architecture.adoc#observation-lifecycle[Annotation baselines and retirement] and xref:operator-guide.adoc#polling-recovery[recovery examples]

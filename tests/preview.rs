@@ -4,7 +4,7 @@ use config::Config;
 use parking_lot::Mutex;
 use routeros_ddns::configuration::Source;
 use routeros_ddns::db::{Store, SurrealStore};
-use routeros_ddns::ddns::state::{CredentialMetadata, CurrentState, Declaration, RecordKey};
+use routeros_ddns::ddns::state::{CurrentState, Declaration, ProviderMetadata, RecordKey};
 use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, FieldValue, RecordAction, RecordReport, Subdomain,
   SubdomainConfig,
@@ -254,8 +254,8 @@ async fn preview_matches_normal_proposals_repeated_reads_and_restart_removal_wit
     record("retired.example.com", ADDRESS, 300, true, "retained"),
   ]));
   let (db, source) = source().await;
-  let credentials = CredentialMetadata::from_config(&endpoint.config("provider-secret")).unwrap();
-  source.check_credentials(&credentials, false).await.unwrap();
+  let credentials = ProviderMetadata::from_config(&endpoint.config("provider-secret")).unwrap();
+  source.check_provider(&credentials).await.unwrap();
   // This persisted declaration is deliberately omitted when preview restarts.
   let mut seed = endpoint
     .controller(
@@ -266,14 +266,23 @@ async fn preview_matches_normal_proposals_repeated_reads_and_restart_removal_wit
   seed.sync().await.unwrap();
   drop(seed);
   let before = source.load().await.unwrap();
+  let credentials_row = || async {
+    db.query("SELECT * FROM credentials;")
+      .await
+      .unwrap()
+      .take::<surrealdb::Value>(0)
+      .unwrap()
+  };
+  let credentials_before = credentials_row().await;
   let declarations = vec![
     declaration("new.example.com", None, None, None),
     declaration("change.example.com", Some(60), Some(false), Some("")),
     declaration("keep.example.com", None, None, None),
   ];
-  let (mut preview, mut normal, isolated) = pair(&endpoint, db, &before, declarations).await;
-  let rotated = CredentialMetadata::from_config(&endpoint.config("rotated-secret")).unwrap();
-  isolated.check_credentials(&rotated, true).await.unwrap();
+  let (mut preview, mut normal, isolated) =
+    pair(&endpoint, db.clone(), &before, declarations).await;
+  let rotated = ProviderMetadata::from_config(&endpoint.config("rotated-secret")).unwrap();
+  isolated.check_provider(&rotated).await.unwrap();
   let first = preview.sync().await.unwrap();
   assert_eq!(first, normal.sync().await.unwrap());
   assert_eq!(
@@ -336,11 +345,7 @@ async fn preview_matches_normal_proposals_repeated_reads_and_restart_removal_wit
     change.observed()
   );
   assert_eq!(source.load().await.unwrap(), before);
-  source.check_credentials(&credentials, false).await.unwrap();
-  assert!(matches!(
-    source.check_credentials(&rotated, false).await,
-    Err(routeros_ddns::db::Error::CredentialMismatch)
-  ));
+  assert_eq!(credentials_row().await, credentials_before);
   endpoint.assert_read_only();
 }
 

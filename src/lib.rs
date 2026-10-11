@@ -11,8 +11,8 @@
 //!
 //! ## Reading map
 //!
-//! - [`db`]: storage ownership, schema compatibility, transactions, credential
-//!   fingerprints, and the database serialization adapters.
+//! - [`db`]: storage ownership, schema compatibility, transactions, the stored
+//!   provider check, and the database serialization adapters.
 //! - [`ddns::state`]: declarations, desired state, observed values, and current
 //!   snapshots, including field meanings and validation limits.
 //! - [`ddns`]: controller, reader, and reporting APIs.
