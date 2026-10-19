@@ -70,7 +70,7 @@
                 isPackageDir =
                   type == "directory" && (builtins.match ".*/crates(/[^/]+)?" (toString name)) != null;
               in
-              (isInSrc || baseName == "Cargo.toml" || baseName == "Cargo.lock");
+              (isInSrc || isPackageDir || baseName == "Cargo.toml" || baseName == "Cargo.lock");
           };
           # The root manifest is a virtual workspace without a [package] table,
           # so the name and version come from the application package.
@@ -81,6 +81,9 @@
               version
               ;
             cargoExtraArgs = "--locked --package routeros_ddns";
+            # The build sandbox has no system trust store; reqwest's rustls client
+            # fails to build without one, so the check phase gets the nixpkgs bundle.
+            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
           };
           releaseCargoArtifacts = craneLib.buildDepsOnly releaseBuildArgs;
           releasePackage = craneLib.buildPackage (releaseBuildArgs // { inherit releaseCargoArtifacts; });
