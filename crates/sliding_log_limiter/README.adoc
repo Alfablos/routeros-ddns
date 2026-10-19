@@ -1,0 +1,110 @@
+[[sliding-log-limiter]]
+= sliding_log_limiter
+
+An exact sliding-window rate limiter for Tokio that enforces several limits at once.
+The name is provisional.
+
+== Guarantee
+
+For each limit, at most `requests` admissions happen in any half-open interval `[t, t + per)`.
+An admission at `t0` frees its slot at exactly `t0 + per`.
+Each admission happens at the earliest instant at which every limit has room and no block is active.
+For `acquire`, this holds within the Tokio timer resolution; see <<behaviour-to-know>>.
+
+The limiter records every admission in one log of instants.
+One record charges every limit at the same instant, under one lock, so limits never drift apart.
+
+== Why not GCRA or a token bucket
+
+GCRA and token-bucket limiters control the average rate.
+To express `1200/5m`, they use a burst of 1,200 and a refill of one token every 250 ms.
+A full bucket admits 1,200 requests at `t = 0`, and the refill admits about 1,199 more before `t = 5m`.
+The interval `[0, 5m)` then holds about 2,400 requests, twice the declared limit.
+A server that counts requests in a sliding window rejects the second half with HTTP 429.
+
+This crate keeps the instant of every admission inside the window, so the count in any window is exact.
+
+== Usage
+
+[source,rust]
+----
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use sliding_log_limiter::{Limit, RateLimiter};
+
+async fn call_provider(limiter: &RateLimiter) {
+  limiter.acquire().await; // Waits until every limit has room.
+  // Send the request here.
+}
+
+fn cloudflare_limiter() -> RateLimiter {
+  RateLimiter::new([
+    Limit { requests: NonZeroU32::new(1200).unwrap(), per: Duration::from_secs(300) },
+    Limit { requests: NonZeroU32::new(200).unwrap(), per: Duration::from_secs(1) },
+  ])
+  .unwrap()
+}
+----
+
+[cols="1,3"]
+|===
+|Method |Behaviour
+
+|`RateLimiter::new(limits)`
+|Creates a limiter. Rejects an empty list and a zero `per`. The history is the longest window.
+
+|`RateLimiter::with_history(limits, history)`
+|Creates a limiter that keeps admissions for `history`. Rejects a history shorter than the longest window.
+
+|`acquire().await`
+|Waits until every limit has room and no block is active, then records one admission. Cancel-safe: a dropped future records nothing.
+
+|`try_acquire()`
+|Records one admission now, or returns `Throttled` with the exact wait.
+
+|`block_until(instant)`
+|Prevents admissions before `instant`, for example to honour HTTP `Retry-After`. A later call with an earlier instant does not shorten the block.
+
+|`admitted_within(window)`
+|Returns the exact number of admissions in `(now - window, now]`. Rejects a window longer than the history.
+|===
+
+[[behaviour-to-know]]
+== Behaviour to know
+
+Clock::
+The limiter reads time only through `tokio::time::Instant` and waits only through `tokio::time::sleep_until`.
+Tests control time with `tokio::time::pause()` and `tokio::time::advance()`.
+All arithmetic is integer arithmetic.
+
+Timer resolution::
+Tokio timers have a resolution of 1 ms and never fire early.
+`acquire` therefore admits at the first wake-up at or after the earliest permitted instant, which can be up to about 1 ms later, plus scheduling latency.
+`acquire` records the instant at which it actually admits, so a late wake-up never weakens the guarantee.
+`try_acquire` reports the exact wait.
+
+Fairness::
+Fairness between concurrent waiters is not guaranteed.
+When several tasks wait for the same instant, the first task that takes the lock is admitted and the others wait again.
+A task can be overtaken by later callers any number of times.
+
+Memory::
+The log keeps the admissions of the last `history`.
+Each call to `acquire`, `try_acquire` and `admitted_within` drops the older ones.
+For each limit, it holds at most `requests * ceil(history / per)` entries; the smallest value bounds the log.
+With the default history, the log holds at most the `requests` of the limit with the longest window.
+
+== Testing
+
+Run the tests from the repository root, inside the project development shell.
+They use paused Tokio time, so they finish in well under a second.
+
+[source,shell]
+----
+nix develop --inputs-from . --command \
+  cargo test --manifest-path crates/sliding_log_limiter/Cargo.toml
+----
+
+The tests compare a seeded schedule of 1,500 attempts against a brute-force reference model.
+They also check 50 concurrent tasks, a multi-limit re-check, blocks, cancellation, overflow, the memory bound and the exact window boundaries.
