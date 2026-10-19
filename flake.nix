@@ -63,12 +63,24 @@
               name: type:
               let
                 baseName = baseNameOf name;
-                isInSrc = (builtins.match ".*/src($|/.*)" (toString name)) != null;
+                # tests/ is needed too: the check phase compiles src/main.rs, which
+                # includes tests/support/mod.rs, and the tests read tests/assets/.
+                isInSrc = (builtins.match ".*/(src|tests)($|/.*)" (toString name)) != null;
+                # Keep crates/ and each crates/<package>/ so the filter can reach their files.
+                isPackageDir =
+                  type == "directory" && (builtins.match ".*/crates(/[^/]+)?" (toString name)) != null;
               in
               (isInSrc || baseName == "Cargo.toml" || baseName == "Cargo.lock");
           };
+          # The root manifest is a virtual workspace without a [package] table,
+          # so the name and version come from the application package.
           releaseBuildArgs = {
             inherit src;
+            inherit (craneLib.crateNameFromCargoToml { cargoToml = ./crates/routeros_ddns/Cargo.toml; })
+              pname
+              version
+              ;
+            cargoExtraArgs = "--locked --package routeros_ddns";
           };
           releaseCargoArtifacts = craneLib.buildDepsOnly releaseBuildArgs;
           releasePackage = craneLib.buildPackage (releaseBuildArgs // { inherit releaseCargoArtifacts; });

@@ -43,9 +43,16 @@ fn fixture(request: Request) -> (u16, Value) {
 }
 
 /// Build a hermetic invocation: the inherited environment cannot add options.
+///
+/// `SSL_CERT_FILE` is kept because it selects the trust store, not an option:
+/// in the Nix build sandbox the HTTP client cannot be built without it.
 fn rosddns(router: &TestServer, provider: &str, args: &[&str], env: &[(&str, &str)]) -> Child {
-  Command::new(env!("CARGO_BIN_EXE_rosddns"))
-    .env_clear()
+  let mut command = Command::new(env!("CARGO_BIN_EXE_rosddns"));
+  command.env_clear();
+  if let Some(trust_store) = std::env::var_os("SSL_CERT_FILE") {
+    command.env("SSL_CERT_FILE", trust_store);
+  }
+  command
     .envs(env.iter().copied())
     .args([
       "--routeros-endpoint",

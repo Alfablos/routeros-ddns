@@ -34,31 +34,31 @@ Keep the individual layers' responsibilities visible:
 |===
 |Boundary |What to assert |What it cannot prove alone
 
-|`src/configuration/tests.rs` and the test module in `src/main.rs`
+|`crates/routeros_ddns/src/configuration/tests.rs` and the test module in `crates/routeros_ddns/src/main.rs`
 |CLI/environment precedence, explicit values versus omission, source declarations, provider authentication/conflicts, DB mode/scope inference, invalid inputs and config-dump redaction.
 |Clap argument parsing, remote credential permissions or database connectivity.
 
-|`tests/reconciliation.rs`
+|`crates/routeros_ddns/tests/reconciliation.rs`
 |Source merge/provenance, omission and explicit values, validation rejection, failed saves, drift, failure/recovery, restart baselines, retirement, startup/debug/change-only reports, quiet order-only input changes, visible blocked-reason/recovery/retirement changes, and continued polling and storage updates when output is silent.
 |Whether the concrete HTTP client uses only GET, or whether a real RouterOS response is decoded correctly.
 
-|`tests/storage.rs`
+|`crates/routeros_ddns/tests/storage.rs`
 |Round trips, atomic replacement, fresh/compatible/incompatible opening, retained-state reopening and the provider check through `Store`; preview copies state and provider metadata without changing the source.
 |Whether the executable constructs the right clients or explains results correctly.
 
-|`tests/preview.rs`
+|`crates/routeros_ddns/tests/preview.rs`
 |Matching normal/preview reports through real RouterOS and Cloudflare clients; create/update/unchanged/blocked/left-unmanaged outcomes, settings omission, repeated reads, annotation removal, source isolation and GET-only provider traffic.
 |Clap parsing, process exit/polling behavior or an external server's authentication setup.
 
-|`tests/routeros_transport.rs`
+|`crates/routeros_ddns/tests/routeros_transport.rs`
 |Real RouterOS client requests over local TLS: private-CA trust, hostname/IP matching, expired/self-signed/unrelated certificates, explicit exceptions, no HTTP downgrade, and stale observation/recovery across certificate changes.
 |The certificates or network configuration of a deployed router.
 
-|`tests/http.rs`
+|`crates/routeros_ddns/tests/http.rs`
 |Global-key/token authentication, real RouterOS and Cloudflare reads, drift, failure/recovery, missing records and declaration removal. Reports and stored snapshots exclude credentials; recorded requests must be GET-only.
 |Process exit/logging behavior, Cloudflare permissions, every pagination/error payload, or an external server's authentication setup.
 
-|Startup tests in `src/main.rs`
+|Startup tests in `crates/routeros_ddns/src/main.rs`
 |Invalid provider credentials and a provider change leave retained state and the `credentials` row unchanged and make no network requests. Rotated credentials are accepted without confirmation and preserve old observations when the first provider read after restart fails.
 |External database connection/authentication or process scheduling.
 |===
@@ -98,9 +98,9 @@ This boundary choice follows https://antoniogalanti.atlassian.net/browse/RD-9[RD
 
 The fixtures do not establish live Cloudflare account permissions, external database user provisioning or the correctness of a deployed router's certificate setup. The existing HTTP cases do not exhaustively cover every multi-page/malformed Cloudflare response or concrete RouterOS multi-address payload. Do not infer those proofs from a green suite.
 
-RouterOS TLS regression tests use the real `ROSClient` against a shared Axum/axum-server fixture in `tests/support/mod.rs`. The HTTP, startup and preview tests use the same fixture instead of parsing HTTP bytes. Each server binds an ephemeral loopback port, signals readiness and shuts down independently of the test's async runtime. TLS fixtures use HTTP/1 with connection closure so certificate changes cause a new handshake rather than reusing an existing HTTP/2 connection.
+RouterOS TLS regression tests use the real `ROSClient` against a shared Axum/axum-server fixture in `crates/routeros_ddns/tests/support/mod.rs`. The HTTP, startup and preview tests use the same fixture instead of parsing HTTP bytes. Each server binds an ephemeral loopback port, signals readiness and shuts down independently of the test's async runtime. TLS fixtures use HTTP/1 with connection closure so certificate changes cause a new handshake rather than reusing an existing HTTP/2 connection.
 
-The PEM certificates and test-only server keys are in `tests/assets/`. link:../tests/assets/generate.sh[`generate.sh`] records how to regenerate them with OpenSSL; generation is not part of the test run. Valid certificates have a fixed long validity window, while the expired fixture is already expired. No fixture CA is installed in the machine's trust store. Never use these public test keys for a real service.
+The PEM certificates and test-only server keys are in `crates/routeros_ddns/tests/assets/`. link:../crates/routeros_ddns/tests/assets/generate.sh[`generate.sh`] records how to regenerate them with OpenSSL; generation is not part of the test run. Valid certificates have a fixed long validity window, while the expired fixture is already expired. No fixture CA is installed in the machine's trust store. Never use these public test keys for a real service.
 
 Run the targeted checks with `cargo test --test routeros_transport` and `cargo test --lib configuration::tests`. The configuration tests cover the complete transport matrix in both strict modes, merged-source conflicts, explicit false overrides and bare flags immediately before `preview`.
 
@@ -141,7 +141,7 @@ The table maps the removed runner's checks to their Rust coverage. Existing test
 |`fresh_and_compatible_reopen_preserve_distinct_snapshot_values` and `restart_replaces_old_cli_environment_and_annotations_using_the_same_store`.
 
 |Credential addition/removal/rotation, method changes, provider refusal without state changes, secret-free provider metadata and removal of the confirmation option
-|In `tests/storage.rs`, `credential_additions_removals_and_rotations_are_accepted_without_resetting_state` and `method_changes_are_accepted_and_provider_changes_are_refused` check that credential changes are accepted, and the second test also compares all application tables after the provider refusal. `provider_name_case_and_credentials_do_not_change_provider_metadata`, `new_database_records_provider_and_method_with_empty_placeholder` and `legacy_credential_hashes_are_ignored_and_cleared` check the stored metadata; the last test also covers the preview copy of a legacy row. `preview_copies_snapshot_and_provider_without_retaining_source_connection`, `preview_credential_changes_do_not_change_original_credentials_row` and `preview_of_empty_source_does_not_initialize_schema_or_catalogs` check preview. In `src/main.rs`, `credential_changes_restart_without_confirmation_and_keep_retained_state` accepts token rotation and method switches in both directions through the production preparation function, and `rotated_credential_restart_keeps_retained_values_when_first_provider_read_fails` reopens a populated database, accepts replacement credentials, and checks that the first failed provider read retains the old observation, declarations and desired values while reporting blocked. In `src/configuration/tests.rs`, `removed_credential_confirmation_option_is_rejected` checks that clap rejects `--force-credentials`.
+|In `crates/routeros_ddns/tests/storage.rs`, `credential_additions_removals_and_rotations_are_accepted_without_resetting_state` and `method_changes_are_accepted_and_provider_changes_are_refused` check that credential changes are accepted, and the second test also compares all application tables after the provider refusal. `provider_name_case_and_credentials_do_not_change_provider_metadata`, `new_database_records_provider_and_method_with_empty_placeholder` and `legacy_credential_hashes_are_ignored_and_cleared` check the stored metadata; the last test also covers the preview copy of a legacy row. `preview_copies_snapshot_and_provider_without_retaining_source_connection`, `preview_credential_changes_do_not_change_original_credentials_row` and `preview_of_empty_source_does_not_initialize_schema_or_catalogs` check preview. In `crates/routeros_ddns/src/main.rs`, `credential_changes_restart_without_confirmation_and_keep_retained_state` accepts token rotation and method switches in both directions through the production preparation function, and `rotated_credential_restart_keeps_retained_values_when_first_provider_read_fails` reopens a populated database, accepts replacement credentials, and checks that the first failed provider read retains the old observation, declarations and desired values while reporting blocked. In `crates/routeros_ddns/src/configuration/tests.rs`, `removed_credential_confirmation_option_is_rejected` checks that clap rejects `--force-credentials`.
 
 |Invalid provider credentials and a provider change fail before the `credentials` row changes; rejected startup makes no provider record requests
 |`refused_startup_preserves_retained_state_and_credentials_without_network_reads` calls the production preparation function with a reopened database.
@@ -168,7 +168,7 @@ The repository's `docker-compose.yml` starts SurrealDB 2.7.0 on `127.0.0.1:8000`
 [source,shell]
 ----
 docker compose up -d --wait
-sh tests/assets/setup-surrealdb.sh
+sh crates/routeros_ddns/tests/assets/setup-surrealdb.sh
 ----
 
 The setup script needs `curl` and `jq`. It creates the default namespace `ddns` and database `ddns`, plus these users:
@@ -188,12 +188,12 @@ Use `DATABASE_NAMESPACE` and `DATABASE_NAME` to test other locations. Names can 
 [source,shell]
 ----
 DATABASE_NAMESPACE=fixture-ns DATABASE_NAME=fixture-db \
-  sh tests/assets/setup-surrealdb.sh
+  sh crates/routeros_ddns/tests/assets/setup-surrealdb.sh
 ----
 
 For the application, select `--db-type external --db-endpoint ws://127.0.0.1:8000`, the desired `--db-auth-type`, and the matching `--db-user` / `--db-password`. Supply `--db-namespace` for namespace authentication, and both `--db-namespace` and `--database` for database authentication. Root authentication uses `ddns` / `ddns` when those names are omitted; pass both explicitly to select another location.
 
-Set `SURREALDB_PORT` for both Compose and the setup script if port 8000 is occupied. For example, use `SURREALDB_PORT=18080 docker compose up -d --wait` and `SURREALDB_PORT=18080 sh tests/assets/setup-surrealdb.sh`; the application endpoint then becomes `ws://127.0.0.1:18080`.
+Set `SURREALDB_PORT` for both Compose and the setup script if port 8000 is occupied. For example, use `SURREALDB_PORT=18080 docker compose up -d --wait` and `SURREALDB_PORT=18080 sh crates/routeros_ddns/tests/assets/setup-surrealdb.sh`; the application endpoint then becomes `ws://127.0.0.1:18080`.
 
 Stop the fixture with `docker compose down`. To discard all fixture data and users, use `docker compose down --volumes`; this is destructive.
 
