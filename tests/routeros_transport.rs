@@ -199,6 +199,8 @@ async fn tls_failure_keeps_last_observation_stale_then_recovers() {
     .unwrap()
     .set_override("dns.endpoint", provider_server.base())
     .unwrap()
+    .set_override("provider_transport.allow_http", true)
+    .unwrap()
     .set_override("dns.auth.type", "global_api_key")
     .unwrap()
     .set_override("dns.auth.zones.global", "reader@example.com:test-only-key")

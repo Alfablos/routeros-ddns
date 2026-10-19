@@ -340,7 +340,7 @@ cargo run --package routeros_ddns --bin rosddns -- <options> dump-config --path 
 # -o is the short form of --path
 ----
 
-The command emits pretty JSON to stdout or the selected file. It runs ordinary configuration/declaration parsing, provider credential parsing and the RouterOS transport compatibility check, so those errors can still stop it. It then exits *before* loading a RouterOS CA file, database inference/validation and connection, client construction, the provider check, controller construction, or RouterOS annotation/address and provider reads. Consequently it is not a dry-run reconciliation, does not show merged annotation desired state, and is not proof that normal startup will succeed. An implicit database type may still appear as `internal-default`, and a conflicting explicit-internal/external-option combination can be dumped even though normal startup rejects it.
+The command emits pretty JSON to stdout or the selected file. It runs ordinary configuration/declaration parsing, provider credential parsing, the RouterOS transport compatibility check and the provider plain-HTTP check, so those errors can still stop it. It then exits *before* loading a RouterOS CA file, database inference/validation and connection, client construction, the provider check, controller construction, or RouterOS annotation/address and provider reads. Consequently it is not a dry-run reconciliation, does not show merged annotation desired state, and is not proof that normal startup will succeed. An implicit database type may still appear as `internal-default`, and a conflicting explicit-internal/external-option combination can be dumped even though normal startup rejects it.
 
 Redaction replaces password/token/secret/key fields and the provider `zones` credential map with `[REDACTED]`. Parsed endpoint URLs have userinfo, query and fragment removed. This protects the recognized configuration representation, not arbitrary prose, shell history, malformed endpoint strings that cannot be parsed as URLs, or secrets embedded in other non-secret fields such as paths/usernames. Review a dump before sharing it. A written dump is an inspection artifact, not a supported configuration-file input. See link:generated/routeros_ddns/configuration/cli/enum.Cmd.html[`Cmd::DumpConfig`] and xref:architecture.adoc#startup[the early-exit startup boundary].
 
@@ -373,6 +373,8 @@ An empty or whitespace-only `ROUTEROS_CA_CERT` is invalid even if a CLI path wou
 
 Warnings go to stderr once per process startup, including when the log level is `off`. Skipping verification lets an attacker impersonate the router. Plain HTTP also lets a network observer read the username, password and responses. These options affect RouterOS only, never Cloudflare or the external database.
 
+The provider has its own plain-HTTP control, `--allow-provider-http`; see <<provider-connections>>. The two controls are independent. `--allow-ros-http` never permits HTTP to the provider, and `--allow-provider-http` never permits HTTP to RouterOS. If both endpoints use `http://`, supply both options.
+
 === Trusting a private CA
 
 Obtain the CA certificate through a trusted channel and save it as a PEM file. Supply the *public certificate*, not the CA's private key. For example:
@@ -390,9 +392,12 @@ When replacing the router's certificate, retain the correct hostname/IP names an
 
 If TLS fails, check the endpoint name, certificate names, validity dates, system clock and issuing CA. Do not solve a hostname mismatch by adding an unrelated CA. `--skip-ros-tls-verify` is an explicit insecure exception, not automatic recovery. Read-time TLS failures use the normal polling failure path: cached observations remain stale, old addresses are not reused as current targets, and a later poll can recover. This differs from an invalid flag combination or CA file, which stops startup.
 
+[#provider-connections]
 === Provider and database connections
 
-Cloudflare defaults to `https://api.cloudflare.com/client/v4/`. `--dns-endpoint`/`DNS_ENDPOINT` overrides that HTTP(S) base URL, chiefly for controlled fixtures. It must have a host and no embedded username/password, query or fragment; a base path is allowed. The client appends a slash and resolves `zones` under that base. It disables redirects and uses normal certificate verification. An HTTP override is still accepted and forfeits encryption for provider credentials; never point an override at an untrusted service. Provider-specific transport permission flags are separate planned work and are not implemented by RD-18.
+Cloudflare defaults to `https://api.cloudflare.com/client/v4/`. `--dns-endpoint`/`DNS_ENDPOINT` overrides that HTTP(S) base URL, chiefly for controlled fixtures. It must have a host and no embedded username/password, query or fragment; a base path is allowed. The client appends a slash and resolves `zones` under that base. It disables redirects and uses normal certificate verification. Never point an override at an untrusted service.
+
+An `http://` provider endpoint sends the provider credentials without encryption, so it requires `--allow-provider-http`/`ALLOW_PROVIDER_HTTP`. Without that permission, startup stops with a non-zero exit status before any provider request, in both strict and non-strict mode. The error names the `http://` scheme and the option; it does not repeat the endpoint or any credential. With the permission, the application prints one warning to stderr at startup, including when the log level is `off`; polling does not repeat it. The check runs after CLI/environment merging: a bare flag means true, and `--allow-provider-http=false` overrides `ALLOW_PROVIDER_HTTP=true`. With an HTTPS endpoint the permission is currently accepted and has no effect; a later change will reject this combination, so supply the permission only for an `http://` endpoint. Provider TLS options, such as a custom CA or skipped certificate verification, are not implemented.
 
 Both HTTP clients have a 30-second request timeout. This is not a 30-second whole-cycle deadline: multiple record/page requests and storage operations can extend a cycle. There is no timeout CLI option and no custom HTTP retry/backoff. External DB transport is separately selected with `ws://`/`wss://`. Read-only provider behavior limits mutations, not credential disclosure or query-volume risks. See link:generated/routeros_ddns/routeros/enum.ROSTransport.html[`ROSTransport`], link:generated/routeros_ddns/routeros/client/struct.ROSClient.html#method.new[`ROSClient::new`], and <<limitations>>.
 
@@ -414,6 +419,7 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`IGNORE_ANNOTATIONS` |Boolean; true disables annotations |`false` (annotations enabled).
 |`DNS_PROVIDER` |Provider name |Supply `cloudflare`; no implicit provider selection.
 |`DNS_ENDPOINT` |Cloudflare HTTP(S) API base URL |Cloudflare v4 URL in <<transport-security>>.
+|`ALLOW_PROVIDER_HTTP` |Boolean; permit plain HTTP to the provider API |`false`; required for an `http://` provider endpoint. Independent of `ROUTEROS_ALLOW_HTTP`.
 |`DNS_PROVIDER_GLOBAL_API_KEY_MAPPING` |`EMAIL:API_KEY` |Mutually exclusive with token inputs.
 |`DNS_PROVIDER_API_TOKEN_MAPPING` |Comma-separated `ZONE:TOKEN` |CLI overrides matching zones, not the entire map.
 |`LOG_LEVEL` |`off`, `error`, `warn`, `info`, `debug`, `trace` |INFO; debug/trace prints full reports each cycle.
@@ -448,6 +454,7 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--ignore-annotations` |Boolean; false |`--no-annotations`; supply an explicit value, e.g. `--ignore-annotations=true`.
 |`--provider` |`cloudflare`; supply explicitly |`-p`, `--dns-provider`.
 |`--dns-endpoint` |HTTP(S) base URL |No compatibility alias.
+|`--allow-provider-http` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. Required for an `http://` provider endpoint; see <<provider-connections>>.
 |`--global-api-key-credentials` |`EMAIL:API_KEY` |`--global-api-credentials`, `--global-credentials`, `--api-key`.
 |`--api-token-credentials` |Repeatable `ZONE:TOKEN` |`--token-map`; environment map merges by zone.
 |`--interface-mapping` |Repeatable mapping value |`-m`, `--iface-mapping`, `--mapping`, `--map`.

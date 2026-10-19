@@ -112,7 +112,8 @@ impl Endpoint {
             "provider": "cloudflare",
             "endpoint": format!("{}/client/v4", self.server.base()),
             "auth": {"type": method, "zones": {zone: credential}}
-          }
+          },
+          "provider_transport": {"allow_http": true}
         })
         .to_string(),
         config::FileFormat::Json,

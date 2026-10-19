@@ -126,7 +126,8 @@ impl Ord for Source {
 /// CLI values override environment values only when supplied. Provider auth has
 /// its own merge rules (for example, CLI tokens override matching environment
 /// zones); unsupported providers and invalid source mappings return errors.
-/// [`check_config`] checks required tables and the effective RouterOS transport.
+/// [`check_config`] checks required tables, the effective RouterOS transport and
+/// the provider plain-HTTP permission.
 ///
 /// The returned map contains CLI and environment sources, including empty
 /// mappings. An empty current source is authoritative at startup, not a request
@@ -225,6 +226,7 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
     .set_override_option("routeros_transport.ca_cert", cli.ros_config.ros_ca_cert.clone())?
     .set_override_option("dns.provider", cli.provider.clone())?
     .set_override_option("dns.endpoint", cli.dns_endpoint.clone())?
+    .set_override_option("provider_transport.allow_http", cli.allow_provider_http)?
     .set_override_option(
       "annotations_support",
       cli.ros_config.ignore_annotations.map(|v| !v),
@@ -277,6 +279,10 @@ fn from_env_with(
   let config = Config::builder()
     .set_override_option("dns.provider", env("DNS_PROVIDER").ok())?
     .set_override_option("dns.endpoint", env("DNS_ENDPOINT").ok())?
+    .set_override_option(
+      "provider_transport.allow_http",
+      parse_boolean_env("ALLOW_PROVIDER_HTTP", env)?,
+    )?
     .set_override_option("log_level", env("LOG_LEVEL").ok())?
     .set_override_option(
       "routeros_authentication.routeros_endpoint",
@@ -488,7 +494,8 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
   Ok(db_config_cloned)
 }
 
-/// Require authentication tables and validate the effective RouterOS transport.
+/// Require authentication tables and validate the effective RouterOS transport
+/// and the provider plain-HTTP permission.
 ///
 /// Transport errors are fatal regardless of strict mode. This does not load CA
 /// files, call [`parse_db_config`], check credentials remotely, or prove a
@@ -505,6 +512,7 @@ pub fn check_config(config: &Config) -> Result<()> {
   }
 
   crate::routeros::ROSTransport::from_config(config)?;
+  crate::dns::provider_plain_http(config)?;
 
   Ok(())
 }

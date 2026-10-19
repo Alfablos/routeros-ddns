@@ -16,6 +16,9 @@ pub struct CLIConfig {
   /// Override the read-only DNS API base URL (Cloudflare v4 by default).
   #[arg(long, value_name = "URL")]
   pub dns_endpoint: Option<String>,
+  /// Permit plaintext HTTP to the DNS provider API (sends provider credentials unencrypted).
+  #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+  pub allow_provider_http: Option<bool>,
   #[command(flatten)]
   pub(crate) provider_auth: Option<ProviderCliAuth>,
   /// Log verbosity.

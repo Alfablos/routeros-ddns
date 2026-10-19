@@ -18,6 +18,7 @@ fn cli() -> CLIConfig {
     },
     provider: None,
     dns_endpoint: None,
+    allow_provider_http: None,
     provider_auth: None,
     log_level: None,
     interface_mapping: Vec::new(),
@@ -358,6 +359,131 @@ fn routeros_transport_direct_config_rejects_invalid_option_types_and_missing_end
     .build()
     .unwrap();
   assert_message(ROSTransport::from_config(&config), &["ros-ca-cert", "path"]);
+}
+
+fn assert_provider_http_refused<T>(result: Result<T>) {
+  let message = match &result {
+    Err(ConfigError::Message(message)) => message.clone(),
+    _ => String::new(),
+  };
+  assert_message(
+    result,
+    &["http://", "allow-provider-http", "allow_provider_http"],
+  );
+  for secret in ["cli-key", "operator@example.com", "provider.example.com"] {
+    assert!(
+      !message.contains(secret),
+      "error exposed {secret}: {message}"
+    );
+  }
+}
+
+#[test]
+fn provider_http_endpoint_requires_explicit_permission_in_either_strict_mode() {
+  for strict in [true, false] {
+    // The endpoint is refused whether the CLI or the environment supplies it.
+    let mut cli = authenticated_cli();
+    cli.strict = Some(strict);
+    cli.dns_endpoint = Some("http://provider.example.com/client/v4".into());
+    assert_provider_http_refused(parse_with_env(&cli, &environment(&[])));
+    let mut cli = authenticated_cli();
+    cli.strict = Some(strict);
+    assert_provider_http_refused(parse_with_env(
+      &cli,
+      &environment(&[("DNS_ENDPOINT", "HTTP://provider.example.com/client/v4")]),
+    ));
+  }
+}
+
+#[test]
+fn provider_http_permission_follows_cli_over_environment_priority() {
+  let endpoint = ("DNS_ENDPOINT", "http://provider.example.com/client/v4");
+  let plain_http = |cli: &CLIConfig, values: &[(&str, &str)]| {
+    parse_with_env(cli, &environment(values))
+      .and_then(|(config, _)| crate::dns::provider_plain_http(&config))
+  };
+  let mut cli = authenticated_cli();
+  cli.allow_provider_http = Some(true);
+  assert!(plain_http(&cli, &[endpoint]).unwrap());
+  assert!(plain_http(&cli, &[endpoint, ("ALLOW_PROVIDER_HTTP", "false")]).unwrap());
+
+  cli.allow_provider_http = None;
+  assert!(plain_http(&cli, &[endpoint, ("ALLOW_PROVIDER_HTTP", "true")]).unwrap());
+  assert_provider_http_refused(plain_http(
+    &cli,
+    &[endpoint, ("ALLOW_PROVIDER_HTTP", "false")],
+  ));
+
+  cli.allow_provider_http = Some(false);
+  assert_provider_http_refused(plain_http(
+    &cli,
+    &[endpoint, ("ALLOW_PROVIDER_HTTP", "true")],
+  ));
+}
+
+#[test]
+fn provider_https_and_default_endpoints_need_no_permission() {
+  let cli = authenticated_cli();
+  for values in [
+    &[][..],
+    &[("DNS_ENDPOINT", "https://provider.example.com/client/v4")][..],
+    // RD-43 owns the rule for permission with an HTTPS endpoint; this task accepts it.
+    &[
+      ("DNS_ENDPOINT", "https://provider.example.com/client/v4"),
+      ("ALLOW_PROVIDER_HTTP", "true"),
+    ][..],
+  ] {
+    let (config, _) = parse_with_env(&cli, &environment(values)).unwrap();
+    assert!(!crate::dns::provider_plain_http(&config).unwrap());
+  }
+}
+
+#[test]
+fn provider_http_permission_rejects_invalid_booleans() {
+  for value in ["yes", "1", "", "TRUE"] {
+    let mut cli = authenticated_cli();
+    cli.allow_provider_http = Some(true);
+    assert_message(
+      parse_with_env(&cli, &environment(&[("ALLOW_PROVIDER_HTTP", value)])),
+      &["allow_provider_http", "bool"],
+    );
+  }
+  for value in [config::Value::from("yes"), config::Value::from(1)] {
+    let config = Config::builder()
+      .set_override("dns.endpoint", "http://provider.example.com")
+      .unwrap()
+      .set_override("provider_transport.allow_http", value)
+      .unwrap()
+      .build()
+      .unwrap();
+    assert_message(
+      crate::dns::provider_plain_http(&config),
+      &["allow-provider-http", "bool"],
+    );
+  }
+}
+
+#[test]
+fn provider_cli_http_flag_accepts_bare_and_explicit_false_values() {
+  use clap::Parser;
+
+  assert_eq!(
+    CLIConfig::try_parse_from(["ddns"])
+      .unwrap()
+      .allow_provider_http,
+    None
+  );
+  for (suffix, expected) in [("", true), ("=true", true), ("=false", false)] {
+    let flag = format!("--allow-provider-http{suffix}");
+    let parsed = CLIConfig::try_parse_from(["ddns", flag.as_str(), "preview"]).unwrap();
+    assert_eq!(parsed.allow_provider_http, Some(expected));
+  }
+  for args in [
+    &["ddns", "--allow-provider-http=yes"][..],
+    &["ddns", "--allow-provider-http", "false"][..],
+  ] {
+    assert!(CLIConfig::try_parse_from(args).is_err());
+  }
 }
 
 #[test]
@@ -817,6 +943,7 @@ fn invalid_unicode_is_rejected_for_mappings_booleans_and_credentials() {
     "ROUTEROS_ALLOW_HTTP",
     "ROUTEROS_SKIP_TLS_VERIFY",
     "ROUTEROS_CA_CERT",
+    "ALLOW_PROVIDER_HTTP",
     "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
     "DNS_PROVIDER_API_TOKEN_MAPPING",
   ] {

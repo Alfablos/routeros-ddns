@@ -9,7 +9,8 @@
 //! stored state and provider metadata. It leaves the persistent source
 //! unchanged and defaults to one cycle; an explicit loop setting still wins.
 //!
-//! RouterOS transport conflicts fail during configuration parsing in either strict
+//! RouterOS transport conflicts and a provider `http://` endpoint without
+//! `--allow-provider-http` fail during configuration parsing in either strict
 //! mode. Client construction loads additional CA roots before opening storage;
 //! HTTP/unverified-TLS warnings go to stderr once, regardless of the log filter.
 //!
@@ -39,8 +40,9 @@ const PROVIDER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Owns startup failures, loop scheduling and report/error suppression.
 ///
-/// Dump checks the RouterOS transport matrix but exits before CA loading, database
-/// inference/validation, client creation, provider check and annotation reads.
+/// Dump checks the RouterOS transport matrix and the provider plain-HTTP permission,
+/// but exits before CA loading, database inference/validation, client creation,
+/// provider check and annotation reads.
 /// A successful dump therefore does not prove normal startup succeeds.
 /// Startup errors are fatal. In loop mode only poll-time declaration validation is
 /// retried: repeated identical errors are suppressed except at debug level, and the
@@ -84,6 +86,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let router = Arc::new(ROSClient::new(ROSAuth::try_from(&config)?, transport)?);
   if let Some(warning) = warning {
     eprintln!("WARNING: {warning}");
+  }
+  if dns::provider_plain_http(&config)? {
+    eprintln!(
+      "WARNING: The DNS provider API uses plain HTTP. Provider credentials and responses are sent without TLS encryption."
+    );
   }
   let db_config: HashMap<String, String> = config
     .get_table("database")?
@@ -285,6 +292,7 @@ mod tests {
             "endpoint": format!("{endpoint}/client/v4"),
             "auth": {"type": method, "zones": zones}
           },
+          "provider_transport": {"allow_http": true},
           "strict": true,
           "priority_fallback": true,
           "annotations_support": false
@@ -359,6 +367,60 @@ mod tests {
         assert!(!after.to_string().contains(secret));
       }
     }
+  }
+
+  #[tokio::test]
+  async fn provider_client_refuses_http_without_permission_before_any_request() {
+    let endpoint = support::TestServer::http(|_| (500, json!({"unexpected": "request"})));
+    let router = Arc::new(
+      ROSClient::new(
+        ROSAuth::new(endpoint.base(), "fixture".into(), "router-secret".into()),
+        ROSTransport::Http,
+      )
+      .unwrap(),
+    );
+    let store = Arc::new(db::SurrealStore::memory().await.unwrap());
+    // Direct library construction must not bypass the check in configuration parsing.
+    for permission in [json!({}), json!({"allow_http": false})] {
+      let config = Config::builder()
+        .add_source(config::File::from_str(
+          &json!({
+            "dns": {
+              "provider": "cloudflare",
+              "endpoint": format!("{}/client/v4", endpoint.base()),
+              "auth": {"type": "global_api_key", "zones": {"global": "operator@example.com:provider-secret"}}
+            },
+            "provider_transport": permission
+          }).to_string(),
+          config::FileFormat::Json,
+        ))
+        .build()
+        .unwrap();
+      let error = match prepare_controller(
+        &config,
+        Arc::clone(&store),
+        Arc::clone(&router),
+        Vec::new(),
+      )
+      .await
+      {
+        Ok(_) => panic!("provider client accepted http:// without permission"),
+        Err(error) => error.to_string(),
+      };
+      assert!(
+        error.contains("http://") && error.contains("--allow-provider-http"),
+        "unexpected error: {error}"
+      );
+      for secret in [
+        "provider-secret",
+        "operator@example.com",
+        "router-secret",
+        "127.0.0.1",
+      ] {
+        assert!(!error.contains(secret), "error exposed {secret}: {error}");
+      }
+    }
+    assert!(endpoint.requests().is_empty());
   }
 
   #[tokio::test]

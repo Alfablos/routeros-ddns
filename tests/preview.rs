@@ -104,6 +104,8 @@ impl Endpoint {
       .unwrap()
       .set_override("dns.endpoint", format!("{}/client/v4", self.base()))
       .unwrap()
+      .set_override("provider_transport.allow_http", true)
+      .unwrap()
       .set_override("dns.auth.type", "global_api_key")
       .unwrap()
       .set_override(
