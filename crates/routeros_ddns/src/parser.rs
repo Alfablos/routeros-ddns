@@ -6,7 +6,7 @@
 //! See [declaration syntax](../../../operator-guide.html#declarations) and
 //! [source merging](../../../operator-guide.html#source-merging).
 
-use crate::configuration::Source;
+use crate::ddns::state::Source;
 use crate::ddns::{Interface, Subdomain, SubdomainConfig};
 use crate::validators;
 use config::ConfigError;

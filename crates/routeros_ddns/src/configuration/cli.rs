@@ -1,7 +1,9 @@
-use crate::db;
 use crate::dns::providers::ProviderCliAuth;
 use crate::routeros::RouterOSCliConfig;
+use clap::builder::PossibleValue;
+use clap::{Args, ValueEnum};
 use clap::{Parser, Subcommand};
+use std::fmt::{Display, Formatter};
 
 #[derive(Parser)]
 #[command(
@@ -36,7 +38,7 @@ pub struct CLIConfig {
   #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true")]
   pub priority_fallback: Option<bool>,
   #[command(flatten)]
-  pub db_config: db::DBConfig,
+  pub db_config: DBConfig,
   /// Keep polling. Defaults to false for preview, true without a subcommand.
   #[arg(long, value_name = "BOOLEAN", global = true)]
   pub r#loop: Option<bool>,
@@ -55,4 +57,64 @@ pub enum Cmd {
     #[arg(short = 'o', long, value_name = "PATH")]
     path: Option<String>,
   },
+}
+
+/// Storage location plus whether internal storage was explicitly requested.
+///
+/// Configuration validation may infer `External` from connection options when
+/// the location is `InternalDefault`. The same options conflict with an explicit
+/// `Internal` choice. Both internal variants use the same embedded engine once
+/// that validation has completed.
+#[derive(Clone, ValueEnum)]
+pub enum DBLocation {
+  /// Connect to an independently running SurrealDB service.
+  External,
+  // The user passed "internal" as a parameter
+  Internal,
+  // The user did not pass a parameter, so we use the default value
+  InternalDefault,
+}
+
+impl DBLocation {
+  pub fn as_str(&self) -> &str {
+    match self {
+      Self::External => "external",
+      Self::Internal => "internal",
+      Self::InternalDefault => "internal-default",
+    }
+  }
+}
+
+impl Display for DBLocation {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+
+/// Optional CLI database settings, before environment merging and validation.
+///
+/// `None` preserves omission so configuration can distinguish inferred choices
+/// from explicit requests. This type is input configuration, not persisted state.
+///
+/// This group deliberately disables Clap's automatic command descriptions:
+/// these Rustdoc paragraphs describe a Rust input type, not the whole program.
+/// The top-level CLI owns its operator-facing `--help` description.
+#[derive(Args)]
+#[command(about = None, long_about = None)]
+pub struct DBConfig {
+  #[arg(long, visible_aliases = ["database-type"])]
+  pub db_type: Option<DBLocation>,
+  #[arg(long, visible_aliases = ["database-user", "db-username", "database-username"])]
+  pub db_user: Option<String>,
+  /// Authentication scope for an external database.
+  #[arg(long, visible_aliases = ["database-auth-type", "database-authentication-type"], value_parser = [PossibleValue::new("root"), PossibleValue::new("database"), PossibleValue::new("namespace")])]
+  pub db_auth_type: Option<String>,
+  #[arg(long, visible_aliases = ["database-endpoint"])]
+  pub db_endpoint: Option<String>,
+  #[arg(long, visible_aliases = ["database-passord", "db-pass", "database-password"])]
+  pub db_password: Option<String>,
+  #[arg(long, visible_aliases = ["db", "db-name", "database-name", "dbname"])]
+  pub database: Option<String>,
+  #[arg(long, visible_aliases = ["database-namespace", "ns"])]
+  pub db_namespace: Option<String>,
 }

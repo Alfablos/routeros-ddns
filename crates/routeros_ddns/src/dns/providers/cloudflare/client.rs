@@ -40,7 +40,7 @@ impl CloudFlareClient {
   /// Redirects are disabled and each request has a 30-second timeout. There is no
   /// dedicated retry/backoff/rate limiter or special 429 handling; polling owns the
   /// next attempt. Endpoint validation is not a host allowlist. An HTTP endpoint
-  /// requires the explicit permission checked by [`crate::dns::provider_plain_http`].
+  /// requires the explicit permission checked by [`crate::configuration::provider_plain_http`].
   pub(crate) fn from_config(config: &Config) -> std::result::Result<Self, DNSProviderError> {
     let auth = CloudflareAuth::from_config(config)?;
     let endpoint = match config.get_string("dns.endpoint") {
@@ -66,7 +66,7 @@ impl CloudFlareClient {
       ));
     }
     // Refuse plain HTTP before this client can send credentials.
-    crate::dns::provider_plain_http(config).map_err(|error| {
+    crate::configuration::provider_plain_http(config).map_err(|error| {
       DNSProviderError::ClientBuildError {
         provider: "cloudflare".into(),
         error: DNSClientError::ParseError(error.to_string()),

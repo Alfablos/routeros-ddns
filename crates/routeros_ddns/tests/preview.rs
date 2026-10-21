@@ -2,14 +2,14 @@ mod support;
 
 use config::Config;
 use parking_lot::Mutex;
-use routeros_ddns::configuration::Source;
 use routeros_ddns::db::{Store, SurrealStore};
-use routeros_ddns::ddns::state::{CurrentState, Declaration, ProviderMetadata, RecordKey};
+use routeros_ddns::ddns::state::Source;
+use routeros_ddns::ddns::state::{CurrentState, Declaration, RecordKey};
 use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, FieldValue, RecordAction, RecordReport, Subdomain,
   SubdomainConfig,
 };
-use routeros_ddns::dns;
+use routeros_ddns::configuration;
 use routeros_ddns::routeros::{ROSAuth, ROSClient, ROSTransport};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -129,7 +129,7 @@ impl Endpoint {
       )
       .unwrap(),
     );
-    let provider = dns::provider_from_config(&self.config("provider-secret"))
+    let provider = configuration::provider_from_config(&self.config("provider-secret"))
       .await
       .unwrap();
     DDNSController::new(
@@ -256,7 +256,7 @@ async fn preview_matches_normal_proposals_repeated_reads_and_restart_removal_wit
     record("retired.example.com", ADDRESS, 300, true, "retained"),
   ]));
   let (db, source) = source().await;
-  let credentials = ProviderMetadata::from_config(&endpoint.config("provider-secret")).unwrap();
+  let credentials = configuration::provider_metadata(&endpoint.config("provider-secret")).unwrap();
   source.check_provider(&credentials).await.unwrap();
   // This persisted declaration is deliberately omitted when preview restarts.
   let mut seed = endpoint
@@ -283,7 +283,7 @@ async fn preview_matches_normal_proposals_repeated_reads_and_restart_removal_wit
   ];
   let (mut preview, mut normal, isolated) =
     pair(&endpoint, db.clone(), &before, declarations).await;
-  let rotated = ProviderMetadata::from_config(&endpoint.config("rotated-secret")).unwrap();
+  let rotated = configuration::provider_metadata(&endpoint.config("rotated-secret")).unwrap();
   isolated.check_provider(&rotated).await.unwrap();
   let first = preview.sync().await.unwrap();
   assert_eq!(first, normal.sync().await.unwrap());

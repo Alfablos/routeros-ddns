@@ -22,9 +22,9 @@
 //!
 //! # Startup and lifetime
 //!
-//! 1. Configuration validation distinguishes an explicitly requested internal
-//!    database from the implicit default; see [`DBLocation`].
-//! 2. [`from_config`] connects, authenticates when external, selects a namespace
+//! 1. The caller chooses the storage with a [`DatabaseOptions`] value. The library
+//!    never reads CLI flags or environment variables; `rosddns` builds the value.
+//! 2. [`open`] connects, authenticates when external, selects a namespace
 //!    and database, and calls [`SurrealStore::open`].
 //! 3. `open` initializes an empty database or checks the entire existing schema
 //!    without repairing it. Unknown or incompatible databases are rejected.
@@ -112,12 +112,10 @@
 use crate::ddns::state::{
   CurrentState, Observation, ProviderMetadata, ProviderRecord, RecordKey,
 };
-use clap::builder::PossibleValue;
-use clap::{Args, ValueEnum};
-use config::ConfigError;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 use surrealdb::engine::any::{self, Any};
@@ -130,38 +128,6 @@ pub const DEFAULT_NAMESPACE: &str = "ddns";
 pub const DEFAULT_DATABASE: &str = "ddns";
 /// Storage operations return errors to the caller; they never exit the process.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
-
-/// Storage location plus whether internal storage was explicitly requested.
-///
-/// Configuration validation may infer `External` from connection options when
-/// the location is `InternalDefault`. The same options conflict with an explicit
-/// `Internal` choice. Both internal variants use the same embedded engine once
-/// that validation has completed.
-#[derive(Clone, ValueEnum)]
-pub enum DBLocation {
-  /// Connect to an independently running SurrealDB service.
-  External,
-  // The user passed "internal" as a parameter
-  Internal,
-  // The user did not pass a parameter, so we use the default value
-  InternalDefault,
-}
-
-impl DBLocation {
-  pub fn as_str(&self) -> &str {
-    match self {
-      Self::External => "external",
-      Self::Internal => "internal",
-      Self::InternalDefault => "internal-default",
-    }
-  }
-}
-
-impl Display for DBLocation {
-  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    f.write_str(self.as_str())
-  }
-}
 
 /// SurrealDB login scope and the borrowed credentials needed for that scope.
 ///
@@ -182,42 +148,6 @@ pub enum DBAuthType<'a> {
 }
 
 impl<'a> DBAuthType<'a> {
-  /// Infer the most specific external login scope from explicitly supplied names.
-  ///
-  /// Requires username and password for every result. A database name without
-  /// its namespace cannot identify a database-scoped user, so it falls back to
-  /// root. This only chooses a scope; it neither connects nor signs in.
-  pub fn from_raw(
-    database: &Option<&'a String>,
-    namespace: &Option<&'a String>,
-    username: &Option<&'a String>,
-    password: &Option<&'a String>,
-  ) -> std::result::Result<Self, ConfigError> {
-    // All external authentication scopes require both credentials; in-memory
-    // connections use DBAuthType::Memory and do not go through this constructor.
-    let username = username
-      .ok_or_else(|| ConfigError::NotFound("An external database username is required".into()))?;
-    let password = password
-      .ok_or_else(|| ConfigError::NotFound("An external database password is required".into()))?;
-    // Select the most specific scope supported by the supplied names: database
-    // authentication needs both a database and its namespace; a namespace alone
-    // selects namespace authentication. Without a namespace, use root credentials
-    // even if a database name was supplied, since that name cannot identify a scope.
-    Ok(match (database, namespace) {
-      (Some(database), Some(namespace)) => Self::Database(Database {
-        database,
-        namespace,
-        username,
-        password,
-      }),
-      (_, Some(namespace)) => Self::Namespace(Namespace {
-        namespace,
-        username,
-        password,
-      }),
-      _ => Self::Root(Root { username, password }),
-    })
-  }
   /// Configuration spelling of the scope, without exposing credential values.
   pub fn as_str(&self) -> &str {
     match self {
@@ -229,7 +159,7 @@ impl<'a> DBAuthType<'a> {
   }
   /// Sign in using this scope, or skip sign-in for embedded memory storage.
   ///
-  /// The selected namespace/database is set separately by [`from_config`].
+  /// The selected namespace/database is set separately by [`open`].
   pub async fn authenticate<C: Connection>(
     self,
     db: Arc<Surreal<C>>,
@@ -239,32 +169,6 @@ impl<'a> DBAuthType<'a> {
       Self::Root(auth) => db.signin(auth).await.map(Some),
       Self::Namespace(auth) => db.signin(auth).await.map(Some),
       Self::Database(auth) => db.signin(auth).await.map(Some),
-    }
-  }
-  /// Construct a scope-only comparison value with empty credential fields.
-  ///
-  /// Used by configuration validation to compare a requested scope with the
-  /// scope supported by supplied names. Do not use this value to authenticate;
-  /// the empty strings are not fallback credentials.
-  pub fn fake_from_str(value: &'a str) -> std::result::Result<Self, String> {
-    match value {
-      "memory" => Ok(Self::Memory),
-      "root" => Ok(Self::Root(Root {
-        username: "",
-        password: "",
-      })),
-      "namespace" => Ok(Self::Namespace(Namespace {
-        namespace: "",
-        username: "",
-        password: "",
-      })),
-      "database" => Ok(Self::Database(Database {
-        namespace: "",
-        database: "",
-        username: "",
-        password: "",
-      })),
-      _ => Err("Unknown database authentication method".into()),
     }
   }
   /// Scope comparison order used by `Eq`/`Ord`; credential contents are ignored.
@@ -300,34 +204,6 @@ impl Ord for DBAuthType<'_> {
   }
 }
 
-/// Optional CLI database settings, before environment merging and validation.
-///
-/// `None` preserves omission so configuration can distinguish inferred choices
-/// from explicit requests. This type is input configuration, not persisted state.
-///
-/// This group deliberately disables Clap's automatic command descriptions:
-/// these Rustdoc paragraphs describe a Rust input type, not the whole program.
-/// The top-level CLI owns its operator-facing `--help` description.
-#[derive(Args)]
-#[command(about = None, long_about = None)]
-pub struct DBConfig {
-  #[arg(long, visible_aliases = ["database-type"])]
-  pub db_type: Option<DBLocation>,
-  #[arg(long, visible_aliases = ["database-user", "db-username", "database-username"])]
-  pub db_user: Option<String>,
-  /// Authentication scope for an external database.
-  #[arg(long, visible_aliases = ["database-auth-type", "database-authentication-type"], value_parser = [PossibleValue::new("root"), PossibleValue::new("database"), PossibleValue::new("namespace")])]
-  pub db_auth_type: Option<String>,
-  #[arg(long, visible_aliases = ["database-endpoint"])]
-  pub db_endpoint: Option<String>,
-  #[arg(long, visible_aliases = ["database-passord", "db-pass", "database-password"])]
-  pub db_password: Option<String>,
-  #[arg(long, visible_aliases = ["db", "db-name", "database-name", "dbname"])]
-  pub database: Option<String>,
-  #[arg(long, visible_aliases = ["database-namespace", "ns"])]
-  pub db_namespace: Option<String>,
-}
-
 /// Connection, serialization, compatibility, and provider-check failures.
 ///
 /// Schema mismatches are refusals, not requests to reset the database.
@@ -336,16 +212,12 @@ pub struct DBConfig {
 pub enum Error {
   #[error("Database error: {0}")]
   Database(#[source] Box<surrealdb::Error>),
-  #[error("Database configuration error: {0}")]
-  Configuration(#[source] Box<ConfigError>),
   #[error("State serialization error: {0}")]
   Serialization(#[from] serde_json::Error),
   #[error(
     "Incompatible database: {0}; use a fresh, separate database (no migration or reset is performed)"
   )]
   IncompatibleSchema(String),
-  #[error("Invalid effective DNS authentication configuration")]
-  CredentialConfig,
   #[error(
     "The stored DNS provider differs from the configured provider; use a separate database"
   )]
@@ -355,11 +227,6 @@ pub enum Error {
 impl From<surrealdb::Error> for Error {
   fn from(error: surrealdb::Error) -> Self {
     Self::Database(Box::new(error))
-  }
-}
-impl From<ConfigError> for Error {
-  fn from(error: ConfigError) -> Self {
-    Self::Configuration(Box::new(error))
   }
 }
 
@@ -894,51 +761,89 @@ impl Store for SurrealStore {
   }
 }
 
-// Config parsing lives in the storage module: it reports failures through the
-// storage error type and must not make the state module depend on storage.
-impl ProviderMetadata {
-  /// Provider name and auth method of the effective DNS configuration.
-  ///
-  /// Input is the already merged `dns` configuration. The provider name is
-  /// lowercased. Secrets and zones are not read here:
-  /// [`crate::dns::provider_from_config`] validates them before startup calls
-  /// this. A missing provider or method, or an unknown method, yields a generic
-  /// error.
-  pub fn from_config(config: &config::Config) -> Result<Self> {
-    // Never attach deserializer input/errors here: malformed auth can contain secrets.
-    let invalid = || Error::CredentialConfig;
-    let provider = config.get_string("dns.provider").map_err(|_| invalid())?;
-    let method = config.get_string("dns.auth.type").map_err(|_| invalid())?;
-    match method.as_str() {
-      "global_api_key" | "api_token" => Ok(Self::new(provider, method)),
-      _ => Err(invalid()),
-    }
-  }
+/// Where the application keeps its state, chosen by the caller.
+///
+/// The library never reads CLI flags, environment variables or files: `rosddns`
+/// builds this value from its options (see the
+/// [database guide](../../../operator-guide.html#database-authentication)).
+///
+/// Example: an external server with a database-scoped user.
+///
+/// ```
+/// use routeros_ddns::db::{AuthScope, DatabaseOptions, ExternalDatabase};
+/// use secrecy::SecretString;
+///
+/// let options = DatabaseOptions::External(ExternalDatabase {
+///   endpoint: "ws://127.0.0.1:8000".into(),
+///   scope: AuthScope::Database,
+///   username: "db_user".into(),
+///   password: SecretString::from("password"),
+///   namespace: "ddns".into(),
+///   database: "ddns".into(),
+/// });
+/// assert!(matches!(options, DatabaseOptions::External(_)));
+/// ```
+#[derive(Clone, Debug)]
+pub enum DatabaseOptions {
+  /// A fresh embedded in-memory database; state does not survive the process.
+  Memory,
+  /// An independently running SurrealDB server.
+  External(ExternalDatabase),
 }
 
-/// Connect using the merged, validated `database` configuration map.
+/// Connection, login and location of an external SurrealDB server.
 ///
-/// Normally called after [`crate::configuration::parse_db_config`], which handles
-/// CLI/environment consistency. Missing/internal type selects isolated memory;
-/// external type requires endpoint, username and password. Explicit `auth_type`
-/// overrides inference, but namespace/database scopes still require their names.
+/// The login scope and the selected location are separate: a root user can
+/// select any namespace and database, while a namespace or database user signs
+/// in to the [`Self::namespace`] (and [`Self::database`]) it belongs to. The
+/// password is a [`SecretString`], so `Debug` output never shows it.
+#[derive(Clone, Debug)]
+pub struct ExternalDatabase {
+  /// Server URL, for example `ws://127.0.0.1:8000`.
+  pub endpoint: String,
+  /// Level at which the user is defined on the server.
+  pub scope: AuthScope,
+  /// SurrealDB user name.
+  pub username: String,
+  /// SurrealDB password.
+  pub password: SecretString,
+  /// Namespace to select, and to sign in to for namespace and database scopes.
+  pub namespace: String,
+  /// Database to select, and to sign in to for the database scope.
+  pub database: String,
+}
+
+/// Level at which a SurrealDB user is defined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthScope {
+  /// A server-level user.
+  Root,
+  /// A user defined on [`ExternalDatabase::namespace`].
+  Namespace,
+  /// A user defined on [`ExternalDatabase::database`] inside the namespace.
+  Database,
+}
+
+/// Open the configured store.
 ///
-/// Authentication scope and selected data location are separate: root credentials
-/// can select a named database, and default namespace/database names are applied
-/// to selection without fabricating the names needed for scoped authentication.
-/// Login happens before namespace/database selection and the `open` schema gate.
+/// [`DatabaseOptions::Memory`] creates an isolated embedded store.
+/// [`DatabaseOptions::External`] signs in at the selected scope, selects the
+/// namespace and database, then applies the `open` schema gate.
 ///
 /// This does not check the stored DNS provider: startup must separately call
 /// [`Store::check_provider`] before the first provider observation. Connection
 /// and login failures are returned without retrying or exiting the process.
-pub async fn from_config(config: HashMap<String, String>) -> Result<SurrealStore> {
-  match connect_from_config(&config, false).await? {
-    Some(db) => SurrealStore::open(db).await,
-    None => SurrealStore::memory().await,
+pub async fn open(options: &DatabaseOptions) -> Result<SurrealStore> {
+  match options {
+    DatabaseOptions::Memory => SurrealStore::memory().await,
+    DatabaseOptions::External(external) => match connect(external, false).await? {
+      Some(db) => SurrealStore::open(db).await,
+      None => unreachable!("a writable connection always selects its location"),
+    },
   }
 }
 
-/// Create an isolated preview store using the normal connection/auth defaults.
+/// Create an isolated preview store from the configured source.
 ///
 /// Compatible persisted state and provider metadata seed the returned
 /// in-memory store; an empty or absent source stays unmodified. Root logins
@@ -951,89 +856,57 @@ pub async fn from_config(config: HashMap<String, String>) -> Result<SurrealStore
 /// No schema initialization, snapshot save or provider metadata update is issued
 /// against the configured source. Call [`Store::check_provider`] on the
 /// result before observing providers; its metadata update remains isolated.
-pub async fn preview_from_config(config: HashMap<String, String>) -> Result<SurrealStore> {
-  match connect_from_config(&config, true).await? {
-    Some(db) => SurrealStore::preview(db).await,
-    None => SurrealStore::memory().await,
+pub async fn open_preview(options: &DatabaseOptions) -> Result<SurrealStore> {
+  match options {
+    DatabaseOptions::Memory => SurrealStore::memory().await,
+    DatabaseOptions::External(external) => match connect(external, true).await? {
+      Some(db) => SurrealStore::preview(db).await,
+      None => SurrealStore::memory().await,
+    },
   }
 }
 
 /// Connect and authenticate once, optionally guarding selection against creation.
-/// `None` means internal storage or a positively absent read-only source.
-async fn connect_from_config(
-  config: &HashMap<String, String>,
+/// `None` means a read-only source whose namespace or database positively does not exist.
+async fn connect(
+  external: &ExternalDatabase,
   read_only: bool,
 ) -> Result<Option<Arc<Surreal<Any>>>> {
-  let required = |key: &str| -> Result<&str> {
-    config
-      .get(key)
-      .map(String::as_str)
-      .ok_or_else(|| ConfigError::NotFound(format!("database.{key}")).into())
+  let username = external.username.as_str();
+  let password = external.password.expose_secret();
+  let namespace = external.namespace.as_str();
+  let database = external.database.as_str();
+  let auth = match external.scope {
+    AuthScope::Root => DBAuthType::Root(Root { username, password }),
+    AuthScope::Namespace => DBAuthType::Namespace(Namespace {
+      namespace,
+      username,
+      password,
+    }),
+    AuthScope::Database => DBAuthType::Database(Database {
+      namespace,
+      database,
+      username,
+      password,
+    }),
   };
-  match config.get("type").map(String::as_str).unwrap_or("internal") {
-    "internal" | "internal-default" => Ok(None),
-    "external" => {
-      let username = required("user")?;
-      let password = required("password")?;
-      let namespace = config
-        .get("namespace")
-        .map(String::as_str)
-        .unwrap_or(DEFAULT_NAMESPACE);
-      let database = config
-        .get("name")
-        .map(String::as_str)
-        .unwrap_or(DEFAULT_DATABASE);
-      let inferred = DBAuthType::from_raw(
-        &config.get("name"),
-        &config.get("namespace"),
-        &config.get("user"),
-        &config.get("password"),
-      )?;
-      let auth = match config
-        .get("auth_type")
-        .map(String::as_str)
-        .unwrap_or(inferred.as_str())
-      {
-        "root" => DBAuthType::Root(Root { username, password }),
-        "namespace" => DBAuthType::Namespace(Namespace {
-          namespace: required("namespace")?,
-          username,
-          password,
-        }),
-        "database" => DBAuthType::Database(Database {
-          namespace: required("namespace")?,
-          database: required("name")?,
-          username,
-          password,
-        }),
-        _ => {
-          return Err(
-            ConfigError::Message("Unsupported database authentication scope".into()).into(),
-          );
-        }
-      };
-      let db = Arc::new(any::connect(required("endpoint")?).await?);
-      let root_scope = matches!(&auth, DBAuthType::Root(_));
-      let namespace_scope = matches!(&auth, DBAuthType::Namespace(_));
-      auth.authenticate(Arc::clone(&db)).await?;
-      if read_only {
-        if root_scope {
-          if !has_definition(&db, "INFO FOR ROOT;", "namespaces", namespace).await? {
-            return Ok(None);
-          }
-          db.use_ns(namespace).await?;
-        }
-        if (root_scope || namespace_scope)
-          && !has_definition(&db, "INFO FOR NS;", "databases", database).await?
-        {
-          return Ok(None);
-        }
+  let db = Arc::new(any::connect(external.endpoint.as_str()).await?);
+  auth.authenticate(Arc::clone(&db)).await?;
+  if read_only {
+    if external.scope == AuthScope::Root {
+      if !has_definition(&db, "INFO FOR ROOT;", "namespaces", namespace).await? {
+        return Ok(None);
       }
-      db.use_ns(namespace).use_db(database).await?;
-      Ok(Some(db))
+      db.use_ns(namespace).await?;
     }
-    _ => Err(ConfigError::Message("Unsupported database type".into()).into()),
+    if external.scope != AuthScope::Database
+      && !has_definition(&db, "INFO FOR NS;", "databases", database).await?
+    {
+      return Ok(None);
+    }
   }
+  db.use_ns(namespace).use_db(database).await?;
+  Ok(Some(db))
 }
 
 /// Inspect a catalog without treating missing metadata or query errors as empty.

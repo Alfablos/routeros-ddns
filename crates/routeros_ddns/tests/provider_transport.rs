@@ -233,7 +233,7 @@ async fn library_provider_construction_refuses_http_without_permission() {
     builder.build().unwrap()
   };
   for permission in [None, Some(false)] {
-    let error = match routeros_ddns::dns::provider_from_config(&config(permission)).await {
+    let error = match routeros_ddns::configuration::provider_from_config(&config(permission)).await {
       Ok(_) => panic!("provider construction accepted http:// with {permission:?}"),
       Err(error) => error.to_string(),
     };
@@ -246,7 +246,7 @@ async fn library_provider_construction_refuses_http_without_permission() {
     }
   }
   assert!(
-    routeros_ddns::dns::provider_from_config(&config(Some(true)))
+    routeros_ddns::configuration::provider_from_config(&config(Some(true)))
       .await
       .is_ok()
   );

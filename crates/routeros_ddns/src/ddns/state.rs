@@ -83,11 +83,71 @@
 //! [source-merge example](../../../../operator-guide.html#source-merging)
 //! for inputs, field suppliers and recalculation after annotation changes.
 //!
-use crate::configuration::Source;
 use crate::ddns::Subdomain;
 use crate::dns::ToDNSRecord;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+
+/// Declaration priority: Annotation > CLI > Env.
+///
+/// `#[non_exhaustive]` so that a configuration-file source (RD-50) can be added
+/// without breaking code outside this crate that matches on the variants.
+///
+/// Ordering expresses declaration priority, not chronological order or a
+/// preferred router interface. It is used only after validation permits source
+/// overlap. The controller picks a supplier per field rather than selecting one
+/// entire winning declaration. Annotation removal can expose a retained CLI or
+/// environment value; competing interfaces are never treated as failover.
+#[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]
+#[non_exhaustive]
+pub enum Source {
+  /// An `@ddns(...)` annotation in a RouterOS interface comment; highest priority.
+  Annotation,
+  /// A command-line mapping such as `-m wan:home.example.com`.
+  CLI,
+  /// An environment-variable mapping; lowest priority.
+  Env,
+}
+
+impl std::fmt::Display for Source {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match *self {
+      Source::Annotation => write!(f, "Annotation"),
+      Source::CLI => write!(f, "CLI"),
+      Source::Env => write!(f, "Env"),
+    }
+  }
+}
+
+impl PartialOrd<Self> for Source {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for Source {
+  fn cmp(&self, other: &Self) -> Ordering {
+    match self {
+      Source::Annotation => {
+        if other == &Source::Annotation {
+          Ordering::Equal
+        } else {
+          Ordering::Greater
+        }
+      }
+      Source::CLI => match *other {
+        Source::Annotation => Ordering::Less,
+        Source::CLI => Ordering::Equal,
+        _ => Ordering::Greater,
+      },
+      Source::Env => match *other {
+        Source::Env => Ordering::Equal,
+        _ => Ordering::Less,
+      },
+    }
+  }
+}
 
 /// Provider-independent identity of a desired or observed DNS record.
 ///
@@ -670,7 +730,8 @@ pub struct ProviderMetadata {
 impl ProviderMetadata {
   /// Assemble metadata, lowercasing only the provider name.
   ///
-  /// Does not verify method names. Normal startup uses [`Self::from_config`].
+  /// Does not verify method names. Normal startup uses
+  /// [`crate::configuration::provider_metadata`].
   pub fn new(provider: impl Into<String>, method: impl Into<String>) -> Self {
     Self {
       provider: provider.into().to_ascii_lowercase(),

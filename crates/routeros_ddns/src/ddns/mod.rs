@@ -9,10 +9,9 @@
 //! [source-merging examples](../../../operator-guide.html#source-merging) and
 //! [polling recovery rules](../../../operator-guide.html#polling-recovery).
 
-use crate::configuration::Source;
+use crate::ddns::state::Source;
 use crate::db::{self, Store};
 use crate::dns::DNSClient;
-use config::Config;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter, Write};
@@ -57,59 +56,57 @@ pub enum RouterReadError {
   Invalid(String),
 }
 
-/// Declaration-overlap policy and whether annotations participate in polling.
+/// How the controller treats one record declared by more than one source.
 ///
-/// Defaults are strict=true, priority_fallback=true and annotations_support=true.
-/// Cross-source overlap is accepted only when strict=false and fallback=true.
+/// Example: the CLI declares `home.example.com` on `wan` and an interface comment
+/// declares the same name. [`Self::Reject`] reports both declarations and accepts
+/// no desired state for that record. [`Self::MergeByPriority`] accepts the record
+/// and chooses each explicitly supplied field from the highest-priority source
+/// that supplied it (Annotation > CLI > Env).
+///
 /// Same-source duplicates, competing interfaces and unsupported explicit provider
-/// fields always fail. Strict mode does not turn unavailable addresses into errors.
-/// See [strict-mode behavior](../../../operator-guide.html#strict-mode).
+/// fields always fail, whatever the policy.
+/// See [strict-mode behavior](../../../operator-guide.html#strict-mode) for how
+/// `rosddns` maps its `strict` and `priority_fallback` options to this value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlapPolicy {
+  /// Reject every cross-source overlap. This is the default.
+  #[default]
+  Reject,
+  /// Accept a cross-source overlap and merge explicit fields by source priority.
+  MergeByPriority,
+}
+
+/// Options for each reconciliation cycle, built by the caller.
+///
+/// The library never reads CLI flags, environment variables or files: the
+/// caller fills this value. It is `#[non_exhaustive]` so that a new option is not
+/// a breaking change; outside this crate, start from [`Default`] and set fields:
+///
+/// ```
+/// use routeros_ddns::ddns::{CycleOptions, OverlapPolicy};
+///
+/// let mut options = CycleOptions::default();
+/// options.overlap = OverlapPolicy::MergeByPriority;
+/// assert!(options.annotations);
+/// ```
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct CycleOptions {
-  strict: bool,
-  priority_fallback: bool,
-  annotations_support: bool,
+  /// Treatment of a record declared by more than one source.
+  pub overlap: OverlapPolicy,
+  /// Whether RouterOS interface comments (`@ddns(...)` annotations) are read as
+  /// declarations. Strict mode does not turn unavailable addresses into errors.
+  pub annotations: bool,
 }
 
 impl Default for CycleOptions {
+  /// Rejects cross-source overlaps and reads annotations.
   fn default() -> Self {
     Self {
-      strict: true,
-      priority_fallback: true,
-      annotations_support: true,
+      overlap: OverlapPolicy::Reject,
+      annotations: true,
     }
-  }
-}
-
-impl CycleOptions {
-  /// Policy constructor; annotation support stays enabled unless overridden by `from_config`.
-  pub fn new(strict: bool, priority_fallback: bool) -> Self {
-    Self {
-      strict,
-      priority_fallback,
-      annotations_support: true,
-    }
-  }
-
-  pub fn strict(&self) -> bool {
-    self.strict
-  }
-
-  pub fn priority_fallback(&self) -> bool {
-    self.priority_fallback
-  }
-
-  pub fn annotations_support(&self) -> bool {
-    self.annotations_support
-  }
-
-  /// Reads all three boolean policy keys; missing or mistyped values are errors.
-  pub fn from_config(config: &Config) -> Result<Self, config::ConfigError> {
-    Ok(Self {
-      strict: config.get_bool("strict")?,
-      priority_fallback: config.get_bool("priority_fallback")?,
-      annotations_support: config.get_bool("annotations_support")?,
-    })
   }
 }
 
@@ -472,7 +469,7 @@ impl<S: Store, R: RouterReader> DDNSController<S, R> {
   pub async fn poll(&mut self, refresh_provider: bool) -> Result<CycleReport, DDNSControllerError> {
     let mut annotations = self.annotations.clone();
     let mut annotation_failure = None;
-    if self.options.annotations_support {
+    if self.options.annotations {
       match self.router.annotations().await {
         Ok(mut current) => {
           if current
@@ -736,16 +733,10 @@ fn merge_declarations(
       ));
     }
     if sources.len() > 1 {
-      if options.strict || !options.priority_fallback {
+      if options.overlap == OverlapPolicy::Reject {
         errors.push(format!(
-          "Overlapping declarations for {} IPv{}: {inputs}; {}",
-          key.name,
-          key.ip_version,
-          if options.strict {
-            "strict mode rejects cross-source overlaps"
-          } else {
-            "priority fallback is disabled"
-          }
+          "Overlapping declarations for {} IPv{}: {inputs}; the overlap policy rejects cross-source overlaps",
+          key.name, key.ip_version
         ));
       } else {
         warnings.push(format!("Overlapping declarations for {} IPv{}: {inputs}; merging explicitly supplied fields by Annotation > CLI > Env", key.name, key.ip_version));

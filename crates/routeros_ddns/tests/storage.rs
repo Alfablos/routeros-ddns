@@ -1,6 +1,7 @@
 use config::{Config, File, FileFormat};
-use routeros_ddns::configuration::Source;
-use routeros_ddns::db::{self, Error, Store, SurrealStore};
+use routeros_ddns::configuration;
+use routeros_ddns::db::{self, DatabaseOptions, Error, Store, SurrealStore};
+use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{
   CurrentState, Declaration, DesiredRecord, Observation, ProviderMetadata, ProviderRecord,
   RecordKey, RouterSnapshot,
@@ -83,7 +84,7 @@ fn credentials(provider: &str, method: &str, zones: Value) -> ProviderMetadata {
     ))
     .build()
     .unwrap();
-  ProviderMetadata::from_config(&config).unwrap()
+  configuration::provider_metadata(&config).unwrap()
 }
 
 async fn credentials_row(db: &Surreal<Any>) -> Value {
@@ -555,12 +556,10 @@ async fn preview_credential_changes_do_not_change_original_credentials_row() {
 }
 
 #[tokio::test]
-async fn preview_from_internal_config_returns_independent_real_stores() {
-  let first = db::preview_from_config(HashMap::new()).await.unwrap();
+async fn preview_of_memory_options_returns_independent_real_stores() {
+  let first = db::open_preview(&DatabaseOptions::Memory).await.unwrap();
   first.save(&state()).await.unwrap();
-  let second = db::preview_from_config(HashMap::from([("type".into(), "internal-default".into())]))
-    .await
-    .unwrap();
+  let second = db::open_preview(&DatabaseOptions::Memory).await.unwrap();
   assert_eq!(second.load().await.unwrap(), CurrentState::default());
   assert_eq!(first.load().await.unwrap(), state());
 }
@@ -603,7 +602,7 @@ async fn preview_of_existing_empty_database_preserves_authentication_definitions
 }
 
 #[tokio::test]
-async fn preview_and_normal_config_reject_the_same_invalid_connection_options() {
+async fn invalid_connection_options_are_rejected_before_any_store_opens() {
   for options in [
     HashMap::from([("type".into(), "unsupported".into())]),
     HashMap::from([("type".into(), "external".into())]),
@@ -632,14 +631,11 @@ async fn preview_and_normal_config_reject_the_same_invalid_connection_options() 
       ("password".into(), "password".into()),
     ]),
   ] {
-    let normal = match db::from_config(options.clone()).await {
-      Err(error) => error.to_string(),
-      Ok(_) => panic!("invalid normal connection options were accepted"),
-    };
-    let preview = match db::preview_from_config(options).await {
-      Err(error) => error.to_string(),
-      Ok(_) => panic!("invalid preview connection options were accepted"),
-    };
-    assert_eq!(preview, normal);
+    // Normal and preview stores open the same typed value, so one rejection here
+    // covers both: neither opener can receive an invalid combination.
+    assert!(
+      configuration::database_options(&options).is_err(),
+      "invalid connection options were accepted: {options:?}"
+    );
   }
 }

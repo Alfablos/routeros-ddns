@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::configuration::Source;
+use crate::ddns::state::Source;
 use crate::ddns::{Interface, Subdomain};
 use crate::parser::{DomainParser, ParseError};
 use crate::utils::de_bool_from_str;

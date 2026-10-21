@@ -169,11 +169,11 @@ The complete overlap decision is:
 |Strict |Priority fallback |Same record in multiple sources
 |`true` |`true` (default combination) |Reject the overlap.
 |`true` |`false` |Reject the overlap.
-|`false` |`false` |Reject: priority fallback is disabled.
+|`false` |`false` |Reject the overlap.
 |`false` |`true` |Warn and merge explicit fields by source priority.
 |===
 
-Identical cross-source declarations still overlap. Strict mode and disabling fallback have the same acceptance outcome for overlaps, although the diagnostic reason differs. Neither option relaxes duplicate-within-source checks, competing-interface checks, malformed settings or provider capability validation. `--strict=false` is sufficient to opt into merging because priority fallback defaults to true.
+Identical cross-source declarations still overlap. `rosddns` maps the two options to one overlap policy of the library (`OverlapPolicy::MergeByPriority` only in the last row, `OverlapPolicy::Reject` otherwise), so strict mode and disabling fallback give the same outcome and the same diagnostic: "the overlap policy rejects cross-source overlaps". Neither option relaxes duplicate-within-source checks, competing-interface checks, malformed settings or provider capability validation. `--strict=false` is sufficient to opt into merging because priority fallback defaults to true.
 
 A missing interface, a disabled interface/address, or an interface with no usable IPv4 address is a *blocked mapping in every combination*, including the default strict mode. It does not become a fatal configuration error merely because strict is true. Loop mode retains the declaration and keeps polling; a usable address can recover it. One-shot mode can successfully finish a cycle containing blocked records, so successful exit is not proof that every mapping is ready.
 
@@ -270,7 +270,7 @@ The following are DB option fragments to add to an otherwise configured `rosddns
 
 Rejected examples include `--db-type internal --db-namespace operations`, `--db-type internal --db-auth-type root`, auth type alone without connection credentials, `--db-auth-type namespace` without an explicit namespace, and `--db-auth-type database --db-namespace operations` without an explicit database name. Supplying credentials but omitting the endpoint still cannot establish an external connection. Environment DB settings participate in the same rules after ordinary CLI overrides, so inspect inherited service environment when an explicit-internal command unexpectedly conflicts.
 
-The exact contracts are link:generated/routeros_ddns/configuration/fn.parse_db_config.html[`configuration::parse_db_config`], link:generated/routeros_ddns/db/enum.DBAuthType.html#method.from_raw[`DBAuthType::from_raw`], and link:generated/routeros_ddns/db/fn.from_config.html[`db::from_config`].
+The exact contracts are link:generated/routeros_ddns/configuration/fn.parse_db_config.html[`configuration::parse_db_config`], link:generated/routeros_ddns/configuration/fn.database_options.html[`configuration::database_options`], which builds the typed link:generated/routeros_ddns/db/enum.DatabaseOptions.html[`DatabaseOptions`], and link:generated/routeros_ddns/db/fn.open.html[`db::open`].
 
 === Schema ownership and durable state
 

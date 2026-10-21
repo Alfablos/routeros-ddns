@@ -29,7 +29,7 @@ sequenceDiagram
     %% storage
     rect rgb(115, 199, 136)
     note right of main: Storage (in-memory by default, or external SurrealDB)
-    main->>store: db::from_config()
+    main->>store: db::open(DatabaseOptions)
     alt fresh database
         store->>store: initialize schema
         store->>main: opened
@@ -43,7 +43,7 @@ sequenceDiagram
     %% read-only clients
     rect rgb(171, 102, 209)
     main->>router: ROSClient::new(auth)
-    main->>provider: provider_from_config()
+    main->>provider: configuration::provider_from_config()
     end
     main->>store: check_provider(provider name)
     note over store: a different provider is refused

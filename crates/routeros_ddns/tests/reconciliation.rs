@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use routeros_ddns::configuration::Source;
-use routeros_ddns::db::{self, Store, SurrealStore};
+use routeros_ddns::db::{self, DatabaseOptions, Store, SurrealStore};
+use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{
   CurrentState, Declaration, DesiredRecord, ProviderMetadata, RecordKey, RouterSnapshot,
 };
 use routeros_ddns::ddns::{
-  CycleOptions, CycleReport, DDNSController, DDNSControllerError, FieldValue, RecordAction,
+  CycleOptions, OverlapPolicy, CycleReport, DDNSController, DDNSControllerError, FieldValue, RecordAction,
   RecordReport, RouterReadError, RouterReader, Subdomain, SubdomainConfig,
 };
 use routeros_ddns::dns::{self, DNSClient, DNSClientError, ToDNSRecord};
@@ -280,7 +280,9 @@ fn bare(name: &str, source: Source) -> Declaration {
 }
 
 fn fallback() -> CycleOptions {
-  CycleOptions::new(false, true)
+  let mut options = CycleOptions::default();
+  options.overlap = OverlapPolicy::MergeByPriority;
+  options
 }
 
 fn result<'a>(report: &'a CycleReport, name: &str) -> &'a RecordReport {
@@ -626,12 +628,8 @@ async fn manual_provider_drift_is_detected_without_router_changes() {
 }
 
 #[tokio::test]
-async fn identical_overlap_is_rejected_unless_non_strict_fallback_is_enabled() {
-  for options in [
-    CycleOptions::default(),
-    CycleOptions::new(false, false),
-    fallback(),
-  ] {
+async fn identical_overlap_is_rejected_unless_the_policy_merges_by_priority() {
+  for options in [CycleOptions::default(), fallback()] {
     let fixture = Fixture::new().await;
     fixture.annotations(vec![bare(HOME, Source::Annotation)]);
     let before = fixture.store.load().await.unwrap();
@@ -639,7 +637,7 @@ async fn identical_overlap_is_rejected_unless_non_strict_fallback_is_enabled() {
       .controller(options, vec![bare(HOME, Source::CLI)])
       .await
       .unwrap();
-    if options.strict() || !options.priority_fallback() {
+    if options.overlap == OverlapPolicy::Reject {
       let message = validation(controller.sync().await.unwrap_err());
       assert!(message.contains(HOME));
       assert!(message.contains("CLI"));
@@ -1543,4 +1541,29 @@ async fn save_failure_on_first_cycle_does_not_activate_rejected_annotations() {
   );
   assert!(state.provider().get(&home).unwrap().value().is_some());
   assert!(state.unmanaged().is_empty());
+}
+
+/// A library user builds every input as a Rust value: no CLI, environment or
+/// `config` crate is involved (RD-41). Annotations are turned off through the
+/// public field, so a declaration in an interface comment is not read.
+#[tokio::test]
+async fn typed_options_built_in_rust_run_a_cycle_without_configuration_parsing() {
+  let mut fixture = Fixture::new().await;
+  fixture.store = Arc::new(db::open(&DatabaseOptions::Memory).await.unwrap());
+  fixture.annotations(vec![bare(OTHER, Source::Annotation)]);
+  let mut options = CycleOptions::default();
+  options.annotations = false;
+  let mut controller = fixture
+    .controller(options, vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (report, state) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&report, HOME).action(), RecordAction::Create);
+  assert_eq!(state.desired().len(), 1);
+  assert!(
+    state
+      .desired()
+      .iter()
+      .all(|record| record.key() != &RecordKey::new(OTHER, 4))
+  );
 }

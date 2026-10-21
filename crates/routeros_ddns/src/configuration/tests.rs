@@ -1,8 +1,9 @@
 use super::*;
-use crate::db::{DBConfig, DBLocation};
+use crate::configuration::cli::{DBConfig, DBLocation};
 use crate::ddns::state::Declaration;
 use crate::dns::providers::ProviderCliAuth;
 use crate::routeros::RouterOSCliConfig;
+use secrecy::ExposeSecret;
 use std::env::VarError;
 
 fn cli() -> CLIConfig {
@@ -94,7 +95,6 @@ fn routeros_http_without_permission_is_rejected_regardless_of_strict_mode() {
 }
 #[test]
 fn routeros_transport_matrix_is_validated_after_source_merging() {
-  use crate::routeros::ROSTransport;
 
   for strict in ["true", "false"] {
     for scheme in ["https", "http"] {
@@ -127,7 +127,7 @@ fn routeros_transport_matrix_is_validated_after_source_merging() {
             );
             if valid {
               let (config, _) = result.unwrap();
-              match ROSTransport::from_config(&config).unwrap() {
+              match ros_transport(&config).unwrap() {
                 ROSTransport::Verified { ca_cert: path } => {
                   assert_eq!(scheme, "https");
                   assert!(!skip_tls_verify);
@@ -193,13 +193,13 @@ fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
   let values = [("ROUTEROS_SKIP_TLS_VERIFY", "true")];
   let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
   assert!(matches!(
-    ROSTransport::from_config(&config).unwrap(),
+    ros_transport(&config).unwrap(),
     ROSTransport::Unverified
   ));
   cli.ros_config.skip_ros_tls_verify = Some(false);
   let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
   assert!(matches!(
-    ROSTransport::from_config(&config).unwrap(),
+    ros_transport(&config).unwrap(),
     ROSTransport::Verified { ca_cert: None }
   ));
 
@@ -209,7 +209,7 @@ fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
   ];
   let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
   assert!(matches!(
-    ROSTransport::from_config(&config).unwrap(),
+    ros_transport(&config).unwrap(),
     ROSTransport::Http
   ));
   cli.ros_config.allow_ros_http = Some(false);
@@ -223,7 +223,7 @@ fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
   let (config, _) =
     parse_with_env(&cli, &environment(&[("ROUTEROS_CA_CERT", "env-ca.pem")])).unwrap();
   assert!(
-    matches!(ROSTransport::from_config(&config).unwrap(), ROSTransport::Verified { ca_cert: Some(path) } if path == std::path::Path::new("cli-ca.pem"))
+    matches!(ros_transport(&config).unwrap(), ROSTransport::Verified { ca_cert: Some(path) } if path == std::path::Path::new("cli-ca.pem"))
   );
 }
 
@@ -313,10 +313,8 @@ fn routeros_cli_transport_flags_accept_bare_and_explicit_false_values() {
 
 #[test]
 fn routeros_transport_direct_config_rejects_invalid_option_types_and_missing_endpoint() {
-  use crate::routeros::ROSTransport;
-
   assert_message(
-    ROSTransport::from_config(&Config::default()),
+    ros_transport(&Config::default()),
     &["routeros_endpoint"],
   );
   for (key, option) in [
@@ -334,7 +332,7 @@ fn routeros_transport_direct_config_rejects_invalid_option_types_and_missing_end
         .unwrap()
         .build()
         .unwrap();
-      assert_message(ROSTransport::from_config(&config), &[option, "bool"]);
+      assert_message(ros_transport(&config), &[option, "bool"]);
     }
     let config = Config::builder()
       .set_override(
@@ -346,7 +344,7 @@ fn routeros_transport_direct_config_rejects_invalid_option_types_and_missing_end
       .unwrap()
       .build()
       .unwrap();
-    assert_message(ROSTransport::from_config(&config), &[option, "bool"]);
+    assert_message(ros_transport(&config), &[option, "bool"]);
   }
   let config = Config::builder()
     .set_override(
@@ -358,7 +356,7 @@ fn routeros_transport_direct_config_rejects_invalid_option_types_and_missing_end
     .unwrap()
     .build()
     .unwrap();
-  assert_message(ROSTransport::from_config(&config), &["ros-ca-cert", "path"]);
+  assert_message(ros_transport(&config), &["ros-ca-cert", "path"]);
 }
 
 fn assert_provider_http_refused<T>(result: Result<T>) {
@@ -400,7 +398,7 @@ fn provider_http_permission_follows_cli_over_environment_priority() {
   let endpoint = ("DNS_ENDPOINT", "http://provider.example.com/client/v4");
   let plain_http = |cli: &CLIConfig, values: &[(&str, &str)]| {
     parse_with_env(cli, &environment(values))
-      .and_then(|(config, _)| crate::dns::provider_plain_http(&config))
+      .and_then(|(config, _)| provider_plain_http(&config))
   };
   let mut cli = authenticated_cli();
   cli.allow_provider_http = Some(true);
@@ -434,7 +432,7 @@ fn provider_https_and_default_endpoints_need_no_permission() {
     ][..],
   ] {
     let (config, _) = parse_with_env(&cli, &environment(values)).unwrap();
-    assert!(!crate::dns::provider_plain_http(&config).unwrap());
+    assert!(!provider_plain_http(&config).unwrap());
   }
 }
 
@@ -457,7 +455,7 @@ fn provider_http_permission_rejects_invalid_booleans() {
       .build()
       .unwrap();
     assert_message(
-      crate::dns::provider_plain_http(&config),
+      provider_plain_http(&config),
       &["allow-provider-http", "bool"],
     );
   }
@@ -496,7 +494,7 @@ fn routeros_transport_uses_parsed_scheme_without_exposing_credentials() {
   )
   .unwrap();
   assert!(matches!(
-    ROSTransport::from_config(&config).unwrap(),
+    ros_transport(&config).unwrap(),
     ROSTransport::Verified { .. }
   ));
   assert!(
@@ -1064,4 +1062,101 @@ fn invalid_database_modes_credentials_and_requested_scopes_fail() {
     cli.db_config.db_auth_type = Some(scope.into());
     assert_message(database(&cli, &values), &[scope, "auth"]);
   }
+}
+
+fn policy_config(strict: bool, priority_fallback: bool, annotations: bool) -> Config {
+  Config::builder()
+    .set_override("strict", strict)
+    .unwrap()
+    .set_override("priority_fallback", priority_fallback)
+    .unwrap()
+    .set_override("annotations_support", annotations)
+    .unwrap()
+    .build()
+    .unwrap()
+}
+
+#[test]
+fn only_non_strict_priority_fallback_merges_cross_source_overlaps() {
+  for (strict, fallback, expected) in [
+    (true, true, OverlapPolicy::Reject),
+    (true, false, OverlapPolicy::Reject),
+    (false, false, OverlapPolicy::Reject),
+    (false, true, OverlapPolicy::MergeByPriority),
+  ] {
+    let options = cycle_options(&policy_config(strict, fallback, true)).unwrap();
+    assert_eq!(options.overlap, expected, "strict={strict} fallback={fallback}");
+    assert!(options.annotations);
+  }
+  assert!(!cycle_options(&policy_config(true, true, false)).unwrap().annotations);
+  assert!(cycle_options(&Config::default()).is_err());
+}
+
+fn db_map(entries: &[(&str, &str)]) -> HashMap<String, String> {
+  entries
+    .iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect()
+}
+
+#[test]
+fn database_options_select_memory_or_a_typed_external_login() {
+  for kind in ["internal", "internal-default"] {
+    assert!(matches!(
+      database_options(&db_map(&[("type", kind)])).unwrap(),
+      DatabaseOptions::Memory
+    ));
+  }
+
+  let base = [
+    ("type", "external"),
+    ("endpoint", "ws://127.0.0.1:8000"),
+    ("user", "db_user"),
+    ("password", "db-password-secret"),
+  ];
+  let external = |extra: &[(&str, &str)]| {
+    let mut map = db_map(&base);
+    map.extend(db_map(extra));
+    match database_options(&map).unwrap() {
+      DatabaseOptions::External(external) => external,
+      DatabaseOptions::Memory => panic!("external options selected memory"),
+    }
+  };
+
+  // Root login: omitted names select the default location.
+  let root = external(&[("auth_type", "root")]);
+  assert_eq!(root.scope, AuthScope::Root);
+  assert_eq!(
+    (root.namespace.as_str(), root.database.as_str()),
+    (DEFAULT_NAMESPACE, DEFAULT_DATABASE)
+  );
+  assert_eq!(root.endpoint, "ws://127.0.0.1:8000");
+  assert_eq!(root.username, "db_user");
+  assert_eq!(root.password.expose_secret(), "db-password-secret");
+  assert!(!format!("{root:?}").contains("db-password-secret"));
+
+  // Without an explicit auth_type the scope is inferred from the supplied names.
+  let namespace = external(&[("namespace", "home")]);
+  assert_eq!(namespace.scope, AuthScope::Namespace);
+  assert_eq!(namespace.namespace, "home");
+  let database = external(&[("namespace", "home"), ("name", "dns")]);
+  assert_eq!(database.scope, AuthScope::Database);
+  assert_eq!(
+    (database.namespace.as_str(), database.database.as_str()),
+    ("home", "dns")
+  );
+
+  // A scoped login needs the names it signs in to; the defaults never stand in.
+  for extra in [
+    &[("auth_type", "namespace")][..],
+    &[("auth_type", "database"), ("namespace", "home")][..],
+    &[("auth_type", "unsupported")][..],
+  ] {
+    let mut map = db_map(&base);
+    map.extend(db_map(extra));
+    assert!(database_options(&map).is_err(), "accepted {extra:?}");
+  }
+  let mut missing_endpoint = db_map(&base);
+  missing_endpoint.remove("endpoint");
+  assert!(database_options(&missing_endpoint).is_err());
 }

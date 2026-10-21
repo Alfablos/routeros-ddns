@@ -22,10 +22,10 @@ use clap::Parser;
 use config::Config;
 use log::LevelFilter;
 use routeros_ddns::db::Store;
-use routeros_ddns::ddns::state::{Declaration, ProviderMetadata};
-use routeros_ddns::ddns::{CycleOptions, CycleReport, DDNSController, DDNSControllerError};
-use routeros_ddns::routeros::{ROSAuth, ROSClient, ROSTransport};
-use routeros_ddns::{CLIConfig, configuration, db, dns};
+use routeros_ddns::ddns::state::Declaration;
+use routeros_ddns::ddns::{CycleReport, DDNSController, DDNSControllerError};
+use routeros_ddns::routeros::{ROSClient, ROSTransport};
+use routeros_ddns::{CLIConfig, configuration, db};
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
 use std::io::Write;
@@ -73,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_level(log_level)
     .with_utc_timestamps()
     .init()?;
-  let transport = ROSTransport::from_config(&config)?;
+  let transport = configuration::ros_transport(&config)?;
   let warning = match &transport {
     ROSTransport::Verified { .. } => None,
     ROSTransport::Unverified => Some(
@@ -83,11 +83,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       "RouterOS uses plain HTTP. Credentials and responses are sent without TLS encryption.",
     ),
   };
-  let router = Arc::new(ROSClient::new(ROSAuth::try_from(&config)?, transport)?);
+  let router = Arc::new(ROSClient::new(configuration::ros_auth(&config)?, transport)?);
   if let Some(warning) = warning {
     eprintln!("WARNING: {warning}");
   }
-  if dns::provider_plain_http(&config)? {
+  if configuration::provider_plain_http(&config)? {
     eprintln!(
       "WARNING: The DNS provider API uses plain HTTP. Provider credentials and responses are sent without TLS encryption."
     );
@@ -98,11 +98,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .map(|(key, value)| (key, value.to_string()))
     .collect();
   let preview = matches!(cli.command, Some(configuration::cli::Cmd::Preview));
-  let db_config = configuration::parse_db_config(&db_config)?;
+  let db_options = configuration::database_options(&configuration::parse_db_config(&db_config)?)?;
   let store = Arc::new(if preview {
-    db::preview_from_config(db_config).await?
+    db::open_preview(&db_options).await?
   } else {
-    db::from_config(db_config).await?
+    db::open(&db_options).await?
   });
   let declarations = source_mapping
     .into_values()
@@ -167,9 +167,9 @@ async fn prepare_controller(
   router: Arc<ROSClient>,
   declarations: Vec<Declaration>,
 ) -> Result<DDNSController<db::SurrealStore, ROSClient>, Box<dyn std::error::Error>> {
-  let provider = dns::provider_from_config(config).await?;
-  let options = CycleOptions::from_config(config)?;
-  let metadata = ProviderMetadata::from_config(config)?;
+  let provider = configuration::provider_from_config(config).await?;
+  let options = configuration::cycle_options(config)?;
+  let metadata = configuration::provider_metadata(config)?;
   store.check_provider(&metadata).await?;
   Ok(DDNSController::new(store, router, provider, options, declarations).await?)
 }
@@ -224,6 +224,8 @@ fn redact_config(value: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use routeros_ddns::ddns::state::ProviderMetadata;
+  use routeros_ddns::routeros::ROSAuth;
   use serde_json::{Value, json};
 
   #[test]
@@ -305,7 +307,7 @@ mod tests {
 
   #[tokio::test]
   async fn refused_startup_preserves_retained_state_and_credentials_without_network_reads() {
-    use routeros_ddns::configuration::Source;
+    use routeros_ddns::ddns::state::Source;
     use routeros_ddns::ddns::Subdomain;
     use routeros_ddns::ddns::state::{
       CurrentState, DesiredRecord, Observation, ProviderRecord, RecordKey,
@@ -425,7 +427,7 @@ mod tests {
 
   #[tokio::test]
   async fn rotated_credential_restart_keeps_retained_values_when_first_provider_read_fails() {
-    use routeros_ddns::configuration::Source;
+    use routeros_ddns::ddns::state::Source;
     use routeros_ddns::ddns::{RecordAction, Subdomain};
     use routeros_ddns::ddns::state::RecordKey;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -522,7 +524,7 @@ mod tests {
 
   #[tokio::test]
   async fn credential_changes_restart_without_confirmation_and_keep_retained_state() {
-    use routeros_ddns::configuration::Source;
+    use routeros_ddns::ddns::state::Source;
     use routeros_ddns::ddns::Subdomain;
     use routeros_ddns::ddns::state::{
       CurrentState, DesiredRecord, Observation, ProviderRecord, RecordKey,

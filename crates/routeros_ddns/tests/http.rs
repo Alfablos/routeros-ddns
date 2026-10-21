@@ -2,13 +2,13 @@ mod support;
 
 use config::Config;
 use parking_lot::Mutex;
-use routeros_ddns::configuration::Source;
 use routeros_ddns::db::{Store, SurrealStore};
+use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{Declaration, RecordKey};
 use routeros_ddns::ddns::{
-  CycleOptions, CycleReport, DDNSController, RecordAction, RecordReport, Subdomain, SubdomainConfig,
+  CycleOptions, OverlapPolicy, CycleReport, DDNSController, RecordAction, RecordReport, Subdomain, SubdomainConfig,
 };
-use routeros_ddns::dns;
+use routeros_ddns::configuration;
 use routeros_ddns::routeros::{ROSAuth, ROSClient, ROSTransport};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -120,7 +120,7 @@ impl Endpoint {
       ))
       .build()
       .unwrap();
-    let provider = dns::provider_from_config(&config).await.unwrap();
+    let provider = configuration::provider_from_config(&config).await.unwrap();
     let router = Arc::new(
       ROSClient::new(
         ROSAuth::new(self.server.base(), "fixture".into(), ROUTER_PASSWORD.into()),
@@ -341,12 +341,17 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   endpoint.assert_reads_since(start, &[HOME]);
 }
 
+fn merge_by_priority() -> CycleOptions {
+  let mut options = CycleOptions::default();
+  options.overlap = OverlapPolicy::MergeByPriority;
+  options
+}
+
 #[tokio::test]
 async fn invalid_live_overlap_and_competing_interfaces_never_reach_provider_http() {
   for (options, interface) in [
     (CycleOptions::default(), "wan"),
-    (CycleOptions::new(false, false), "wan"),
-    (CycleOptions::new(false, true), "other"),
+    (merge_by_priority(), "other"),
   ] {
     let endpoint = Endpoint::new("@ddns(home.example.com)", Vec::new());
     let store = Arc::new(SurrealStore::memory().await.unwrap());

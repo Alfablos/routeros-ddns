@@ -33,8 +33,8 @@
 //! storage provider check compares only the provider name with the one stored
 //! with retained observations; it reads no secrets.
 //! [`parse_db_config`] instead determines the **SurrealDB** storage mode and
-//! login scope. [`crate::db::from_config`] uses those validated options to
-//! connect and sign in. A database login does not replace provider access.
+//! login scope, and [`database_options`] turns the result into the typed
+//! [`crate::db::DatabaseOptions`] that [`crate::db::open`] uses to connect and sign in. A database login does not replace provider access.
 //!
 //! # Defaults and explicit requests
 //!
@@ -46,17 +46,26 @@
 //! merge would hide explicit lower-priority values.
 //!
 use crate::configuration::cli::CLIConfig;
-use crate::db::DBAuthType;
+use crate::db::{
+  AuthScope, DBAuthType, DEFAULT_DATABASE, DEFAULT_NAMESPACE, DatabaseOptions, ExternalDatabase,
+};
+use crate::ddns::state::ProviderMetadata;
+use crate::ddns::{CycleOptions, OverlapPolicy};
+use crate::dns::providers::cloudflare::CloudFlareClient;
+use crate::dns::{DNSClient, DNSProvider, DNSProviderError};
+use crate::routeros::{ROSAuth, ROSTransport};
 use crate::ddns::{Interface, Subdomain};
 use crate::dns::providers::ConfigBuilder;
 use crate::dns::providers::cloudflare::auth::NoZones;
 use config::builder::DefaultState;
 use config::{Config, ConfigBuilder as Cbuilder, ConfigError};
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
+use reqwest::Url;
+use secrecy::SecretString;
 use std::collections::HashMap;
-use std::fmt::Formatter;
+use std::path::PathBuf;
+use std::sync::Arc;
+use surrealdb::opt::auth::{Database, Namespace, Root};
 
 pub mod cli;
 
@@ -64,62 +73,11 @@ pub mod cli;
 mod tests;
 use crate::parser::parse_interface_mapping;
 
+pub use crate::ddns::state::Source;
+
 pub type Result<T> = core::result::Result<T, ConfigError>;
 
 type SourceMappings = HashMap<Source, HashMap<Interface, Vec<Subdomain>>>;
-
-/// Declaration priority: Annotation > CLI > Env.
-///
-/// Ordering expresses declaration priority, not chronological order or a
-/// preferred router interface. It is used only after validation permits source
-/// overlap. The controller picks a supplier per field rather than selecting one
-/// entire winning declaration. Annotation removal can expose a retained CLI or
-/// environment value; competing interfaces are never treated as failover.
-#[derive(Serialize, Deserialize, Debug, Eq, Hash, PartialEq, Clone, Copy)]
-pub enum Source {
-  Annotation,
-  CLI,
-  Env,
-}
-
-impl std::fmt::Display for Source {
-  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    match *self {
-      Source::Annotation => write!(f, "Annotation"),
-      Source::CLI => write!(f, "CLI"),
-      Source::Env => write!(f, "Env"),
-    }
-  }
-}
-
-impl PartialOrd<Self> for Source {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-impl Ord for Source {
-  fn cmp(&self, other: &Self) -> Ordering {
-    match self {
-      Source::Annotation => {
-        if other == &Source::Annotation {
-          Ordering::Equal
-        } else {
-          Ordering::Greater
-        }
-      }
-      Source::CLI => match *other {
-        Source::Annotation => Ordering::Less,
-        Source::CLI => Ordering::Equal,
-        _ => Ordering::Greater,
-      },
-      Source::Env => match *other {
-        Source::Env => Ordering::Equal,
-        _ => Ordering::Less,
-      },
-    }
-  }
-}
 
 /// Assemble ordinary configuration and retain each startup declaration source.
 ///
@@ -381,8 +339,8 @@ fn from_env_with(
 ///
 /// # What the connection step still checks
 ///
-/// [`crate::db::from_config`] requires an endpoint for external storage, signs
-/// in using the selected scope, and then selects the data location. It defaults
+/// [`database_options`] requires an endpoint for external storage, and
+/// [`crate::db::open`] signs in using the selected scope, then selects the data location. It defaults
 /// missing selection names to `ddns`; these defaults do not satisfy the names
 /// needed for namespace/database-scoped authentication. For example, root
 /// credentials plus `name=mydns` select `ddns/mydns` after root sign-in.
@@ -456,7 +414,7 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
   // db_auth_type
   let db_auth_type: Option<String> = if db_config_cloned.get("type").unwrap().eq("external") {
     let requested = db_config_cloned.get("auth_type");
-    let computed = DBAuthType::from_raw(&db_name, &db_namespace, &db_user, &db_password)?;
+    let computed = infer_auth_scope(&db_name, &db_namespace, &db_user, &db_password)?;
     if let Some(r) = requested {
       if !["root", "database", "namespace"].contains(&r.as_str()) {
         return Err(ConfigError::Message(format!(
@@ -466,7 +424,7 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
 
       // If equivalent proceed with the user request else ...
       if !(computed.to_string().eq(r)) {
-        let fake_as_requested = DBAuthType::fake_from_str(r.as_str())
+        let fake_as_requested = scope_from_str(r.as_str())
           .expect("Failed to return a valid auth type while generating a fake one. This is a bug!");
         // If there's not enough data to use the requested method return an error
         if fake_as_requested.cmp(&computed).is_lt() {
@@ -511,8 +469,8 @@ pub fn check_config(config: &Config) -> Result<()> {
     return Err(ConfigError::NotFound("dns.auth".to_string()));
   }
 
-  crate::routeros::ROSTransport::from_config(config)?;
-  crate::dns::provider_plain_http(config)?;
+  ros_transport(config)?;
+  provider_plain_http(config)?;
 
   Ok(())
 }
@@ -529,5 +487,315 @@ fn parse_boolean_env(
     }),
     Err(std::env::VarError::NotPresent) => Ok(None),
     Err(_) => Err(ConfigError::Message(format!("{key} is not valid Unicode"))),
+  }
+}
+
+// Typed values for the library.
+//
+// The library never reads CLI flags, environment variables or files (RD-41): the
+// functions below turn the merged `Config` into the typed values it receives.
+// They belong to the executable side and move into `rosddns` with this module.
+
+/// RouterOS endpoint and credentials from the merged configuration.
+pub fn ros_auth(config: &Config) -> Result<ROSAuth> {
+  Ok(ROSAuth::new(
+    config.get::<String>("routeros_authentication.routeros_endpoint")?,
+    config.get::<String>("routeros_authentication.routeros_user")?,
+    config.get::<String>("routeros_authentication.routeros_password")?,
+  ))
+}
+
+/// Select the RouterOS transport from effective CLI/environment values before requests.
+///
+/// Conflicting or unused options fail independently of reconciliation strictness.
+/// This checks the path value, not its contents; [`crate::routeros::ROSClient::new`]
+/// loads the CA file. The executable reports insecure modes once at startup.
+pub fn ros_transport(config: &Config) -> Result<ROSTransport> {
+  let endpoint = config
+    .get_string("routeros_authentication.routeros_endpoint")
+    .map_err(|_| ConfigError::Message(
+      "--routeros-endpoint / ROUTEROS_ENDPOINT must be a valid absolute HTTP or HTTPS URL with a host".into(),
+    ))?;
+  let allow_http = optional_bool(
+    config,
+    "routeros_transport.allow_http",
+    "--allow-ros-http / ROUTEROS_ALLOW_HTTP",
+  )?;
+  let skip_tls_verify = optional_bool(
+    config,
+    "routeros_transport.skip_tls_verify",
+    "--skip-ros-tls-verify / ROUTEROS_SKIP_TLS_VERIFY",
+  )?;
+  let ca_cert = match config.get::<config::Value>("routeros_transport.ca_cert") {
+    Ok(value) => match value.kind {
+      config::ValueKind::String(path) if path.trim().is_empty() => {
+        return Err(ConfigError::Message(
+          "--ros-ca-cert / ROUTEROS_CA_CERT must not be empty".into(),
+        ));
+      }
+      config::ValueKind::String(path) => Some(PathBuf::from(path)),
+      _ => {
+        return Err(ConfigError::Message(
+          "--ros-ca-cert / ROUTEROS_CA_CERT must be a certificate path".into(),
+        ));
+      }
+    },
+    Err(ConfigError::NotFound(_)) => None,
+    Err(_) => {
+      return Err(ConfigError::Message(
+        "--ros-ca-cert / ROUTEROS_CA_CERT must be a certificate path".into(),
+      ));
+    }
+  };
+  if allow_http && (skip_tls_verify || ca_cert.is_some()) {
+    return Err(ConfigError::Message(
+      "--allow-ros-http / ROUTEROS_ALLOW_HTTP conflicts with --skip-ros-tls-verify / ROUTEROS_SKIP_TLS_VERIFY and --ros-ca-cert / ROUTEROS_CA_CERT".into(),
+    ));
+  }
+  if skip_tls_verify && ca_cert.is_some() {
+    return Err(ConfigError::Message(
+      "--skip-ros-tls-verify / ROUTEROS_SKIP_TLS_VERIFY conflicts with --ros-ca-cert / ROUTEROS_CA_CERT".into(),
+    ));
+  }
+  let transport = if allow_http {
+    ROSTransport::Http
+  } else if skip_tls_verify {
+    ROSTransport::Unverified
+  } else {
+    ROSTransport::Verified { ca_cert }
+  };
+  transport
+    .validate_endpoint(&endpoint)
+    .map_err(|error| ConfigError::Message(error.to_string()))?;
+  Ok(transport)
+}
+
+fn optional_bool(config: &Config, key: &str, option: &str) -> Result<bool> {
+  let invalid = || ConfigError::Message(format!("{option} must be a bool (true or false)"));
+  match config.get::<config::Value>(key) {
+    Ok(value) => match value.kind {
+      config::ValueKind::Boolean(value) => Ok(value),
+      config::ValueKind::String(value) => value.parse().map_err(|_| invalid()),
+      _ => Err(invalid()),
+    },
+    Err(ConfigError::NotFound(_)) => Ok(false),
+    Err(_) => Err(invalid()),
+  }
+}
+
+/// Cycle options from the `strict`, `priority_fallback` and
+/// `annotations_support` keys; missing or mistyped values are errors.
+///
+/// `rosddns` keeps both overlap flags and maps them to one [`OverlapPolicy`]:
+/// a cross-source overlap is merged only when `strict` is false and
+/// `priority_fallback` is true. In the other three combinations it is rejected.
+pub fn cycle_options(config: &Config) -> Result<CycleOptions> {
+  let strict = config.get_bool("strict")?;
+  let priority_fallback = config.get_bool("priority_fallback")?;
+  Ok(CycleOptions {
+    overlap: if !strict && priority_fallback {
+      OverlapPolicy::MergeByPriority
+    } else {
+      OverlapPolicy::Reject
+    },
+    annotations: config.get_bool("annotations_support")?,
+  })
+}
+
+/// Typed storage choice from a map already checked by [`parse_db_config`].
+///
+/// `internal` selects [`DatabaseOptions::Memory`]. `external` requires an
+/// endpoint, user, password and `auth_type`; namespace and database names
+/// default to [`DEFAULT_NAMESPACE`] and [`DEFAULT_DATABASE`] for selection, but
+/// a namespace or database login scope requires the names it signs in to.
+pub fn database_options(config: &HashMap<String, String>) -> Result<DatabaseOptions> {
+  let required = |key: &str| -> Result<String> {
+    config
+      .get(key)
+      .cloned()
+      .ok_or_else(|| ConfigError::NotFound(format!("database.{key}")))
+  };
+  match config.get("type").map(String::as_str).unwrap_or("internal") {
+    "internal" | "internal-default" => Ok(DatabaseOptions::Memory),
+    "external" => {
+      let username = required("user")?;
+      let password = SecretString::from(required("password")?);
+      let inferred = infer_auth_scope(
+        &config.get("name"),
+        &config.get("namespace"),
+        &config.get("user"),
+        &config.get("password"),
+      )?
+      .as_str()
+      .to_string();
+      let scope = match config.get("auth_type").unwrap_or(&inferred).as_str() {
+        "root" => AuthScope::Root,
+        "namespace" => {
+          required("namespace")?;
+          AuthScope::Namespace
+        }
+        "database" => {
+          required("namespace")?;
+          required("name")?;
+          AuthScope::Database
+        }
+        _ => {
+          return Err(ConfigError::Message(
+            "Unsupported database authentication scope".into(),
+          ));
+        }
+      };
+      Ok(DatabaseOptions::External(ExternalDatabase {
+        endpoint: required("endpoint")?,
+        scope,
+        username,
+        password,
+        namespace: config
+          .get("namespace")
+          .cloned()
+          .unwrap_or_else(|| DEFAULT_NAMESPACE.into()),
+        database: config
+          .get("name")
+          .cloned()
+          .unwrap_or_else(|| DEFAULT_DATABASE.into()),
+      }))
+    }
+    _ => Err(ConfigError::Message("Unsupported database type".into())),
+  }
+}
+
+/// Provider name and auth method of the effective DNS configuration.
+///
+/// Input is the already merged `dns` configuration. The provider name is
+/// lowercased. Secrets and zones are not read here: [`provider_from_config`]
+/// validates them before startup calls this. A missing provider or method, or an
+/// unknown method, yields a generic error that never repeats the input, because
+/// malformed authentication can contain secrets.
+pub fn provider_metadata(config: &Config) -> Result<ProviderMetadata> {
+  let invalid =
+    || ConfigError::Message("Invalid effective DNS authentication configuration".into());
+  let provider = config.get_string("dns.provider").map_err(|_| invalid())?;
+  let method = config.get_string("dns.auth.type").map_err(|_| invalid())?;
+  match method.as_str() {
+    "global_api_key" | "api_token" => Ok(ProviderMetadata::new(provider, method)),
+    _ => Err(invalid()),
+  }
+}
+
+/// Constructs the configured read client without discovering zones or reading DNS.
+///
+/// Only Cloudflare is supported. Configuration/authentication/HTTP-client setup
+/// failures stop startup; zone visibility and record-read failures occur during polling.
+pub async fn provider_from_config(
+  config: &Config,
+) -> std::result::Result<Arc<dyn DNSClient>, DNSProviderError> {
+  let dns_provider = config
+    .get::<DNSProvider>("dns.provider")
+    .map_err(|_| DNSProviderError::NoProviderSpecified)?;
+
+  match dns_provider {
+    DNSProvider::CloudFlare => Ok(Arc::new(CloudFlareClient::from_config(config)?)),
+  }
+}
+
+/// Check the plain-HTTP permission for the provider API and report whether it is used.
+///
+/// An `http://` value of `dns.endpoint` requires `provider_transport.allow_http`
+/// (`--allow-provider-http` / `ALLOW_PROVIDER_HTTP`). Without it this returns an
+/// error before client construction or any provider request. The error names the
+/// scheme and the option, never the endpoint value or credentials. An omitted
+/// endpoint selects the provider's HTTPS default. A malformed endpoint returns
+/// `false` here; client construction rejects it with its own message. The
+/// permission with an HTTPS endpoint is accepted and has no effect; a later
+/// provider transport policy will reject that combination.
+/// The executable warns once at startup when this returns `true`.
+pub fn provider_plain_http(config: &Config) -> Result<bool> {
+  let invalid = || {
+    ConfigError::Message(
+      "--allow-provider-http / ALLOW_PROVIDER_HTTP must be a bool (true or false)".into(),
+    )
+  };
+  let allowed = match config.get::<config::Value>("provider_transport.allow_http") {
+    Ok(value) => match value.kind {
+      config::ValueKind::Boolean(value) => value,
+      config::ValueKind::String(value) => value.parse().map_err(|_| invalid())?,
+      _ => return Err(invalid()),
+    },
+    Err(ConfigError::NotFound(_)) => false,
+    Err(_) => return Err(invalid()),
+  };
+  let plain_http = config
+    .get_string("dns.endpoint")
+    .ok()
+    .and_then(|endpoint| Url::parse(&endpoint).ok())
+    .is_some_and(|endpoint| endpoint.scheme() == "http");
+  if plain_http && !allowed {
+    return Err(ConfigError::Message(
+      "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires --allow-provider-http / ALLOW_PROVIDER_HTTP".into(),
+    ));
+  }
+  Ok(plain_http)
+}
+
+/// Infer the most specific external login scope from explicitly supplied names.
+///
+/// Requires username and password for every result. A database name without
+/// its namespace cannot identify a database-scoped user, so it falls back to
+/// root. This only chooses a scope; it neither connects nor signs in.
+fn infer_auth_scope<'a>(
+  database: &Option<&'a String>,
+  namespace: &Option<&'a String>,
+  username: &Option<&'a String>,
+  password: &Option<&'a String>,
+) -> std::result::Result<DBAuthType<'a>, ConfigError> {
+  // All external authentication scopes require both credentials; in-memory
+  // connections use DBAuthType::Memory and do not go through this constructor.
+  let username = username
+    .ok_or_else(|| ConfigError::NotFound("An external database username is required".into()))?;
+  let password = password
+    .ok_or_else(|| ConfigError::NotFound("An external database password is required".into()))?;
+  // Select the most specific scope supported by the supplied names: database
+  // authentication needs both a database and its namespace; a namespace alone
+  // selects namespace authentication. Without a namespace, use root credentials
+  // even if a database name was supplied, since that name cannot identify a scope.
+  Ok(match (database, namespace) {
+    (Some(database), Some(namespace)) => DBAuthType::Database(Database {
+      database,
+      namespace,
+      username,
+      password,
+    }),
+    (_, Some(namespace)) => DBAuthType::Namespace(Namespace {
+      namespace,
+      username,
+      password,
+    }),
+    _ => DBAuthType::Root(Root { username, password }),
+  })
+}
+/// Construct a scope-only comparison value with empty credential fields.
+///
+/// Used by configuration validation to compare a requested scope with the
+/// scope supported by supplied names. Do not use this value to authenticate;
+/// the empty strings are not fallback credentials.
+fn scope_from_str(value: &str) -> std::result::Result<DBAuthType<'_>, String> {
+  match value {
+    "memory" => Ok(DBAuthType::Memory),
+    "root" => Ok(DBAuthType::Root(Root {
+      username: "",
+      password: "",
+    })),
+    "namespace" => Ok(DBAuthType::Namespace(Namespace {
+      namespace: "",
+      username: "",
+      password: "",
+    })),
+    "database" => Ok(DBAuthType::Database(Database {
+      namespace: "",
+      database: "",
+      username: "",
+      password: "",
+    })),
+    _ => Err("Unknown database authentication method".into()),
   }
 }

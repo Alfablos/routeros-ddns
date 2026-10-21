@@ -1,4 +1,4 @@
-use crate::configuration::Source;
+use crate::ddns::state::Source;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 

@@ -39,7 +39,7 @@ Each row now has a process explanation and a more detailed implementation contra
 
 |How are database type and login scope selected?
 |xref:operator-guide.adoc#database-authentication[Inference, overrides and complete commands]
-|link:generated/routeros_ddns/configuration/fn.parse_db_config.html[`parse_db_config`], link:generated/routeros_ddns/db/enum.DBAuthType.html[`DBAuthType`] and link:generated/routeros_ddns/db/fn.from_config.html[`from_config`]
+|link:generated/routeros_ddns/configuration/fn.parse_db_config.html[`parse_db_config`], link:generated/routeros_ddns/configuration/fn.database_options.html[`database_options`] and link:generated/routeros_ddns/db/fn.open.html[`db::open`]
 
 |What happens to retained state when credentials or the provider change?
 |xref:operator-guide.adoc#credential-changes[Credential changes and provider changes] and xref:architecture.adoc#storage[storage ownership]
