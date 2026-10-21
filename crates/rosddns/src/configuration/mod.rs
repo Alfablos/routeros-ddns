@@ -57,7 +57,8 @@ use routeros_ddns::db::{
 use routeros_ddns::ddns::state::ProviderMetadata;
 use routeros_ddns::ddns::{CycleOptions, OverlapPolicy};
 use routeros_ddns::ddns::{Interface, Subdomain};
-use routeros_ddns::routeros::{ROSAuth, ROSTransport};
+use routeros_ddns::routeros::ROSAuth;
+use routeros_ddns::transport::{TransportError, TransportPolicy};
 use routeros_ddns_providers::cloudflare::DNSProviderError;
 use routeros_ddns_providers::cloudflare::{CloudFlareClient, CloudflareAuth};
 use secrecy::SecretString;
@@ -200,6 +201,11 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
     .set_override_option("dns.endpoint", cli.dns_endpoint.clone())?
     .set_override_option("provider_transport.allow_http", cli.allow_provider_http)?
     .set_override_option(
+      "provider_transport.skip_tls_verify",
+      cli.skip_provider_tls_verify,
+    )?
+    .set_override_option("provider_transport.ca_cert", cli.provider_ca_cert.clone())?
+    .set_override_option(
       "annotations_support",
       cli.ros_config.ignore_annotations.map(|v| !v),
     )?
@@ -253,6 +259,18 @@ fn from_env_with(
     .set_override_option(
       "provider_transport.allow_http",
       parse_boolean_env("ALLOW_PROVIDER_HTTP", env)?,
+    )?
+    .set_override_option(
+      "provider_transport.skip_tls_verify",
+      parse_boolean_env("PROVIDER_SKIP_TLS_VERIFY", env)?,
+    )?
+    .set_override_option(
+      "provider_transport.ca_cert",
+      non_empty_path_env(
+        "PROVIDER_CA_CERT",
+        "--provider-ca-cert / PROVIDER_CA_CERT",
+        env,
+      )?,
     )?
     .set_override_option("log_level", env("LOG_LEVEL").ok())?
     .set_override_option(
@@ -483,9 +501,25 @@ pub fn check_config(config: &Config) -> Result<()> {
   }
 
   ros_transport(config)?;
-  provider_plain_http(config)?;
+  provider_transport(config)?;
 
   Ok(())
+}
+
+/// Read an optional path variable; an empty or non-Unicode value is an error.
+fn non_empty_path_env(
+  key: &str,
+  option: &str,
+  env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+) -> Result<Option<String>> {
+  match env(key) {
+    Ok(path) if path.trim().is_empty() => {
+      Err(ConfigError::Message(format!("{option} must not be empty")))
+    }
+    Ok(path) => Ok(Some(path)),
+    Err(std::env::VarError::NotPresent) => Ok(None),
+    Err(_) => Err(ConfigError::Message(format!("{key} is not valid Unicode"))),
+  }
 }
 
 fn parse_boolean_env(
@@ -518,68 +552,147 @@ pub fn ros_auth(config: &Config) -> Result<ROSAuth> {
   ))
 }
 
+/// Configuration keys and option names of one connection's transport options.
+struct TransportOptions {
+  /// Server name used in messages, for example `RouterOS`.
+  peer: &'static str,
+  endpoint_key: &'static str,
+  endpoint_option: &'static str,
+  /// Endpoint assumed when none is configured (the provider's HTTPS default).
+  default_endpoint: Option<&'static str>,
+  allow_http_key: &'static str,
+  allow_http_option: &'static str,
+  skip_tls_verify_key: &'static str,
+  skip_tls_verify_option: &'static str,
+  ca_cert_key: &'static str,
+  ca_cert_option: &'static str,
+  /// Message for an `http://` endpoint without the permission.
+  http_refused: &'static str,
+}
+
+const ROUTEROS_TRANSPORT: TransportOptions = TransportOptions {
+  peer: "RouterOS",
+  endpoint_key: "routeros_authentication.routeros_endpoint",
+  endpoint_option: "--routeros-endpoint / ROUTEROS_ENDPOINT",
+  default_endpoint: None,
+  allow_http_key: "routeros_transport.allow_http",
+  allow_http_option: "--allow-ros-http / ROUTEROS_ALLOW_HTTP",
+  skip_tls_verify_key: "routeros_transport.skip_tls_verify",
+  skip_tls_verify_option: "--skip-ros-tls-verify / ROUTEROS_SKIP_TLS_VERIFY",
+  ca_cert_key: "routeros_transport.ca_cert",
+  ca_cert_option: "--ros-ca-cert / ROUTEROS_CA_CERT",
+  http_refused: "HTTP RouterOS endpoints require --allow-ros-http / ROUTEROS_ALLOW_HTTP and cannot use --skip-ros-tls-verify / ROUTEROS_SKIP_TLS_VERIFY or --ros-ca-cert / ROUTEROS_CA_CERT",
+};
+
+const PROVIDER_TRANSPORT: TransportOptions = TransportOptions {
+  peer: "DNS provider",
+  endpoint_key: "dns.endpoint",
+  endpoint_option: "--dns-endpoint / DNS_ENDPOINT",
+  default_endpoint: Some("https://provider-default.invalid/"),
+  allow_http_key: "provider_transport.allow_http",
+  allow_http_option: "--allow-provider-http / ALLOW_PROVIDER_HTTP",
+  skip_tls_verify_key: "provider_transport.skip_tls_verify",
+  skip_tls_verify_option: "--skip-provider-tls-verify / PROVIDER_SKIP_TLS_VERIFY",
+  ca_cert_key: "provider_transport.ca_cert",
+  ca_cert_option: "--provider-ca-cert / PROVIDER_CA_CERT",
+  http_refused: "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires --allow-provider-http / ALLOW_PROVIDER_HTTP and cannot use --skip-provider-tls-verify / PROVIDER_SKIP_TLS_VERIFY or --provider-ca-cert / PROVIDER_CA_CERT",
+};
+
 /// Select the RouterOS transport from effective CLI/environment values before requests.
 ///
 /// Conflicting or unused options fail independently of reconciliation strictness.
 /// This checks the path value, not its contents; [`routeros_ddns::routeros::ROSClient::new`]
 /// loads the CA file. The executable reports insecure modes once at startup.
-pub fn ros_transport(config: &Config) -> Result<ROSTransport> {
-  let endpoint = config
-    .get_string("routeros_authentication.routeros_endpoint")
-    .map_err(|_| ConfigError::Message(
-      "--routeros-endpoint / ROUTEROS_ENDPOINT must be a valid absolute HTTP or HTTPS URL with a host".into(),
-    ))?;
-  let allow_http = optional_bool(
-    config,
-    "routeros_transport.allow_http",
-    "--allow-ros-http / ROUTEROS_ALLOW_HTTP",
-  )?;
+pub fn ros_transport(config: &Config) -> Result<TransportPolicy> {
+  transport_policy(config, &ROUTEROS_TRANSPORT)
+}
+
+/// Select the DNS provider transport, with the same matrix as RouterOS.
+///
+/// The two connections are independent: RouterOS options never affect the
+/// provider and the other way round. An omitted endpoint is the provider's HTTPS
+/// default. Every combination outside the matrix is an error in both strict
+/// modes, including `--allow-provider-http` with an HTTPS endpoint.
+pub fn provider_transport(config: &Config) -> Result<TransportPolicy> {
+  transport_policy(config, &PROVIDER_TRANSPORT)
+}
+
+fn transport_policy(config: &Config, options: &TransportOptions) -> Result<TransportPolicy> {
+  let invalid_endpoint = || {
+    ConfigError::Message(format!(
+      "{} must be a valid absolute HTTP or HTTPS URL with a host",
+      options.endpoint_option
+    ))
+  };
+  let endpoint = match (
+    config.get_string(options.endpoint_key),
+    options.default_endpoint,
+  ) {
+    (Ok(endpoint), _) => endpoint,
+    (Err(ConfigError::NotFound(_)), Some(default)) => default.to_string(),
+    _ => return Err(invalid_endpoint()),
+  };
+  let allow_http = optional_bool(config, options.allow_http_key, options.allow_http_option)?;
   let skip_tls_verify = optional_bool(
     config,
-    "routeros_transport.skip_tls_verify",
-    "--skip-ros-tls-verify / ROUTEROS_SKIP_TLS_VERIFY",
+    options.skip_tls_verify_key,
+    options.skip_tls_verify_option,
   )?;
-  let ca_cert = match config.get::<config::Value>("routeros_transport.ca_cert") {
+  let ca_cert = match config.get::<config::Value>(options.ca_cert_key) {
     Ok(value) => match value.kind {
       config::ValueKind::String(path) if path.trim().is_empty() => {
-        return Err(ConfigError::Message(
-          "--ros-ca-cert / ROUTEROS_CA_CERT must not be empty".into(),
-        ));
+        return Err(ConfigError::Message(format!(
+          "{} must not be empty",
+          options.ca_cert_option
+        )));
       }
       config::ValueKind::String(path) => Some(PathBuf::from(path)),
       _ => {
-        return Err(ConfigError::Message(
-          "--ros-ca-cert / ROUTEROS_CA_CERT must be a certificate path".into(),
-        ));
+        return Err(ConfigError::Message(format!(
+          "{} must be a certificate path",
+          options.ca_cert_option
+        )));
       }
     },
     Err(ConfigError::NotFound(_)) => None,
     Err(_) => {
-      return Err(ConfigError::Message(
-        "--ros-ca-cert / ROUTEROS_CA_CERT must be a certificate path".into(),
-      ));
+      return Err(ConfigError::Message(format!(
+        "{} must be a certificate path",
+        options.ca_cert_option
+      )));
     }
   };
   if allow_http && (skip_tls_verify || ca_cert.is_some()) {
-    return Err(ConfigError::Message(
-      "--allow-ros-http / ROUTEROS_ALLOW_HTTP conflicts with --skip-ros-tls-verify / ROUTEROS_SKIP_TLS_VERIFY and --ros-ca-cert / ROUTEROS_CA_CERT".into(),
-    ));
+    return Err(ConfigError::Message(format!(
+      "{} conflicts with {} and {}",
+      options.allow_http_option, options.skip_tls_verify_option, options.ca_cert_option
+    )));
   }
   if skip_tls_verify && ca_cert.is_some() {
-    return Err(ConfigError::Message(
-      "--skip-ros-tls-verify / ROUTEROS_SKIP_TLS_VERIFY conflicts with --ros-ca-cert / ROUTEROS_CA_CERT".into(),
-    ));
+    return Err(ConfigError::Message(format!(
+      "{} conflicts with {}",
+      options.skip_tls_verify_option, options.ca_cert_option
+    )));
   }
   let transport = if allow_http {
-    ROSTransport::Http
+    TransportPolicy::Http
   } else if skip_tls_verify {
-    ROSTransport::Unverified
+    TransportPolicy::Unverified
   } else {
-    ROSTransport::Verified { ca_cert }
+    TransportPolicy::Verified { ca_cert }
   };
-  transport
-    .validate_endpoint(&endpoint)
-    .map_err(|error| ConfigError::Message(error.to_string()))?;
+  let url = Url::parse(&endpoint).map_err(|_| invalid_endpoint())?;
+  transport.validate_endpoint(&url).map_err(|error| {
+    ConfigError::Message(match error {
+      TransportError::InvalidEndpoint => invalid_endpoint().to_string(),
+      TransportError::HttpNotPermitted => options.http_refused.to_string(),
+      TransportError::HttpPermissionWithHttps => format!(
+        "{} is only valid with an HTTP {} endpoint; remove it for HTTPS",
+        options.allow_http_option, options.peer
+      ),
+      other => other.to_string(),
+    })
+  })?;
   Ok(transport)
 }
 
@@ -739,54 +852,19 @@ pub async fn provider_from_config(
         Err(ConfigError::NotFound(_)) => None,
         Err(_) => return Err(invalid("dns.endpoint must be an HTTP(S) base URL".into())),
       };
-      let allow_http = optional_bool(
-        config,
-        "provider_transport.allow_http",
-        "--allow-provider-http / ALLOW_PROVIDER_HTTP",
-      )
-      .map_err(|error| invalid(error.to_string()))?;
-      CloudFlareClient::new(auth, endpoint.as_deref(), allow_http)
+      let transport = provider_transport(config).map_err(|error| invalid(error.to_string()))?;
+      CloudFlareClient::new(auth, endpoint.as_deref(), transport)
     }
   }
 }
 
 /// Check the plain-HTTP permission for the provider API and report whether it is used.
 ///
-/// An `http://` value of `dns.endpoint` requires `provider_transport.allow_http`
-/// (`--allow-provider-http` / `ALLOW_PROVIDER_HTTP`). Without it this returns an
-/// error before client construction or any provider request. The error names the
-/// scheme and the option, never the endpoint value or credentials. An omitted
-/// endpoint selects the provider's HTTPS default. A malformed endpoint returns
-/// `false` here; client construction rejects it with its own message. The
-/// permission with an HTTPS endpoint is accepted and has no effect; a later
-/// provider transport policy will reject that combination.
-/// The executable warns once at startup when this returns `true`.
+/// True when the provider transport is plain HTTP, which [`provider_transport`]
+/// permits only with `--allow-provider-http` and an `http://` endpoint. The
+/// executable warns once at startup when this returns `true`.
 pub fn provider_plain_http(config: &Config) -> std::result::Result<bool, ConfigError> {
-  let invalid = || {
-    ConfigError::Message(
-      "--allow-provider-http / ALLOW_PROVIDER_HTTP must be a bool (true or false)".into(),
-    )
-  };
-  let allowed = match config.get::<config::Value>("provider_transport.allow_http") {
-    Ok(value) => match value.kind {
-      config::ValueKind::Boolean(value) => value,
-      config::ValueKind::String(value) => value.parse().map_err(|_| invalid())?,
-      _ => return Err(invalid()),
-    },
-    Err(ConfigError::NotFound(_)) => false,
-    Err(_) => return Err(invalid()),
-  };
-  let plain_http = config
-    .get_string("dns.endpoint")
-    .ok()
-    .and_then(|endpoint| Url::parse(&endpoint).ok())
-    .is_some_and(|endpoint| endpoint.scheme() == "http");
-  if plain_http && !allowed {
-    return Err(ConfigError::Message(
-      "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires --allow-provider-http / ALLOW_PROVIDER_HTTP".into(),
-    ));
-  }
-  Ok(plain_http)
+  Ok(provider_transport(config)? == TransportPolicy::Http)
 }
 
 /// Infer the most specific external login scope from explicitly supplied names.

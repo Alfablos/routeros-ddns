@@ -8,7 +8,7 @@ use routeros_ddns::db::{Store, SurrealStore};
 use routeros_ddns::ddns::{
   CycleOptions, DDNSController, RecordAction, RouterReadError, RouterReader,
 };
-use routeros_ddns::routeros::{Error, ROSAuth, ROSClient, ROSTransport};
+use routeros_ddns::routeros::{Error, ROSAuth, ROSClient, TransportPolicy};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use support::{Certificate, Request, TestServer, asset_path};
@@ -18,7 +18,7 @@ async fn default_client_rejects_untrusted_certificate_before_authentication() {
   let server = TestServer::https(Certificate::Valid, |_| (200, json!([])));
   let client = ROSClient::new(
     ROSAuth::new(server.base(), "reader".into(), "test-only-password".into()),
-    ROSTransport::default(),
+    TransportPolicy::default(),
   )
   .unwrap();
 
@@ -30,8 +30,8 @@ fn auth(server: &TestServer) -> ROSAuth {
   ROSAuth::new(server.base(), "reader".into(), "test-only-password".into())
 }
 
-fn trusted_transport() -> ROSTransport {
-  ROSTransport::Verified {
+fn trusted_transport() -> TransportPolicy {
+  TransportPolicy::Verified {
     ca_cert: Some(asset_path("ca.pem")),
   }
 }
@@ -90,13 +90,13 @@ async fn unrelated_ca_expiry_hostname_and_self_signed_fail_before_http_authentic
   for (certificate, transport) in [
     (
       Certificate::Valid,
-      ROSTransport::Verified {
+      TransportPolicy::Verified {
         ca_cert: Some(asset_path("unrelated-ca.pem")),
       },
     ),
     (Certificate::Expired, trusted_transport()),
     (Certificate::HostnameMismatch, trusted_transport()),
-    (Certificate::SelfSigned, ROSTransport::default()),
+    (Certificate::SelfSigned, TransportPolicy::default()),
   ] {
     let server = TestServer::https(certificate, router_reply);
     let client = ROSClient::new(auth(&server), transport).unwrap();
@@ -119,7 +119,7 @@ async fn explicit_unverified_mode_allows_invalid_certificates_without_changing_t
     Certificate::HostnameMismatch,
   ] {
     let server = TestServer::https(certificate, router_reply);
-    let client = ROSClient::new(auth(&server), ROSTransport::Unverified).unwrap();
+    let client = ROSClient::new(auth(&server), TransportPolicy::Unverified).unwrap();
     let addresses = client.get_addresses().await.unwrap();
     assert_eq!(addresses[0].address(), "198.51.100.10");
     assert_eq!(server.requests()[0].path, "/rest/ip/address");
@@ -130,9 +130,9 @@ async fn explicit_unverified_mode_allows_invalid_certificates_without_changing_t
 async fn http_requires_explicit_permission_even_for_direct_library_callers() {
   let server = TestServer::http(router_reply);
   for transport in [
-    ROSTransport::default(),
+    TransportPolicy::default(),
     trusted_transport(),
-    ROSTransport::Unverified,
+    TransportPolicy::Unverified,
   ] {
     assert!(matches!(
       ROSClient::new(auth(&server), transport),
@@ -140,7 +140,7 @@ async fn http_requires_explicit_permission_even_for_direct_library_callers() {
     ));
   }
   assert!(server.requests().is_empty());
-  let client = ROSClient::new(auth(&server), ROSTransport::Http).unwrap();
+  let client = ROSClient::new(auth(&server), TransportPolicy::Http).unwrap();
   assert_eq!(
     client.get_addresses().await.unwrap()[0].address(),
     "198.51.100.10"
@@ -152,7 +152,7 @@ async fn http_requires_explicit_permission_even_for_direct_library_callers() {
 fn ca_loading_errors_are_fatal_before_any_request() {
   let server = TestServer::https(Certificate::Valid, router_reply);
   for name in ["does-not-exist.pem", "generate.sh", "localhost-key.pem"] {
-    let transport = ROSTransport::Verified {
+    let transport = TransportPolicy::Verified {
       ca_cert: Some(asset_path(name)),
     };
     assert!(matches!(
@@ -170,7 +170,7 @@ async fn https_redirects_never_send_credentials_to_plain_http() {
   let origin = TestServer::https_response(Certificate::Valid, move |_| {
     (StatusCode::FOUND, [(header::LOCATION, target.clone())]).into_response()
   });
-  for transport in [trusted_transport(), ROSTransport::Unverified] {
+  for transport in [trusted_transport(), TransportPolicy::Unverified] {
     let client = ROSClient::new(auth(&origin), transport).unwrap();
     assert!(client.get_addresses().await.is_err());
     assert!(destination.requests().is_empty());

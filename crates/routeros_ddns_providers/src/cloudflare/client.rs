@@ -21,6 +21,7 @@ use routeros_ddns::provider::{
   NewRecord, Provider, ProviderError, ProviderRecord, ReadResult, RecordChange, RecordId,
   SettingKind, SettingSpec, SettingValue,
 };
+use routeros_ddns::transport::{TransportError, TransportPolicy};
 use routeros_ddns::validators;
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,10 +43,16 @@ impl CloudFlareClient {
   /// credentials, query and fragment are rejected. Endpoint validation is not a
   /// host allowlist: a custom endpoint receives the credentials.
   ///
+  /// `transport` is checked against the endpoint before anything else (see
+  /// [`TransportPolicy`]): an extra CA is added to the normal roots, unverified TLS
+  /// keeps HTTPS, and plain HTTP needs [`TransportPolicy::Http`].
+  ///
   /// <div class="warning">
   ///
-  /// An `http://` endpoint sends the credentials without encryption. It is refused
-  /// unless `allow_http` is true; `rosddns` sets it from `--allow-provider-http`.
+  /// An `http://` endpoint sends the credentials without encryption, and
+  /// [`TransportPolicy::Unverified`] lets anyone on the path impersonate Cloudflare.
+  /// `rosddns` selects them only with `--allow-provider-http` or
+  /// `--skip-provider-tls-verify`, and prints a warning.
   ///
   /// </div>
   ///
@@ -54,7 +61,7 @@ impl CloudFlareClient {
   pub fn new(
     auth: CloudflareAuth,
     endpoint: Option<&str>,
-    allow_http: bool,
+    transport: TransportPolicy,
   ) -> std::result::Result<Self, DNSProviderError> {
     let endpoint = Url::parse(endpoint.unwrap_or(CLOUDFLARE_BASEURL))
       .map_err(|_| Self::build_error("Invalid dns.endpoint URL"))?;
@@ -69,19 +76,24 @@ impl CloudFlareClient {
         "dns.endpoint must be an HTTP(S) base URL without credentials, query, or fragment",
       ));
     }
-    // Refuse plain HTTP before this client can send credentials.
-    if endpoint.scheme() == "http" && !allow_http {
-      return Err(Self::build_error(
-        "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires --allow-provider-http / ALLOW_PROVIDER_HTTP",
-      ));
-    }
+    // Refuse a forbidden transport before this client can send credentials.
+    transport
+      .validate_endpoint(&endpoint)
+      .map_err(|error| match error {
+        TransportError::HttpNotPermitted => Self::build_error(
+          "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires an explicit permission",
+        ),
+        error => Self::build_error(&error.to_string()),
+      })?;
     let base = format!("{}/", endpoint.as_str().trim_end_matches('/'));
     let zones_url = Url::parse(&base)
       .and_then(|url| url.join("zones"))
       .map_err(|_| Self::build_error("Invalid dns.endpoint base path"))?;
-    let inner = Client::builder()
+    let builder = Client::builder()
       .redirect(reqwest::redirect::Policy::none())
-      .timeout(Duration::from_secs(30))
+      .timeout(Duration::from_secs(30));
+    let inner = apply_transport(builder, &transport)
+      .map_err(|error| Self::build_error(&error.to_string()))?
       .build()
       .map_err(|error| DNSProviderError::ClientBuildError {
         provider: "cloudflare".into(),
@@ -178,6 +190,30 @@ impl CloudFlareClient {
       page += 1;
     }
   }
+}
+
+/// Apply a transport policy to a `reqwest` client builder.
+///
+/// Same rules as the RouterOS client in the core library; the duplication is
+/// accepted so that no public `reqwest` helper ties the core API to `reqwest`
+/// versions (RD-43).
+fn apply_transport(
+  builder: reqwest::ClientBuilder,
+  transport: &TransportPolicy,
+) -> std::result::Result<reqwest::ClientBuilder, TransportError> {
+  let mut builder = builder.https_only(!matches!(transport, TransportPolicy::Http));
+  if let Some(pem) = transport.ca_pem()? {
+    let certificates =
+      reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| TransportError::CaInvalid)?;
+    if certificates.is_empty() {
+      return Err(TransportError::CaInvalid);
+    }
+    builder = builder.tls_certs_merge(certificates);
+  }
+  if matches!(transport, TransportPolicy::Unverified) {
+    builder = builder.tls_danger_accept_invalid_certs(true);
+  }
+  Ok(builder)
 }
 
 /// Settings Cloudflare accepts besides name, address and TTL.

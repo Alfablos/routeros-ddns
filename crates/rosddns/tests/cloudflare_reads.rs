@@ -9,9 +9,10 @@ use config::Config;
 use rosddns_config::configuration;
 use routeros_ddns::ddns::state::RecordKey;
 use routeros_ddns::provider::{Provider, ProviderError};
+use routeros_ddns::transport::TransportPolicy;
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use serde_json::{Value, json};
-use support::{Request, TestServer};
+use support::{Certificate, Request, TestServer, asset_path};
 
 const GLOBAL_KEY: &str = "global-secret-never-log";
 const GOOD_TOKEN: &str = "good-zone-token-never-log";
@@ -231,4 +232,92 @@ fn parsed_credentials_hide_secrets_in_debug_and_errors() {
     !error.contains(GOOD_TOKEN),
     "error exposed the token: {error}"
   );
+}
+
+fn provider_with(
+  server: &TestServer,
+  transport: TransportPolicy,
+) -> Result<CloudFlareClient, String> {
+  let auth = format!("token:one.example:{GOOD_TOKEN}").parse().unwrap();
+  CloudFlareClient::new(
+    auth,
+    Some(&format!("{}/client/v4", server.base())),
+    transport,
+  )
+  .map_err(|error| error.to_string())
+}
+
+/// The provider follows the same transport matrix as RouterOS (RD-43).
+#[tokio::test]
+async fn provider_tls_uses_the_transport_policy() {
+  let name = [RecordKey::new("home.one.example", 4)];
+  let trusted = || TransportPolicy::Verified {
+    ca_cert: Some(asset_path("ca.pem")),
+  };
+
+  // A private CA added with --provider-ca-cert is trusted, hostname checks included.
+  let server = TestServer::https(Certificate::Valid, fixture);
+  let result = provider_with(&server, trusted())
+    .unwrap()
+    .read(&name)
+    .await
+    .unwrap();
+  assert!(result.failures.is_empty(), "{:?}", result.failures);
+  assert_eq!(result.records.len(), 1);
+
+  // Hostname mismatch, unrelated CA and default roots fail before any request.
+  for (certificate, transport) in [
+    (Certificate::HostnameMismatch, trusted()),
+    (
+      Certificate::Valid,
+      TransportPolicy::Verified {
+        ca_cert: Some(asset_path("unrelated-ca.pem")),
+      },
+    ),
+    (Certificate::SelfSigned, TransportPolicy::default()),
+  ] {
+    let server = TestServer::https(certificate, fixture);
+    let result = provider_with(&server, transport)
+      .unwrap()
+      .read(&name)
+      .await
+      .unwrap();
+    assert!(matches!(
+      result.failures.get(&name[0]),
+      Some(ProviderError::Temporary { .. })
+    ));
+    assert!(
+      server.requests().is_empty(),
+      "invalid TLS must not send the token"
+    );
+  }
+
+  // Skipped verification accepts an invalid certificate and stays on HTTPS.
+  let server = TestServer::https(Certificate::SelfSigned, fixture);
+  let result = provider_with(&server, TransportPolicy::Unverified)
+    .unwrap()
+    .read(&name)
+    .await
+    .unwrap();
+  assert_eq!(result.records.len(), 1);
+
+  // Plain HTTP needs the explicit policy, and that policy refuses HTTPS.
+  let http = TestServer::http(fixture);
+  for transport in [
+    TransportPolicy::default(),
+    trusted(),
+    TransportPolicy::Unverified,
+  ] {
+    assert!(provider_with(&http, transport).is_err());
+  }
+  assert!(provider_with(&server, TransportPolicy::Http).is_err());
+  assert!(http.requests().is_empty());
+
+  // An unreadable or invalid CA file is a construction error.
+  for file in ["does-not-exist.pem", "generate.sh"] {
+    let transport = TransportPolicy::Verified {
+      ca_cert: Some(asset_path(file)),
+    };
+    assert!(provider_with(&server, transport).is_err());
+  }
 }

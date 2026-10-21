@@ -10,7 +10,7 @@ use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, FieldValue, RecordAction, RecordReport, Subdomain,
   SubdomainConfig,
 };
-use routeros_ddns::routeros::{ROSAuth, ROSClient, ROSTransport};
+use routeros_ddns::routeros::{ROSAuth, ROSClient, TransportPolicy};
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -124,7 +124,7 @@ impl Endpoint {
     let router = Arc::new(
       ROSClient::new(
         ROSAuth::new(self.base(), "fixture".into(), "router-secret".into()),
-        ROSTransport::Http,
+        TransportPolicy::Http,
       )
       .unwrap(),
     );

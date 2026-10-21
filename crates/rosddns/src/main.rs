@@ -27,7 +27,7 @@ use routeros_ddns::db;
 use routeros_ddns::db::Store;
 use routeros_ddns::ddns::state::Declaration;
 use routeros_ddns::ddns::{CycleReport, DDNSController, DDNSControllerError};
-use routeros_ddns::routeros::{ROSClient, ROSTransport};
+use routeros_ddns::routeros::ROSClient;
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
@@ -77,15 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_utc_timestamps()
     .init()?;
   let transport = configuration::ros_transport(&config)?;
-  let warning = match &transport {
-    ROSTransport::Verified { .. } => None,
-    ROSTransport::Unverified => Some(
-      "RouterOS TLS certificate verification is disabled. An attacker could impersonate the router.",
-    ),
-    ROSTransport::Http => {
-      Some("RouterOS uses plain HTTP. Credentials and responses are sent without TLS encryption.")
-    }
-  };
+  let warning = transport.warning("RouterOS");
   let router = Arc::new(ROSClient::new(
     configuration::ros_auth(&config)?,
     transport,
@@ -93,10 +85,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   if let Some(warning) = warning {
     eprintln!("WARNING: {warning}");
   }
-  if configuration::provider_plain_http(&config)? {
-    eprintln!(
-      "WARNING: The DNS provider API uses plain HTTP. Provider credentials and responses are sent without TLS encryption."
-    );
+  if let Some(warning) = configuration::provider_transport(&config)?.warning("The DNS provider API")
+  {
+    eprintln!("WARNING: {warning}");
   }
   let db_config: HashMap<String, String> = config
     .get_table("database")?
@@ -234,6 +225,7 @@ mod tests {
   use super::*;
   use routeros_ddns::ddns::state::ProviderMetadata;
   use routeros_ddns::routeros::ROSAuth;
+  use routeros_ddns::routeros::TransportPolicy;
   use serde_json::{Value, json};
 
   #[test]
@@ -413,7 +405,7 @@ mod tests {
       let router = Arc::new(
         ROSClient::new(
           ROSAuth::new(endpoint.base(), "fixture".into(), "router-secret".into()),
-          ROSTransport::Http,
+          TransportPolicy::Http,
         )
         .unwrap(),
       );
@@ -457,7 +449,7 @@ mod tests {
     let router = Arc::new(
       ROSClient::new(
         ROSAuth::new(endpoint.base(), "fixture".into(), "router-secret".into()),
-        ROSTransport::Http,
+        TransportPolicy::Http,
       )
       .unwrap(),
     );
@@ -568,7 +560,7 @@ mod tests {
       Arc::new(
         ROSClient::new(
           ROSAuth::new(endpoint.base(), "fixture".into(), "router-secret".into()),
-          ROSTransport::Http,
+          TransportPolicy::Http,
         )
         .unwrap(),
       )
@@ -692,7 +684,7 @@ mod tests {
       Arc::new(
         ROSClient::new(
           ROSAuth::new(endpoint.base(), "fixture".into(), "router-secret".into()),
-          ROSTransport::Http,
+          TransportPolicy::Http,
         )
         .unwrap(),
       )

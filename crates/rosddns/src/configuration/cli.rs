@@ -20,6 +20,12 @@ pub struct CLIConfig {
   /// Permit plaintext HTTP to the DNS provider API (sends provider credentials unencrypted).
   #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
   pub allow_provider_http: Option<bool>,
+  /// Disable DNS provider certificate verification (HTTPS only).
+  #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+  pub skip_provider_tls_verify: Option<bool>,
+  /// Add a PEM CA certificate to the normal DNS provider trust roots (HTTPS only).
+  #[arg(long, value_name = "PATH")]
+  pub provider_ca_cert: Option<String>,
   /// Log verbosity.
   #[arg(long, short = 'v', value_name = "LEVEL", alias = "verbosity")]
   pub log_level: Option<log::LevelFilter>,

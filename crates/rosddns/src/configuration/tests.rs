@@ -18,6 +18,8 @@ fn cli() -> CLIConfig {
     provider: None,
     dns_endpoint: None,
     allow_provider_http: None,
+    skip_provider_tls_verify: None,
+    provider_ca_cert: None,
     log_level: None,
     interface_mapping: Vec::new(),
     strict: None,
@@ -122,13 +124,13 @@ fn routeros_transport_matrix_is_validated_after_source_merging() {
             if valid {
               let (config, _) = result.unwrap();
               match ros_transport(&config).unwrap() {
-                ROSTransport::Verified { ca_cert: path } => {
+                TransportPolicy::Verified { ca_cert: path } => {
                   assert_eq!(scheme, "https");
                   assert!(!skip_tls_verify);
                   assert_eq!(path, ca_cert.then(|| "router-ca.pem".into()));
                 }
-                ROSTransport::Unverified => assert!(skip_tls_verify),
-                ROSTransport::Http => assert_eq!(scheme, "http"),
+                TransportPolicy::Unverified => assert!(skip_tls_verify),
+                TransportPolicy::Http => assert_eq!(scheme, "http"),
               }
             } else {
               assert!(
@@ -181,20 +183,20 @@ fn routeros_transport_conflicts_across_cli_and_environment_are_fatal() {
 
 #[test]
 fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
-  use routeros_ddns::routeros::ROSTransport;
+  use routeros_ddns::routeros::TransportPolicy;
 
   let mut cli = authenticated_cli();
   let values = [("ROUTEROS_SKIP_TLS_VERIFY", "true")];
   let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
   assert!(matches!(
     ros_transport(&config).unwrap(),
-    ROSTransport::Unverified
+    TransportPolicy::Unverified
   ));
   cli.ros_config.skip_ros_tls_verify = Some(false);
   let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
   assert!(matches!(
     ros_transport(&config).unwrap(),
-    ROSTransport::Verified { ca_cert: None }
+    TransportPolicy::Verified { ca_cert: None }
   ));
 
   let values = [
@@ -204,7 +206,7 @@ fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
   let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
   assert!(matches!(
     ros_transport(&config).unwrap(),
-    ROSTransport::Http
+    TransportPolicy::Http
   ));
   cli.ros_config.allow_ros_http = Some(false);
   assert_message(
@@ -217,7 +219,7 @@ fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
   let (config, _) =
     parse_with_env(&cli, &environment(&[("ROUTEROS_CA_CERT", "env-ca.pem")])).unwrap();
   assert!(
-    matches!(ros_transport(&config).unwrap(), ROSTransport::Verified { ca_cert: Some(path) } if path == std::path::Path::new("cli-ca.pem"))
+    matches!(ros_transport(&config).unwrap(), TransportPolicy::Verified { ca_cert: Some(path) } if path == std::path::Path::new("cli-ca.pem"))
   );
 }
 
@@ -415,15 +417,117 @@ fn provider_https_and_default_endpoints_need_no_permission() {
   for values in [
     &[][..],
     &[("DNS_ENDPOINT", "https://provider.example.com/client/v4")][..],
-    // RD-43 owns the rule for permission with an HTTPS endpoint; this task accepts it.
-    &[
-      ("DNS_ENDPOINT", "https://provider.example.com/client/v4"),
-      ("ALLOW_PROVIDER_HTTP", "true"),
-    ][..],
   ] {
     let (config, _) = parse_with_env(&cli, &environment(values)).unwrap();
+    assert_eq!(
+      provider_transport(&config).unwrap(),
+      TransportPolicy::Verified { ca_cert: None }
+    );
     assert!(!provider_plain_http(&config).unwrap());
   }
+}
+
+#[test]
+fn provider_transport_matrix_matches_routeros_and_rejects_every_other_combination() {
+  let https = ("DNS_ENDPOINT", "https://provider.example.com/client/v4");
+  let http = ("DNS_ENDPOINT", "http://provider.example.com/client/v4");
+  let ca = ("PROVIDER_CA_CERT", "/etc/ssl/provider-ca.pem");
+  let skip = ("PROVIDER_SKIP_TLS_VERIFY", "true");
+  let allow = ("ALLOW_PROVIDER_HTTP", "true");
+  let cli = authenticated_cli();
+  let accepted = |values: &[(&str, &str)]| {
+    let (config, _) = parse_with_env(&cli, &environment(values)).unwrap();
+    provider_transport(&config).unwrap()
+  };
+  assert_eq!(
+    accepted(&[https, ca]),
+    TransportPolicy::Verified {
+      ca_cert: Some("/etc/ssl/provider-ca.pem".into())
+    }
+  );
+  assert_eq!(accepted(&[https, skip]), TransportPolicy::Unverified);
+  assert_eq!(accepted(&[http, allow]), TransportPolicy::Http);
+  // A default (omitted) endpoint is HTTPS, so the TLS options apply to it too.
+  assert_eq!(accepted(&[skip]), TransportPolicy::Unverified);
+
+  for (values, subjects) in [
+    (&[https, allow][..], &["allow-provider-http", "https"][..]),
+    (&[allow][..], &["allow-provider-http", "https"][..]),
+    (&[http, skip][..], &["http://", "allow-provider-http"][..]),
+    (&[http, ca][..], &["http://", "allow-provider-http"][..]),
+    (
+      &[http, allow, skip][..],
+      &["allow-provider-http", "skip-provider-tls-verify"][..],
+    ),
+    (
+      &[http, allow, ca][..],
+      &["allow-provider-http", "provider-ca-cert"][..],
+    ),
+    (
+      &[https, skip, ca][..],
+      &["skip-provider-tls-verify", "provider-ca-cert"][..],
+    ),
+  ] {
+    for strict in [true, false] {
+      let mut cli = authenticated_cli();
+      cli.strict = Some(strict);
+      assert_message(parse_with_env(&cli, &environment(values)), subjects);
+    }
+  }
+}
+
+#[test]
+fn provider_and_routeros_transport_options_are_independent() {
+  // RouterOS over plain HTTP does not allow the provider to use it, and the other way round.
+  let mut cli = authenticated_cli();
+  cli.ros_config.allow_ros_http = Some(true);
+  assert_provider_http_refused(parse_with_env(
+    &cli,
+    &environment(&[
+      ("ROUTEROS_ENDPOINT", "http://router.example.com"),
+      ("DNS_ENDPOINT", "http://provider.example.com/client/v4"),
+    ]),
+  ));
+  let mut cli = authenticated_cli();
+  cli.allow_provider_http = Some(true);
+  cli.skip_provider_tls_verify = None;
+  assert_message(
+    parse_with_env(
+      &cli,
+      &environment(&[
+        ("ROUTEROS_ENDPOINT", "http://router.example.com"),
+        ("DNS_ENDPOINT", "http://provider.example.com/client/v4"),
+      ]),
+    ),
+    &["allow-ros-http"],
+  );
+}
+
+#[test]
+fn provider_tls_options_reject_empty_paths_and_invalid_booleans() {
+  for (key, value, subjects) in [
+    ("PROVIDER_CA_CERT", "  ", &["provider-ca-cert", "empty"][..]),
+    (
+      "PROVIDER_SKIP_TLS_VERIFY",
+      "yes",
+      &["provider_skip_tls_verify", "bool"][..],
+    ),
+  ] {
+    assert_message(
+      parse_with_env(&authenticated_cli(), &environment(&[(key, value)])),
+      subjects,
+    );
+  }
+  use clap::Parser;
+  let parsed = CLIConfig::try_parse_from([
+    "ddns",
+    "--skip-provider-tls-verify",
+    "--provider-ca-cert",
+    "/tmp/ca.pem",
+  ])
+  .unwrap();
+  assert_eq!(parsed.skip_provider_tls_verify, Some(true));
+  assert_eq!(parsed.provider_ca_cert.as_deref(), Some("/tmp/ca.pem"));
 }
 
 #[test]
@@ -476,7 +580,7 @@ fn provider_cli_http_flag_accepts_bare_and_explicit_false_values() {
 
 #[test]
 fn routeros_transport_uses_parsed_scheme_without_exposing_credentials() {
-  use routeros_ddns::routeros::ROSTransport;
+  use routeros_ddns::routeros::TransportPolicy;
 
   let (config, _) = parse_with_env(
     &authenticated_cli(),
@@ -485,30 +589,33 @@ fn routeros_transport_uses_parsed_scheme_without_exposing_credentials() {
   .unwrap();
   assert!(matches!(
     ros_transport(&config).unwrap(),
-    ROSTransport::Verified { .. }
+    TransportPolicy::Verified { .. }
   ));
   assert!(
-    ROSTransport::default()
-      .validate_endpoint("http://router.example.com")
+    TransportPolicy::default()
+      .validate_endpoint(&url::Url::parse("http://router.example.com").unwrap())
       .is_err()
   );
   assert!(
-    ROSTransport::Unverified
-      .validate_endpoint("http://router.example.com")
+    TransportPolicy::Unverified
+      .validate_endpoint(&url::Url::parse("http://router.example.com").unwrap())
       .is_err()
   );
   assert!(
-    ROSTransport::Http
-      .validate_endpoint("https://router.example.com")
+    TransportPolicy::Http
+      .validate_endpoint(&url::Url::parse("https://router.example.com").unwrap())
       .is_err()
   );
   assert!(
-    ROSTransport::default()
-      .validate_endpoint("https://user:secret@router.example.com/rest?query=value#fragment")
+    TransportPolicy::default()
+      .validate_endpoint(
+        &url::Url::parse("https://user:secret@router.example.com/rest?query=value#fragment")
+          .unwrap()
+      )
       .is_ok()
   );
-  let error = ROSTransport::Http
-    .validate_endpoint("https://user:secret@router.example.com")
+  let error = TransportPolicy::Http
+    .validate_endpoint(&url::Url::parse("https://user:secret@router.example.com").unwrap())
     .unwrap_err()
     .to_string();
   assert!(!error.contains("user"));

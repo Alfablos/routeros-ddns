@@ -5,14 +5,13 @@ mod address;
 mod auth;
 mod client;
 mod interface;
-mod transport;
 
 const ROS_API_INTERFACE_PATH: &str = "/rest/interface";
 const ROS_API_ADDRESS_PATH: &str = "/rest/ip/address";
 
+pub use crate::transport::TransportPolicy;
 pub use auth::ROSAuth;
 pub use client::ROSClient;
-pub use transport::ROSTransport;
 
 #[derive(Debug, Error)]
 pub enum Error {

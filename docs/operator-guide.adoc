@@ -390,11 +390,24 @@ If TLS fails, check the endpoint name, certificate names, validity dates, system
 [#provider-connections]
 === Provider and database connections
 
-Cloudflare defaults to `https://api.cloudflare.com/client/v4/`. `--dns-endpoint`/`DNS_ENDPOINT` overrides that HTTP(S) base URL, chiefly for controlled fixtures. It must have a host and no embedded username/password, query or fragment; a base path is allowed. The client appends a slash and resolves `zones` under that base. It disables redirects and uses normal certificate verification. Never point an override at an untrusted service.
+Cloudflare defaults to `https://api.cloudflare.com/client/v4/`. `--dns-endpoint`/`DNS_ENDPOINT` overrides that HTTP(S) base URL, chiefly for controlled fixtures. It must have a host and no embedded username/password, query or fragment; a base path is allowed. The client appends a slash and resolves `zones` under that base. It disables redirects. Never point an override at an untrusted service.
 
-An `http://` provider endpoint sends the provider credentials without encryption, so it requires `--allow-provider-http`/`ALLOW_PROVIDER_HTTP`. Without that permission, startup stops with a non-zero exit status before any provider request, in both strict and non-strict mode. The error names the `http://` scheme and the option; it does not repeat the endpoint or any credential. With the permission, the application prints one warning to stderr at startup, including when the log level is `off`; polling does not repeat it. The check runs after CLI/environment merging: a bare flag means true, and `--allow-provider-http=false` overrides `ALLOW_PROVIDER_HTTP=true`. With an HTTPS endpoint the permission is currently accepted and has no effect; a later change will reject this combination, so supply the permission only for an `http://` endpoint. Provider TLS options, such as a custom CA or skipped certificate verification, are not implemented.
+The provider connection follows the same transport matrix as RouterOS, with its own, independent options:
 
-Both HTTP clients have a 30-second request timeout. This is not a 30-second whole-cycle deadline: multiple record/page requests and storage operations can extend a cycle. There is no timeout CLI option and no custom HTTP retry/backoff. External DB transport is separately selected with `ws://`/`wss://`. Read-only provider behavior limits mutations, not credential disclosure or query-volume risks. See link:generated/routeros_ddns/routeros/enum.ROSTransport.html[`ROSTransport`], link:generated/routeros_ddns/routeros/client/struct.ROSClient.html#method.new[`ROSClient::new`], and <<limitations>>.
+[cols="1,2,3",options="header"]
+|===
+|Endpoint |Options |Result
+|`https://` (or omitted) |none |Normal certificate and hostname verification.
+|`https://` |`--provider-ca-cert PATH` / `PROVIDER_CA_CERT` |The PEM CA is added to the normal roots; hostname checks stay. For a local provider with a private CA.
+|`https://` |`--skip-provider-tls-verify` / `PROVIDER_SKIP_TLS_VERIFY` |Encrypted, but anyone on the path can impersonate the provider; one warning at startup.
+|`http://` |`--allow-provider-http` / `ALLOW_PROVIDER_HTTP` |No encryption; one warning at startup.
+|===
+
+Every other combination stops startup with a non-zero exit status in both strict and non-strict mode, before any provider request. That includes `--allow-provider-http` with an HTTPS or omitted endpoint, a TLS option with an `http://` endpoint, and the CA option together with skipped verification.
+
+An `http://` provider endpoint sends the provider credentials without encryption, so it requires `--allow-provider-http`/`ALLOW_PROVIDER_HTTP`. Without that permission, startup stops with a non-zero exit status before any provider request, in both strict and non-strict mode. The error names the `http://` scheme and the option; it does not repeat the endpoint or any credential. With the permission, the application prints one warning to stderr at startup, including when the log level is `off`; polling does not repeat it. The check runs after CLI/environment merging: a bare flag means true, and `--allow-provider-http=false` overrides `ALLOW_PROVIDER_HTTP=true`. With an HTTPS endpoint the permission is an error.
+
+Both HTTP clients have a 30-second request timeout. This is not a 30-second whole-cycle deadline: multiple record/page requests and storage operations can extend a cycle. There is no timeout CLI option and no custom HTTP retry/backoff. External DB transport is separately selected with `ws://`/`wss://`. Read-only provider behavior limits mutations, not credential disclosure or query-volume risks. See link:generated/routeros_ddns/transport/enum.TransportPolicy.html[`TransportPolicy`], link:generated/routeros_ddns/routeros/client/struct.ROSClient.html#method.new[`ROSClient::new`], and <<limitations>>.
 
 [#environment-reference]
 == Environment reference
@@ -414,7 +427,9 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`IGNORE_ANNOTATIONS` |Boolean; true disables annotations |`false` (annotations enabled).
 |`DNS_PROVIDER` |Provider name |Supply `cloudflare`; no implicit provider selection.
 |`DNS_ENDPOINT` |Cloudflare HTTP(S) API base URL |Cloudflare v4 URL in <<transport-security>>.
-|`ALLOW_PROVIDER_HTTP` |Boolean; permit plain HTTP to the provider API |`false`; required for an `http://` provider endpoint. Independent of `ROUTEROS_ALLOW_HTTP`.
+|`ALLOW_PROVIDER_HTTP` |Boolean; permit plain HTTP to the provider API |`false`; required for, and only valid with, an `http://` provider endpoint. Independent of `ROUTEROS_ALLOW_HTTP`.
+|`PROVIDER_SKIP_TLS_VERIFY` |Boolean; skip provider certificate verification |`false`; HTTPS only; cannot be combined with `PROVIDER_CA_CERT`.
+|`PROVIDER_CA_CERT` |Path to a PEM CA file for the provider |Unset; HTTPS only; added to the normal trust roots.
 |`DNS_PROVIDER_CREDENTIALS` |Provider-defined; Cloudflare: comma-separated `global:EMAIL:KEY` or `token:ZONE:TOKEN` entries |Required. Read only from the environment; parsed by the selected provider.
 |`LOG_LEVEL` |`off`, `error`, `warn`, `info`, `debug`, `trace` |INFO; debug/trace prints full reports each cycle.
 |`LOOP` |Boolean |`true`; false means one cycle.
@@ -448,6 +463,8 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--provider` |`cloudflare`; supply explicitly |`-p`, `--dns-provider`.
 |`--dns-endpoint` |HTTP(S) base URL |No compatibility alias.
 |`--allow-provider-http` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. Required for an `http://` provider endpoint; see <<provider-connections>>.
+|`--skip-provider-tls-verify` |Optional boolean; false |Bare flag means true. HTTPS only; see <<provider-connections>>.
+|`--provider-ca-cert` |Path |PEM CA added to the provider trust roots. HTTPS only.
 |`--interface-mapping` |Repeatable mapping value |`-m`, `--iface-mapping`, `--mapping`, `--map`.
 |`--strict` |Boolean; true |Optional value; bare flag means true. Use `--strict=false` to disable.
 |`--priority-fallback` |Boolean; true |Optional value; bare flag means true.

@@ -5,13 +5,14 @@
 //! See [polling recovery](../../../../operator-guide.html#polling-recovery) and
 //! [transport security](../../../../operator-guide.html#transport-security).
 
-use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH, ROSTransport};
+use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH};
 use crate::ddns::state::{Declaration, RouterSnapshot};
 use crate::ddns::{Interface, RouterReadError, RouterReader, Subdomain};
 use crate::routeros::Error;
 use crate::routeros::address::ROSIpAddress;
 use crate::routeros::auth::ROSAuth;
 use crate::routeros::interface::ROSInterface;
+use crate::transport::{TransportError, TransportPolicy};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
@@ -40,8 +41,11 @@ impl ROSClient {
   /// HTTPS-only remains enforced on redirects, including in unverified mode.
   /// Runtime TLS failures follow the normal recoverable read-error path.
   /// Construction does not connect or verify server reachability.
-  pub fn new(ros_auth: ROSAuth, transport: ROSTransport) -> Result<Self, Error> {
-    transport.validate_endpoint(ros_auth.endpoint())?;
+  pub fn new(ros_auth: ROSAuth, transport: TransportPolicy) -> Result<Self, Error> {
+    let invalid = |error: TransportError| Error::TransportConfig(format!("RouterOS {error}"));
+    let url =
+      url::Url::parse(ros_auth.endpoint()).map_err(|_| invalid(TransportError::InvalidEndpoint))?;
+    transport.validate_endpoint(&url).map_err(invalid)?;
     let endpoint = ros_auth.endpoint().trim_end_matches('/').to_owned();
     let credentials =
       BASE64_STANDARD.encode(format!("{}:{}", ros_auth.username(), ros_auth.password()));
@@ -50,33 +54,11 @@ impl ROSClient {
     auth_header.set_sensitive(true);
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, auth_header);
-    let mut builder = HttpClient::builder()
-      .https_only(!matches!(transport, ROSTransport::Http))
+    let builder = HttpClient::builder()
       .default_headers(headers)
       .timeout(Duration::from_secs(30));
-    match transport {
-      ROSTransport::Verified {
-        ca_cert: Some(path),
-      } => {
-        let pem = std::fs::read(&path).map_err(|error| {
-          Error::TransportConfig(format!("Unable to read --ros-ca-cert: {error}"))
-        })?;
-        let certificates = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| {
-          Error::TransportConfig("--ros-ca-cert must contain valid PEM certificates".into())
-        })?;
-        if certificates.is_empty() {
-          return Err(Error::TransportConfig(
-            "--ros-ca-cert contains no PEM certificates".into(),
-          ));
-        }
-        builder = builder.tls_certs_merge(certificates);
-      }
-      ROSTransport::Unverified => {
-        builder = builder.tls_danger_accept_invalid_certs(true);
-      }
-      ROSTransport::Verified { ca_cert: None } | ROSTransport::Http => {}
-    }
-    let client = builder
+    let client = apply_transport(builder, &transport)
+      .map_err(invalid)?
       .build()
       .map_err(|error| Error::HTTPClientBuildError(error.to_string()))?;
     Ok(Self { endpoint, client })
@@ -227,4 +209,29 @@ impl RouterReader for ROSClient {
     }
     Ok(snapshot)
   }
+}
+
+/// Apply a transport policy to a `reqwest` client builder.
+///
+/// HTTPS-only stays enforced (also on redirects) unless the policy is
+/// [`TransportPolicy::Http`]. An extra CA file is merged into the normal roots, so
+/// hostname checks stay. Kept private on purpose: a public `reqwest` helper would
+/// tie the library's API to `reqwest` versions (RD-43); providers keep their own copy.
+fn apply_transport(
+  builder: reqwest::ClientBuilder,
+  transport: &TransportPolicy,
+) -> Result<reqwest::ClientBuilder, TransportError> {
+  let mut builder = builder.https_only(!matches!(transport, TransportPolicy::Http));
+  if let Some(pem) = transport.ca_pem()? {
+    let certificates =
+      reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| TransportError::CaInvalid)?;
+    if certificates.is_empty() {
+      return Err(TransportError::CaInvalid);
+    }
+    builder = builder.tls_certs_merge(certificates);
+  }
+  if matches!(transport, TransportPolicy::Unverified) {
+    builder = builder.tls_danger_accept_invalid_certs(true);
+  }
+  Ok(builder)
 }

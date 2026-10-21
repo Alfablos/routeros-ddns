@@ -270,3 +270,35 @@ fn https_provider_endpoint_needs_no_permission_and_prints_no_warning() {
   );
   assert_no_secrets(&output);
 }
+
+const UNVERIFIED_WARNING: &str =
+  "WARNING: The DNS provider API TLS certificate verification is disabled";
+
+/// Skipped provider verification works over HTTPS and warns once, not every cycle.
+#[test]
+fn skipped_provider_tls_verification_warns_once_while_polling_continues() {
+  let router = TestServer::http(fixture);
+  let provider = TestServer::https(Certificate::SelfSigned, fixture);
+  let child = rosddns(
+    &router,
+    &provider.base(),
+    &[],
+    &[("PROVIDER_SKIP_TLS_VERIFY", "true")],
+  );
+  let output = run_cycles(&router, child, 2);
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  assert_eq!(
+    stderr.matches(UNVERIFIED_WARNING).count(),
+    1,
+    "stderr: {stderr}"
+  );
+  assert!(!stderr.contains(PROVIDER_WARNING));
+  assert!(
+    provider
+      .requests()
+      .iter()
+      .any(|request| request.path == "/client/v4/zones"),
+    "the provider was not read over unverified HTTPS"
+  );
+  assert_no_secrets(&output);
+}
