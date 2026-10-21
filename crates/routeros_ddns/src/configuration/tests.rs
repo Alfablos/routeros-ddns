@@ -95,7 +95,6 @@ fn routeros_http_without_permission_is_rejected_regardless_of_strict_mode() {
 }
 #[test]
 fn routeros_transport_matrix_is_validated_after_source_merging() {
-
   for strict in ["true", "false"] {
     for scheme in ["https", "http"] {
       for allow_http in [false, true] {
@@ -313,10 +312,7 @@ fn routeros_cli_transport_flags_accept_bare_and_explicit_false_values() {
 
 #[test]
 fn routeros_transport_direct_config_rejects_invalid_option_types_and_missing_endpoint() {
-  assert_message(
-    ros_transport(&Config::default()),
-    &["routeros_endpoint"],
-  );
+  assert_message(ros_transport(&Config::default()), &["routeros_endpoint"]);
   for (key, option) in [
     ("routeros_transport.allow_http", "allow-ros-http"),
     ("routeros_transport.skip_tls_verify", "skip-ros-tls-verify"),
@@ -397,8 +393,7 @@ fn provider_http_endpoint_requires_explicit_permission_in_either_strict_mode() {
 fn provider_http_permission_follows_cli_over_environment_priority() {
   let endpoint = ("DNS_ENDPOINT", "http://provider.example.com/client/v4");
   let plain_http = |cli: &CLIConfig, values: &[(&str, &str)]| {
-    parse_with_env(cli, &environment(values))
-      .and_then(|(config, _)| provider_plain_http(&config))
+    parse_with_env(cli, &environment(values)).and_then(|(config, _)| provider_plain_http(&config))
   };
   let mut cli = authenticated_cli();
   cli.allow_provider_http = Some(true);
@@ -1085,10 +1080,17 @@ fn only_non_strict_priority_fallback_merges_cross_source_overlaps() {
     (false, true, OverlapPolicy::MergeByPriority),
   ] {
     let options = cycle_options(&policy_config(strict, fallback, true)).unwrap();
-    assert_eq!(options.overlap, expected, "strict={strict} fallback={fallback}");
+    assert_eq!(
+      options.overlap, expected,
+      "strict={strict} fallback={fallback}"
+    );
     assert!(options.annotations);
   }
-  assert!(!cycle_options(&policy_config(true, true, false)).unwrap().annotations);
+  assert!(
+    !cycle_options(&policy_config(true, true, false))
+      .unwrap()
+      .annotations
+  );
   assert!(cycle_options(&Config::default()).is_err());
 }
 

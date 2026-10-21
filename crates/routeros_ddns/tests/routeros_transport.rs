@@ -3,11 +3,11 @@ mod support;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use config::Config;
+use routeros_ddns::configuration;
 use routeros_ddns::db::{Store, SurrealStore};
 use routeros_ddns::ddns::{
   CycleOptions, DDNSController, RecordAction, RouterReadError, RouterReader,
 };
-use routeros_ddns::configuration;
 use routeros_ddns::routeros::{Error, ROSAuth, ROSClient, ROSTransport};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -211,7 +211,9 @@ async fn tls_failure_keeps_last_observation_stale_then_recovers() {
   let mut controller = DDNSController::new(
     store.clone(),
     Arc::new(ROSClient::new(auth(&router_server), trusted_transport()).unwrap()),
-    configuration::provider_from_config(&provider_config).await.unwrap(),
+    configuration::provider_from_config(&provider_config)
+      .await
+      .unwrap(),
     CycleOptions::default(),
     Vec::new(),
   )

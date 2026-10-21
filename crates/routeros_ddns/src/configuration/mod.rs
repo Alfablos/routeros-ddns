@@ -51,12 +51,12 @@ use crate::db::{
 };
 use crate::ddns::state::ProviderMetadata;
 use crate::ddns::{CycleOptions, OverlapPolicy};
-use crate::dns::providers::cloudflare::CloudFlareClient;
-use crate::dns::{DNSClient, DNSProvider, DNSProviderError};
-use crate::routeros::{ROSAuth, ROSTransport};
 use crate::ddns::{Interface, Subdomain};
 use crate::dns::providers::ConfigBuilder;
+use crate::dns::providers::cloudflare::CloudFlareClient;
 use crate::dns::providers::cloudflare::auth::NoZones;
+use crate::dns::{DNSClient, DNSProvider, DNSProviderError};
+use crate::routeros::{ROSAuth, ROSTransport};
 use config::builder::DefaultState;
 use config::{Config, ConfigBuilder as Cbuilder, ConfigError};
 use indexmap::IndexMap;
@@ -179,9 +179,18 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
     .map_err(|error| ConfigError::Message(format!("Unable to parse CLI mappings: {error}")))?;
   let config = Config::builder()
     .set_override("routeros_authentication", IndexMap::from(&cli.ros_config))?
-    .set_override_option("routeros_transport.allow_http", cli.ros_config.allow_ros_http)?
-    .set_override_option("routeros_transport.skip_tls_verify", cli.ros_config.skip_ros_tls_verify)?
-    .set_override_option("routeros_transport.ca_cert", cli.ros_config.ros_ca_cert.clone())?
+    .set_override_option(
+      "routeros_transport.allow_http",
+      cli.ros_config.allow_ros_http,
+    )?
+    .set_override_option(
+      "routeros_transport.skip_tls_verify",
+      cli.ros_config.skip_ros_tls_verify,
+    )?
+    .set_override_option(
+      "routeros_transport.ca_cert",
+      cli.ros_config.ros_ca_cert.clone(),
+    )?
     .set_override_option("dns.provider", cli.provider.clone())?
     .set_override_option("dns.endpoint", cli.dns_endpoint.clone())?
     .set_override_option("provider_transport.allow_http", cli.allow_provider_http)?
@@ -272,7 +281,11 @@ fn from_env_with(
         }
         Ok(path) => Some(path),
         Err(std::env::VarError::NotPresent) => None,
-        Err(_) => return Err(ConfigError::Message("ROUTEROS_CA_CERT is not valid Unicode".into())),
+        Err(_) => {
+          return Err(ConfigError::Message(
+            "ROUTEROS_CA_CERT is not valid Unicode".into(),
+          ));
+        }
       },
     )?
     .set_override_option(
@@ -281,20 +294,17 @@ fn from_env_with(
     )?
     .set_override_option("loop", parse_boolean_env("LOOP", env)?)?
     .set_override_option("strict", parse_boolean_env("STRICT", env)?)?
-    .set_override_option("priority_fallback", parse_boolean_env("PRIORITY_FALLBACK", env)?)?
+    .set_override_option(
+      "priority_fallback",
+      parse_boolean_env("PRIORITY_FALLBACK", env)?,
+    )?
     .set_override_option("database.type", env("DATABASE_TYPE").ok())?
     .set_override_option("database.user", env("DATABASE_USER").ok())?
     .set_override_option("database.endpoint", env("DATABASE_ENDPOINT").ok())?
     .set_override_option("database.password", env("DATABASE_PASSWORD").ok())?
-    .set_override_option(
-      "database.namespace",
-      env("DATABASE_NAMESPACE").ok(),
-    )?
+    .set_override_option("database.namespace", env("DATABASE_NAMESPACE").ok())?
     .set_override_option("database.name", env("DATABASE_NAME").ok())?
-    .set_override_option(
-      "database.auth_type",
-      env("DATABASE_AUTH_TYPE").ok(),
-    )?;
+    .set_override_option("database.auth_type", env("DATABASE_AUTH_TYPE").ok())?;
   Ok((config.build()?, mapping))
 }
 

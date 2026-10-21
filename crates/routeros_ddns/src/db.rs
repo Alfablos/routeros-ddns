@@ -109,9 +109,7 @@
 //! Generate the adapter documentation as well as the public API with
 //! `cargo doc --no-deps --document-private-items`.
 //!
-use crate::ddns::state::{
-  CurrentState, Observation, ProviderMetadata, ProviderRecord, RecordKey,
-};
+use crate::ddns::state::{CurrentState, Observation, ProviderMetadata, ProviderRecord, RecordKey};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -218,9 +216,7 @@ pub enum Error {
     "Incompatible database: {0}; use a fresh, separate database (no migration or reset is performed)"
   )]
   IncompatibleSchema(String),
-  #[error(
-    "The stored DNS provider differs from the configured provider; use a separate database"
-  )]
+  #[error("The stored DNS provider differs from the configured provider; use a separate database")]
   ProviderMismatch,
 }
 
@@ -250,10 +246,7 @@ pub trait Store: Send + Sync {
   /// Call before accepting provider observations. Credential changes (rotation,
   /// another token, a method change) need no confirmation; only the provider
   /// name is compared. Refusal leaves the existing metadata and snapshot untouched.
-  fn check_provider(
-    &self,
-    provider: &ProviderMetadata,
-  ) -> impl Future<Output = Result<()>> + Send;
+  fn check_provider(&self, provider: &ProviderMetadata) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// SurrealDB implementation of [`Store`] using one selected namespace/database.

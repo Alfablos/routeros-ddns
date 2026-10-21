@@ -9,8 +9,8 @@ use routeros_ddns::ddns::state::{
   CurrentState, Declaration, DesiredRecord, ProviderMetadata, RecordKey, RouterSnapshot,
 };
 use routeros_ddns::ddns::{
-  CycleOptions, OverlapPolicy, CycleReport, DDNSController, DDNSControllerError, FieldValue, RecordAction,
-  RecordReport, RouterReadError, RouterReader, Subdomain, SubdomainConfig,
+  CycleOptions, CycleReport, DDNSController, DDNSControllerError, FieldValue, OverlapPolicy,
+  RecordAction, RecordReport, RouterReadError, RouterReader, Subdomain, SubdomainConfig,
 };
 use routeros_ddns::dns::{self, DNSClient, DNSClientError, ToDNSRecord};
 

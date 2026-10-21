@@ -2,13 +2,14 @@ mod support;
 
 use config::Config;
 use parking_lot::Mutex;
+use routeros_ddns::configuration;
 use routeros_ddns::db::{Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{Declaration, RecordKey};
 use routeros_ddns::ddns::{
-  CycleOptions, OverlapPolicy, CycleReport, DDNSController, RecordAction, RecordReport, Subdomain, SubdomainConfig,
+  CycleOptions, CycleReport, DDNSController, OverlapPolicy, RecordAction, RecordReport, Subdomain,
+  SubdomainConfig,
 };
-use routeros_ddns::configuration;
 use routeros_ddns::routeros::{ROSAuth, ROSClient, ROSTransport};
 use serde_json::{Value, json};
 use std::sync::Arc;

@@ -9,8 +9,8 @@
 //! [source-merging examples](../../../operator-guide.html#source-merging) and
 //! [polling recovery rules](../../../operator-guide.html#polling-recovery).
 
-use crate::ddns::state::Source;
 use crate::db::{self, Store};
+use crate::ddns::state::Source;
 use crate::dns::DNSClient;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
