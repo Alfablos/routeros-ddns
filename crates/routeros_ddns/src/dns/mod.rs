@@ -8,8 +8,8 @@
 
 pub(crate) mod providers;
 
-use crate::ddns::Subdomain;
-use async_trait::async_trait;
+pub use providers::cloudflare::CloudFlareClient;
+
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::fmt::Display;
@@ -18,22 +18,6 @@ use thiserror::Error;
 
 /// Result of a provider observation read; failure must not imply record absence.
 pub type Result<T> = core::result::Result<T, DNSClientError>;
-
-/// Borrowed view of a provider's returned record, before application conversion.
-///
-/// The adapter retains provider identity/type/optional fields rather than filling
-/// defaults. The controller filters A records and matching normalized keys, converts
-/// them into stored observations and sorts them; this view does not declare intent.
-pub trait ToDNSRecord {
-  fn id(&self) -> &str;
-  fn name(&self) -> &str;
-  fn content(&self) -> &str;
-  fn tags(&self) -> &Vec<String>;
-  fn ttl(&self) -> Option<u32>;
-  fn proxied(&self) -> &Option<bool>;
-  fn r#type(&self) -> &String;
-  fn comment(&self) -> Option<&String>;
-}
 
 #[derive(Debug, Error)]
 pub enum DNSProviderError {
@@ -65,37 +49,6 @@ pub enum DNSProviderError {
     #[source]
     error: AuthError,
   },
-}
-
-/// Read-only provider contract used by finite reconciliation.
-///
-/// Implementations must not expose mutations through observation reads. Successful
-/// empty results mean absence only after the requested read fully succeeds.
-#[async_trait]
-pub trait DNSClient: Send + Sync {
-  /// Reads only the requested DNS names. Provider/zone failures must remain errors,
-  /// not successful empty observations, so polling can retain stale observations.
-  async fn to_records(&self, subdomains: &[Subdomain]) -> Result<Vec<Box<dyn ToDNSRecord + Send>>>;
-
-  /// Explicit provider fields accepted even when supplied as false or empty text.
-  ///
-  /// The default Cloudflare fields are ttl, proxied and comment. `NoDelete` belongs
-  /// to application policy and is deliberately not a provider field.
-  fn supported_fields(&self) -> &'static [&'static str] {
-    &["ttl", "proxied", "comment"]
-  }
-
-  /// Stable provider label for validation diagnostics.
-  fn provider_name(&self) -> &str {
-    "cloudflare"
-  }
-
-  /// The provider's required TTL for an otherwise unspecified proposed create.
-  /// This is explanatory create-only data, never a requested update field.
-  /// The default is Cloudflare's automatic TTL; implementations can return no default.
-  fn proposed_create_ttl(&self) -> Option<u32> {
-    Some(providers::cloudflare::CLOUDFLARE_DEFAULT_TTL)
-  }
 }
 
 /// Provider-read failure propagated into stale/unknown observations by the controller.

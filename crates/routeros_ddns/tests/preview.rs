@@ -10,6 +10,7 @@ use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, FieldValue, RecordAction, RecordReport, Subdomain,
   SubdomainConfig,
 };
+use routeros_ddns::dns::CloudFlareClient;
 use routeros_ddns::routeros::{ROSAuth, ROSClient, ROSTransport};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -121,7 +122,7 @@ impl Endpoint {
     &self,
     store: Arc<SurrealStore>,
     declarations: Vec<Declaration>,
-  ) -> DDNSController<SurrealStore, ROSClient> {
+  ) -> DDNSController<SurrealStore, ROSClient, CloudFlareClient> {
     let router = Arc::new(
       ROSClient::new(
         ROSAuth::new(self.base(), "fixture".into(), "router-secret".into()),
@@ -129,9 +130,11 @@ impl Endpoint {
       )
       .unwrap(),
     );
-    let provider = configuration::provider_from_config(&self.config("provider-secret"))
-      .await
-      .unwrap();
+    let provider = Arc::new(
+      configuration::provider_from_config(&self.config("provider-secret"))
+        .await
+        .unwrap(),
+    );
     DDNSController::new(
       store,
       router,
@@ -224,8 +227,8 @@ async fn pair(
   state: &CurrentState,
   declarations: Vec<Declaration>,
 ) -> (
-  DDNSController<SurrealStore, ROSClient>,
-  DDNSController<SurrealStore, ROSClient>,
+  DDNSController<SurrealStore, ROSClient, CloudFlareClient>,
+  DDNSController<SurrealStore, ROSClient, CloudFlareClient>,
   Arc<SurrealStore>,
 ) {
   let preview = Arc::new(SurrealStore::preview(db).await.unwrap());

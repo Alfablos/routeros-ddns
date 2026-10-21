@@ -24,6 +24,7 @@ use log::LevelFilter;
 use routeros_ddns::db::Store;
 use routeros_ddns::ddns::state::Declaration;
 use routeros_ddns::ddns::{CycleReport, DDNSController, DDNSControllerError};
+use routeros_ddns::dns::CloudFlareClient;
 use routeros_ddns::routeros::{ROSClient, ROSTransport};
 use routeros_ddns::{CLIConfig, configuration, db};
 use simple_logger::SimpleLogger;
@@ -169,8 +170,9 @@ async fn prepare_controller(
   store: Arc<db::SurrealStore>,
   router: Arc<ROSClient>,
   declarations: Vec<Declaration>,
-) -> Result<DDNSController<db::SurrealStore, ROSClient>, Box<dyn std::error::Error>> {
-  let provider = configuration::provider_from_config(config).await?;
+) -> Result<DDNSController<db::SurrealStore, ROSClient, CloudFlareClient>, Box<dyn std::error::Error>>
+{
+  let provider = Arc::new(configuration::provider_from_config(config).await?);
   let options = configuration::cycle_options(config)?;
   let metadata = configuration::provider_metadata(config)?;
   store.check_provider(&metadata).await?;

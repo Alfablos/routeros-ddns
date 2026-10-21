@@ -11,7 +11,7 @@
 
 use crate::db::{self, Store};
 use crate::ddns::state::Source;
-use crate::dns::DNSClient;
+use crate::provider::{Provider, SettingValue};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter, Write};
@@ -389,12 +389,13 @@ impl CycleReport {
 /// Failed validation/save leaves the controller's last accepted state and annotation
 /// baseline intact, though reads performed during that attempt cannot be undone.
 ///
-/// Generic over the store `S` and the RouterOS reader `R` (static dispatch). Both
-/// are held in an `Arc` so that the caller can keep a handle to the same instance.
-pub struct DDNSController<S, R> {
+/// Generic over the store `S`, the RouterOS reader `R` and the DNS provider `P`
+/// (static dispatch). All three are held in an `Arc` so that the caller can keep a
+/// handle to the same instance.
+pub struct DDNSController<S, R, P> {
   store: Arc<S>,
   router: Arc<R>,
-  provider: Arc<dyn DNSClient>,
+  provider: Arc<P>,
   options: CycleOptions,
   inputs: Vec<Declaration>,
   annotations: Option<Vec<Declaration>>,
@@ -402,7 +403,7 @@ pub struct DDNSController<S, R> {
   initialized: bool,
 }
 
-impl<S: Store, R: RouterReader> DDNSController<S, R> {
+impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   /// Validates current startup declarations, then loads the stored observation baseline.
   ///
   /// Accepts CLI/environment inputs, not historical or supplied annotation declarations.
@@ -414,7 +415,7 @@ impl<S: Store, R: RouterReader> DDNSController<S, R> {
   pub async fn new(
     store: Arc<S>,
     router: Arc<R>,
-    provider: Arc<dyn DNSClient>,
+    provider: Arc<P>,
     options: CycleOptions,
     mut declarations: Vec<Declaration>,
   ) -> Result<Self, DDNSControllerError> {
@@ -577,15 +578,43 @@ impl<S: Store, R: RouterReader> DDNSController<S, R> {
     let mut observations = self.state.provider.clone();
     observations.retain(|key, _| keys.contains(key));
     if refresh_provider {
-      for key in &keys {
-        let subdomain = Subdomain::new(key.name.clone(), String::new(), Source::CLI);
-        let observation = match self.provider.to_records(&[subdomain]).await {
-          Ok(records) => {
-            let mut records: Vec<_> = records
+      // One read for every key: the provider decides how failures are scoped,
+      // and a failed name keeps its previous value as stale evidence.
+      let names: Vec<RecordKey> = keys.iter().cloned().collect();
+      let (mut found, failures) = match self.provider.read(&names).await {
+        Ok(result) => (
+          result.records,
+          result
+            .failures
+            .into_iter()
+            .map(|(key, error)| (key, error.to_string()))
+            .collect(),
+        ),
+        Err(error) => {
+          let error = error.to_string();
+          (
+            Vec::new(),
+            names
               .iter()
-              .filter(|record| record.r#type() == "A")
-              .map(|record| ProviderRecord::from(record.as_ref() as &dyn crate::dns::ToDNSRecord))
+              .map(|key| (key.clone(), error.clone()))
+              .collect::<BTreeMap<_, _>>(),
+          )
+        }
+      };
+      found.retain(|record| record.address.is_ipv4());
+      for key in &keys {
+        let observation = match failures.get(key) {
+          Some(error) => Observation::failed(
+            observations
+              .get(key)
+              .and_then(|observation| observation.value.clone()),
+            error.clone(),
+          ),
+          None => {
+            let mut records: Vec<_> = found
+              .iter()
               .filter(|record| record.key == *key)
+              .map(ProviderRecord::from)
               .collect();
             records.sort_by(|a, b| {
               (&a.provider_id, &a.address, a.ttl, a.proxied, &a.comment).cmp(&(
@@ -598,12 +627,6 @@ impl<S: Store, R: RouterReader> DDNSController<S, R> {
             });
             Observation::success(records)
           }
-          Err(error) => Observation::failed(
-            observations
-              .get(key)
-              .and_then(|observation| observation.value.clone()),
-            error.to_string(),
-          ),
         };
         observations.insert(key.clone(), observation);
       }
@@ -674,7 +697,7 @@ fn sort_declarations(declarations: &mut [Declaration]) {
 fn merge_declarations(
   declarations: &[Declaration],
   options: CycleOptions,
-  provider: &dyn DNSClient,
+  provider: &impl Provider,
 ) -> Result<(Vec<DesiredRecord>, Vec<String>), DDNSControllerError> {
   let mut groups: BTreeMap<&RecordKey, Vec<&Declaration>> = BTreeMap::new();
   let mut errors = Vec::new();
@@ -685,17 +708,26 @@ fn merge_declarations(
         declaration.key.name, declaration.key.ip_version
       ));
     }
+    if let Some(ttl) = declaration.ttl
+      && let Err(error) = provider.validate_ttl(ttl)
+    {
+      errors.push(format!(
+        "Field ttl explicitly supplied by {} for {} is unsupported by provider {}: {error}",
+        declaration.source,
+        declaration.key.name,
+        provider.name()
+      ));
+    }
     for (field, explicit) in [
-      ("ttl", declaration.ttl.is_some()),
       ("proxied", declaration.proxied.is_some()),
       ("comment", declaration.comment.is_some()),
     ] {
-      if explicit && !provider.supported_fields().contains(&field) {
+      if explicit && !provider.settings().iter().any(|spec| spec.key == field) {
         errors.push(format!(
           "Field {field} explicitly supplied by {} for {} is unsupported by provider {}",
           declaration.source,
           declaration.key.name,
-          provider.provider_name()
+          provider.name()
         ));
       }
     }
@@ -796,7 +828,7 @@ fn make_report(
   desired: Option<DesiredRecord>,
   observed: Observation<Vec<ProviderRecord>>,
   declarations: Vec<Declaration>,
-  provider: &dyn DNSClient,
+  provider: &impl Provider,
 ) -> RecordReport {
   let mut report = RecordReport {
     key,
@@ -837,10 +869,22 @@ fn make_report(
       ttl: desired
         .ttl
         .is_none()
-        .then(|| provider.proposed_create_ttl())
+        .then(|| provider.default_ttl())
         .flatten(),
-      proxied: (desired.proxied.is_none() && provider.supported_fields().contains(&"proxied"))
-        .then_some(false),
+      proxied: desired
+        .proxied
+        .is_none()
+        .then(|| {
+          provider
+            .settings()
+            .iter()
+            .find(|spec| spec.key == "proxied")
+            .and_then(|spec| match spec.create_default {
+              Some(SettingValue::Bool(value)) => Some(value),
+              _ => None,
+            })
+        })
+        .flatten(),
       comment: None,
     });
     return report;

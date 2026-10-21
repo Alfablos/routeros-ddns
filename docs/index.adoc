@@ -59,7 +59,7 @@ Each row now has a process explanation and a more detailed implementation contra
 
 |How are provider zones, pages, records and errors handled?
 |xref:architecture.adoc#provider-reads[Read-client responsibilities] and xref:operator-guide.adoc#transport-security[transport limits]
-|link:generated/routeros_ddns/dns/trait.DNSClient.html[`DNSClient`], link:generated/routeros_ddns/dns/providers/cloudflare/client/struct.CloudFlareClient.html[`CloudFlareClient`] and link:generated/routeros_ddns/routeros/client/struct.ROSClient.html[`ROSClient`]
+|link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`], link:generated/routeros_ddns/dns/struct.CloudFlareClient.html[`CloudFlareClient`] and link:generated/routeros_ddns/routeros/client/struct.ROSClient.html[`ROSClient`]
 
 |What does a configuration dump prove?
 |xref:operator-guide.adoc#dump-config[Dump contents, redaction and validation limits]

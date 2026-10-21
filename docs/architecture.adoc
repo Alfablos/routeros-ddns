@@ -198,7 +198,7 @@ See link:generated/routeros_ddns/ddns/struct.RecordReport.html[`RecordReport`], 
 [#provider-reads]
 == Read clients and their failure boundary
 
-The provider contract returns records or an error. A zone lookup failure, HTTP error or malformed provider response cannot be converted into a successful empty record list: doing so would turn uncertainty into a create proposal. Provider-specific code owns authentication, zone selection, pagination and response validation; the controller owns desired state and report policy.
+The provider contract (the `Provider` trait) returns, for each requested name, records or an error. The library asks for the declared names only, and a provider must not read more: Cloudflare looks zones up by name and never lists the zones of an account. A failure stays with the names it affects: a rejected token for one zone blocks only that zone's records, and the other names are still read. Errors carry a category chosen by who can fix them (for example rejected credentials, denied access, or a temporary failure). A zone lookup failure, HTTP error or malformed provider response cannot be converted into a successful empty record list: doing so would turn uncertainty into a create proposal. Provider-specific code owns authentication, zone selection, pagination and response validation; the controller owns desired state and report policy.
 
 Cloudflare has global-key and per-zone-token authentication. Zone selection uses the owning suffix, not a substring match. Missing token coverage or a zone that cannot be found is a failed observation, not evidence that the DNS name does not exist. Successful zone discovery can be cached; record observations still refresh on the controller's schedule. A wrong or unrelated returned record must not be adopted just because it appeared in a response.
 
@@ -208,7 +208,7 @@ There is no implemented provider rate limiter, bounded retry/backoff or special 
 
 RouterOS supplies interfaces, annotations and addresses through its REST client. Multiple usable addresses for an interface are outside this phase's supported model rather than a reason to choose an arbitrary address. `ROSTransport` selects verified HTTPS, explicit unverified HTTPS, or explicit plain HTTP; those modes cannot be combined. `ROSClient::new` rechecks the endpoint/mode pair for direct library callers and loads additional CA certificates without replacing normal trust roots. HTTPS stays HTTPS even through redirects. TLS read failures remain recoverable observations, not empty successful reads, and never trigger an insecure fallback. See xref:operator-guide.adoc#transport-security[transport and secret handling] for the compatibility matrix, private-CA setup and rotation.
 
-Detailed contracts: link:generated/routeros_ddns/dns/trait.DNSClient.html[`DNSClient`], link:generated/routeros_ddns/dns/providers/cloudflare/client/struct.CloudFlareClient.html[`CloudFlareClient`] and link:generated/routeros_ddns/routeros/client/struct.ROSClient.html[`ROSClient`].
+Detailed contracts: link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`] (with the guarantees every provider must keep), link:generated/routeros_ddns/dns/struct.CloudFlareClient.html[`CloudFlareClient`] and link:generated/routeros_ddns/routeros/client/struct.ROSClient.html[`ROSClient`].
 
 [#decisions]
 == Decision sources and what changed during this handoff

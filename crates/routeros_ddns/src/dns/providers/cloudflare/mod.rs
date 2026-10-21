@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 mod api;
 pub mod auth;
 mod client;
-pub(crate) use client::CloudFlareClient;
+pub use client::CloudFlareClient;
 
 pub(crate) const CLOUDFLARE_DEFAULT_TTL: u32 = 1;
 const CLOUDFLARE_BASEURL: &str = "https://api.cloudflare.com/client/v4/";

@@ -28,7 +28,6 @@ serde = { version = "1.0.229", features = ["derive"] }
 ipnetwork = { version = "0.21", default-features = false }
 surrealdb = { version = "2.7.0", default-features = false, features = ["kv-mem", "protocol-ws"] }
 futures = { version = "0.3", default-features = false }
-async-trait = "0.1"
 thiserror = { version = "2", default-features = false, features = ["std"] }
 anyhow = { version = "1", default-features = false, features = ["std"] }
 secrecy = "0.10"

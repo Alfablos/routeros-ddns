@@ -2,7 +2,6 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use routeros_ddns::db::{self, DatabaseOptions, Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{
@@ -12,7 +11,10 @@ use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, DDNSControllerError, FieldValue, OverlapPolicy,
   RecordAction, RecordReport, RouterReadError, RouterReader, Subdomain, SubdomainConfig,
 };
-use routeros_ddns::dns::{self, DNSClient, DNSClientError, ToDNSRecord};
+use routeros_ddns::provider::{
+  self, NewRecord, Provider as ProviderTrait, ProviderError, ReadResult, RecordChange, RecordId,
+  SettingKind, SettingSpec, SettingValue,
+};
 
 const HOME: &str = "home.example.com";
 const OTHER: &str = "other.example.com";
@@ -58,8 +60,6 @@ struct DNSRecord {
   ttl: Option<u32>,
   proxied: Option<bool>,
   comment: Option<String>,
-  tags: Vec<String>,
-  kind: String,
 }
 
 impl DNSRecord {
@@ -76,68 +76,99 @@ impl DNSRecord {
       ttl,
       proxied,
       comment: comment.map(str::to_owned),
-      tags: Vec::new(),
-      kind: "A".into(),
+    }
+  }
+
+  fn to_provider_record(&self) -> provider::ProviderRecord {
+    let mut settings = BTreeMap::new();
+    if let Some(proxied) = self.proxied {
+      settings.insert("proxied".to_string(), SettingValue::Bool(proxied));
+    }
+    if let Some(comment) = &self.comment {
+      settings.insert("comment".to_string(), SettingValue::Text(comment.clone()));
+    }
+    provider::ProviderRecord {
+      id: RecordId::new(self.name.clone()),
+      key: RecordKey::new(&self.name, 4),
+      address: self.address.parse().unwrap(),
+      ttl: self.ttl,
+      settings,
     }
   }
 }
 
-impl ToDNSRecord for DNSRecord {
-  fn id(&self) -> &str {
-    &self.name
-  }
-  fn name(&self) -> &str {
-    &self.name
-  }
-  fn content(&self) -> &str {
-    &self.address
-  }
-  fn tags(&self) -> &Vec<String> {
-    &self.tags
-  }
-  fn ttl(&self) -> Option<u32> {
-    self.ttl
-  }
-  fn proxied(&self) -> &Option<bool> {
-    &self.proxied
-  }
-  fn r#type(&self) -> &String {
-    &self.kind
-  }
-  fn comment(&self) -> Option<&String> {
-    self.comment.as_ref()
-  }
-}
-
+/// Controlled provider: returns the configured records for every read, and the
+/// controller keeps only the records of the requested keys.
 struct Provider {
   response: Mutex<Result<Vec<DNSRecord>, &'static str>>,
   fields: &'static [&'static str],
 }
 
-#[async_trait]
-impl DNSClient for Provider {
-  async fn to_records(
-    &self,
-    _subdomains: &[Subdomain],
-  ) -> dns::Result<Vec<Box<dyn ToDNSRecord + Send>>> {
+const ALL_SETTINGS: &[SettingSpec] = &[
+  SettingSpec {
+    key: "proxied",
+    kind: SettingKind::Bool,
+    create_default: Some(SettingValue::Bool(false)),
+  },
+  SettingSpec {
+    key: "comment",
+    kind: SettingKind::Text { clearable: true },
+    create_default: None,
+  },
+];
+
+impl ProviderTrait for Provider {
+  fn name(&self) -> &str {
+    "controlled-provider"
+  }
+
+  async fn read(&self, _names: &[RecordKey]) -> Result<ReadResult, ProviderError> {
     match self.response.lock().clone() {
-      Ok(records) => Ok(
-        records
-          .into_iter()
-          .map(|record| Box::new(record) as Box<dyn ToDNSRecord + Send>)
-          .collect(),
-      ),
-      Err(message) => Err(DNSClientError::UnexpectedResponse(message.into())),
+      Ok(records) => Ok(ReadResult {
+        records: records.iter().map(DNSRecord::to_provider_record).collect(),
+        failures: BTreeMap::new(),
+      }),
+      Err(message) => Err(ProviderError::Other(message.into())),
     }
   }
 
-  fn supported_fields(&self) -> &'static [&'static str] {
-    self.fields
+  async fn create(&self, _record: &NewRecord) -> Result<provider::ProviderRecord, ProviderError> {
+    unreachable!("the read-only controller never writes")
   }
-  fn provider_name(&self) -> &str {
-    "controlled-provider"
+
+  async fn update(
+    &self,
+    _id: &RecordId,
+    _change: &RecordChange,
+  ) -> Result<provider::ProviderRecord, ProviderError> {
+    unreachable!("the read-only controller never writes")
   }
-  fn proposed_create_ttl(&self) -> Option<u32> {
+
+  async fn delete(&self, _id: &RecordId) -> Result<(), ProviderError> {
+    unreachable!("the read-only controller never writes")
+  }
+
+  fn settings(&self) -> &[SettingSpec] {
+    // Same order as ALL_SETTINGS, so a prefix filter keeps the declared subset.
+    let declared = ALL_SETTINGS
+      .iter()
+      .take_while(|spec| self.fields.contains(&spec.key))
+      .count();
+    &ALL_SETTINGS[..declared]
+  }
+
+  fn validate_ttl(&self, _ttl: u32) -> Result<(), ProviderError> {
+    if self.fields.contains(&"ttl") {
+      Ok(())
+    } else {
+      Err(ProviderError::InvalidSetting {
+        key: "ttl".into(),
+        detail: "this provider has no TTL".into(),
+      })
+    }
+  }
+
+  fn default_ttl(&self) -> Option<u32> {
     Some(1)
   }
 }
@@ -204,7 +235,7 @@ impl Fixture {
     &self,
     options: CycleOptions,
     declarations: Vec<Declaration>,
-  ) -> Result<DDNSController<SurrealStore, Router>, DDNSControllerError> {
+  ) -> Result<DDNSController<SurrealStore, Router, Provider>, DDNSControllerError> {
     DDNSController::new(
       self.store.clone(),
       self.router.clone(),
@@ -225,7 +256,7 @@ impl Fixture {
 
   async fn cycle<S: Store>(
     &self,
-    controller: &mut DDNSController<S, Router>,
+    controller: &mut DDNSController<S, Router, Provider>,
   ) -> (CycleReport, CurrentState) {
     let report = controller.sync().await.unwrap();
     let state = self.store.load().await.unwrap();

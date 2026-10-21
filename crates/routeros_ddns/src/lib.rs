@@ -31,6 +31,7 @@ pub mod configuration;
 pub mod db;
 pub mod ddns;
 mod parser;
+pub mod provider;
 pub mod routeros;
 mod utils;
 pub mod validators;

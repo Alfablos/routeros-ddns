@@ -52,10 +52,10 @@ use crate::db::{
 use crate::ddns::state::ProviderMetadata;
 use crate::ddns::{CycleOptions, OverlapPolicy};
 use crate::ddns::{Interface, Subdomain};
+use crate::dns::CloudFlareClient;
 use crate::dns::providers::ConfigBuilder;
-use crate::dns::providers::cloudflare::CloudFlareClient;
 use crate::dns::providers::cloudflare::auth::NoZones;
-use crate::dns::{DNSClient, DNSProvider, DNSProviderError};
+use crate::dns::{DNSProvider, DNSProviderError};
 use crate::routeros::{ROSAuth, ROSTransport};
 use config::builder::DefaultState;
 use config::{Config, ConfigBuilder as Cbuilder, ConfigError};
@@ -64,7 +64,6 @@ use reqwest::Url;
 use secrecy::SecretString;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use surrealdb::opt::auth::{Database, Namespace, Root};
 
 pub mod cli;
@@ -698,13 +697,13 @@ pub fn provider_metadata(config: &Config) -> Result<ProviderMetadata> {
 /// failures stop startup; zone visibility and record-read failures occur during polling.
 pub async fn provider_from_config(
   config: &Config,
-) -> std::result::Result<Arc<dyn DNSClient>, DNSProviderError> {
+) -> std::result::Result<CloudFlareClient, DNSProviderError> {
   let dns_provider = config
     .get::<DNSProvider>("dns.provider")
     .map_err(|_| DNSProviderError::NoProviderSpecified)?;
 
   match dns_provider {
-    DNSProvider::CloudFlare => Ok(Arc::new(CloudFlareClient::from_config(config)?)),
+    DNSProvider::CloudFlare => CloudFlareClient::from_config(config),
   }
 }
 

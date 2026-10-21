@@ -1,4 +1,3 @@
-use crate::dns::ToDNSRecord;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -30,42 +29,37 @@ pub(super) struct CFRecordResponse {
   comment: Option<String>,
   name: String,
   proxied: Option<bool>,
-  #[serde(default)]
-  tags: Vec<String>,
   ttl: Option<u32>,
   r#type: String,
 }
 
-impl ToDNSRecord for CFRecordResponse {
-  fn id(&self) -> &str {
+/// Accessors used by the client; the fields stay private to this module.
+impl CFRecordResponse {
+  pub(super) fn id(&self) -> &str {
     &self.id
   }
 
-  fn name(&self) -> &str {
+  pub(super) fn name(&self) -> &str {
     &self.name
   }
 
-  fn content(&self) -> &str {
+  pub(super) fn content(&self) -> &str {
     &self.content
   }
 
-  fn tags(&self) -> &Vec<String> {
-    &self.tags
-  }
-
-  fn ttl(&self) -> Option<u32> {
+  pub(super) fn ttl(&self) -> Option<u32> {
     self.ttl
   }
 
-  fn proxied(&self) -> &Option<bool> {
+  pub(super) fn proxied(&self) -> &Option<bool> {
     &self.proxied
   }
 
-  fn r#type(&self) -> &String {
+  pub(super) fn r#type(&self) -> &String {
     &self.r#type
   }
 
-  fn comment(&self) -> Option<&String> {
+  pub(super) fn comment(&self) -> Option<&String> {
     self.comment.as_ref()
   }
 }

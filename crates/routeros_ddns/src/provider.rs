@@ -1,0 +1,384 @@
+//! The DNS provider contract: what the library asks of every provider.
+//!
+//! A provider connects the library to one DNS service (Cloudflare, a home DNS
+//! server, ...). The library decides *what* the records should look like; the
+//! provider reads records and, in a later epic, writes them. The library is
+//! generic over [`Provider`] (static dispatch), so a user can pass their own type
+//! without trait objects.
+//!
+//! # Guarantees a provider must keep
+//!
+//! The compiler checks only the method signatures. These rules are part of the
+//! contract as well, and the library relies on them:
+//!
+//! - [`Provider::read`] changes nothing and returns records **only for the
+//!   requested names**, even when the credentials could read more. A provider
+//!   never lists a zone to find records (privacy rule): the application must not
+//!   handle more data than it needs.
+//! - A [`RecordId`] stays the same between reads and contains no secret. The
+//!   database stores it, so changing its format between versions orphans every
+//!   stored row.
+//! - Errors are classified by **who can fix them**, not by HTTP status. See
+//!   [`ProviderError`] for the table and an example.
+//!
+//! # Two levels of failure
+//!
+//! [`Provider::read`] and [`Provider::check_credentials`] report failures in two
+//! ways. An outer `Err` means nothing could be read for any name, for example
+//! because the network is down. Otherwise the call returns `Ok` with a per-name
+//! map of failures: the names that worked are used, and each failed name keeps
+//! its own category. Only the provider knows how its credentials map to zones,
+//! so the scope of a failure is its decision. Example: with one token for
+//! `zone1.example` and one for `zone2.example`, a revoked first token fails only
+//! the names in `zone1.example`.
+//!
+//! # Writes are defined, not executed
+//!
+//! [`Provider::create`], [`Provider::update`], [`Provider::delete`] and
+//! [`Provider::apply`] define the write contract. The application does not call
+//! them in this version; it only reports proposed changes.
+//!
+//! The implementation plan and the reasons for each rule are in the
+//! [architecture guide](../../../architecture.html#provider-reads).
+
+use crate::ddns::state::RecordKey;
+use std::collections::BTreeMap;
+use std::fmt::{Display, Formatter};
+use std::future::Future;
+use std::net::IpAddr;
+use std::time::Duration;
+
+/// Opaque identifier of one record at the provider, chosen by the provider.
+///
+/// Examples: Cloudflare `zone_id/record_id`, a Route 53 `Z123/home.example.com./A`,
+/// a DynDNS service the hostname. The library stores it to know which records it
+/// manages.
+///
+/// <div class="warning">
+///
+/// The format is part of the provider's stability promise: the database stores
+/// it, so a new format in a later version orphans every stored row. It must not
+/// contain a secret, because it is stored and printed in reports.
+///
+/// </div>
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RecordId(String);
+
+impl RecordId {
+  /// Wrap the provider's identifier.
+  pub fn new(id: impl Into<String>) -> Self {
+    Self(id.into())
+  }
+
+  /// The identifier as text, exactly as the provider created it.
+  pub fn as_str(&self) -> &str {
+    &self.0
+  }
+}
+
+impl Display for RecordId {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.0)
+  }
+}
+
+/// Kind of a provider setting declared in [`SettingSpec`].
+///
+/// `#[non_exhaustive]` so that a kind (for example a list for Cloudflare tags)
+/// can be added without breaking providers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SettingKind {
+  /// `true` or `false`.
+  Bool,
+  /// A signed integer.
+  Int,
+  /// Free text.
+  ///
+  /// <div class="warning">
+  ///
+  /// With `clearable: true`, a user can write `key=` to **remove** the current
+  /// value. The library then sends [`SettingChange::Remove`]; it never sends an
+  /// empty string, and an empty value can never be created.
+  ///
+  /// </div>
+  Text {
+    /// Whether `key=` may remove the value.
+    clearable: bool,
+  },
+}
+
+/// Value of a provider setting.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum SettingValue {
+  /// A [`SettingKind::Bool`] value.
+  Bool(bool),
+  /// A [`SettingKind::Int`] value.
+  Int(i64),
+  /// A [`SettingKind::Text`] value; never empty when the library sends it.
+  Text(String),
+}
+
+/// A setting the provider accepts besides the typed core (name, address, TTL).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingSpec {
+  /// Setting name used in declarations, for example `proxied`.
+  pub key: &'static str,
+  /// Value kind, including whether a text value can be cleared.
+  pub kind: SettingKind,
+  /// Value the provider uses when a record is created without this setting.
+  /// Reports show it as "(provider default)".
+  pub create_default: Option<SettingValue>,
+}
+
+/// Change to one setting in [`RecordChange`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingChange {
+  /// Set this value. Never holds an empty [`SettingValue::Text`].
+  Set(SettingValue),
+  /// Remove the current value (the user wrote `key=` for a clearable key).
+  ///
+  /// <div class="warning">
+  ///
+  /// Remove the value at the provider; do not store an empty one.
+  ///
+  /// </div>
+  Remove,
+}
+
+/// One record as the provider returned it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderRecord {
+  /// The provider's identifier for this record.
+  pub id: RecordId,
+  /// Normalized name and IP version.
+  pub key: RecordKey,
+  /// Address the record points to.
+  pub address: IpAddr,
+  /// TTL in seconds, when the provider reports one.
+  pub ttl: Option<u32>,
+  /// Declared settings the provider reports for this record; other keys are left out.
+  pub settings: BTreeMap<String, SettingValue>,
+}
+
+/// Result of [`Provider::read`] when at least one name could be read.
+///
+/// A requested name that appears in neither `records` nor `failures` was read
+/// successfully and has no record: the library may propose to create it.
+#[derive(Debug, Default)]
+pub struct ReadResult {
+  /// Records found for the requested names.
+  pub records: Vec<ProviderRecord>,
+  /// Names that could not be read, with the reason.
+  pub failures: BTreeMap<RecordKey, ProviderError>,
+}
+
+/// Record to create. A cleared setting is absent, never an empty value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewRecord {
+  /// Name and IP version of the new record.
+  pub key: RecordKey,
+  /// Address the record points to.
+  pub address: IpAddr,
+  /// Requested TTL; `None` uses the provider default.
+  pub ttl: Option<u32>,
+  /// Requested settings.
+  pub settings: BTreeMap<String, SettingValue>,
+}
+
+/// Fields to change on an existing record; everything else stays as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordChange {
+  /// New address, if it changes.
+  pub address: Option<IpAddr>,
+  /// New TTL, if it changes.
+  pub ttl: Option<u32>,
+  /// Settings to set or remove.
+  pub settings: BTreeMap<String, SettingChange>,
+}
+
+/// One write for [`Provider::apply`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+  /// Create a record.
+  Create(NewRecord),
+  /// Change the record with this identifier.
+  Update(RecordId, RecordChange),
+  /// Delete the record with this identifier.
+  Delete(RecordId),
+}
+
+/// Outcome of one [`Change`]: the resulting record, or `None` for a delete.
+pub type ChangeOutcome = Result<Option<ProviderRecord>, ProviderError>;
+
+/// Provider failure, classified by who can fix it.
+///
+/// The category is a promise from the provider to the library, which decides
+/// strict and non-strict behaviour from it. Choose it by who can fix the error,
+/// not by the HTTP status:
+///
+/// | Category | Who can fix it | Examples |
+/// | --- | --- | --- |
+/// | [`Self::CredentialsRejected`] | the user | 401, token revoked or expired |
+/// | [`Self::AccessDenied`] | the user | 403, no credential or no access for this zone |
+/// | [`Self::InvalidSetting`] | the user | bad setting value, TTL refused by [`Provider::validate_ttl`], provider 400 about a user value |
+/// | [`Self::Temporary`] | nobody; it passes | timeout, 5xx, 429 |
+/// | [`Self::InvalidRequest`] | the developer | 400/422 not caused by a user value |
+/// | [`Self::Other`] | unknown | an unexpected or ambiguous response |
+/// | [`Self::NotFound`] | nobody; the library handles it | `update`/`delete` of an identifier that no longer exists |
+///
+/// <div class="warning">
+///
+/// Example: a provider 400 caused by a value the user wrote in a setting is
+/// [`Self::InvalidSetting`], not [`Self::InvalidRequest`]. With the wrong
+/// category, strict mode would let a configuration error pass. No `detail` may
+/// contain a secret.
+///
+/// </div>
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProviderError {
+  /// The provider refused the credentials.
+  #[error("credentials rejected: {detail}")]
+  CredentialsRejected {
+    /// Explanation without secrets.
+    detail: String,
+  },
+  /// The credentials do not grant access, or no credential covers the name.
+  #[error("access denied{}: {detail}", .zone.as_ref().map(|zone| format!(" for zone {zone}")).unwrap_or_default())]
+  AccessDenied {
+    /// Zone concerned, when known.
+    zone: Option<String>,
+    /// Explanation without secrets.
+    detail: String,
+  },
+  /// The identifier names no record any more.
+  #[error("record {id} not found")]
+  NotFound {
+    /// The identifier that was not found.
+    id: RecordId,
+  },
+  /// The provider rejected a request that the user did not cause.
+  #[error("invalid request: {detail}")]
+  InvalidRequest {
+    /// Explanation without secrets.
+    detail: String,
+  },
+  /// A value the user declared is not acceptable.
+  #[error("invalid setting {key}: {detail}")]
+  InvalidSetting {
+    /// Setting name, for example `ttl`.
+    key: String,
+    /// Explanation without secrets.
+    detail: String,
+  },
+  /// A failure expected to pass by itself.
+  #[error("temporary failure: {detail}")]
+  Temporary {
+    /// Explanation without secrets.
+    detail: String,
+    /// How long the provider asked to wait, when it said so.
+    retry_after: Option<Duration>,
+  },
+  /// An unexpected or ambiguous failure.
+  #[error("{0}")]
+  Other(Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// A DNS provider: everything the library calls during a reconciliation cycle.
+///
+/// Five methods are required; the others have defaults, so a minimal provider
+/// without settings implements `name`, `read`, `create`, `update` and `delete`.
+/// Construction is not part of the trait: each provider has its own constructor
+/// and parses its own credentials.
+///
+/// Methods return `Send` futures, so implementers can write `async fn` in their
+/// `impl` block. Read the [module documentation](self) for the guarantees every
+/// provider must keep.
+pub trait Provider: Send + Sync {
+  /// Stable lowercase name, for example `cloudflare`. Stored in the database to
+  /// refuse a provider change, and used in messages.
+  fn name(&self) -> &str;
+
+  /// Read the records for exactly these names, and nothing else.
+  ///
+  /// Must not change anything. Outer `Err`: nothing could be read for any name.
+  /// A name absent from both [`ReadResult::records`] and
+  /// [`ReadResult::failures`] was read successfully and has no record.
+  fn read(
+    &self,
+    names: &[RecordKey],
+  ) -> impl Future<Output = Result<ReadResult, ProviderError>> + Send;
+
+  /// Create a record and return it as the provider stored it.
+  fn create(
+    &self,
+    record: &NewRecord,
+  ) -> impl Future<Output = Result<ProviderRecord, ProviderError>> + Send;
+
+  /// Change a record and return it as the provider stored it.
+  /// Returns [`ProviderError::NotFound`] when the identifier names no record.
+  fn update(
+    &self,
+    id: &RecordId,
+    change: &RecordChange,
+  ) -> impl Future<Output = Result<ProviderRecord, ProviderError>> + Send;
+
+  /// Delete a record. Returns [`ProviderError::NotFound`] when the identifier
+  /// names no record; the library treats that as success.
+  fn delete(&self, id: &RecordId) -> impl Future<Output = Result<(), ProviderError>> + Send;
+
+  /// Apply several changes with as few requests as the provider allows.
+  ///
+  /// Returns one outcome per change, in order. The default calls `create`,
+  /// `update` and `delete` once per change.
+  fn apply(
+    &self,
+    changes: &[Change],
+  ) -> impl Future<Output = Result<Vec<ChangeOutcome>, ProviderError>> + Send {
+    async move {
+      let mut outcomes = Vec::with_capacity(changes.len());
+      for change in changes {
+        outcomes.push(match change {
+          Change::Create(record) => self.create(record).await.map(Some),
+          Change::Update(id, change) => self.update(id, change).await.map(Some),
+          Change::Delete(id) => self.delete(id).await.map(|()| None),
+        });
+      }
+      Ok(outcomes)
+    }
+  }
+
+  /// Settings accepted besides name, address and TTL. Default: none.
+  ///
+  /// A declaration that supplies an undeclared key is a configuration error.
+  fn settings(&self) -> &[SettingSpec] {
+    &[]
+  }
+
+  /// Check a TTL the user declared. Default: accept every value.
+  ///
+  /// Return [`ProviderError::InvalidSetting`] with key `ttl` for a refused value.
+  fn validate_ttl(&self, _ttl: u32) -> Result<(), ProviderError> {
+    Ok(())
+  }
+
+  /// TTL the provider uses when a record is created without one, shown in
+  /// reports as a provider default. Default: none.
+  fn default_ttl(&self) -> Option<u32> {
+    None
+  }
+
+  /// Check before any read whether the current credentials cover these names.
+  ///
+  /// Returns every uncovered name with its reason; an empty map means all are
+  /// covered. Outer `Err`: the check could not run at all. The default returns an
+  /// empty map, so the first real call reports problems.
+  fn check_credentials(
+    &self,
+    _names: &[RecordKey],
+  ) -> impl Future<Output = Result<BTreeMap<RecordKey, ProviderError>, ProviderError>> + Send {
+    async { Ok(BTreeMap::new()) }
+  }
+}

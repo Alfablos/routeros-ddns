@@ -10,6 +10,7 @@ use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, OverlapPolicy, RecordAction, RecordReport, Subdomain,
   SubdomainConfig,
 };
+use routeros_ddns::dns::CloudFlareClient;
 use routeros_ddns::routeros::{ROSAuth, ROSClient, ROSTransport};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -96,7 +97,7 @@ impl Endpoint {
     options: CycleOptions,
     declarations: Vec<Declaration>,
     store: Arc<SurrealStore>,
-  ) -> DDNSController<SurrealStore, ROSClient> {
+  ) -> DDNSController<SurrealStore, ROSClient, CloudFlareClient> {
     let (method, zone, credential) = if token {
       ("api_token", "example.com", ZONE_TOKEN.to_owned())
     } else {
@@ -121,7 +122,7 @@ impl Endpoint {
       ))
       .build()
       .unwrap();
-    let provider = configuration::provider_from_config(&config).await.unwrap();
+    let provider = Arc::new(configuration::provider_from_config(&config).await.unwrap());
     let router = Arc::new(
       ROSClient::new(
         ROSAuth::new(self.server.base(), "fixture".into(), ROUTER_PASSWORD.into()),
@@ -200,7 +201,7 @@ fn result<'a>(report: &'a CycleReport, name: &str) -> &'a RecordReport {
 }
 
 async fn cycle(
-  controller: &mut DDNSController<SurrealStore, ROSClient>,
+  controller: &mut DDNSController<SurrealStore, ROSClient, CloudFlareClient>,
   store: &SurrealStore,
 ) -> CycleReport {
   let report = controller.sync().await.unwrap();

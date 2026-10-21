@@ -84,7 +84,6 @@
 //! for inputs, field suppliers and recalculation after annotation changes.
 //!
 use crate::ddns::Subdomain;
-use crate::dns::ToDNSRecord;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -465,19 +464,30 @@ impl ProviderRecord {
   }
 }
 
-/// Copy a supported provider record into the application observation model.
+/// Copy a record returned by a [`crate::provider::Provider`] into the stored
+/// observation model.
 ///
-/// `AAAA` maps to version 6 and every other type maps to 4; this conversion is
-/// not a record-type validator. The current controller filters for `A` before
-/// calling it. Callers must not use it to coerce arbitrary DNS types into addresses.
-impl From<&dyn ToDNSRecord> for ProviderRecord {
-  fn from(record: &dyn ToDNSRecord) -> Self {
+/// The provider identifier, address and TTL are copied. Of the provider's settings,
+/// this version stores `proxied` (a `Bool`) and `comment` (a `Text`); other keys and
+/// other value kinds are not stored. Generic setting storage replaces these two
+/// fields later (RD-65).
+impl From<&crate::provider::ProviderRecord> for ProviderRecord {
+  fn from(record: &crate::provider::ProviderRecord) -> Self {
+    use crate::provider::SettingValue;
+    let proxied = match record.settings.get("proxied") {
+      Some(SettingValue::Bool(value)) => Some(*value),
+      _ => None,
+    };
+    let comment = match record.settings.get("comment") {
+      Some(SettingValue::Text(value)) => Some(value.clone()),
+      _ => None,
+    };
     Self::new(
-      RecordKey::new(record.name(), if record.r#type() == "AAAA" { 6 } else { 4 }),
-      record.id(),
-      record.content(),
+      record.key.clone(),
+      record.id.as_str(),
+      record.address.to_string(),
     )
-    .with_settings(record.ttl(), *record.proxied(), record.comment().cloned())
+    .with_settings(record.ttl, proxied, comment)
   }
 }
 

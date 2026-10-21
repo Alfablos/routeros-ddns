@@ -211,9 +211,11 @@ async fn tls_failure_keeps_last_observation_stale_then_recovers() {
   let mut controller = DDNSController::new(
     store.clone(),
     Arc::new(ROSClient::new(auth(&router_server), trusted_transport()).unwrap()),
-    configuration::provider_from_config(&provider_config)
-      .await
-      .unwrap(),
+    Arc::new(
+      configuration::provider_from_config(&provider_config)
+        .await
+        .unwrap(),
+    ),
     CycleOptions::default(),
     Vec::new(),
   )
