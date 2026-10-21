@@ -21,12 +21,14 @@
 use clap::Parser;
 use config::Config;
 use log::LevelFilter;
+use rosddns_config::configuration;
+use rosddns_config::configuration::cli::CLIConfig;
+use routeros_ddns::db;
 use routeros_ddns::db::Store;
 use routeros_ddns::ddns::state::Declaration;
 use routeros_ddns::ddns::{CycleReport, DDNSController, DDNSControllerError};
-use routeros_ddns::dns::CloudFlareClient;
 use routeros_ddns::routeros::{ROSClient, ROSTransport};
-use routeros_ddns::{CLIConfig, configuration, db};
+use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
 use std::io::Write;

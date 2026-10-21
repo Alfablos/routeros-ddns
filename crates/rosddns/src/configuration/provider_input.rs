@@ -1,24 +1,15 @@
-use crate::CLIConfig;
-use crate::ddns::{Interface, Subdomain};
-use crate::dns::DNSProviderError;
+//! Provider credential options and their conversion into configuration values.
+//!
+//! Temporary: Cloudflare-specific options stay here until RD-61 replaces them
+//! with `--provider-credentials` and one opaque value parsed by the provider.
+
+use crate::configuration::cli::CLIConfig;
 use clap::Args;
 use config::ValueKind;
 use indexmap::IndexMap;
-use std::collections::HashMap;
+use routeros_ddns_providers::cloudflare::{DNSProviderError, credentials_from_inputs};
 
-pub(crate) mod cloudflare;
-
-pub type Result<T> = core::result::Result<T, DNSProviderError>;
-
-pub trait ConfigBuilder {
-  // Logical binding, just an associated function
-  fn parse_config(
-    cli_config: Option<&CLIConfig>,
-    mappings: &HashMap<Interface, Vec<Subdomain>>,
-    env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
-  ) -> Result<AuthData>;
-}
-
+/// Merged provider authentication: method name and credential per scope.
 pub struct AuthData {
   r#type: String,
   zones: IndexMap<String, String>,
@@ -27,16 +18,34 @@ pub struct AuthData {
 impl From<AuthData> for ValueKind {
   fn from(auth: AuthData) -> Self {
     let mut map: IndexMap<String, config::Value> = IndexMap::new();
-
     map.insert("type".to_string(), auth.r#type.into());
     map.insert("zones".to_string(), auth.zones.into());
     map.into()
   }
 }
 
+/// Cloudflare credentials from the CLI options and the environment.
+pub fn cloudflare_auth(
+  cli: Option<&CLIConfig>,
+  env: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<AuthData, DNSProviderError> {
+  let cli_auth = cli.and_then(|config| config.provider_auth.as_ref());
+  let input = credentials_from_inputs(
+    cli_auth.and_then(|auth| auth.global_api_key_credentials.as_deref()),
+    cli_auth
+      .map(|auth| auth.api_token_credentials.as_slice())
+      .unwrap_or(&[]),
+    env,
+  )?;
+  Ok(AuthData {
+    r#type: input.method,
+    zones: input.zones,
+  })
+}
+
 #[derive(Args, Clone)]
 #[group(multiple = false)]
-pub(crate) struct ProviderCliAuth {
+pub struct ProviderCliAuth {
   /// A single mapping between an email and a Global API Key.
   #[arg(
         long,

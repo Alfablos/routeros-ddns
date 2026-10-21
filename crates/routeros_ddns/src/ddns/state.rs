@@ -740,8 +740,8 @@ pub struct ProviderMetadata {
 impl ProviderMetadata {
   /// Assemble metadata, lowercasing only the provider name.
   ///
-  /// Does not verify method names. Normal startup uses
-  /// [`crate::configuration::provider_metadata`].
+  /// Does not verify method names. Normal startup in `rosddns` uses
+  /// its `configuration::provider_metadata`.
   pub fn new(provider: impl Into<String>, method: impl Into<String>) -> Self {
     Self {
       provider: provider.into().to_ascii_lowercase(),

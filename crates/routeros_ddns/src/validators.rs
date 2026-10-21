@@ -1,5 +1,3 @@
-use crate::validators;
-use config::ConfigError;
 use regex::Regex;
 use std::sync::LazyLock;
 use thiserror::Error;
@@ -42,12 +40,6 @@ pub enum ValidationError {
   MissingData(&'static str),
   #[error("Validation error: {0}")]
   InvalidDomain(String, String),
-}
-
-impl From<ValidationError> for ConfigError {
-  fn from(value: validators::ValidationError) -> Self {
-    ConfigError::Message(format!("Unable to parse configuration: {}", value))
-  }
 }
 
 pub mod domains {

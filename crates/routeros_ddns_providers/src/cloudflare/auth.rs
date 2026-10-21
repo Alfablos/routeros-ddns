@@ -1,12 +1,8 @@
-use crate::dns::{AuthError, DNSClientError, DNSProviderError};
-use crate::validators;
+use super::errors::{AuthError, DNSClientError, DNSProviderError};
 use config::Config;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use routeros_ddns::validators;
 use std::collections::BTreeMap;
-
-pub trait Zone {}
-pub struct NoZones;
-impl Zone for NoZones {}
 
 // Credentials live only in sensitive HTTP headers, never Debug or serialized state.
 pub(super) enum CloudflareAuth {

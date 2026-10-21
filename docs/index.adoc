@@ -27,7 +27,7 @@ Each row now has a process explanation and a more detailed implementation contra
 
 |How do ordinary options differ from record declarations?
 |xref:operator-guide.adoc#configuration-sources[Configuration sources] and xref:architecture.adoc#startup[startup]
-|link:generated/routeros_ddns/configuration/index.html[`configuration`] and link:generated/routeros_ddns/configuration/fn.parse.html[`parse`]
+|link:generated/rosddns_config/configuration/index.html[`configuration`] and link:generated/rosddns_config/configuration/fn.parse.html[`parse`]
 
 |How are fields merged, retained and restored after annotation changes?
 |xref:operator-guide.adoc#source-merging[Three-source merge and fallback]
@@ -39,7 +39,7 @@ Each row now has a process explanation and a more detailed implementation contra
 
 |How are database type and login scope selected?
 |xref:operator-guide.adoc#database-authentication[Inference, overrides and complete commands]
-|link:generated/routeros_ddns/configuration/fn.parse_db_config.html[`parse_db_config`], link:generated/routeros_ddns/configuration/fn.database_options.html[`database_options`] and link:generated/routeros_ddns/db/fn.open.html[`db::open`]
+|link:generated/rosddns_config/configuration/fn.parse_db_config.html[`parse_db_config`], link:generated/rosddns_config/configuration/fn.database_options.html[`database_options`] and link:generated/routeros_ddns/db/fn.open.html[`db::open`]
 
 |What happens to retained state when credentials or the provider change?
 |xref:operator-guide.adoc#credential-changes[Credential changes and provider changes] and xref:architecture.adoc#storage[storage ownership]
@@ -59,7 +59,7 @@ Each row now has a process explanation and a more detailed implementation contra
 
 |How are provider zones, pages, records and errors handled?
 |xref:architecture.adoc#provider-reads[Read-client responsibilities] and xref:operator-guide.adoc#transport-security[transport limits]
-|link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`], link:generated/routeros_ddns/dns/struct.CloudFlareClient.html[`CloudFlareClient`] and link:generated/routeros_ddns/routeros/client/struct.ROSClient.html[`ROSClient`]
+|link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`], link:generated/routeros_ddns_providers/cloudflare/struct.CloudFlareClient.html[`CloudFlareClient`] and link:generated/routeros_ddns/routeros/client/struct.ROSClient.html[`ROSClient`]
 
 |What does a configuration dump prove?
 |xref:operator-guide.adoc#dump-config[Dump contents, redaction and validation limits]

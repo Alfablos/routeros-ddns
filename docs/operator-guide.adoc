@@ -57,7 +57,7 @@ Ordinary configuration is assembled from built-in defaults, then environment var
 
 Record declarations are deliberately different. `INTERFACE_MAPPING` and repeatable `--interface-mapping` values are parsed into separate environment and CLI declarations, not a single overwritten mapping. RouterOS annotations are a third declaration source read during polling. Keeping each declaration means the application can explain which source supplied each requested field and can reveal a lower-priority field later if a higher-priority declaration stops supplying it. An annotation cannot change general settings such as the database endpoint, credentials or logging level.
 
-CLI/environment declarations are read at process startup. Editing the environment of a running service does not reload it; restart to change these inputs. RouterOS annotations and addresses are read during each cycle. The configuration reader's API contract is link:generated/routeros_ddns/configuration/fn.parse.html[`configuration::parse`]; the relationship between declarations and observations is described in xref:architecture.adoc#state-model[the state model]. Cloudflare authentication has its own source rules in <<cloudflare-authentication>>.
+CLI/environment declarations are read at process startup. Editing the environment of a running service does not reload it; restart to change these inputs. RouterOS annotations and addresses are read during each cycle. The configuration reader's API contract is link:generated/rosddns_config/configuration/fn.parse.html[`configuration::parse`]; the relationship between declarations and observations is described in xref:architecture.adoc#state-model[the state model]. Cloudflare authentication has its own source rules in <<cloudflare-authentication>>.
 
 [#declarations]
 == Declaring records
@@ -270,7 +270,7 @@ The following are DB option fragments to add to an otherwise configured `rosddns
 
 Rejected examples include `--db-type internal --db-namespace operations`, `--db-type internal --db-auth-type root`, auth type alone without connection credentials, `--db-auth-type namespace` without an explicit namespace, and `--db-auth-type database --db-namespace operations` without an explicit database name. Supplying credentials but omitting the endpoint still cannot establish an external connection. Environment DB settings participate in the same rules after ordinary CLI overrides, so inspect inherited service environment when an explicit-internal command unexpectedly conflicts.
 
-The exact contracts are link:generated/routeros_ddns/configuration/fn.parse_db_config.html[`configuration::parse_db_config`], link:generated/routeros_ddns/configuration/fn.database_options.html[`configuration::database_options`], which builds the typed link:generated/routeros_ddns/db/enum.DatabaseOptions.html[`DatabaseOptions`], and link:generated/routeros_ddns/db/fn.open.html[`db::open`].
+The exact contracts are link:generated/rosddns_config/configuration/fn.parse_db_config.html[`configuration::parse_db_config`], link:generated/rosddns_config/configuration/fn.database_options.html[`configuration::database_options`], which builds the typed link:generated/routeros_ddns/db/enum.DatabaseOptions.html[`DatabaseOptions`], and link:generated/routeros_ddns/db/fn.open.html[`db::open`].
 
 === Schema ownership and durable state
 
@@ -342,7 +342,7 @@ cargo run --package routeros_ddns --bin rosddns -- <options> dump-config --path 
 
 The command emits pretty JSON to stdout or the selected file. It runs ordinary configuration/declaration parsing, provider credential parsing, the RouterOS transport compatibility check and the provider plain-HTTP check, so those errors can still stop it. It then exits *before* loading a RouterOS CA file, database inference/validation and connection, client construction, the provider check, controller construction, or RouterOS annotation/address and provider reads. Consequently it is not a dry-run reconciliation, does not show merged annotation desired state, and is not proof that normal startup will succeed. An implicit database type may still appear as `internal-default`, and a conflicting explicit-internal/external-option combination can be dumped even though normal startup rejects it.
 
-Redaction replaces password/token/secret/key fields and the provider `zones` credential map with `[REDACTED]`. Parsed endpoint URLs have userinfo, query and fragment removed. This protects the recognized configuration representation, not arbitrary prose, shell history, malformed endpoint strings that cannot be parsed as URLs, or secrets embedded in other non-secret fields such as paths/usernames. Review a dump before sharing it. A written dump is an inspection artifact, not a supported configuration-file input. See link:generated/routeros_ddns/configuration/cli/enum.Cmd.html[`Cmd::DumpConfig`] and xref:architecture.adoc#startup[the early-exit startup boundary].
+Redaction replaces password/token/secret/key fields and the provider `zones` credential map with `[REDACTED]`. Parsed endpoint URLs have userinfo, query and fragment removed. This protects the recognized configuration representation, not arbitrary prose, shell history, malformed endpoint strings that cannot be parsed as URLs, or secrets embedded in other non-secret fields such as paths/usernames. Review a dump before sharing it. A written dump is an inspection artifact, not a supported configuration-file input. See link:generated/rosddns_config/configuration/cli/enum.Cmd.html[`Cmd::DumpConfig`] and xref:architecture.adoc#startup[the early-exit startup boundary].
 
 [#transport-security]
 == Transport security, endpoints and timeouts
@@ -435,7 +435,7 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`DATABASE_AUTH_TYPE` |`root`, `namespace`, `database` |Infer from explicit names if omitted; supplying it is an external hint.
 |===
 
-See link:generated/routeros_ddns/configuration/fn.from_env.html[`configuration::from_env`] for the recognized environment inputs.
+See link:generated/rosddns_config/configuration/fn.from_env.html[`configuration::from_env`] for the recognized environment inputs.
 
 [#cli-reference]
 == Command-line reference and compatibility aliases
@@ -472,7 +472,7 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--help` |Presence flag |`-h`; shows command usage.
 |===
 
-The `dump-config` subcommand accepts `--path PATH` or `-o PATH`; without it JSON goes to stdout. It has no `--output` alias. Put application options before the subcommand, as in <<dump-config>>. See link:generated/routeros_ddns/configuration/cli/struct.CLIConfig.html[`CLIConfig`], link:generated/routeros_ddns/routeros/struct.RouterOSCliConfig.html[`RouterOSCliConfig`], and link:generated/routeros_ddns/db/struct.DBConfig.html[`DBConfig`].
+The `dump-config` subcommand accepts `--path PATH` or `-o PATH`; without it JSON goes to stdout. It has no `--output` alias. Put application options before the subcommand, as in <<dump-config>>. See link:generated/rosddns_config/configuration/cli/struct.CLIConfig.html[`CLIConfig`], link:generated/rosddns_config/configuration/cli/struct.RouterOSCliConfig.html[`RouterOSCliConfig`], and link:generated/rosddns_config/configuration/cli/struct.DBConfig.html[`DBConfig`].
 
 The `preview` subcommand has aliases `dry-run` and `diff`. They have identical behavior and accept `--loop`. See <<preview>> for examples and the database-isolation rules.
 

@@ -1,5 +1,5 @@
 use config::{Config, File, FileFormat};
-use routeros_ddns::configuration;
+use rosddns_config::configuration;
 use routeros_ddns::db::{self, DatabaseOptions, Error, Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{

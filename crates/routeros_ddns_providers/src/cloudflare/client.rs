@@ -12,17 +12,17 @@
 
 use super::api::{CFRecordResponse, CFResponse, CFZone};
 use super::auth::CloudflareAuth;
+use super::errors::{DNSClientError, DNSProviderError, Result};
 use super::{CLOUDFLARE_BASEURL, CLOUDFLARE_DEFAULT_TTL};
-use crate::ddns::state::RecordKey;
-use crate::dns::{DNSClientError, DNSProviderError, Result};
-use crate::provider::{
-  NewRecord, Provider, ProviderError, ProviderRecord, ReadResult, RecordChange, RecordId,
-  SettingKind, SettingSpec, SettingValue,
-};
-use crate::validators;
 use config::{Config, ConfigError};
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Method, Url};
+use routeros_ddns::ddns::state::RecordKey;
+use routeros_ddns::provider::{
+  NewRecord, Provider, ProviderError, ProviderRecord, ReadResult, RecordChange, RecordId,
+  SettingKind, SettingSpec, SettingValue,
+};
+use routeros_ddns::validators;
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -43,8 +43,11 @@ impl CloudFlareClient {
   /// Redirects are disabled and each request has a 30-second timeout. There is no
   /// dedicated retry/backoff/rate limiter or special 429 handling; polling owns the
   /// next attempt. Endpoint validation is not a host allowlist. An HTTP endpoint
-  /// requires the explicit permission checked by [`crate::configuration::provider_plain_http`].
-  pub(crate) fn from_config(config: &Config) -> std::result::Result<Self, DNSProviderError> {
+  /// requires the explicit permission checked by [`super::errors::provider_plain_http`].
+  ///
+  /// Temporary: reads the merged `rosddns` configuration until RD-61 replaces it
+  /// with a typed constructor.
+  pub fn from_config(config: &Config) -> std::result::Result<Self, DNSProviderError> {
     let auth = CloudflareAuth::from_config(config)?;
     let endpoint = match config.get_string("dns.endpoint") {
       Ok(endpoint) => endpoint,
@@ -69,7 +72,7 @@ impl CloudFlareClient {
       ));
     }
     // Refuse plain HTTP before this client can send credentials.
-    crate::configuration::provider_plain_http(config).map_err(|error| {
+    super::errors::provider_plain_http(config).map_err(|error| {
       DNSProviderError::ClientBuildError {
         provider: "cloudflare".into(),
         error: DNSClientError::ParseError(error.to_string()),
@@ -286,7 +289,7 @@ impl CloudFlareClient {
       .push("dns_records");
     url
       .query_pairs_mut()
-      .append_pair("name.exact", &key.name)
+      .append_pair("name.exact", key.name())
       .append_pair("type", "A")
       .append_pair("match", "all");
     let found: Vec<CFRecordResponse> = self
@@ -299,14 +302,14 @@ impl CloudFlareClient {
         || !record
           .name()
           .trim_end_matches('.')
-          .eq_ignore_ascii_case(&key.name)
+          .eq_ignore_ascii_case(key.name())
       {
         continue;
       }
       let address = record.content().parse::<Ipv4Addr>();
       let (false, Ok(address)) = (record.id().is_empty(), address) else {
         return Err(ProviderError::Other(
-          format!("Invalid Cloudflare A record for {}", key.name).into(),
+          format!("Invalid Cloudflare A record for {}", key.name()).into(),
         ));
       };
       let mut settings = BTreeMap::new();
@@ -384,19 +387,19 @@ impl Provider for CloudFlareClient {
     let mut result = ReadResult::default();
     let mut groups: BTreeMap<Option<&str>, (&HeaderMap, BTreeSet<RecordKey>)> = BTreeMap::new();
     for key in names {
-      if key.ip_version != 4 {
+      if key.ip_version() != 4 {
         result.failures.insert(
           key.clone(),
           ProviderError::InvalidRequest {
             detail: format!(
               "Cloudflare reads support IPv4 (A records) only: {}",
-              key.name
+              key.name()
             ),
           },
         );
         continue;
       }
-      match self.auth.for_name(&key.name) {
+      match self.auth.for_name(key.name()) {
         Ok((zone, headers)) => {
           groups
             .entry(zone)
@@ -413,7 +416,7 @@ impl Provider for CloudFlareClient {
       let mut cache = BTreeMap::new();
       for key in keys {
         let records = match self
-          .zone_for(&key.name, configured, headers, &mut cache)
+          .zone_for(key.name(), configured, headers, &mut cache)
           .await
         {
           Ok(zone) => self.records_for(&key, &zone, headers).await,

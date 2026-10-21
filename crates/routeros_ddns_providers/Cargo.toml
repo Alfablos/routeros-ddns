@@ -1,0 +1,20 @@
+[package]
+name = "routeros_ddns_providers"
+version = "0.1.0"
+edition = "2024"
+description = "Built-in DNS providers for routeros_ddns, one Cargo feature per provider"
+
+[features]
+default = []
+cloudflare = ["dep:reqwest", "dep:config", "dep:serde_json"]
+
+[dependencies]
+routeros_ddns = { path = "../routeros_ddns" }
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = { version = "2", default-features = false, features = ["std"] }
+indexmap = { version = "2.14", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "http2", "rustls"], optional = true }
+# Temporary: Cloudflare still builds itself from the merged configuration until
+# RD-61 replaces that with a typed constructor and `FromStr` credentials.
+config = { version = "0.15", default-features = false, features = ["convert-case", "preserve_order", "json"], optional = true }
+serde_json = { version = "1", default-features = false, optional = true }

@@ -34,7 +34,7 @@
 //! with retained observations; it reads no secrets.
 //! [`parse_db_config`] instead determines the **SurrealDB** storage mode and
 //! login scope, and [`database_options`] turns the result into the typed
-//! [`crate::db::DatabaseOptions`] that [`crate::db::open`] uses to connect and sign in. A database login does not replace provider access.
+//! [`routeros_ddns::db::DatabaseOptions`] that [`routeros_ddns::db::open`] uses to connect and sign in. A database login does not replace provider access.
 //!
 //! # Defaults and explicit requests
 //!
@@ -46,33 +46,33 @@
 //! merge would hide explicit lower-priority values.
 //!
 use crate::configuration::cli::CLIConfig;
-use crate::db::{
-  AuthScope, DBAuthType, DEFAULT_DATABASE, DEFAULT_NAMESPACE, DatabaseOptions, ExternalDatabase,
-};
-use crate::ddns::state::ProviderMetadata;
-use crate::ddns::{CycleOptions, OverlapPolicy};
-use crate::ddns::{Interface, Subdomain};
-use crate::dns::CloudFlareClient;
-use crate::dns::providers::ConfigBuilder;
-use crate::dns::providers::cloudflare::auth::NoZones;
-use crate::dns::{DNSProvider, DNSProviderError};
-use crate::routeros::{ROSAuth, ROSTransport};
 use config::builder::DefaultState;
 use config::{Config, ConfigBuilder as Cbuilder, ConfigError};
 use indexmap::IndexMap;
-use reqwest::Url;
+use routeros_ddns::db::{
+  AuthScope, DBAuthType, DEFAULT_DATABASE, DEFAULT_NAMESPACE, DatabaseOptions, ExternalDatabase,
+};
+use routeros_ddns::ddns::state::ProviderMetadata;
+use routeros_ddns::ddns::{CycleOptions, OverlapPolicy};
+use routeros_ddns::ddns::{Interface, Subdomain};
+use routeros_ddns::routeros::{ROSAuth, ROSTransport};
+use routeros_ddns_providers::cloudflare::CloudFlareClient;
+use routeros_ddns_providers::cloudflare::DNSProviderError;
 use secrecy::SecretString;
+use serde::Deserialize;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::path::PathBuf;
 use surrealdb::opt::auth::{Database, Namespace, Root};
 
 pub mod cli;
+pub mod provider_input;
 
 #[cfg(test)]
 mod tests;
-use crate::parser::parse_interface_mapping;
+use routeros_ddns::parser::parse_interface_mapping;
 
-pub use crate::ddns::state::Source;
+pub use routeros_ddns::ddns::state::Source;
 
 pub type Result<T> = core::result::Result<T, ConfigError>;
 
@@ -116,12 +116,8 @@ fn parse_with_env(
     .add_source(cli_config)
     .build()?;
   let auth_data = match config.get_string("dns.provider")?.as_str() {
-    "cloudflare" => crate::dns::providers::cloudflare::CloudflareProvider::<NoZones>::parse_config(
-      Some(cli),
-      &HashMap::new(),
-      env,
-    )
-    .map_err(|error| ConfigError::Message(error.to_string()))?,
+    "cloudflare" => provider_input::cloudflare_auth(Some(cli), env)
+      .map_err(|error| ConfigError::Message(error.to_string()))?,
     provider => {
       return Err(ConfigError::Message(format!(
         "Unsupported provider: {provider}"
@@ -349,7 +345,7 @@ fn from_env_with(
 /// # What the connection step still checks
 ///
 /// [`database_options`] requires an endpoint for external storage, and
-/// [`crate::db::open`] signs in using the selected scope, then selects the data location. It defaults
+/// [`routeros_ddns::db::open`] signs in using the selected scope, then selects the data location. It defaults
 /// missing selection names to `ddns`; these defaults do not satisfy the names
 /// needed for namespace/database-scoped authentication. For example, root
 /// credentials plus `name=mydns` select `ddns/mydns` after root sign-in.
@@ -517,7 +513,7 @@ pub fn ros_auth(config: &Config) -> Result<ROSAuth> {
 /// Select the RouterOS transport from effective CLI/environment values before requests.
 ///
 /// Conflicting or unused options fail independently of reconciliation strictness.
-/// This checks the path value, not its contents; [`crate::routeros::ROSClient::new`]
+/// This checks the path value, not its contents; [`routeros_ddns::routeros::ROSClient::new`]
 /// loads the CA file. The executable reports insecure modes once at startup.
 pub fn ros_transport(config: &Config) -> Result<ROSTransport> {
   let endpoint = config
@@ -601,14 +597,17 @@ fn optional_bool(config: &Config, key: &str, option: &str) -> Result<bool> {
 pub fn cycle_options(config: &Config) -> Result<CycleOptions> {
   let strict = config.get_bool("strict")?;
   let priority_fallback = config.get_bool("priority_fallback")?;
-  Ok(CycleOptions {
-    overlap: if !strict && priority_fallback {
-      OverlapPolicy::MergeByPriority
-    } else {
-      OverlapPolicy::Reject
-    },
-    annotations: config.get_bool("annotations_support")?,
-  })
+  // `CycleOptions` is `#[non_exhaustive]`: outside the library it is built from
+  // its default and then changed field by field.
+  #[allow(clippy::field_reassign_with_default)]
+  let mut options = CycleOptions::default();
+  options.overlap = if !strict && priority_fallback {
+    OverlapPolicy::MergeByPriority
+  } else {
+    OverlapPolicy::Reject
+  };
+  options.annotations = config.get_bool("annotations_support")?;
+  Ok(options)
 }
 
 /// Typed storage choice from a map already checked by [`parse_db_config`].
@@ -719,31 +718,7 @@ pub async fn provider_from_config(
 /// provider transport policy will reject that combination.
 /// The executable warns once at startup when this returns `true`.
 pub fn provider_plain_http(config: &Config) -> Result<bool> {
-  let invalid = || {
-    ConfigError::Message(
-      "--allow-provider-http / ALLOW_PROVIDER_HTTP must be a bool (true or false)".into(),
-    )
-  };
-  let allowed = match config.get::<config::Value>("provider_transport.allow_http") {
-    Ok(value) => match value.kind {
-      config::ValueKind::Boolean(value) => value,
-      config::ValueKind::String(value) => value.parse().map_err(|_| invalid())?,
-      _ => return Err(invalid()),
-    },
-    Err(ConfigError::NotFound(_)) => false,
-    Err(_) => return Err(invalid()),
-  };
-  let plain_http = config
-    .get_string("dns.endpoint")
-    .ok()
-    .and_then(|endpoint| Url::parse(&endpoint).ok())
-    .is_some_and(|endpoint| endpoint.scheme() == "http");
-  if plain_http && !allowed {
-    return Err(ConfigError::Message(
-      "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires --allow-provider-http / ALLOW_PROVIDER_HTTP".into(),
-    ));
-  }
-  Ok(plain_http)
+  routeros_ddns_providers::cloudflare::provider_plain_http(config)
 }
 
 /// Infer the most specific external login scope from explicitly supplied names.
@@ -806,5 +781,36 @@ fn scope_from_str(value: &str) -> std::result::Result<DBAuthType<'_>, String> {
       password: "",
     })),
     _ => Err("Unknown database authentication method".into()),
+  }
+}
+
+/// DNS provider selected by `--provider` / `DNS_PROVIDER`.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[serde(try_from = "String")]
+pub enum DNSProvider {
+  CloudFlare,
+}
+
+impl Display for DNSProvider {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(
+      f,
+      "{}",
+      match &self {
+        DNSProvider::CloudFlare => "cloudflare",
+      }
+    )
+  }
+}
+
+impl TryFrom<String> for DNSProvider {
+  type Error = DNSProviderError;
+
+  fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+    match value.to_ascii_lowercase().as_str() {
+      "cloudflare" => Ok(Self::CloudFlare),
+      s => Err(DNSProviderError::NoSuchProvider(s.to_string())),
+    }
   }
 }

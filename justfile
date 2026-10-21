@@ -29,7 +29,7 @@ database_auth_type := "root"
 
 dns_provider := "cloudflare"
 
-run := "cargo run --package routeros_ddns --bin rosddns"
+run := "cargo run --package rosddns --bin rosddns"
 
 
 default:

@@ -3,7 +3,7 @@ mod support;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use config::Config;
-use routeros_ddns::configuration;
+use rosddns_config::configuration;
 use routeros_ddns::db::{Store, SurrealStore};
 use routeros_ddns::ddns::{
   CycleOptions, DDNSController, RecordAction, RouterReadError, RouterReader,

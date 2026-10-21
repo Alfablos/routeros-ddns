@@ -1,8 +1,8 @@
 use super::*;
+use crate::configuration::cli::RouterOSCliConfig;
 use crate::configuration::cli::{DBConfig, DBLocation};
-use crate::ddns::state::Declaration;
-use crate::dns::providers::ProviderCliAuth;
-use crate::routeros::RouterOSCliConfig;
+use crate::configuration::provider_input::ProviderCliAuth;
+use routeros_ddns::ddns::state::Declaration;
 use secrecy::ExposeSecret;
 use std::env::VarError;
 
@@ -186,7 +186,7 @@ fn routeros_transport_conflicts_across_cli_and_environment_are_fatal() {
 
 #[test]
 fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
-  use crate::routeros::ROSTransport;
+  use routeros_ddns::routeros::ROSTransport;
 
   let mut cli = authenticated_cli();
   let values = [("ROUTEROS_SKIP_TLS_VERIFY", "true")];
@@ -481,7 +481,7 @@ fn provider_cli_http_flag_accepts_bare_and_explicit_false_values() {
 
 #[test]
 fn routeros_transport_uses_parsed_scheme_without_exposing_credentials() {
-  use crate::routeros::ROSTransport;
+  use routeros_ddns::routeros::ROSTransport;
 
   let (config, _) = parse_with_env(
     &authenticated_cli(),

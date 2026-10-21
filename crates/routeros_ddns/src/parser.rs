@@ -9,7 +9,6 @@
 use crate::ddns::state::Source;
 use crate::ddns::{Interface, Subdomain, SubdomainConfig};
 use crate::validators;
-use config::ConfigError;
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
@@ -211,18 +210,18 @@ fn split_domain_specs(input: &str) -> Result<Vec<&str>, ParseError> {
 pub fn parse_interface_mapping(
   mappings: &[String],
   source: Source,
-) -> Result<HashMap<Interface, Vec<Subdomain>>, ConfigError> {
+) -> Result<HashMap<Interface, Vec<Subdomain>>, ParseError> {
   let mut result: HashMap<Interface, Vec<Subdomain>> = HashMap::new();
   let mut seen = HashMap::new();
   for mapping in mappings {
     let mut current_interface = None;
-    let specs = split_domain_specs(mapping).map_err(|e| ConfigError::Message(e.to_string()))?;
+    let specs = split_domain_specs(mapping).map_err(|e| ParseError::Mapping(e.to_string()))?;
     for spec in specs {
       let header = spec.split('<').next().unwrap_or(spec);
       let domain_spec = if let Some((interface, _)) = header.split_once(':') {
         let interface = interface.trim();
         if interface.is_empty() {
-          return Err(ConfigError::Message(format!(
+          return Err(ParseError::Mapping(format!(
             "Missing interface in mapping `{spec}`"
           )));
         }
@@ -236,15 +235,15 @@ pub fn parse_interface_mapping(
         spec
       };
       let interface = current_interface.ok_or_else(|| {
-        ConfigError::Message(format!(
+        ParseError::Mapping(format!(
           "Missing interface in mapping `{spec}`; expected INTERFACE:DOMAIN"
         ))
       })?;
       let domain = DomainParser::parse_domain_spec(domain_spec, interface.to_string(), source)
-        .map_err(|e| ConfigError::Message(e.to_string()))?;
+        .map_err(|e| ParseError::Mapping(e.to_string()))?;
       let declaration = format!("{interface}:{domain}");
       if let Some(previous) = seen.insert(domain.name().to_string(), declaration.clone()) {
-        return Err(ConfigError::Message(format!(
+        return Err(ParseError::Mapping(format!(
           "Duplicate record `{}` in {source}: `{previous}` conflicts with `{declaration}`; a record cannot be declared twice or use competing interfaces",
           domain.name()
         )));
@@ -261,6 +260,9 @@ pub fn parse_interface_mapping(
 /// Syntax, normalization or same-input duplication failure, not a failed network read.
 #[derive(Debug, Error)]
 pub enum ParseError {
+  /// A CLI or environment mapping is malformed; the text explains why.
+  #[error("{0}")]
+  Mapping(String),
   #[error(
     "Malformed domain specification: `{0}`; expected DOMAIN or DOMAIN<ttl=60;proxied=false;comment=;NoDelete=true>"
   )]

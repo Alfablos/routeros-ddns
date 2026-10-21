@@ -3405,15 +3405,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "routeros_ddns"
+name = "rosddns"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
  "axum-server",
- "base64 0.23.1",
  "clap",
  "config",
+ "indexmap 2.14.2",
+ "log",
+ "parking_lot",
+ "routeros_ddns",
+ "routeros_ddns_providers",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "simple_logger",
+ "surrealdb",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "routeros_ddns"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
  "futures",
  "indexmap 2.14.2",
  "ipnetwork",
@@ -3424,11 +3442,23 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "simple_logger",
  "surrealdb",
  "thiserror 2.0.21",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "routeros_ddns_providers"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "indexmap 2.14.2",
+ "reqwest",
+ "routeros_ddns",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

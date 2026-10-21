@@ -1,8 +1,8 @@
-use crate::dns::providers::ProviderCliAuth;
-use crate::routeros::RouterOSCliConfig;
+use crate::configuration::provider_input::ProviderCliAuth;
 use clap::builder::PossibleValue;
 use clap::{Args, ValueEnum};
 use clap::{Parser, Subcommand};
+use indexmap::IndexMap;
 use std::fmt::{Display, Formatter};
 
 #[derive(Parser)]
@@ -117,4 +117,43 @@ pub struct DBConfig {
   pub database: Option<String>,
   #[arg(long, visible_aliases = ["database-namespace", "ns"])]
   pub db_namespace: Option<String>,
+}
+
+/// RouterOS options accepted on the command line, before environment merging.
+#[derive(Args)]
+#[group(multiple = true)]
+pub struct RouterOSCliConfig {
+  #[arg(long, value_name = "PROTOCOL://ADDRESS:PORT", aliases = ["ros-endpoint"])]
+  pub routeros_endpoint: Option<String>,
+  #[arg(long, value_name = "STRING", aliases = ["routeros-username", "ros-user", "ros-username"])]
+  pub routeros_user: Option<String>,
+  #[arg(long, value_name = "STRING", aliases = ["routeros-pass", "ros-pass", "ros-password"])]
+  pub routeros_password: Option<String>,
+  #[arg(long, value_name = "BOOLEAN", aliases = ["no-annotations"])]
+  pub ignore_annotations: Option<bool>,
+  /// Permit plaintext HTTP to RouterOS (incompatible with TLS options).
+  #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+  pub allow_ros_http: Option<bool>,
+  /// Disable RouterOS certificate verification (HTTPS only).
+  #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+  pub skip_ros_tls_verify: Option<bool>,
+  /// Add a PEM CA certificate to the normal RouterOS trust roots (HTTPS only).
+  #[arg(long, value_name = "PATH")]
+  pub ros_ca_cert: Option<String>,
+}
+
+impl From<&RouterOSCliConfig> for IndexMap<String, String> {
+  fn from(value: &RouterOSCliConfig) -> Self {
+    let mut map = IndexMap::new();
+    if let Some(endpoint) = &value.routeros_endpoint {
+      map.insert("routeros_endpoint".into(), endpoint.clone());
+    }
+    if let Some(username) = &value.routeros_user {
+      map.insert("routeros_user".into(), username.clone());
+    }
+    if let Some(password) = &value.routeros_password {
+      map.insert("routeros_password".into(), password.clone());
+    }
+    map
+  }
 }

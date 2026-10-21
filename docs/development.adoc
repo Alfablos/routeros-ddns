@@ -10,9 +10,14 @@ Run the commands below from the repository root.
 [source,shell]
 ----
 cargo build
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo hack check --each-feature --exclude-no-default-features --workspace
 ----
+
+The workspace has three application packages. `routeros_ddns` is the core library: reconciliation cycle, storage, RouterOS client and the provider contract; it reads no CLI flags or environment variables. `routeros_ddns_providers` holds the built-in providers, one Cargo feature per provider (`cloudflare`). `rosddns` is the executable with command-line and environment parsing; its features forward to the providers package (`default = ["cloudflare"]`, plus `all-providers`), and it refuses to build without a provider. `cargo hack` checks every feature alone and all together; `--exclude-no-default-features` skips the provider-less build of `rosddns`, which fails on purpose.
+
+The core library's reconciliation tests live in `crates/routeros_ddns/tests/`. The tests that need configuration parsing or the Cloudflare client live in `crates/rosddns/tests/`, together with the shared HTTP fixture in `tests/support/` (where shared test code should live is open in RD-58).
 
 These automated tests need no live credentials or external services.
 Each test owns its data and controls its readers; a passing run must not depend on the operator's exported credentials or another test's database.
@@ -34,7 +39,7 @@ Keep the individual layers' responsibilities visible:
 |===
 |Boundary |What to assert |What it cannot prove alone
 
-|`crates/routeros_ddns/src/configuration/tests.rs` and the test module in `crates/routeros_ddns/src/main.rs`
+|`crates/rosddns/src/configuration/tests.rs` and the test module in `crates/rosddns/src/main.rs`
 |CLI/environment precedence, explicit values versus omission, source declarations, provider authentication/conflicts, DB mode/scope inference, invalid inputs and config-dump redaction.
 |Clap argument parsing, remote credential permissions or database connectivity.
 
@@ -42,23 +47,23 @@ Keep the individual layers' responsibilities visible:
 |Source merge/provenance, omission and explicit values, validation rejection, failed saves, drift, failure/recovery, restart baselines, retirement, startup/debug/change-only reports, quiet order-only input changes, visible blocked-reason/recovery/retirement changes, and continued polling and storage updates when output is silent.
 |Whether the concrete HTTP client uses only GET, or whether a real RouterOS response is decoded correctly.
 
-|`crates/routeros_ddns/tests/storage.rs`
+|`crates/rosddns/tests/storage.rs`
 |Round trips, atomic replacement, fresh/compatible/incompatible opening, retained-state reopening and the provider check through `Store`; preview copies state and provider metadata without changing the source.
 |Whether the executable constructs the right clients or explains results correctly.
 
-|`crates/routeros_ddns/tests/preview.rs`
+|`crates/rosddns/tests/preview.rs`
 |Matching normal/preview reports through real RouterOS and Cloudflare clients; create/update/unchanged/blocked/left-unmanaged outcomes, settings omission, repeated reads, annotation removal, source isolation and GET-only provider traffic.
 |Clap parsing, process exit/polling behavior or an external server's authentication setup.
 
-|`crates/routeros_ddns/tests/routeros_transport.rs`
+|`crates/rosddns/tests/routeros_transport.rs`
 |Real RouterOS client requests over local TLS: private-CA trust, hostname/IP matching, expired/self-signed/unrelated certificates, explicit exceptions, no HTTP downgrade, and stale observation/recovery across certificate changes.
 |The certificates or network configuration of a deployed router.
 
-|`crates/routeros_ddns/tests/http.rs`
+|`crates/rosddns/tests/http.rs`
 |Global-key/token authentication, real RouterOS and Cloudflare reads, drift, failure/recovery, missing records and declaration removal. Reports and stored snapshots exclude credentials; recorded requests must be GET-only.
 |Process exit/logging behavior, Cloudflare permissions, every pagination/error payload, or an external server's authentication setup.
 
-|Startup tests in `crates/routeros_ddns/src/main.rs`
+|Startup tests in `crates/rosddns/src/main.rs`
 |Invalid provider credentials and a provider change leave retained state and the `credentials` row unchanged and make no network requests. Rotated credentials are accepted without confirmation and preserve old observations when the first provider read after restart fails.
 |External database connection/authentication or process scheduling.
 |===
@@ -72,7 +77,7 @@ After a successful cycle with an annotation TTL of 300, they read a changed TTL 
 The database must keep the previous data. When the next cycle cannot read comments or DNS records, the same controller must retain TTL 300 and the previously saved observations as stale.
 A separate test rejects the first save of a run, then fails the next comment read. The rejected annotations must stay inactive while an independent CLI declaration still works.
 These checks protect the controller's behavior after a storage error; the storage tests separately check transaction rollback.
-Run both save-failure cases with `cargo test --test reconciliation save_failure_`.
+Run both save-failure cases with `cargo test -p routeros_ddns --test reconciliation save_failure_`.
 
 The change-only report tests protect what the operator sees between cycles.
 `reordered_declarations_and_provider_records_keep_reports_equal_and_quiet` reverses the annotations and the two provider records for one name, then restarts on the same store with reversed CLI/environment inputs. The reports and saved declarations must stay equal, normal output must stay empty, and the two records must stay one blocked, ambiguous result.
@@ -85,10 +90,10 @@ The DB-authentication regression now constructs CLI structs, assembles them with
 Configuration tests supply values through the same lookup used by the production loader and Cloudflare credential parser. They do not call `set_var`/`remove_var`, spawn the executable, or use the operator's environment.
 The config-dump test checks that ordinary settings survive while global keys, zone tokens, passwords and URL credentials disappear; it does not pin human-readable replacement text.
 
-Run just these tests with `cargo test --lib configuration::tests` and `cargo test --bin rosddns`.
+Run just these tests with `cargo test -p rosddns --lib configuration::tests` and `cargo test -p rosddns --bin rosddns`.
 https://antoniogalanti.atlassian.net/browse/RD-21[RD-21] moved configuration checks to direct Rust calls. https://antoniogalanti.atlassian.net/browse/RD-22[RD-22] replaces the remaining reconciliation subprocess tests and the Python smoke runner with direct Rust behavior tests.
 
-Run preview's direct HTTP and storage regressions with `cargo test --test preview --test storage`. The configuration suite also checks preview's one-cycle default and explicit CLI/environment loop overrides.
+Run preview's direct HTTP and storage regressions with `cargo test -p rosddns --test preview --test storage`. The configuration suite also checks preview's one-cycle default and explicit CLI/environment loop overrides.
 
 Finite-cycle tests pass refresh requests explicitly and do not wait for the five-second polling interval. Each fixture owns its database and loopback server, so tests can run together.
 
@@ -98,11 +103,11 @@ This boundary choice follows https://antoniogalanti.atlassian.net/browse/RD-9[RD
 
 The fixtures do not establish live Cloudflare account permissions, external database user provisioning or the correctness of a deployed router's certificate setup. The existing HTTP cases do not exhaustively cover every multi-page/malformed Cloudflare response or concrete RouterOS multi-address payload. Do not infer those proofs from a green suite.
 
-RouterOS TLS regression tests use the real `ROSClient` against a shared Axum/axum-server fixture in `crates/routeros_ddns/tests/support/mod.rs`. The HTTP, startup and preview tests use the same fixture instead of parsing HTTP bytes. Each server binds an ephemeral loopback port, signals readiness and shuts down independently of the test's async runtime. TLS fixtures use HTTP/1 with connection closure so certificate changes cause a new handshake rather than reusing an existing HTTP/2 connection.
+RouterOS TLS regression tests use the real `ROSClient` against a shared Axum/axum-server fixture in `crates/rosddns/tests/support/mod.rs`. The HTTP, startup and preview tests use the same fixture instead of parsing HTTP bytes. Each server binds an ephemeral loopback port, signals readiness and shuts down independently of the test's async runtime. TLS fixtures use HTTP/1 with connection closure so certificate changes cause a new handshake rather than reusing an existing HTTP/2 connection.
 
-The PEM certificates and test-only server keys are in `crates/routeros_ddns/tests/assets/`. link:../crates/routeros_ddns/tests/assets/generate.sh[`generate.sh`] records how to regenerate them with OpenSSL; generation is not part of the test run. Valid certificates have a fixed long validity window, while the expired fixture is already expired. No fixture CA is installed in the machine's trust store. Never use these public test keys for a real service.
+The PEM certificates and test-only server keys are in `crates/rosddns/tests/assets/`. link:../crates/rosddns/tests/assets/generate.sh[`generate.sh`] records how to regenerate them with OpenSSL; generation is not part of the test run. Valid certificates have a fixed long validity window, while the expired fixture is already expired. No fixture CA is installed in the machine's trust store. Never use these public test keys for a real service.
 
-Run the targeted checks with `cargo test --test routeros_transport` and `cargo test --lib configuration::tests`. The configuration tests cover the complete transport matrix in both strict modes, merged-source conflicts, explicit false overrides and bare flags immediately before `preview`.
+Run the targeted checks with `cargo test -p rosddns --test routeros_transport` and `cargo test -p rosddns --lib configuration::tests`. The configuration tests cover the complete transport matrix in both strict modes, merged-source conflicts, explicit false overrides and bare flags immediately before `preview`.
 
 When changing one of those behaviors, add a case at the highest practical boundary that reproduces the failure: real HTTP decoding for a response-format bug, the storage API for persistence, or a complete cycle for merge/lifecycle behavior. Use a smaller helper-only test only when it exposes an otherwise hard-to-diagnose behavior.
 
@@ -113,7 +118,8 @@ Run the replacement checks without Python, a built executable, live credentials 
 
 [source,shell]
 ----
-cargo test --bin rosddns --test reconciliation --test http --test preview --test storage
+cargo test -p routeros_ddns --test reconciliation
+cargo test -p rosddns --bin rosddns --test http --test preview --test storage
 ----
 
 The table maps the removed runner's checks to their Rust coverage. Existing tests are reused rather than copied.
@@ -141,7 +147,7 @@ The table maps the removed runner's checks to their Rust coverage. Existing test
 |`fresh_and_compatible_reopen_preserve_distinct_snapshot_values` and `restart_replaces_old_cli_environment_and_annotations_using_the_same_store`.
 
 |Credential addition/removal/rotation, method changes, provider refusal without state changes, secret-free provider metadata and removal of the confirmation option
-|In `crates/routeros_ddns/tests/storage.rs`, `credential_additions_removals_and_rotations_are_accepted_without_resetting_state` and `method_changes_are_accepted_and_provider_changes_are_refused` check that credential changes are accepted, and the second test also compares all application tables after the provider refusal. `provider_name_case_and_credentials_do_not_change_provider_metadata`, `new_database_records_provider_and_method_with_empty_placeholder` and `legacy_credential_hashes_are_ignored_and_cleared` check the stored metadata; the last test also covers the preview copy of a legacy row. `preview_copies_snapshot_and_provider_without_retaining_source_connection`, `preview_credential_changes_do_not_change_original_credentials_row` and `preview_of_empty_source_does_not_initialize_schema_or_catalogs` check preview. In `crates/routeros_ddns/src/main.rs`, `credential_changes_restart_without_confirmation_and_keep_retained_state` accepts token rotation and method switches in both directions through the production preparation function, and `rotated_credential_restart_keeps_retained_values_when_first_provider_read_fails` reopens a populated database, accepts replacement credentials, and checks that the first failed provider read retains the old observation, declarations and desired values while reporting blocked. In `crates/routeros_ddns/src/configuration/tests.rs`, `removed_credential_confirmation_option_is_rejected` checks that clap rejects `--force-credentials`.
+|In `crates/rosddns/tests/storage.rs`, `credential_additions_removals_and_rotations_are_accepted_without_resetting_state` and `method_changes_are_accepted_and_provider_changes_are_refused` check that credential changes are accepted, and the second test also compares all application tables after the provider refusal. `provider_name_case_and_credentials_do_not_change_provider_metadata`, `new_database_records_provider_and_method_with_empty_placeholder` and `legacy_credential_hashes_are_ignored_and_cleared` check the stored metadata; the last test also covers the preview copy of a legacy row. `preview_copies_snapshot_and_provider_without_retaining_source_connection`, `preview_credential_changes_do_not_change_original_credentials_row` and `preview_of_empty_source_does_not_initialize_schema_or_catalogs` check preview. In `crates/rosddns/src/main.rs`, `credential_changes_restart_without_confirmation_and_keep_retained_state` accepts token rotation and method switches in both directions through the production preparation function, and `rotated_credential_restart_keeps_retained_values_when_first_provider_read_fails` reopens a populated database, accepts replacement credentials, and checks that the first failed provider read retains the old observation, declarations and desired values while reporting blocked. In `crates/rosddns/src/configuration/tests.rs`, `removed_credential_confirmation_option_is_rejected` checks that clap rejects `--force-credentials`.
 
 |Invalid provider credentials and a provider change fail before the `credentials` row changes; rejected startup makes no provider record requests
 |`refused_startup_preserves_retained_state_and_credentials_without_network_reads` calls the production preparation function with a reopened database.
@@ -168,7 +174,7 @@ The repository's `docker-compose.yml` starts SurrealDB 2.7.0 on `127.0.0.1:8000`
 [source,shell]
 ----
 docker compose up -d --wait
-sh crates/routeros_ddns/tests/assets/setup-surrealdb.sh
+sh crates/rosddns/tests/assets/setup-surrealdb.sh
 ----
 
 The setup script needs `curl` and `jq`. It creates the default namespace `ddns` and database `ddns`, plus these users:
@@ -188,12 +194,12 @@ Use `DATABASE_NAMESPACE` and `DATABASE_NAME` to test other locations. Names can 
 [source,shell]
 ----
 DATABASE_NAMESPACE=fixture-ns DATABASE_NAME=fixture-db \
-  sh crates/routeros_ddns/tests/assets/setup-surrealdb.sh
+  sh crates/rosddns/tests/assets/setup-surrealdb.sh
 ----
 
 For the application, select `--db-type external --db-endpoint ws://127.0.0.1:8000`, the desired `--db-auth-type`, and the matching `--db-user` / `--db-password`. Supply `--db-namespace` for namespace authentication, and both `--db-namespace` and `--database` for database authentication. Root authentication uses `ddns` / `ddns` when those names are omitted; pass both explicitly to select another location.
 
-Set `SURREALDB_PORT` for both Compose and the setup script if port 8000 is occupied. For example, use `SURREALDB_PORT=18080 docker compose up -d --wait` and `SURREALDB_PORT=18080 sh crates/routeros_ddns/tests/assets/setup-surrealdb.sh`; the application endpoint then becomes `ws://127.0.0.1:18080`.
+Set `SURREALDB_PORT` for both Compose and the setup script if port 8000 is occupied. For example, use `SURREALDB_PORT=18080 docker compose up -d --wait` and `SURREALDB_PORT=18080 sh crates/rosddns/tests/assets/setup-surrealdb.sh`; the application endpoint then becomes `ws://127.0.0.1:18080`.
 
 Stop the fixture with `docker compose down`. To discard all fixture data and users, use `docker compose down --volumes`; this is destructive.
 
@@ -259,7 +265,7 @@ This serves the checkout locally; it is not a deployment or hosting configuratio
 `cargo doc --no-deps --document-private-items --open` is still useful while editing an API comment. `--document-private-items` includes the merge/report helpers, parser and database serialization adapters that maintainers need to understand.
 Backlinks to guides use the `docs/generated/` layout produced by `just docs`; an API-only Cargo build neither copies that output nor renders AsciiDoc.
 
-The crate landing page links into the implementation modules. Examples of useful detailed entry points are link:generated/routeros_ddns/configuration/fn.parse_db_config.html[database option selection], link:generated/routeros_ddns/ddns/fn.merge_declarations.html[source merging], link:generated/routeros_ddns/ddns/struct.CycleReport.html#method.render[report rendering], and link:generated/routeros_ddns/db/struct.SurrealStore.html[storage].
+The crate landing page links into the implementation modules. Examples of useful detailed entry points are link:generated/rosddns_config/configuration/fn.parse_db_config.html[database option selection], link:generated/routeros_ddns/ddns/fn.merge_declarations.html[source merging], link:generated/routeros_ddns/ddns/struct.CycleReport.html#method.render[report rendering], and link:generated/routeros_ddns/db/struct.SurrealStore.html[storage].
 The executable has its own link:generated/rosddns/index.html[Rustdoc page] for startup, polling, dump redaction and output recovery.
 
 === Authoring and verification rules

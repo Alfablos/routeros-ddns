@@ -76,11 +76,11 @@
           # so the name and version come from the application package.
           releaseBuildArgs = {
             inherit src;
-            inherit (craneLib.crateNameFromCargoToml { cargoToml = ./crates/routeros_ddns/Cargo.toml; })
+            inherit (craneLib.crateNameFromCargoToml { cargoToml = ./crates/rosddns/Cargo.toml; })
               pname
               version
               ;
-            cargoExtraArgs = "--locked --package routeros_ddns";
+            cargoExtraArgs = "--locked --package rosddns";
             # The build sandbox has no system trust store; reqwest's rustls client
             # fails to build without one, so the check phase gets the nixpkgs bundle.
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
@@ -138,6 +138,7 @@
                 cargo-criterion
                 cargo-sort
                 cargo-deny
+                cargo-hack
 
                 nodejs # IDEs and Agents
                 python313 # IDEs and Agents

@@ -6,10 +6,10 @@
 mod support;
 
 use config::Config;
-use routeros_ddns::configuration;
+use rosddns_config::configuration;
 use routeros_ddns::ddns::state::RecordKey;
-use routeros_ddns::dns::CloudFlareClient;
 use routeros_ddns::provider::{Provider, ProviderError};
+use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use serde_json::{Value, json};
 use support::{Request, TestServer};
 

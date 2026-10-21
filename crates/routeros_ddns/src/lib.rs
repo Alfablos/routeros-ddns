@@ -16,8 +16,12 @@
 //! - [`ddns::state`]: declarations, desired state, observed values, and current
 //!   snapshots, including field meanings and validation limits.
 //! - [`ddns`]: controller, reader, and reporting APIs.
-//! - [`configuration`]: application configuration and declaration-source priority.
-//! - [`dns`]: DNS read-client contracts and provider implementations.
+//! - [`provider`]: the DNS provider contract that built-in and user providers implement.
+//! - [`parser`]: the declaration syntax shared by `rosddns` and annotations.
+//!
+//! This package has no built-in provider and reads no CLI flags or environment
+//! variables. Cloudflare lives in `routeros_ddns_providers`; command-line and
+//! environment parsing live in the `rosddns` executable.
 //! - [`routeros`]: RouterOS authentication, interface/address values, and reads.
 //!
 //! Generate with `just docs` inside `nix develop` to include the
@@ -27,10 +31,9 @@
 //! [documentation index](../../index.html) maps first-phase decisions to
 //! explanations; API listings alone are not a complete account of the design.
 
-pub mod configuration;
 pub mod db;
 pub mod ddns;
-mod parser;
+pub mod parser;
 pub mod provider;
 pub mod routeros;
 mod utils;
@@ -38,10 +41,4 @@ pub mod validators;
 
 pub use utils::StringMapping;
 
-pub mod dns;
-
-pub use configuration::cli::CLIConfig;
-
 pub const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";
-pub const CLOUDFLARE_AUTH_GLOBAL_API_KEY: &str = "global_api_key";
-pub const CLOUDFLARE_AUTH_API_TOKEN: &str = "api_token";
