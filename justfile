@@ -20,6 +20,9 @@ routeros_user := env('ROUTEROS_USER')
 routeros_password := env('ROUTEROS_PASSWORD')
 cloudflare_global_api_key_mapping := env('CLOUDFLARE_GLOBAL_API_KEY_MAPPING')
 cloudflare_api_token_mapping := env('CLOUDFLARE_API_TOKEN_MAPPING')
+# Provider credentials in the DNS_PROVIDER_CREDENTIALS syntax (environment only).
+cloudflare_global_credentials := "global:" + cloudflare_global_api_key_mapping
+cloudflare_token_credentials := "token:" + replace(cloudflare_api_token_mapping, ",", ",token:")
 database_endpoint := env('DATABASE_ENDPOINT')
 database_user := "root"
 database_password := "password"
@@ -55,11 +58,9 @@ run-dump:
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
   unset ROUTEROS_USER
-  unset ROUTEROS_PASSWORD
   unset ROUTEROS_ENDPOINT
   unset DATABASE_ENDPOINT
   unset DATABASE_USER
-  unset DATABASE_PASSWORD
   unset DATABASE_NAMESPACE
   unset DATABASE_NAME
   unset DATABASE_AUTH_TYPE
@@ -69,13 +70,16 @@ run-dump:
   unset CONFIG_FILE
   # unset INTERFACE_MAPPING # Keep this
 
+  # Secrets come only from the environment.
+  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
+  export ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export DATABASE_PASSWORD="{{ database_password }}"
+
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
-    --api-token-credentials {{ cloudflare_api_token_mapping }} \
+    --ros-user {{ routeros_user }} \
     --db-endpoint {{ database_endpoint }} \
     --database-auth-type {{ database_auth_type }} \
     --database-user {{ database_user }} \
-    --database-password {{ database_password }} \
     --database-namespace {{ database_namespace }} \
     --database-name {{ database_name }} \
     --log-level {{ log_level }} \
@@ -89,11 +93,9 @@ run-dump-global-api-key:
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
   unset ROUTEROS_USER
-  unset ROUTEROS_PASSWORD
   unset ROUTEROS_ENDPOINT
   unset DATABASE_ENDPOINT
   unset DATABASE_USER
-  unset DATABASE_PASSWORD
   unset DATABASE_NAMESPACE
   unset DATABASE_NAME
   unset DATABASE_AUTH_TYPE
@@ -103,14 +105,17 @@ run-dump-global-api-key:
   unset CONFIG_FILE
   # unset INTERFACE_MAPPING # Keep this
 
+  # Secrets come only from the environment.
+  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_global_credentials }}"
+  export ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export DATABASE_PASSWORD="{{ database_password }}"
+
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
+    --ros-user {{ routeros_user }} \
     --dns-provider {{ dns_provider }} \
-    --global-credentials {{ cloudflare_global_api_key_mapping }} \
     --db-endpoint {{ database_endpoint }} \
     --database-auth-type root \
     --database-user {{ database_user }} \
-    --database-password {{ database_password }} \
     --database-namespace {{ database_namespace }} \
     --database-name {{ database_name }} \
     --log-level {{ log_level }} \
@@ -125,11 +130,9 @@ run-cli:
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
   unset ROUTEROS_USER
-  unset ROUTEROS_PASSWORD
   unset ROUTEROS_ENDPOINT
   unset DATABASE_ENDPOINT
   unset DATABASE_USER
-  unset DATABASE_PASSWORD
   unset DATABASE_NAMESPACE
   unset DATABASE_NAME
   unset DATABASE_AUTH_TYPE
@@ -139,14 +142,17 @@ run-cli:
   unset CONFIG_FILE
   # unset INTERFACE_MAPPING # Keep this
 
+  # Secrets come only from the environment.
+  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
+  export ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export DATABASE_PASSWORD="{{ database_password }}"
+
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
+    --ros-user {{ routeros_user }} \
     --dns-provider {{ dns_provider }} \
-    --api-token-credentials {{ cloudflare_api_token_mapping }} \
     --db-endpoint {{ database_endpoint }} \
     --database-auth-type root \
     --database-user {{ database_user }} \
-    --database-password {{ database_password }} \
     --database-namespace {{ database_namespace }} \
     --database-name {{ database_name }} \
     --log-level {{ log_level }} \
@@ -161,11 +167,9 @@ run-cli-global-api-key:
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
   unset ROUTEROS_USER
-  unset ROUTEROS_PASSWORD
   unset ROUTEROS_ENDPOINT
   unset DATABASE_ENDPOINT
   unset DATABASE_USER
-  unset DATABASE_PASSWORD
   unset DATABASE_NAMESPACE
   unset DATABASE_NAME
   unset DATABASE_AUTH_TYPE
@@ -175,14 +179,17 @@ run-cli-global-api-key:
   unset CONFIG_FILE
   # unset INTERFACE_MAPPING # Keep this
 
+  # Secrets come only from the environment.
+  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_global_credentials }}"
+  export ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export DATABASE_PASSWORD="{{ database_password }}"
+
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
+    --ros-user {{ routeros_user }} \
     --dns-provider {{ dns_provider }} \
-    --global-credentials {{ cloudflare_global_api_key_mapping }} \
     --db-endpoint {{ database_endpoint }} \
     --database-auth-type root \
     --database-user {{ database_user }} \
-    --database-password {{ database_password }} \
     --database-namespace {{ database_namespace }} \
     --database-name {{ database_name }} \
     --log-level {{ log_level }} \
@@ -196,11 +203,9 @@ run-cli-simple:
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
   unset ROUTEROS_USER
-  unset ROUTEROS_PASSWORD
   unset ROUTEROS_ENDPOINT
   unset DATABASE_ENDPOINT
   unset DATABASE_USER
-  unset DATABASE_PASSWORD
   unset DATABASE_NAMESPACE
   unset DATABASE_NAME
   unset DATABASE_AUTH_TYPE
@@ -210,14 +215,17 @@ run-cli-simple:
   unset CONFIG_FILE
   unset INTERFACE_MAPPING
 
+  # Secrets come only from the environment.
+  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
+  export ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export DATABASE_PASSWORD="{{ database_password }}"
+
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
+    --ros-user {{ routeros_user }} \
     --dns-provider {{ dns_provider }} \
-    --api-token-credentials {{ cloudflare_api_token_mapping }} \
     --db-endpoint {{ database_endpoint }} \
     --database-auth-type root \
     --database-user {{ database_user }} \
-    --database-password {{ database_password }} \
     --database-namespace {{ database_namespace }} \
     --database-name {{ database_name }} \
     --log-level debug
@@ -228,11 +236,9 @@ run-cli-internal-noloop:
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
   unset ROUTEROS_USER
-  unset ROUTEROS_PASSWORD
   unset ROUTEROS_ENDPOINT
   unset DATABASE_ENDPOINT
   unset DATABASE_USER
-  unset DATABASE_PASSWORD
   unset DATABASE_NAMESPACE
   unset DATABASE_NAME
   unset DATABASE_AUTH_TYPE
@@ -242,10 +248,14 @@ run-cli-internal-noloop:
   unset CONFIG_FILE
   unset INTERFACE_MAPPING
 
+  # Secrets come only from the environment.
+  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
+  export ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export DATABASE_PASSWORD="{{ database_password }}"
+
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
+    --ros-user {{ routeros_user }} \
     --dns-provider {{ dns_provider }} \
-    --api-token-credentials {{ cloudflare_api_token_mapping }} \
     --log-level debug \
     --loop false
 
@@ -255,11 +265,9 @@ run-cli-internal-preview:
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
   unset ROUTEROS_USER
-  unset ROUTEROS_PASSWORD
   unset ROUTEROS_ENDPOINT
   unset DATABASE_ENDPOINT
   unset DATABASE_USER
-  unset DATABASE_PASSWORD
   unset DATABASE_NAMESPACE
   unset DATABASE_NAME
   unset DATABASE_AUTH_TYPE
@@ -269,10 +277,14 @@ run-cli-internal-preview:
   unset CONFIG_FILE
   unset INTERFACE_MAPPING
 
+  # Secrets come only from the environment.
+  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
+  export ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export DATABASE_PASSWORD="{{ database_password }}"
+
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
+    --ros-user {{ routeros_user }} \
     --dns-provider {{ dns_provider }} \
-    --api-token-credentials {{ cloudflare_api_token_mapping }} \
     --log-level debug \
     --loop false \
     preview
@@ -283,13 +295,11 @@ run-env:
 
 
 run-flake:
-    nix run -- --ros-endpoint {{ routeros_endpoint }} \
-      --ros-user {{ routeros_user }} --ros-password {{ routeros_password }} \
-      --global-credentials {{ cloudflare_global_api_key_mapping }} \
+    DNS_PROVIDER_CREDENTIALS="{{ cloudflare_global_credentials }}" nix run -- --ros-endpoint {{ routeros_endpoint }} \
+      --ros-user {{ routeros_user }} \
       --db-endpoint {{ database_endpoint }} \
       --database-auth-type root \
       --database-user {{ database_user }} \
-      --database-password {{ database_password }} \
       --database-namespace {{ database_namespace }} \
       --database-name {{ database_name }} \
       --log-level {{ log_level }} \

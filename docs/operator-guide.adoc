@@ -193,25 +193,20 @@ Correcting a rejected live cycle causes a visible recovery report even if its re
 [#cloudflare-authentication]
 == Cloudflare authentication and provider reads
 
-Choose exactly one authentication form, including across environment and CLI:
+Provider credentials are one value in the `DNS_PROVIDER_CREDENTIALS` environment variable. `rosddns` does not interpret it: the selected provider parses it. There is no command-line option for it, because every local user can read a process's command line (`/proc/<pid>/cmdline`), while the environment is readable only by the same user and root. The same rule applies to `ROUTEROS_PASSWORD` and `DATABASE_PASSWORD`.
+
+For Cloudflare the value is a comma-separated list of `METHOD:IDENTITY:SECRET` entries. Choose exactly one method:
 
 [source,shell]
 ----
-# Global key: one credential used for zone discovery and record reads
---global-api-key-credentials 'reader@example.com:REPLACE_WITH_API_KEY'
-# Environment equivalent:
-export DNS_PROVIDER_GLOBAL_API_KEY_MAPPING='reader@example.com:REPLACE_WITH_API_KEY'
+# Global key: one credential used for zone lookups and record reads
+export DNS_PROVIDER_CREDENTIALS='global:reader@example.com:REPLACE_WITH_API_KEY'
 
-# Per-zone tokens: repeat the CLI option for different zones
---api-token-credentials 'example.com:REPLACE_WITH_ZONE_TOKEN' \
---api-token-credentials 'example.net:REPLACE_WITH_OTHER_TOKEN'
-# Environment equivalent is comma-separated:
-export DNS_PROVIDER_API_TOKEN_MAPPING='example.com:REPLACE_WITH_ZONE_TOKEN,example.net:REPLACE_WITH_OTHER_TOKEN'
+# Per-zone tokens: one entry per zone
+export DNS_PROVIDER_CREDENTIALS='token:example.com:REPLACE_WITH_ZONE_TOKEN,token:example.net:REPLACE_WITH_OTHER_TOKEN'
 ----
 
-Tokens need Zone Read and DNS Read access for the corresponding actual Cloudflare zone. The zone name in the mapping is not an arbitrary subdomain label. Supply coverage for every declared domain, including names later encountered through annotations. Global key and token inputs cannot coexist: a CLI global key does not silently disable environment token mappings, nor vice versa. Clear obsolete environment authentication when switching methods.
-
-For global authentication, CLI replaces the environment global credential. For tokens, CLI replaces the environment token for a matching normalized zone while retaining other environment zones. Duplicate normalized zones within either source are rejected. Zone normalization follows DNS-name normalization. Credential values must be nonempty, without leading/trailing whitespace or extra colon components; global email is also validated. Keep placeholders out of a real run: a syntactically valid placeholder is not a working credential.
+Tokens need Zone Read and DNS Read access for the corresponding actual Cloudflare zone. The zone name in the mapping is not an arbitrary subdomain label. Supply coverage for every declared domain, including names later encountered through annotations. Global key and token entries cannot be combined in one value, a global key may appear once, and each normalized zone may appear once. The value is replaced as a whole when it changes; entries from different sources are never merged. Zone normalization follows DNS-name normalization. Credential values must be nonempty, without leading/trailing whitespace or extra colon components; global email is also validated. Keep placeholders out of a real run: a syntactically valid placeholder is not a working credential.
 
 For token authentication, each record uses the most specific configured enclosing zone (a DNS-label boundary match, not an arbitrary string suffix). A more-specific configured token is selected rather than trying all credentials until one works. If no token covers the name, the provider observation fails and that record is blocked; the other records are still read. A token that Cloudflare rejects blocks only the records of its own zone. Global-key discovery chooses the most specific accessible enclosing zone by looking up each parent name (for example `home.example.com`, then `example.com`) with `GET /zones?name=`; it never lists the zones of the account, so the application does not see zones you did not declare. Token discovery is restricted to the selected configured zone. A token that covers `example.com` must actually expose that zone; a token for some unrelated zone cannot stand in for it.
 
@@ -243,28 +238,28 @@ Login scope and selected data location are separate. A root user can sign in at 
 
 === Connection examples
 
-The following are DB option fragments to add to an otherwise configured `rosddns` command; all passwords are placeholders. They describe scope selection, not a claim that a server user already exists.
+The following are DB option fragments to add to an otherwise configured `rosddns` command. The password comes from the environment in every case (`export DATABASE_PASSWORD=REPLACE_WITH_DB_PASSWORD`). They describe scope selection, not a claim that a server user already exists.
 
 [source,shell]
 ----
 # Inferred root login; selected location ddns/ddns
 --db-endpoint wss://surreal.example.invalid:8000 \
---db-user root-reader --db-password REPLACE_WITH_DB_PASSWORD
+--db-user root-reader
 
 # Inferred namespace login; selected location operations/ddns
 --db-endpoint wss://surreal.example.invalid:8000 \
---db-user namespace-reader --db-password REPLACE_WITH_DB_PASSWORD \
+--db-user namespace-reader \
 --db-namespace operations
 
 # Inferred database login; selected location operations/account-a
 --db-endpoint wss://surreal.example.invalid:8000 \
---db-user database-reader --db-password REPLACE_WITH_DB_PASSWORD \
+--db-user database-reader \
 --db-namespace operations --database account-a
 
 # Explicit root login while selecting operations/account-a
 --db-type external --db-auth-type root \
 --db-endpoint wss://surreal.example.invalid:8000 \
---db-user root-reader --db-password REPLACE_WITH_DB_PASSWORD \
+--db-user root-reader \
 --db-namespace operations --database account-a
 ----
 
@@ -412,7 +407,7 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`INTERFACE_MAPPING` |Comma-separated mapping specifications |No declarations; separate lowest-priority source.
 |`ROUTEROS_ENDPOINT` |RouterOS server base URL |Required for a normal run; no default.
 |`ROUTEROS_USER` |Basic-auth username |`admin`.
-|`ROUTEROS_PASSWORD` |Basic-auth password |Empty string.
+|`ROUTEROS_PASSWORD` |Basic-auth password |Empty string. Read only from the environment.
 |`ROUTEROS_ALLOW_HTTP` |Boolean; permit plain HTTP |`false`; only valid with an HTTP endpoint and no TLS options.
 |`ROUTEROS_SKIP_TLS_VERIFY` |Boolean; skip certificate verification |`false`; HTTPS only, incompatible with a CA path.
 |`ROUTEROS_CA_CERT` |Path to additional PEM CA certificates |Unset; HTTPS only, incompatible with either insecure option.
@@ -420,8 +415,7 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`DNS_PROVIDER` |Provider name |Supply `cloudflare`; no implicit provider selection.
 |`DNS_ENDPOINT` |Cloudflare HTTP(S) API base URL |Cloudflare v4 URL in <<transport-security>>.
 |`ALLOW_PROVIDER_HTTP` |Boolean; permit plain HTTP to the provider API |`false`; required for an `http://` provider endpoint. Independent of `ROUTEROS_ALLOW_HTTP`.
-|`DNS_PROVIDER_GLOBAL_API_KEY_MAPPING` |`EMAIL:API_KEY` |Mutually exclusive with token inputs.
-|`DNS_PROVIDER_API_TOKEN_MAPPING` |Comma-separated `ZONE:TOKEN` |CLI overrides matching zones, not the entire map.
+|`DNS_PROVIDER_CREDENTIALS` |Provider-defined; Cloudflare: comma-separated `global:EMAIL:KEY` or `token:ZONE:TOKEN` entries |Required. Read only from the environment; parsed by the selected provider.
 |`LOG_LEVEL` |`off`, `error`, `warn`, `info`, `debug`, `trace` |INFO; debug/trace prints full reports each cycle.
 |`LOOP` |Boolean |`true`; false means one cycle.
 |`STRICT` |Boolean |`true`; controls cross-source overlap.
@@ -429,7 +423,7 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`DATABASE_TYPE` |`internal` or `external`; compatibility `internal-default` |Implicit internal; external hints change that default. `internal-default` preserves inference, unlike explicit `internal`.
 |`DATABASE_ENDPOINT` |SurrealDB WebSocket URL |Required for external connection; no endpoint default.
 |`DATABASE_USER` |External login username |Required for external authentication.
-|`DATABASE_PASSWORD` |External login password |Required for external authentication.
+|`DATABASE_PASSWORD` |External login password |Required for external authentication. Read only from the environment.
 |`DATABASE_NAMESPACE` |Explicit namespace |Login inference uses presence; selection defaults to `ddns`.
 |`DATABASE_NAME` |Explicit database name |Login inference uses presence; selection defaults to `ddns`.
 |`DATABASE_AUTH_TYPE` |`root`, `namespace`, `database` |Infer from explicit names if omitted; supplying it is an external hint.
@@ -447,7 +441,6 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |Canonical option |Value / default |Aliases and notes
 |`--routeros-endpoint` |Server base URL; no default |`--ros-endpoint`.
 |`--routeros-user` |String; `admin` |`--routeros-username`, `--ros-user`, `--ros-username`.
-|`--routeros-password` |String; empty |`--routeros-pass`, `--ros-pass`, `--ros-password`.
 |`--allow-ros-http` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. HTTP only; see <<routeros-transport-matrix>>.
 |`--skip-ros-tls-verify` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. HTTPS only, no custom CA.
 |`--ros-ca-cert` |PEM certificate path |Adds RouterOS trust roots without disabling hostname checks; HTTPS only.
@@ -455,8 +448,6 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--provider` |`cloudflare`; supply explicitly |`-p`, `--dns-provider`.
 |`--dns-endpoint` |HTTP(S) base URL |No compatibility alias.
 |`--allow-provider-http` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. Required for an `http://` provider endpoint; see <<provider-connections>>.
-|`--global-api-key-credentials` |`EMAIL:API_KEY` |`--global-api-credentials`, `--global-credentials`, `--api-key`.
-|`--api-token-credentials` |Repeatable `ZONE:TOKEN` |`--token-map`; environment map merges by zone.
 |`--interface-mapping` |Repeatable mapping value |`-m`, `--iface-mapping`, `--mapping`, `--map`.
 |`--strict` |Boolean; true |Optional value; bare flag means true. Use `--strict=false` to disable.
 |`--priority-fallback` |Boolean; true |Optional value; bare flag means true.
@@ -465,7 +456,6 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--db-type` |`internal`, `external`; compatibility `internal-default` |`--database-type`; `internal-default` keeps implicit-default external inference rather than asserting internal storage.
 |`--db-endpoint` |`ws://` or `wss://` URL |`--database-endpoint`.
 |`--db-user` |String |`--database-user`, `--db-username`, `--database-username`.
-|`--db-password` |String |`--database-passord`, `--db-pass`, `--database-password`.
 |`--db-namespace` |String |`--database-namespace`, `--ns`.
 |`--database` |String |`--db`, `--db-name`, `--database-name`, `--dbname`.
 |`--db-auth-type` |`root`, `namespace`, `database` |`--database-auth-type`, `--database-authentication-type`.

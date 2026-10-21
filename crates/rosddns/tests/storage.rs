@@ -73,13 +73,22 @@ fn state() -> CurrentState {
   )
 }
 
-// `ProviderMetadata::from_config` ignores the zone and secret inputs on purpose (the
-// provider validates them), so tests that vary them prove that credential changes are
-// accepted, not that secrets are compared.
+// `ProviderMetadata` holds only the provider name and the authentication method
+// that the provider parsed from the credentials, so tests that vary zones and
+// secrets prove that credential changes are accepted, not that secrets are compared.
 fn credentials(provider: &str, method: &str, zones: Value) -> ProviderMetadata {
+  let zones = zones.as_object().unwrap();
+  let value = match method {
+    "global_api_key" => format!("global:{}", zones["global"].as_str().unwrap()),
+    _ => zones
+      .iter()
+      .map(|(zone, token)| format!("token:{zone}:{}", token.as_str().unwrap()))
+      .collect::<Vec<_>>()
+      .join(","),
+  };
   let config = Config::builder()
     .add_source(File::from_str(
-      &json!({"dns": {"provider": provider, "auth": {"type": method, "zones": zones}}}).to_string(),
+      &json!({"dns": {"provider": provider, "credentials": value}}).to_string(),
       FileFormat::Json,
     ))
     .build()

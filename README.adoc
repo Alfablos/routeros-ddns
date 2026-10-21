@@ -22,11 +22,13 @@ RouterOS verifies HTTPS certificates by default. Plain HTTP requires `--allow-ro
 
 [source,shell]
 ----
-cargo run --package routeros_ddns --bin rosddns -- \
+# Secrets are read only from the environment, never from command-line flags.
+export ROUTEROS_PASSWORD='secret'
+export DNS_PROVIDER_CREDENTIALS='global:you@example.com:your-api-key'
+cargo run --package rosddns --bin rosddns -- \
   --routeros-endpoint https://router.example.com \
-  --routeros-user admin --routeros-password secret \
+  --routeros-user admin \
   --provider cloudflare \
-  --global-credentials "you@example.com:your-api-key" \
   --mapping "ether1:home.example.com<ttl=300;comment=home>"
 ----
 

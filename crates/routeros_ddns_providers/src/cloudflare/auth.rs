@@ -1,14 +1,8 @@
 use super::errors::{AuthError, DNSClientError, DNSProviderError};
-use config::Config;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use routeros_ddns::validators;
 use std::collections::BTreeMap;
-
-// Credentials live only in sensitive HTTP headers, never Debug or serialized state.
-pub(super) enum CloudflareAuth {
-  Global(HeaderMap),
-  Tokens(BTreeMap<String, HeaderMap>),
-}
+use std::str::FromStr;
 
 pub(super) fn invalid_auth(message: &str) -> DNSProviderError {
   DNSProviderError::AuthConfigError {
@@ -46,42 +40,81 @@ fn sensitive_header(value: &str) -> Result<HeaderValue, DNSProviderError> {
   Ok(header)
 }
 
-impl CloudflareAuth {
-  pub(super) fn from_config(config: &Config) -> Result<Self, DNSProviderError> {
-    let method = config
-      .get_string("dns.auth.type")
-      .map_err(|_| invalid_auth("Missing authentication method"))?;
-    let zones = config
-      .get::<BTreeMap<String, String>>("dns.auth.zones")
-      .map_err(|_| invalid_auth("Missing authentication mapping"))?;
-    match method.as_str() {
-      "global_api_key" => {
-        if zones.len() != 1 {
-          return Err(invalid_auth(
-            "Global API key requires one global credential mapping",
-          ));
-        }
-        let value = zones
-          .get("global")
-          .ok_or_else(|| invalid_auth("Missing global API key credential mapping"))?;
-        let (email, key) = split_credentials(value)?;
-        validators::validate_email(email)
-          .map_err(|_| invalid_auth("Invalid global API key email"))?;
-        let mut headers = HeaderMap::new();
-        headers.insert("X-Auth-Email", sensitive_header(email)?);
-        headers.insert("X-Auth-Key", sensitive_header(key)?);
-        Ok(Self::Global(headers))
+/// Cloudflare credentials, parsed from one opaque value with [`str::parse`].
+///
+/// The value is a comma-separated list of entries, each `METHOD:IDENTITY:SECRET`:
+///
+/// | Method | Example | Meaning |
+/// | --- | --- | --- |
+/// | `global` | `global:operator@example.com:KEY` | One Global API Key for the whole account. |
+/// | `token` | `token:example.com:TOKEN,token:example.net:TOKEN2` | One API token per zone, with Zone Read and DNS Read access. |
+///
+/// The two methods cannot be combined, a global key appears once, and each zone
+/// appears once. Every record uses the token of its most specific enclosing zone.
+///
+/// <div class="warning">
+///
+/// The value contains secrets. `rosddns` reads it only from the
+/// `DNS_PROVIDER_CREDENTIALS` environment variable, never from a command-line flag,
+/// because every local user can read a process's command line. The credentials
+/// are kept in sensitive HTTP headers; `Debug` shows only the method and zones,
+/// and parse errors never repeat the value.
+///
+/// </div>
+pub struct CloudflareAuth {
+  inner: Inner,
+}
+
+enum Inner {
+  Global(HeaderMap),
+  Tokens(BTreeMap<String, HeaderMap>),
+}
+
+impl std::fmt::Debug for CloudflareAuth {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match &self.inner {
+      Inner::Global(_) => f
+        .debug_struct("CloudflareAuth::Global")
+        .finish_non_exhaustive(),
+      Inner::Tokens(tokens) => f
+        .debug_struct("CloudflareAuth::Tokens")
+        .field("zones", &tokens.keys().collect::<Vec<_>>())
+        .finish_non_exhaustive(),
+    }
+  }
+}
+
+impl FromStr for CloudflareAuth {
+  type Err = DNSProviderError;
+
+  fn from_str(value: &str) -> Result<Self, Self::Err> {
+    let mut global = None;
+    let mut tokens = BTreeMap::new();
+    for entry in value.split(',').map(str::trim) {
+      if entry.is_empty() {
+        return Err(invalid_auth(
+          "Empty credential entry; expected global:EMAIL:KEY or token:ZONE:TOKEN",
+        ));
       }
-      "api_token" => {
-        if zones.is_empty() {
-          return Err(invalid_auth("At least one zone token is required"));
-        }
-        let mut tokens = BTreeMap::new();
-        for (zone, token) in zones {
-          let zone = normalize_zone(&zone)?;
-          if token.is_empty() || token.trim() != token || token.contains(':') {
-            return Err(invalid_auth("Invalid zone API token"));
+      let (method, mapping) = entry
+        .split_once(':')
+        .ok_or_else(|| invalid_auth("Credential entries must start with global: or token:"))?;
+      match method.trim() {
+        "global" => {
+          if global.is_some() {
+            return Err(invalid_auth("Only one global API key can be supplied"));
           }
+          let (email, key) = split_credentials(mapping)?;
+          validators::validate_email(email)
+            .map_err(|_| invalid_auth("Invalid global API key email"))?;
+          let mut headers = HeaderMap::new();
+          headers.insert("X-Auth-Email", sensitive_header(email)?);
+          headers.insert("X-Auth-Key", sensitive_header(key)?);
+          global = Some(headers);
+        }
+        "token" => {
+          let (zone, token) = split_credentials(mapping)?;
+          let zone = normalize_zone(zone)?;
           let mut headers = HeaderMap::new();
           headers.insert(AUTHORIZATION, sensitive_header(&format!("Bearer {token}"))?);
           if tokens.insert(zone.clone(), headers).is_some() {
@@ -91,16 +124,44 @@ impl CloudflareAuth {
             });
           }
         }
-        Ok(Self::Tokens(tokens))
+        _ => {
+          return Err(invalid_auth(
+            "Unsupported Cloudflare authentication method; use global or token",
+          ));
+        }
       }
-      _ => Err(invalid_auth("Unsupported Cloudflare authentication method")),
+    }
+    match (global, tokens.is_empty()) {
+      (Some(_), false) => Err(DNSProviderError::AuthConfigError {
+        provider: "cloudflare".into(),
+        error: AuthError::ConflictingAuthConfig(
+          "Global API keys and per-zone API tokens cannot be combined".into(),
+        ),
+      }),
+      (Some(headers), true) => Ok(Self {
+        inner: Inner::Global(headers),
+      }),
+      (None, false) => Ok(Self {
+        inner: Inner::Tokens(tokens),
+      }),
+      (None, true) => Err(invalid_auth("No Cloudflare credentials were supplied")),
+    }
+  }
+}
+
+impl CloudflareAuth {
+  /// Authentication method: `global_api_key` or `api_token`. Not secret.
+  pub fn method(&self) -> &'static str {
+    match self.inner {
+      Inner::Global(_) => "global_api_key",
+      Inner::Tokens(_) => "api_token",
     }
   }
 
   pub(super) fn for_name(&self, name: &str) -> Result<(Option<&str>, &HeaderMap), DNSClientError> {
-    match self {
-      Self::Global(headers) => Ok((None, headers)),
-      Self::Tokens(tokens) => tokens
+    match &self.inner {
+      Inner::Global(headers) => Ok((None, headers)),
+      Inner::Tokens(tokens) => tokens
         .iter()
         .filter(|(zone, _)| name_in_zone(name, zone))
         .max_by_key(|(zone, _)| zone.len())

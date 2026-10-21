@@ -3452,8 +3452,6 @@ dependencies = [
 name = "routeros_ddns_providers"
 version = "0.1.0"
 dependencies = [
- "config",
- "indexmap 2.14.2",
  "reqwest",
  "routeros_ddns",
  "serde",

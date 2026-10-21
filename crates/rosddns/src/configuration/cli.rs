@@ -1,4 +1,3 @@
-use crate::configuration::provider_input::ProviderCliAuth;
 use clap::builder::PossibleValue;
 use clap::{Args, ValueEnum};
 use clap::{Parser, Subcommand};
@@ -21,8 +20,6 @@ pub struct CLIConfig {
   /// Permit plaintext HTTP to the DNS provider API (sends provider credentials unencrypted).
   #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
   pub allow_provider_http: Option<bool>,
-  #[command(flatten)]
-  pub(crate) provider_auth: Option<ProviderCliAuth>,
   /// Log verbosity.
   #[arg(long, short = 'v', value_name = "LEVEL", alias = "verbosity")]
   pub log_level: Option<log::LevelFilter>,
@@ -111,8 +108,6 @@ pub struct DBConfig {
   pub db_auth_type: Option<String>,
   #[arg(long, visible_aliases = ["database-endpoint"])]
   pub db_endpoint: Option<String>,
-  #[arg(long, visible_aliases = ["database-passord", "db-pass", "database-password"])]
-  pub db_password: Option<String>,
   #[arg(long, visible_aliases = ["db", "db-name", "database-name", "dbname"])]
   pub database: Option<String>,
   #[arg(long, visible_aliases = ["database-namespace", "ns"])]
@@ -127,8 +122,6 @@ pub struct RouterOSCliConfig {
   pub routeros_endpoint: Option<String>,
   #[arg(long, value_name = "STRING", aliases = ["routeros-username", "ros-user", "ros-username"])]
   pub routeros_user: Option<String>,
-  #[arg(long, value_name = "STRING", aliases = ["routeros-pass", "ros-pass", "ros-password"])]
-  pub routeros_password: Option<String>,
   #[arg(long, value_name = "BOOLEAN", aliases = ["no-annotations"])]
   pub ignore_annotations: Option<bool>,
   /// Permit plaintext HTTP to RouterOS (incompatible with TLS options).
@@ -150,9 +143,6 @@ impl From<&RouterOSCliConfig> for IndexMap<String, String> {
     }
     if let Some(username) = &value.routeros_user {
       map.insert("routeros_user".into(), username.clone());
-    }
-    if let Some(password) = &value.routeros_password {
-      map.insert("routeros_password".into(), password.clone());
     }
     map
   }

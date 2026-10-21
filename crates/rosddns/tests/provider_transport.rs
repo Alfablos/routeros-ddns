@@ -52,7 +52,13 @@ fn rosddns(router: &TestServer, provider: &str, args: &[&str], env: &[(&str, &st
   if let Some(trust_store) = std::env::var_os("SSL_CERT_FILE") {
     command.env("SSL_CERT_FILE", trust_store);
   }
+  // Secrets are accepted only from the environment.
   command
+    .env("ROUTEROS_PASSWORD", ROUTER_SECRET)
+    .env(
+      "DNS_PROVIDER_CREDENTIALS",
+      format!("global:operator@example.com:{PROVIDER_SECRET}"),
+    )
     .envs(env.iter().copied())
     .args([
       "--routeros-endpoint",
@@ -60,14 +66,10 @@ fn rosddns(router: &TestServer, provider: &str, args: &[&str], env: &[(&str, &st
       "--allow-ros-http",
       "--routeros-user",
       "fixture",
-      "--routeros-password",
-      ROUTER_SECRET,
       "--provider",
       "cloudflare",
       "--dns-endpoint",
       &format!("{provider}/client/v4"),
-      "--global-api-key-credentials",
-      &format!("operator@example.com:{PROVIDER_SECRET}"),
       "--interface-mapping",
       "wan:home.example.com",
     ])
@@ -218,11 +220,9 @@ async fn library_provider_construction_refuses_http_without_permission() {
       .unwrap()
       .set_override("dns.endpoint", format!("{}/client/v4", server.base()))
       .unwrap()
-      .set_override("dns.auth.type", "global_api_key")
-      .unwrap()
       .set_override(
-        "dns.auth.zones.global",
-        format!("operator@example.com:{PROVIDER_SECRET}"),
+        "dns.credentials",
+        format!("global:operator@example.com:{PROVIDER_SECRET}"),
       )
       .unwrap();
     if let Some(permission) = permission {

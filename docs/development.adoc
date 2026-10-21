@@ -197,7 +197,7 @@ DATABASE_NAMESPACE=fixture-ns DATABASE_NAME=fixture-db \
   sh crates/rosddns/tests/assets/setup-surrealdb.sh
 ----
 
-For the application, select `--db-type external --db-endpoint ws://127.0.0.1:8000`, the desired `--db-auth-type`, and the matching `--db-user` / `--db-password`. Supply `--db-namespace` for namespace authentication, and both `--db-namespace` and `--database` for database authentication. Root authentication uses `ddns` / `ddns` when those names are omitted; pass both explicitly to select another location.
+For the application, select `--db-type external --db-endpoint ws://127.0.0.1:8000`, the desired `--db-auth-type`, the matching `--db-user`, and `DATABASE_PASSWORD` in the environment. Supply `--db-namespace` for namespace authentication, and both `--db-namespace` and `--database` for database authentication. Root authentication uses `ddns` / `ddns` when those names are omitted; pass both explicitly to select another location.
 
 Set `SURREALDB_PORT` for both Compose and the setup script if port 8000 is occupied. For example, use `SURREALDB_PORT=18080 docker compose up -d --wait` and `SURREALDB_PORT=18080 sh crates/rosddns/tests/assets/setup-surrealdb.sh`; the application endpoint then becomes `ws://127.0.0.1:18080`.
 

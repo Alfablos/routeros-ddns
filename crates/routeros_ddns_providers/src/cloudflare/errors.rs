@@ -1,8 +1,6 @@
 //! Cloudflare client, construction and authentication errors.
 
-use config::{Config, ConfigError};
 use reqwest::StatusCode;
-use reqwest::Url;
 use thiserror::Error;
 
 /// Result of a provider observation read; failure must not imply record absence.
@@ -97,43 +95,4 @@ pub enum AuthError {
     url: String,
     method: reqwest::Method,
   },
-}
-
-/// Check the plain-HTTP permission for the provider API and report whether it is used.
-///
-/// An `http://` value of `dns.endpoint` requires `provider_transport.allow_http`
-/// (`--allow-provider-http` / `ALLOW_PROVIDER_HTTP`). Without it this returns an
-/// error before client construction or any provider request. The error names the
-/// scheme and the option, never the endpoint value or credentials. An omitted
-/// endpoint selects the provider's HTTPS default. A malformed endpoint returns
-/// `false` here; client construction rejects it with its own message. The
-/// permission with an HTTPS endpoint is accepted and has no effect; a later
-/// provider transport policy will reject that combination.
-/// The executable warns once at startup when this returns `true`.
-pub fn provider_plain_http(config: &Config) -> std::result::Result<bool, ConfigError> {
-  let invalid = || {
-    ConfigError::Message(
-      "--allow-provider-http / ALLOW_PROVIDER_HTTP must be a bool (true or false)".into(),
-    )
-  };
-  let allowed = match config.get::<config::Value>("provider_transport.allow_http") {
-    Ok(value) => match value.kind {
-      config::ValueKind::Boolean(value) => value,
-      config::ValueKind::String(value) => value.parse().map_err(|_| invalid())?,
-      _ => return Err(invalid()),
-    },
-    Err(ConfigError::NotFound(_)) => false,
-    Err(_) => return Err(invalid()),
-  };
-  let plain_http = config
-    .get_string("dns.endpoint")
-    .ok()
-    .and_then(|endpoint| Url::parse(&endpoint).ok())
-    .is_some_and(|endpoint| endpoint.scheme() == "http");
-  if plain_http && !allowed {
-    return Err(ConfigError::Message(
-      "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires --allow-provider-http / ALLOW_PROVIDER_HTTP".into(),
-    ));
-  }
-  Ok(plain_http)
 }

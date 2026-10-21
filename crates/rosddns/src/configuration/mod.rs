@@ -28,8 +28,10 @@
 //!
 //! # Authentication has two owners
 //!
-//! Provider credential parsing builds the effective `dns.auth` value; the
-//! provider decides on every call whether those credentials grant access. The
+//! Provider credentials arrive as one opaque value, `DNS_PROVIDER_CREDENTIALS`,
+//! read only from the environment (stored as `dns.credentials`). `rosddns` does
+//! not interpret it: the selected provider parses it, and decides on every call
+//! whether those credentials grant access. The
 //! storage provider check compares only the provider name with the one stored
 //! with retained observations; it reads no secrets.
 //! [`parse_db_config`] instead determines the **SurrealDB** storage mode and
@@ -56,17 +58,17 @@ use routeros_ddns::ddns::state::ProviderMetadata;
 use routeros_ddns::ddns::{CycleOptions, OverlapPolicy};
 use routeros_ddns::ddns::{Interface, Subdomain};
 use routeros_ddns::routeros::{ROSAuth, ROSTransport};
-use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use routeros_ddns_providers::cloudflare::DNSProviderError;
+use routeros_ddns_providers::cloudflare::{CloudFlareClient, CloudflareAuth};
 use secrecy::SecretString;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::PathBuf;
 use surrealdb::opt::auth::{Database, Namespace, Root};
+use url::Url;
 
 pub mod cli;
-pub mod provider_input;
 
 #[cfg(test)]
 mod tests;
@@ -80,9 +82,9 @@ type SourceMappings = HashMap<Source, HashMap<Interface, Vec<Subdomain>>>;
 
 /// Assemble ordinary configuration and retain each startup declaration source.
 ///
-/// CLI values override environment values only when supplied. Provider auth has
-/// its own merge rules (for example, CLI tokens override matching environment
-/// zones); unsupported providers and invalid source mappings return errors.
+/// CLI values override environment values only when supplied. Provider
+/// credentials and passwords come only from the environment. Unsupported
+/// providers, malformed credentials and invalid source mappings return errors.
 /// [`check_config`] checks required tables, the effective RouterOS transport and
 /// the provider plain-HTTP permission.
 ///
@@ -115,19 +117,27 @@ fn parse_with_env(
     .add_source(env_config)
     .add_source(cli_config)
     .build()?;
-  let auth_data = match config.get_string("dns.provider")?.as_str() {
-    "cloudflare" => provider_input::cloudflare_auth(Some(cli), env)
-      .map_err(|error| ConfigError::Message(error.to_string()))?,
-    provider => {
-      return Err(ConfigError::Message(format!(
-        "Unsupported provider: {provider}"
-      )));
+  // Secrets come only from the environment: a process command line is readable
+  // by every local user. The value is opaque here; the selected provider parses it.
+  let credentials = match env("DNS_PROVIDER_CREDENTIALS") {
+    Ok(value) => value,
+    Err(std::env::VarError::NotPresent) => {
+      return Err(ConfigError::Message(
+        "DNS_PROVIDER_CREDENTIALS is required; it holds the provider credentials".into(),
+      ));
+    }
+    Err(_) => {
+      return Err(ConfigError::Message(
+        "DNS_PROVIDER_CREDENTIALS is not valid Unicode".into(),
+      ));
     }
   };
   let config = Config::builder()
     .add_source(config)
-    .set_override("dns.auth", auth_data)?
+    .set_override("dns.credentials", credentials)?
     .build()?;
+  // Parse once now so that malformed credentials fail before anything else runs.
+  provider_auth_method(&config)?;
   check_config(&config)?;
   Ok((
     config,
@@ -203,7 +213,6 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
     )?
     .set_override_option("database.user", cli.db_config.db_user.clone())?
     .set_override_option("database.endpoint", cli.db_config.db_endpoint.clone())?
-    .set_override_option("database.password", cli.db_config.db_password.clone())?
     .set_override_option("database.namespace", cli.db_config.db_namespace.clone())?
     .set_override_option("database.name", cli.db_config.database.clone())?
     .set_override_option("database.auth_type", cli.db_config.db_auth_type.clone())?;
@@ -469,9 +478,8 @@ pub fn check_config(config: &Config) -> Result<()> {
     return Err(ConfigError::NotFound("routeros_authentication".to_string()));
   }
 
-  if config.get_table("dns.auth").is_err() {
-    log::error!("Unable to get table for dns.auth");
-    return Err(ConfigError::NotFound("dns.auth".to_string()));
+  if config.get_string("dns.credentials").is_err() {
+    return Err(ConfigError::NotFound("dns.credentials".to_string()));
   }
 
   ros_transport(config)?;
@@ -672,37 +680,73 @@ pub fn database_options(config: &HashMap<String, String>) -> Result<DatabaseOpti
   }
 }
 
-/// Provider name and auth method of the effective DNS configuration.
+/// Provider name and authentication method of the effective DNS configuration.
 ///
-/// Input is the already merged `dns` configuration. The provider name is
-/// lowercased. Secrets and zones are not read here: [`provider_from_config`]
-/// validates them before startup calls this. A missing provider or method, or an
-/// unknown method, yields a generic error that never repeats the input, because
-/// malformed authentication can contain secrets.
+/// The provider name is lowercased. The method comes from the provider's own
+/// parsing of the credentials (Cloudflare: `global_api_key` or `api_token`); no
+/// secret leaves this function, and errors never repeat the input.
 pub fn provider_metadata(config: &Config) -> Result<ProviderMetadata> {
-  let invalid =
-    || ConfigError::Message("Invalid effective DNS authentication configuration".into());
-  let provider = config.get_string("dns.provider").map_err(|_| invalid())?;
-  let method = config.get_string("dns.auth.type").map_err(|_| invalid())?;
-  match method.as_str() {
-    "global_api_key" | "api_token" => Ok(ProviderMetadata::new(provider, method)),
-    _ => Err(invalid()),
+  let provider = config
+    .get_string("dns.provider")
+    .map_err(|_| ConfigError::Message("No DNS provider was specified".into()))?;
+  Ok(ProviderMetadata::new(
+    provider,
+    provider_auth_method(config)?,
+  ))
+}
+
+/// Parse `dns.credentials` with the selected provider and return its method name.
+fn provider_auth_method(config: &Config) -> Result<&'static str> {
+  let credentials = config
+    .get_string("dns.credentials")
+    .map_err(|_| ConfigError::NotFound("dns.credentials".into()))?;
+  match selected_provider(config)? {
+    DNSProvider::CloudFlare => credentials
+      .parse::<CloudflareAuth>()
+      .map(|auth| auth.method())
+      .map_err(|error| ConfigError::Message(error.to_string())),
   }
+}
+
+fn selected_provider(config: &Config) -> Result<DNSProvider> {
+  let name = config
+    .get_string("dns.provider")
+    .map_err(|_| ConfigError::Message("No DNS provider was specified".into()))?;
+  DNSProvider::try_from(name).map_err(|error| ConfigError::Message(error.to_string()))
 }
 
 /// Constructs the configured read client without discovering zones or reading DNS.
 ///
-/// Only Cloudflare is supported. Configuration/authentication/HTTP-client setup
-/// failures stop startup; zone visibility and record-read failures occur during polling.
+/// The selected provider parses the opaque `DNS_PROVIDER_CREDENTIALS` value
+/// (`dns.credentials`) itself; `rosddns` never interprets it. Only Cloudflare is
+/// supported. Configuration, authentication and HTTP-client setup failures stop
+/// startup; zone visibility and record-read failures occur during polling.
 pub async fn provider_from_config(
   config: &Config,
 ) -> std::result::Result<CloudFlareClient, DNSProviderError> {
   let dns_provider = config
     .get::<DNSProvider>("dns.provider")
     .map_err(|_| DNSProviderError::NoProviderSpecified)?;
-
+  let invalid = |message: String| DNSProviderError::NotEnoughData(message);
   match dns_provider {
-    DNSProvider::CloudFlare => CloudFlareClient::from_config(config),
+    DNSProvider::CloudFlare => {
+      let auth = config
+        .get_string("dns.credentials")
+        .map_err(|_| invalid("DNS_PROVIDER_CREDENTIALS is required".into()))?
+        .parse::<CloudflareAuth>()?;
+      let endpoint = match config.get_string("dns.endpoint") {
+        Ok(endpoint) => Some(endpoint),
+        Err(ConfigError::NotFound(_)) => None,
+        Err(_) => return Err(invalid("dns.endpoint must be an HTTP(S) base URL".into())),
+      };
+      let allow_http = optional_bool(
+        config,
+        "provider_transport.allow_http",
+        "--allow-provider-http / ALLOW_PROVIDER_HTTP",
+      )
+      .map_err(|error| invalid(error.to_string()))?;
+      CloudFlareClient::new(auth, endpoint.as_deref(), allow_http)
+    }
   }
 }
 
@@ -717,8 +761,32 @@ pub async fn provider_from_config(
 /// permission with an HTTPS endpoint is accepted and has no effect; a later
 /// provider transport policy will reject that combination.
 /// The executable warns once at startup when this returns `true`.
-pub fn provider_plain_http(config: &Config) -> Result<bool> {
-  routeros_ddns_providers::cloudflare::provider_plain_http(config)
+pub fn provider_plain_http(config: &Config) -> std::result::Result<bool, ConfigError> {
+  let invalid = || {
+    ConfigError::Message(
+      "--allow-provider-http / ALLOW_PROVIDER_HTTP must be a bool (true or false)".into(),
+    )
+  };
+  let allowed = match config.get::<config::Value>("provider_transport.allow_http") {
+    Ok(value) => match value.kind {
+      config::ValueKind::Boolean(value) => value,
+      config::ValueKind::String(value) => value.parse().map_err(|_| invalid())?,
+      _ => return Err(invalid()),
+    },
+    Err(ConfigError::NotFound(_)) => false,
+    Err(_) => return Err(invalid()),
+  };
+  let plain_http = config
+    .get_string("dns.endpoint")
+    .ok()
+    .and_then(|endpoint| Url::parse(&endpoint).ok())
+    .is_some_and(|endpoint| endpoint.scheme() == "http");
+  if plain_http && !allowed {
+    return Err(ConfigError::Message(
+      "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires --allow-provider-http / ALLOW_PROVIDER_HTTP".into(),
+    ));
+  }
+  Ok(plain_http)
 }
 
 /// Infer the most specific external login scope from explicitly supplied names.

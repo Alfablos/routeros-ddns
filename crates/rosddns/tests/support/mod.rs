@@ -243,3 +243,19 @@ impl Drop for TestServer {
     }
   }
 }
+
+/// Cloudflare credentials in the `DNS_PROVIDER_CREDENTIALS` syntax, from the old
+/// `method` + `zones` shape used by these fixtures: `global_api_key` with
+/// `{"global": "EMAIL:KEY"}`, or `api_token` with `{"zone": "TOKEN", ...}`.
+pub fn cloudflare_credentials(method: &str, zones: &Value) -> String {
+  let zones = zones.as_object().expect("credential zones are an object");
+  match method {
+    "global_api_key" => format!("global:{}", zones["global"].as_str().unwrap()),
+    "api_token" => zones
+      .iter()
+      .map(|(zone, token)| format!("token:{zone}:{}", token.as_str().unwrap()))
+      .collect::<Vec<_>>()
+      .join(","),
+    other => panic!("unknown Cloudflare method {other}"),
+  }
+}

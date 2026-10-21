@@ -206,6 +206,7 @@ fn redact_config(value: &mut serde_json::Value) {
           || key.contains("secret")
           || key == "key"
           || key == "zones"
+          || key.contains("credential")
         {
           *value = serde_json::Value::String("[REDACTED]".into());
         } else if key.contains("endpoint") {
@@ -250,7 +251,7 @@ mod tests {
             "dns": {
               "provider": "cloudflare",
               "endpoint": "https://api.example.com/client/v4",
-              "auth": {"type": method, "zones": credentials}
+              "credentials": support::cloudflare_credentials(method, &credentials)
             },
             "routeros_authentication": {
               "routeros_user": "operator",
@@ -294,7 +295,7 @@ mod tests {
       }
       let redacted: Value = serde_json::from_str(&output).unwrap();
       assert_eq!(redacted["dns"]["provider"], "cloudflare");
-      assert_eq!(redacted["dns"]["auth"]["type"], method);
+      assert_eq!(redacted["dns"]["credentials"], "[REDACTED]");
       assert_eq!(
         redacted["dns"]["endpoint"],
         "https://api.example.com/client/v4"
@@ -324,7 +325,7 @@ mod tests {
           "dns": {
             "provider": "cloudflare",
             "endpoint": format!("{endpoint}/client/v4"),
-            "auth": {"type": method, "zones": zones}
+            "credentials": support::cloudflare_credentials(method, &zones)
           },
           "provider_transport": {"allow_http": true},
           "strict": true,
@@ -469,10 +470,11 @@ mod tests {
             "dns": {
               "provider": "cloudflare",
               "endpoint": format!("{}/client/v4", endpoint.base()),
-              "auth": {"type": "global_api_key", "zones": {"global": "operator@example.com:provider-secret"}}
+              "credentials": "global:operator@example.com:provider-secret"
             },
             "provider_transport": permission
-          }).to_string(),
+          })
+          .to_string(),
           config::FileFormat::Json,
         ))
         .build()

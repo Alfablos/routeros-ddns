@@ -14,7 +14,6 @@ use super::api::{CFRecordResponse, CFResponse, CFZone};
 use super::auth::CloudflareAuth;
 use super::errors::{DNSClientError, DNSProviderError, Result};
 use super::{CLOUDFLARE_BASEURL, CLOUDFLARE_DEFAULT_TTL};
-use config::{Config, ConfigError};
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Method, Url};
 use routeros_ddns::ddns::state::RecordKey;
@@ -36,30 +35,29 @@ pub struct CloudFlareClient {
 }
 
 impl CloudFlareClient {
-  /// Validates auth and endpoint locally, without network discovery.
+  /// Build the client locally, without network discovery.
   ///
-  /// The endpoint defaults to Cloudflare's API base. HTTP(S) with a host is accepted;
-  /// URL credentials, query and fragment are rejected. A custom path is preserved.
+  /// `endpoint` defaults to Cloudflare's API base; a custom HTTP(S) base URL with a
+  /// host is accepted for controlled fixtures, and its path is preserved. URL
+  /// credentials, query and fragment are rejected. Endpoint validation is not a
+  /// host allowlist: a custom endpoint receives the credentials.
+  ///
+  /// <div class="warning">
+  ///
+  /// An `http://` endpoint sends the credentials without encryption. It is refused
+  /// unless `allow_http` is true; `rosddns` sets it from `--allow-provider-http`.
+  ///
+  /// </div>
+  ///
   /// Redirects are disabled and each request has a 30-second timeout. There is no
-  /// dedicated retry/backoff/rate limiter or special 429 handling; polling owns the
-  /// next attempt. Endpoint validation is not a host allowlist. An HTTP endpoint
-  /// requires the explicit permission checked by [`super::errors::provider_plain_http`].
-  ///
-  /// Temporary: reads the merged `rosddns` configuration until RD-61 replaces it
-  /// with a typed constructor.
-  pub fn from_config(config: &Config) -> std::result::Result<Self, DNSProviderError> {
-    let auth = CloudflareAuth::from_config(config)?;
-    let endpoint = match config.get_string("dns.endpoint") {
-      Ok(endpoint) => endpoint,
-      Err(ConfigError::NotFound(_)) => CLOUDFLARE_BASEURL.into(),
-      Err(_) => {
-        return Err(Self::build_error(
-          "dns.endpoint must be an HTTP(S) base URL",
-        ));
-      }
-    };
-    let endpoint =
-      Url::parse(&endpoint).map_err(|_| Self::build_error("Invalid dns.endpoint URL"))?;
+  /// retry, backoff or rate limiter yet (RD-67); polling owns the next attempt.
+  pub fn new(
+    auth: CloudflareAuth,
+    endpoint: Option<&str>,
+    allow_http: bool,
+  ) -> std::result::Result<Self, DNSProviderError> {
+    let endpoint = Url::parse(endpoint.unwrap_or(CLOUDFLARE_BASEURL))
+      .map_err(|_| Self::build_error("Invalid dns.endpoint URL"))?;
     if !matches!(endpoint.scheme(), "https" | "http")
       || endpoint.host_str().is_none()
       || !endpoint.username().is_empty()
@@ -72,12 +70,11 @@ impl CloudFlareClient {
       ));
     }
     // Refuse plain HTTP before this client can send credentials.
-    super::errors::provider_plain_http(config).map_err(|error| {
-      DNSProviderError::ClientBuildError {
-        provider: "cloudflare".into(),
-        error: DNSClientError::ParseError(error.to_string()),
-      }
-    })?;
+    if endpoint.scheme() == "http" && !allow_http {
+      return Err(Self::build_error(
+        "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires --allow-provider-http / ALLOW_PROVIDER_HTTP",
+      ));
+    }
     let base = format!("{}/", endpoint.as_str().trim_end_matches('/'));
     let zones_url = Url::parse(&base)
       .and_then(|url| url.join("zones"))

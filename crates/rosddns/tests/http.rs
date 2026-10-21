@@ -113,7 +113,7 @@ impl Endpoint {
           "dns": {
             "provider": "cloudflare",
             "endpoint": format!("{}/client/v4", self.server.base()),
-            "auth": {"type": method, "zones": {zone: credential}}
+            "credentials": support::cloudflare_credentials(method, &json!({zone: credential}))
           },
           "provider_transport": {"allow_http": true}
         })

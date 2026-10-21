@@ -1,7 +1,6 @@
 use super::*;
 use crate::configuration::cli::RouterOSCliConfig;
 use crate::configuration::cli::{DBConfig, DBLocation};
-use crate::configuration::provider_input::ProviderCliAuth;
 use routeros_ddns::ddns::state::Declaration;
 use secrecy::ExposeSecret;
 use std::env::VarError;
@@ -11,7 +10,6 @@ fn cli() -> CLIConfig {
     ros_config: RouterOSCliConfig {
       routeros_endpoint: None,
       routeros_user: None,
-      routeros_password: None,
       ignore_annotations: None,
       allow_ros_http: None,
       skip_ros_tls_verify: None,
@@ -20,7 +18,6 @@ fn cli() -> CLIConfig {
     provider: None,
     dns_endpoint: None,
     allow_provider_http: None,
-    provider_auth: None,
     log_level: None,
     interface_mapping: Vec::new(),
     strict: None,
@@ -30,7 +27,6 @@ fn cli() -> CLIConfig {
       db_user: None,
       db_auth_type: None,
       db_endpoint: None,
-      db_password: None,
       database: None,
       db_namespace: None,
     },
@@ -42,10 +38,6 @@ fn cli() -> CLIConfig {
 fn authenticated_cli() -> CLIConfig {
   let mut cli = cli();
   cli.provider = Some("cloudflare".into());
-  cli.provider_auth = Some(ProviderCliAuth {
-    global_api_key_credentials: Some("operator@example.com:cli-key".into()),
-    api_token_credentials: Vec::new(),
-  });
   cli
 }
 
@@ -58,6 +50,9 @@ fn environment<'a>(
       .find(|(name, _)| *name == key)
       .map(|(_, value)| (*value).to_owned())
       .or_else(|| (key == "ROUTEROS_ENDPOINT").then(|| "https://router.example.com".into()))
+      .or_else(|| {
+        (key == "DNS_PROVIDER_CREDENTIALS").then(|| "global:operator@example.com:env-key".into())
+      })
       .ok_or(VarError::NotPresent)
   }
 }
@@ -525,8 +520,8 @@ fn omitted_cli_values_preserve_environment_and_explicit_values_override_it() {
   let values = [
     ("DNS_PROVIDER", "cloudflare"),
     (
-      "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
-      "operator@example.com:env-key",
+      "DNS_PROVIDER_CREDENTIALS",
+      "global:operator@example.com:env-key",
     ),
     ("DNS_ENDPOINT", "https://env.example.com/api"),
     ("ROUTEROS_ENDPOINT", "https://router.example.com/rest"),
@@ -557,7 +552,6 @@ fn omitted_cli_values_preserve_environment_and_explicit_values_override_it() {
 
   cli.dns_endpoint = Some("https://cli.example.com/api".into());
   cli.ros_config.routeros_user = Some("cli-user".into());
-  cli.ros_config.routeros_password = Some(String::new());
   cli.log_level = Some(log::LevelFilter::Warn);
   let (overridden, _) = parse_with_env(&cli, &environment(&values)).unwrap();
   assert_eq!(
@@ -574,7 +568,7 @@ fn omitted_cli_values_preserve_environment_and_explicit_values_override_it() {
     overridden
       .get_string("routeros_authentication.routeros_password")
       .unwrap(),
-    ""
+    "environment-password"
   );
   assert_eq!(
     overridden
@@ -720,166 +714,99 @@ fn declarations_keep_source_and_omission_until_runtime_merging() {
 }
 
 #[test]
-fn global_credentials_use_cli_override_or_environment_when_omitted() {
-  let values = [(
-    "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
-    "environment@example.com:env-key",
-  )];
-  let mut cli = authenticated_cli();
-  let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
-  assert_eq!(
-    config.get_string("dns.auth.type").unwrap(),
-    "global_api_key"
-  );
-  assert_eq!(
-    config
-      .get::<HashMap<String, String>>("dns.auth.zones")
-      .unwrap(),
-    HashMap::from([("global".into(), "operator@example.com:cli-key".into())])
-  );
-  cli.provider_auth = None;
-  let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
-  assert_eq!(
-    config
-      .get::<HashMap<String, String>>("dns.auth.zones")
-      .unwrap(),
-    HashMap::from([("global".into(), "environment@example.com:env-key".into())])
-  );
+fn provider_credentials_come_from_one_environment_value_parsed_by_the_provider() {
+  let cli = authenticated_cli();
+  for (credentials, method) in [
+    ("global:operator@example.com:env-key", "global_api_key"),
+    (
+      "token:EXAMPLE.COM.:first-token, token:example.net:second-token",
+      "api_token",
+    ),
+  ] {
+    let (config, _) = parse_with_env(
+      &cli,
+      &environment(&[("DNS_PROVIDER_CREDENTIALS", credentials)]),
+    )
+    .unwrap();
+    // rosddns keeps the value opaque; only the provider interprets it.
+    assert_eq!(config.get_string("dns.credentials").unwrap(), credentials);
+    assert_eq!(provider_metadata(&config).unwrap().method(), method);
+  }
 }
 
 #[test]
-fn token_credentials_merge_normalized_zones_with_cli_priority() {
-  let mut cli = authenticated_cli();
-  cli.provider_auth = Some(ProviderCliAuth {
-    global_api_key_credentials: None,
-    api_token_credentials: vec![
-      "EXAMPLE.COM.:cli-token".into(),
-      "cli.example.net:other-cli-token".into(),
-    ],
+fn credential_entries_cannot_mix_methods_repeat_zones_or_repeat_global_keys() {
+  for (credentials, subjects) in [
+    (
+      "global:operator@example.com:private-global,token:example.com:private-token",
+      &["global", "token"][..],
+    ),
+    (
+      "token:example.com:first-token,token:EXAMPLE.COM.:second-token",
+      &["example.com"][..],
+    ),
+    (
+      "global:one@example.com:private-one,global:two@example.com:private-two",
+      &["global"][..],
+    ),
+  ] {
+    assert_message(
+      parse_with_env(
+        &authenticated_cli(),
+        &environment(&[("DNS_PROVIDER_CREDENTIALS", credentials)]),
+      ),
+      subjects,
+    );
+  }
+}
+
+#[test]
+fn missing_and_malformed_credentials_return_safe_errors() {
+  let missing = parse_with_env(&authenticated_cli(), &|key| match key {
+    "ROUTEROS_ENDPOINT" => Ok("https://router.example.com".into()),
+    _ => Err(VarError::NotPresent),
   });
-  let (config, _) = parse_with_env(
-    &cli,
-    &environment(&[(
-      "DNS_PROVIDER_API_TOKEN_MAPPING",
-      "example.com:env-token,env.example.net:retained-token",
-    )]),
-  )
-  .unwrap();
-  assert_eq!(config.get_string("dns.auth.type").unwrap(), "api_token");
-  assert_eq!(
-    config
-      .get::<HashMap<String, String>>("dns.auth.zones")
-      .unwrap(),
-    HashMap::from([
-      ("example.com".into(), "cli-token".into()),
-      ("cli.example.net".into(), "other-cli-token".into()),
-      ("env.example.net".into(), "retained-token".into()),
-    ])
-  );
-}
-
-#[test]
-fn authentication_modes_conflict_within_and_across_sources() {
-  for (cli_global, cli_token, env_global, env_token) in [
-    (true, true, false, false),
-    (false, false, true, true),
-    (true, false, false, true),
-    (false, true, true, false),
+  assert_message(missing, &["dns_provider_credentials"]);
+  for value in [
+    "global:invalid-email:secret-never-print",
+    "global:operator@example.com:",
+    "token:example.com:secret-never-print:extra",
+    "token:bad zone:secret-never-print",
+    "basic:user:secret-never-print",
+    "secret-never-print",
+    "",
   ] {
-    let mut cli = authenticated_cli();
-    cli.provider_auth = Some(ProviderCliAuth {
-      global_api_key_credentials: cli_global.then(|| "operator@example.com:private-global".into()),
-      api_token_credentials: if cli_token {
-        vec!["example.com:private-token".into()]
-      } else {
-        Vec::new()
-      },
-    });
-    let mut values = Vec::new();
-    if env_global {
-      values.push((
-        "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
-        "operator@example.com:private-global",
-      ));
-    }
-    if env_token {
-      values.push((
-        "DNS_PROVIDER_API_TOKEN_MAPPING",
-        "example.com:private-token",
-      ));
-    }
-    assert_message(
-      parse_with_env(&cli, &environment(&values)),
-      &["global", "token"],
-    );
-  }
-}
-
-#[test]
-fn duplicate_token_zones_within_either_source_are_rejected() {
-  for environment_source in [false, true] {
-    let mut cli = authenticated_cli();
-    cli.provider_auth = Some(ProviderCliAuth {
-      global_api_key_credentials: None,
-      api_token_credentials: if environment_source {
-        Vec::new()
-      } else {
-        vec![
-          "example.com:first-token".into(),
-          "EXAMPLE.COM.:second-token".into(),
-        ]
-      },
-    });
-    let values = if environment_source {
-      vec![(
-        "DNS_PROVIDER_API_TOKEN_MAPPING",
-        "example.com:first-token,EXAMPLE.COM.:second-token",
-      )]
-    } else {
-      Vec::new()
-    };
-    assert_message(
-      parse_with_env(&cli, &environment(&values)),
-      &["example.com"],
-    );
-  }
-}
-
-#[test]
-fn missing_and_malformed_authentication_return_safe_errors() {
-  let mut cli = authenticated_cli();
-  cli.provider_auth = None;
-  assert_message(
-    parse_with_env(&cli, &environment(&[])),
-    &["cloudflare", "auth"],
-  );
-  for (key, value) in [
-    (
-      "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
-      "invalid-email:secret-never-print",
-    ),
-    (
-      "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
-      "operator@example.com:",
-    ),
-    (
-      "DNS_PROVIDER_API_TOKEN_MAPPING",
-      "example.com:secret-never-print:extra",
-    ),
-    (
-      "DNS_PROVIDER_API_TOKEN_MAPPING",
-      "bad zone:secret-never-print",
-    ),
-    ("DNS_PROVIDER_API_TOKEN_MAPPING", ""),
-  ] {
-    let error = parse_with_env(&cli, &environment(&[(key, value)]))
-      .unwrap_err()
-      .to_string();
+    let error = parse_with_env(
+      &authenticated_cli(),
+      &environment(&[("DNS_PROVIDER_CREDENTIALS", value)]),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(error.to_lowercase().contains("auth"), "{error}");
     assert!(
       !error.contains("secret-never-print"),
       "credential exposed: {error}"
     );
+  }
+}
+
+#[test]
+fn command_line_flags_that_carried_secrets_are_rejected() {
+  use clap::Parser;
+
+  // A process command line is readable by every local user; secrets come only
+  // from environment variables.
+  for flag in [
+    "--routeros-password",
+    "--db-password",
+    "--global-api-key-credentials",
+    "--api-token-credentials",
+  ] {
+    let args = ["rosddns", flag, "never-accepted"];
+    let Err(error) = CLIConfig::try_parse_from(args) else {
+      panic!("clap accepted {flag}");
+    };
+    assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
   }
 }
 
@@ -937,8 +864,7 @@ fn invalid_unicode_is_rejected_for_mappings_booleans_and_credentials() {
     "ROUTEROS_SKIP_TLS_VERIFY",
     "ROUTEROS_CA_CERT",
     "ALLOW_PROVIDER_HTTP",
-    "DNS_PROVIDER_GLOBAL_API_KEY_MAPPING",
-    "DNS_PROVIDER_API_TOKEN_MAPPING",
+    "DNS_PROVIDER_CREDENTIALS",
   ] {
     let result = parse_with_env(&authenticated_cli(), &|name| {
       if name == key {
@@ -949,14 +875,7 @@ fn invalid_unicode_is_rejected_for_mappings_booleans_and_credentials() {
         Err(VarError::NotPresent)
       }
     });
-    assert_message(
-      result,
-      if key.starts_with("DNS_PROVIDER") {
-        &["credentials", "utf-8"]
-      } else {
-        &["unicode"]
-      },
-    );
+    assert_message(result, &["unicode"]);
   }
 }
 
@@ -1021,7 +940,8 @@ fn explicit_memory_rejects_each_external_hint_from_either_source() {
     match key {
       "DATABASE_ENDPOINT" => cli.db_config.db_endpoint = Some(value.into()),
       "DATABASE_USER" => cli.db_config.db_user = Some(value.into()),
-      "DATABASE_PASSWORD" => cli.db_config.db_password = Some(value.into()),
+      // The password has no command-line option: secrets come only from the environment.
+      "DATABASE_PASSWORD" => continue,
       "DATABASE_NAME" => cli.db_config.database = Some(value.into()),
       "DATABASE_NAMESPACE" => cli.db_config.db_namespace = Some(value.into()),
       "DATABASE_AUTH_TYPE" => cli.db_config.db_auth_type = Some(value.into()),

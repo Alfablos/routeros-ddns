@@ -83,7 +83,7 @@ async fn provider(server: &TestServer, method: &str, zones: Value) -> CloudFlare
         "dns": {
           "provider": "cloudflare",
           "endpoint": format!("{}/client/v4", server.base()),
-          "auth": {"type": method, "zones": zones}
+          "credentials": support::cloudflare_credentials(method, &zones)
         },
         "provider_transport": {"allow_http": true}
       })
@@ -196,4 +196,39 @@ async fn cloudflare_ttl_rules_are_checked_by_the_provider() {
   }
   assert_eq!(provider.default_ttl(), Some(1));
   assert!(server.requests().is_empty());
+}
+
+/// The parsed credentials never show their secrets, and parse errors never repeat them.
+#[test]
+fn parsed_credentials_hide_secrets_in_debug_and_errors() {
+  use routeros_ddns_providers::cloudflare::CloudflareAuth;
+
+  let global: CloudflareAuth = format!("global:operator@example.com:{GLOBAL_KEY}")
+    .parse()
+    .unwrap();
+  assert_eq!(global.method(), "global_api_key");
+  let tokens: CloudflareAuth =
+    format!("token:one.example:{GOOD_TOKEN},token:TWO.example.:{REVOKED_TOKEN}")
+      .parse()
+      .unwrap();
+  assert_eq!(tokens.method(), "api_token");
+  for text in [format!("{global:?}"), format!("{tokens:?}")] {
+    for secret in [
+      GLOBAL_KEY,
+      GOOD_TOKEN,
+      REVOKED_TOKEN,
+      "operator@example.com",
+    ] {
+      assert!(!text.contains(secret), "Debug exposed {secret}: {text}");
+    }
+  }
+  assert!(format!("{tokens:?}").contains("two.example"));
+  let error = format!("token:bad zone:{GOOD_TOKEN}")
+    .parse::<CloudflareAuth>()
+    .unwrap_err()
+    .to_string();
+  assert!(
+    !error.contains(GOOD_TOKEN),
+    "error exposed the token: {error}"
+  );
 }
