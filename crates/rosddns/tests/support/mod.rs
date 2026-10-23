@@ -77,6 +77,7 @@ impl Certificate {
   }
 
   async fn tls_config(self) -> RustlsConfig {
+    routeros_ddns::transport::install_crypto_provider();
     let (cert, key) = self.pem();
     let loaded = RustlsConfig::from_pem(cert, key).await.unwrap();
     let mut config = loaded.get_inner().as_ref().clone();

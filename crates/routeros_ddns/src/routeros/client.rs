@@ -54,6 +54,7 @@ impl ROSClient {
     auth_header.set_sensitive(true);
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, auth_header);
+    crate::transport::install_crypto_provider();
     let builder = HttpClient::builder()
       .default_headers(headers)
       .timeout(Duration::from_secs(30));

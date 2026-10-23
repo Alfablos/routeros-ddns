@@ -64,6 +64,19 @@ pub enum TransportError {
   CaInvalid,
 }
 
+/// Make aws-lc-rs the TLS cryptography for this process, once.
+///
+/// rustls normally picks its cryptography from its enabled features. This
+/// workspace links two: our HTTP clients use aws-lc-rs, and the embedded
+/// SurrealDB 3 engine brings `ring` through its object-store dependency. With
+/// both present, rustls refuses to choose and the first TLS client panics.
+/// Our clients call this before they build their connection; a provider that
+/// builds its own rustls client should call it too. Later calls, and calls after
+/// another default was installed, change nothing.
+pub fn install_crypto_provider() {
+  let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 impl TransportPolicy {
   /// Check that this policy may be used with `endpoint` (the matrix above).
   pub fn validate_endpoint(&self, endpoint: &Url) -> Result<(), TransportError> {

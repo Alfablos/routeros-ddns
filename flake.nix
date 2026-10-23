@@ -126,7 +126,10 @@
                 bacon
                 just
                 pre-commit
-                surrealdb
+                # No `surrealdb` here: nixpkgs ships server 3.0.0, which the
+                # application refuses (it needs 3.3 or later, see
+                # routeros_ddns::db::MINIMUM_SERVER_VERSION). Tests use the embedded
+                # engine; a server comes from the docker-compose.yml fixture.
                 mermaid-cli
                 asciidoctor
 

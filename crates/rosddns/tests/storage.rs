@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use surrealdb::{
-  Surreal, Value as SurrealValue,
+  Surreal,
   engine::any::{self, Any},
+  types::{ToSql, Value as SurrealValue},
 };
 
 async fn connection() -> Arc<Surreal<Any>> {
@@ -116,7 +117,7 @@ async fn database_contents(db: &Surreal<Any>) -> Value {
   // (without serde round-trips) round-trips those.
   let schema: SurrealValue = response.take(0).unwrap();
   let rows: SurrealValue = response.take(1).unwrap();
-  json!({ "schema": schema.to_string(), "rows": rows.to_string() })
+  json!({ "schema": schema.to_sql(), "rows": rows.to_sql() })
 }
 
 async fn database_catalogs(db: &Surreal<Any>) -> Value {
@@ -130,9 +131,9 @@ async fn database_catalogs(db: &Surreal<Any>) -> Value {
   let namespace: SurrealValue = response.take(1).unwrap();
   let database: SurrealValue = response.take(2).unwrap();
   json!({
-    "namespaces": namespaces.to_string(),
-    "namespace": namespace.to_string(),
-    "database": database.to_string(),
+    "namespaces": namespaces.to_sql(),
+    "namespace": namespace.to_sql(),
+    "database": database.to_sql(),
   })
 }
 
@@ -149,7 +150,7 @@ async fn application_contents(db: &Surreal<Any>) -> Vec<String> {
     .check()
     .unwrap();
   (0..7)
-    .map(|index| response.take::<SurrealValue>(index).unwrap().to_string())
+    .map(|index| response.take::<SurrealValue>(index).unwrap().to_sql())
     .collect()
 }
 
@@ -596,7 +597,7 @@ async fn preview_propagates_unselected_source_errors_without_creating_a_namespac
 async fn preview_of_existing_empty_database_preserves_authentication_definitions() {
   let db = connection().await;
   db.query(
-    "DEFINE NAMESPACE storage_test; DEFINE DATABASE storage_test; \
+    "DEFINE NAMESPACE IF NOT EXISTS storage_test; DEFINE DATABASE IF NOT EXISTS storage_test; \
      DEFINE USER reader ON DATABASE PASSWORD 'storage-test-password' ROLES VIEWER;",
   )
   .await

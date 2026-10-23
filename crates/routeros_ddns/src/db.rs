@@ -111,19 +111,35 @@
 //!
 use crate::ddns::state::{CurrentState, Observation, ProviderMetadata, ProviderRecord, RecordKey};
 use secrecy::{ExposeSecret, SecretString};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
+use surrealdb::IndexedResults;
 use surrealdb::engine::any::{self, Any};
-use surrealdb::opt::auth::{Database, Jwt, Namespace, Root};
+use surrealdb::opt::QueryResult;
+use surrealdb::opt::auth::{Database, Namespace, Root, Token};
 use surrealdb::{Connection, Surreal};
 
 /// Namespace used by embedded stores and by external connections when omitted.
 pub const DEFAULT_NAMESPACE: &str = "ddns";
 /// Database selected within the namespace when no database name is supplied.
 pub const DEFAULT_DATABASE: &str = "ddns";
+/// Oldest SurrealDB server release, as `(major, minor)`, that external storage accepts.
+///
+/// The client library accepts any 3.x server, but a 3.0 server fails this
+/// application: inside one transaction it refuses to create a record whose id
+/// was just deleted, which every snapshot save does, and the 3.3 client cannot
+/// decode its object-keyed record ids. 3.3 is the release the client library
+/// and the test fixture use.
+pub const MINIMUM_SERVER_VERSION: (u64, u64) = (3, 3);
+
+/// Whether a server release `(major, minor)` is at least [`MINIMUM_SERVER_VERSION`].
+fn supported_server(major: u64, minor: u64) -> bool {
+  (major, minor) >= MINIMUM_SERVER_VERSION
+}
 /// Storage operations return errors to the caller; they never exit the process.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -134,18 +150,18 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// names. Configuration validation uses it to reject a requested scope when
 /// those names are missing. This is not an ordering of credential trust.
 #[derive(Clone)]
-pub enum DBAuthType<'a> {
+pub enum DBAuthType {
   /// Embedded storage needs no sign-in and returns no authentication token.
   Memory,
   /// Server-level credentials; namespace/database selection happens afterward.
-  Root(Root<'a>),
+  Root(Root),
   /// Credentials scoped to a database within a namespace.
-  Database(Database<'a>),
+  Database(Database),
   /// Credentials scoped to a namespace, not a particular database.
-  Namespace(Namespace<'a>),
+  Namespace(Namespace),
 }
 
-impl<'a> DBAuthType<'a> {
+impl DBAuthType {
   /// Configuration spelling of the scope, without exposing credential values.
   pub fn as_str(&self) -> &str {
     match self {
@@ -161,7 +177,7 @@ impl<'a> DBAuthType<'a> {
   pub async fn authenticate<C: Connection>(
     self,
     db: Arc<Surreal<C>>,
-  ) -> surrealdb::Result<Option<Jwt>> {
+  ) -> surrealdb::Result<Option<Token>> {
     match self {
       Self::Memory => Ok(None),
       Self::Root(auth) => db.signin(auth).await.map(Some),
@@ -180,23 +196,23 @@ impl<'a> DBAuthType<'a> {
   }
 }
 
-impl Display for DBAuthType<'_> {
+impl Display for DBAuthType {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     f.write_str(self.as_str())
   }
 }
-impl PartialEq for DBAuthType<'_> {
+impl PartialEq for DBAuthType {
   fn eq(&self, other: &Self) -> bool {
     self.rank() == other.rank()
   }
 }
-impl Eq for DBAuthType<'_> {}
-impl PartialOrd for DBAuthType<'_> {
+impl Eq for DBAuthType {}
+impl PartialOrd for DBAuthType {
   fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
     Some(self.cmp(other))
   }
 }
-impl Ord for DBAuthType<'_> {
+impl Ord for DBAuthType {
   fn cmp(&self, other: &Self) -> Ordering {
     self.rank().cmp(&other.rank())
   }
@@ -218,6 +234,14 @@ pub enum Error {
   IncompatibleSchema(String),
   #[error("The stored DNS provider differs from the configured provider; use a separate database")]
   ProviderMismatch,
+  /// The external server runs a SurrealDB release older than
+  /// [`MINIMUM_SERVER_VERSION`].
+  #[error(
+    "the database server runs SurrealDB {0}; this application needs SurrealDB {major}.{minor} or later",
+    major = MINIMUM_SERVER_VERSION.0,
+    minor = MINIMUM_SERVER_VERSION.1
+  )]
+  UnsupportedServer(String),
 }
 
 impl From<surrealdb::Error> for Error {
@@ -318,7 +342,7 @@ DEFINE FIELD version ON ddns_schema TYPE int;
 DEFINE TABLE credentials TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD provider ON credentials TYPE string;
 DEFINE FIELD method ON credentials TYPE string;
-DEFINE FIELD fingerprints ON credentials FLEXIBLE TYPE object;
+DEFINE FIELD fingerprints ON credentials TYPE object FLEXIBLE;
 DEFINE FIELD fingerprints.* ON credentials TYPE string;
 DEFINE TABLE declarations TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD position ON declarations TYPE int;
@@ -343,19 +367,19 @@ DEFINE FIELD ttl ON desired TYPE option<int>;
 DEFINE FIELD proxied ON desired TYPE option<bool>;
 DEFINE FIELD comment ON desired TYPE option<string>;
 DEFINE FIELD no_delete ON desired TYPE bool;
-DEFINE FIELD sources ON desired FLEXIBLE TYPE object;
+DEFINE FIELD sources ON desired TYPE object FLEXIBLE;
 DEFINE FIELD sources.* ON desired TYPE string;
 DEFINE FIELD blocked ON desired TYPE option<string>;
 DEFINE INDEX desired_key ON desired FIELDS key UNIQUE;
 DEFINE TABLE router_observation TYPE NORMAL SCHEMAFULL;
-DEFINE FIELD value ON router_observation FLEXIBLE TYPE option<object>;
+DEFINE FIELD value ON router_observation TYPE option<object> FLEXIBLE;
 DEFINE FIELD error ON router_observation TYPE option<string>;
 DEFINE TABLE provider_observations TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD key ON provider_observations TYPE object;
 DEFINE FIELD key.name ON provider_observations TYPE string;
 DEFINE FIELD key.ip_version ON provider_observations TYPE int;
-DEFINE FIELD value ON provider_observations FLEXIBLE TYPE option<array>;
-DEFINE FIELD value.* ON provider_observations FLEXIBLE TYPE object;
+DEFINE FIELD value ON provider_observations TYPE option<array>;
+DEFINE FIELD value.* ON provider_observations TYPE object FLEXIBLE;
 DEFINE FIELD error ON provider_observations TYPE option<string>;
 DEFINE INDEX provider_key ON provider_observations FIELDS key UNIQUE;
 DEFINE TABLE unmanaged TYPE NORMAL SCHEMAFULL;
@@ -370,9 +394,82 @@ DEFINE INDEX unmanaged_key ON unmanaged FIELDS key UNIQUE;
 ///
 /// The outer key is a definition category (e.g. `tables`, `fields`, `indexes`,
 /// `events`); each inner map associates a definition name with its formatted
-/// SurrealQL definition. `open` compares these definitions with [`SCHEMA`] to
-/// detect structural drift that the stored version number cannot reveal.
+/// SurrealQL definition. `open` compares these definitions with the ones that
+/// [`SCHEMA`] produces in an empty database, to detect structural drift that
+/// the stored version number cannot reveal.
 type SchemaInfo = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Decode one statement result through serde.
+///
+/// The application's state types implement `Serialize`/`Deserialize`, not
+/// SurrealDB's own value traits, so storage stays the only module that knows
+/// SurrealDB. Record ids become strings here; the read-side rows ignore them.
+fn take<T: DeserializeOwned>(
+  response: &mut IndexedResults,
+  index: impl QueryResult<surrealdb::types::Value>,
+) -> Result<T> {
+  let value: surrealdb::types::Value = response.take(index)?;
+  Ok(serde_json::from_value(value.into_json_value())?)
+}
+
+/// Serialize a bound value, dropping `null` object entries.
+///
+/// serde writes an absent `Option` as `null`, but SurrealDB 3 stores `null` as
+/// a value: an `option<string>` field refuses it, and it would differ from an
+/// omitted field. Dropping the entry stores NONE, and reading it back yields
+/// `None` again, so omission keeps its meaning.
+fn bindable<T: Serialize + ?Sized>(value: &T) -> Result<serde_json::Value> {
+  fn strip(value: serde_json::Value) -> serde_json::Value {
+    match value {
+      serde_json::Value::Object(map) => map
+        .into_iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, value)| (key, strip(value)))
+        .collect(),
+      serde_json::Value::Array(items) => items.into_iter().map(strip).collect(),
+      other => other,
+    }
+  }
+  Ok(strip(serde_json::to_value(value)?))
+}
+
+/// Every table, field, index and event definition of the application tables,
+/// formatted by the engine that holds them.
+async fn table_definitions(db: &Surreal<Any>) -> Result<BTreeSet<String>> {
+  let mut response = db.query("INFO FOR DB;").await?.check()?;
+  let info: Option<SchemaInfo> = take(&mut response, 0)?;
+  let info = info
+    .ok_or_else(|| Error::IncompatibleSchema("database introspection returned no result".into()))?;
+  let mut definitions: BTreeSet<String> = info
+    .get("tables")
+    .map(|tables| tables.values().cloned().collect())
+    .unwrap_or_default();
+  for table in TABLES {
+    let mut response = db
+      .query(format!("INFO FOR TABLE {table};"))
+      .await?
+      .check()?;
+    let info: Option<SchemaInfo> = take(&mut response, 0)?;
+    let info = info
+      .ok_or_else(|| Error::IncompatibleSchema("table introspection returned no result".into()))?;
+    definitions.extend(info.into_values().flat_map(BTreeMap::into_values));
+  }
+  Ok(definitions)
+}
+
+/// The definitions [`SCHEMA`] produces in a fresh embedded database.
+///
+/// SurrealDB 3 has no public statement formatter, so the expected text comes
+/// from the embedded engine itself. A server that formats the same definitions
+/// differently is refused, never repaired.
+async fn expected_definitions() -> Result<BTreeSet<String>> {
+  let db = any::connect("memory").await?;
+  db.use_ns(DEFAULT_NAMESPACE)
+    .use_db(DEFAULT_DATABASE)
+    .await?;
+  db.query(SCHEMA).await?.check()?;
+  table_definitions(&db).await
+}
 
 impl SurrealStore {
   /// Create a fresh embedded database and initialize it through the same schema
@@ -399,8 +496,8 @@ impl SurrealStore {
   /// existing database are read-only. Missing introspection results are errors,
   /// not evidence that the database is empty.
   ///
-  /// Definitions are compared after formatting the local schema through the
-  /// SurrealDB parser. Sets remove ordering differences, not semantic differences.
+  /// Definitions are compared with the ones the application schema produces in a fresh
+  /// embedded database. Sets remove ordering differences, not semantic differences.
   /// This conservative check can reject a server/SDK formatting difference or
   /// deliberate customization; it does not attempt to prove schema equivalence.
   /// Callers receive [`Error::IncompatibleSchema`] rather than an automatic repair.
@@ -438,10 +535,10 @@ impl SurrealStore {
     let state = source.load().await?;
     let mut response = source
       .db
-      .query("SELECT * FROM ONLY credentials:current;")
+      .query("SELECT * OMIT id FROM ONLY credentials:current;")
       .await?
       .check()?;
-    let provider: Option<ProviderMetadata> = response.take(0)?;
+    let provider: Option<ProviderMetadata> = take(&mut response, 0)?;
     let preview = Self::memory().await?;
     preview.save(&state).await?;
     if let Some(provider) = provider {
@@ -453,7 +550,7 @@ impl SurrealStore {
   /// Read-only schema gate: `false` means empty, `true` means compatible.
   async fn has_compatible_schema(db: &Surreal<Any>) -> Result<bool> {
     let mut response = db.query("INFO FOR DB;").await?.check()?;
-    let info: Option<SchemaInfo> = response.take(0)?;
+    let info: Option<SchemaInfo> = take(&mut response, 0)?;
     let info = info.ok_or_else(|| {
       Error::IncompatibleSchema("database introspection returned no result".into())
     })?;
@@ -480,36 +577,14 @@ impl SurrealStore {
       .query("SELECT VALUE version FROM ONLY ddns_schema:current;")
       .await?
       .check()?;
-    let version: Option<u32> = response.take(0)?;
+    let version: Option<u32> = take(&mut response, 0)?;
     if version != Some(SCHEMA_VERSION) {
       return Err(Error::IncompatibleSchema(
         "missing or unsupported schema version".into(),
       ));
     }
-    // Collect both table definitions and their contents. Checking just names
-    // and version would miss edited fields, dropped indexes, or added events.
-    let mut actual: BTreeSet<String> = tables.values().cloned().collect();
-    for table in TABLES {
-      let mut response = db
-        .query(format!("INFO FOR TABLE {table};"))
-        .await?
-        .check()?;
-      let info: Option<SchemaInfo> = response.take(0)?;
-      let info = info.ok_or_else(|| {
-        Error::IncompatibleSchema("table introspection returned no result".into())
-      })?;
-      actual.extend(info.into_values().flat_map(BTreeMap::into_values));
-    }
-    // INFO and the parser format the same AST, including assertions and permissions.
     // Comparing actual definitions (not only the marker) catches missing constraints/events.
-    let expected: BTreeSet<String> = surrealdb::sql::parse(SCHEMA)
-      .map_err(|error| Error::IncompatibleSchema(format!("invalid application schema: {error}")))?
-      .0
-      .0
-      .into_iter()
-      .map(|statement| statement.to_string())
-      .collect();
-    if actual != expected {
+    if table_definitions(db).await? != expected_definitions().await? {
       return Err(Error::IncompatibleSchema(
         "actual table definitions do not match this application schema".into(),
       ));
@@ -527,11 +602,9 @@ impl SurrealStore {
 /// state table for all combinations.
 ///
 /// [`Store::load`] rebuilds the application map from these rows. The database's
-/// automatic `id` column is intentionally ignored; the explicit key is the
-/// portable application identity. Fields are explicit rather than flattened so
-/// the SurrealDB result deserializer can skip `id` without buffering its enum.
-// No #[serde(flatten)] here: flattening buffers the row into serde's Content,
-// which rejects the record-id enum in the id column that SELECT returns.
+/// record `id` is not read (`SELECT * OMIT id`); the explicit key is the
+/// portable application identity. Omitting the id also avoids decoding
+/// object-keyed record ids, which the 3.3 client cannot read from a 3.0 server.
 #[derive(Deserialize)]
 struct ProviderObservation {
   key: RecordKey,
@@ -548,14 +621,12 @@ struct UnmanagedRecord {
 
 // The following private structs describe objects sent as query parameters, not
 // additional application models. They add database-only columns to borrowed
-// state before binding `CONTENT $row`. This avoids a SQL object-combination step
-// (the attempted object::extend operation is unavailable in the targeted engine).
+// state before binding `CONTENT $row`, so the SQL needs no object-combination step.
 // Converting them to serde_json::Value below still allocates the bound payload;
 // borrowing here avoids first cloning all the application records as well.
 //
 // Write-side flattening only serializes our own fields, with no SurrealDB `id`.
-// It is therefore separate from the read-side representation above, where an
-// extra `id` enum must be ignored safely.
+// The read side above is separate because it never receives the `id`.
 
 /// Add a vector index beside a declaration/desired record's fields when saving.
 ///
@@ -633,25 +704,25 @@ impl Store for SurrealStore {
       .query(
         r#"
       BEGIN TRANSACTION;
-      SELECT * FROM declarations ORDER BY position;
-      SELECT * FROM desired ORDER BY position;
-      SELECT * FROM ONLY router_observation:current;
-      SELECT * FROM provider_observations;
-      SELECT * FROM unmanaged ORDER BY position;
+      SELECT * OMIT id FROM declarations ORDER BY position;
+      SELECT * OMIT id FROM desired ORDER BY position;
+      SELECT * OMIT id FROM ONLY router_observation:current;
+      SELECT * OMIT id FROM provider_observations;
+      SELECT * OMIT id FROM unmanaged ORDER BY position;
       COMMIT TRANSACTION;
     "#,
       )
       .await?
       .check()?;
-    // Response indexes follow the five SELECT statements (transaction commands
-    // contribute no data result). ProviderObservation is the read adapter above,
-    // preserving both a last successful value and a later read error.
-    let provider: Vec<ProviderObservation> = response.take(3)?;
-    let unmanaged: Vec<UnmanagedRecord> = response.take(4)?;
+    // SurrealDB 3 counts `BEGIN` as statement 0, so the five SELECT results are
+    // 1 to 5. ProviderObservation is the read adapter above, preserving both a
+    // last successful value and a later read error.
+    let provider: Vec<ProviderObservation> = take(&mut response, 4)?;
+    let unmanaged: Vec<UnmanagedRecord> = take(&mut response, 5)?;
     Ok(CurrentState {
-      declarations: response.take(0)?,
-      desired: response.take(1)?,
-      router: response.take::<Option<_>>(2)?.unwrap_or_default(),
+      declarations: take(&mut response, 1)?,
+      desired: take(&mut response, 2)?,
+      router: take::<Option<_>>(&mut response, 3)?.unwrap_or_default(),
       provider: provider
         .into_iter()
         .map(|row| {
@@ -688,32 +759,26 @@ impl Store for SurrealStore {
       DELETE provider_observations;
       DELETE unmanaged;
       FOR $row IN $declarations {
-        CREATE type::thing('declarations', { key: $row.key, source: $row.source }) CONTENT $row;
+        CREATE type::record('declarations', { key: $row.key, source: $row.source }) CONTENT $row;
       };
       FOR $row IN $desired {
-        CREATE type::thing('desired', $row.key) CONTENT $row;
+        CREATE type::record('desired', $row.key) CONTENT $row;
       };
       CREATE router_observation:current CONTENT $router;
       FOR $row IN $provider {
-        CREATE type::thing('provider_observations', $row.key) CONTENT $row;
+        CREATE type::record('provider_observations', $row.key) CONTENT $row;
       };
       FOR $row IN $unmanaged {
-        CREATE type::thing('unmanaged', $row.key) CONTENT $row;
+        CREATE type::record('unmanaged', $row.key) CONTENT $row;
       };
       COMMIT TRANSACTION;
     "#,
       )
-      .bind((
-        "declarations",
-        serde_json::to_value(positioned(state.declarations()))?,
-      ))
-      .bind((
-        "desired",
-        serde_json::to_value(positioned(state.desired()))?,
-      ))
-      .bind(("router", serde_json::to_value(state.router())?))
-      .bind(("provider", serde_json::to_value(provider_rows(state))?))
-      .bind(("unmanaged", serde_json::to_value(unmanaged_rows(state))?))
+      .bind(("declarations", bindable(&positioned(state.declarations()))?))
+      .bind(("desired", bindable(&positioned(state.desired()))?))
+      .bind(("router", bindable(&state.router())?))
+      .bind(("provider", bindable(&provider_rows(state))?))
+      .bind(("unmanaged", bindable(&unmanaged_rows(state))?))
       .await?
       .check()?;
     Ok(())
@@ -730,11 +795,11 @@ impl Store for SurrealStore {
   async fn check_provider(&self, provider: &ProviderMetadata) -> Result<()> {
     let mut response = self
       .db
-      .query("SELECT * FROM ONLY credentials:current;")
+      .query("SELECT * OMIT id FROM ONLY credentials:current;")
       .await?
       .check()?;
     // A version 1 row can still hold non-empty `fingerprints`; serde ignores them.
-    let previous: Option<ProviderMetadata> = response.take(0)?;
+    let previous: Option<ProviderMetadata> = take(&mut response, 0)?;
     if previous.is_some_and(|previous| previous.provider != provider.provider) {
       return Err(Error::ProviderMismatch);
     }
@@ -859,31 +924,36 @@ pub async fn open_preview(options: &DatabaseOptions) -> Result<SurrealStore> {
   }
 }
 
-/// Connect and authenticate once, optionally guarding selection against creation.
+/// Connect, refuse a server older than [`MINIMUM_SERVER_VERSION`], and authenticate
+/// once, optionally guarding selection against creation.
 /// `None` means a read-only source whose namespace or database positively does not exist.
 async fn connect(
   external: &ExternalDatabase,
   read_only: bool,
 ) -> Result<Option<Arc<Surreal<Any>>>> {
-  let username = external.username.as_str();
-  let password = external.password.expose_secret();
+  let username = external.username.clone();
+  let password = external.password.expose_secret().to_owned();
   let namespace = external.namespace.as_str();
   let database = external.database.as_str();
   let auth = match external.scope {
     AuthScope::Root => DBAuthType::Root(Root { username, password }),
     AuthScope::Namespace => DBAuthType::Namespace(Namespace {
-      namespace,
+      namespace: namespace.to_owned(),
       username,
       password,
     }),
     AuthScope::Database => DBAuthType::Database(Database {
-      namespace,
-      database,
+      namespace: namespace.to_owned(),
+      database: database.to_owned(),
       username,
       password,
     }),
   };
   let db = Arc::new(any::connect(external.endpoint.as_str()).await?);
+  let version = db.version().await?;
+  if !supported_server(version.major, version.minor) {
+    return Err(Error::UnsupportedServer(version.to_string()));
+  }
   auth.authenticate(Arc::clone(&db)).await?;
   if read_only {
     if external.scope == AuthScope::Root {
@@ -910,9 +980,24 @@ async fn has_definition(
   name: &str,
 ) -> Result<bool> {
   let mut response = db.query(query).await?.check()?;
-  let definitions: Option<BTreeMap<String, String>> = response.take((0, category))?;
+  let definitions: Option<BTreeMap<String, String>> = take(&mut response, (0, category))?;
   let definitions = definitions.ok_or_else(|| {
     Error::IncompatibleSchema(format!("{category} introspection returned no result"))
   })?;
   Ok(definitions.contains_key(name))
+}
+
+#[cfg(test)]
+mod server_version_tests {
+  use super::supported_server;
+
+  #[test]
+  fn servers_older_than_3_3_are_refused() {
+    assert!(!supported_server(2, 7));
+    assert!(!supported_server(3, 0));
+    assert!(!supported_server(3, 2));
+    assert!(supported_server(3, 3));
+    assert!(supported_server(3, 10));
+    assert!(supported_server(4, 0));
+  }
 }

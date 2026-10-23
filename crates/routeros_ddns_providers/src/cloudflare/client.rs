@@ -94,6 +94,7 @@ impl CloudFlareClient {
     let zones_url = Url::parse(&base)
       .and_then(|url| url.join("zones"))
       .map_err(|_| Self::build_error("Invalid dns.endpoint base path"))?;
+    routeros_ddns::transport::install_crypto_provider();
     let builder = Client::builder()
       .redirect(reqwest::redirect::Policy::none())
       .timeout(Duration::from_secs(30));

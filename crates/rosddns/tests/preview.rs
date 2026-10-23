@@ -273,7 +273,7 @@ async fn preview_matches_normal_proposals_repeated_reads_and_restart_removal_wit
     db.query("SELECT * FROM credentials;")
       .await
       .unwrap()
-      .take::<surrealdb::Value>(0)
+      .take::<surrealdb::types::Value>(0)
       .unwrap()
   };
   let credentials_before = credentials_row().await;

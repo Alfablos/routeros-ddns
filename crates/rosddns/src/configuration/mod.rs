@@ -872,31 +872,33 @@ pub fn provider_plain_http(config: &Config) -> std::result::Result<bool, ConfigE
 /// Requires username and password for every result. A database name without
 /// its namespace cannot identify a database-scoped user, so it falls back to
 /// root. This only chooses a scope; it neither connects nor signs in.
-fn infer_auth_scope<'a>(
-  database: &Option<&'a String>,
-  namespace: &Option<&'a String>,
-  username: &Option<&'a String>,
-  password: &Option<&'a String>,
-) -> std::result::Result<DBAuthType<'a>, ConfigError> {
+fn infer_auth_scope(
+  database: &Option<&String>,
+  namespace: &Option<&String>,
+  username: &Option<&String>,
+  password: &Option<&String>,
+) -> std::result::Result<DBAuthType, ConfigError> {
   // All external authentication scopes require both credentials; in-memory
   // connections use DBAuthType::Memory and do not go through this constructor.
   let username = username
-    .ok_or_else(|| ConfigError::NotFound("An external database username is required".into()))?;
+    .ok_or_else(|| ConfigError::NotFound("An external database username is required".into()))?
+    .to_string();
   let password = password
-    .ok_or_else(|| ConfigError::NotFound("An external database password is required".into()))?;
+    .ok_or_else(|| ConfigError::NotFound("An external database password is required".into()))?
+    .to_string();
   // Select the most specific scope supported by the supplied names: database
   // authentication needs both a database and its namespace; a namespace alone
   // selects namespace authentication. Without a namespace, use root credentials
   // even if a database name was supplied, since that name cannot identify a scope.
   Ok(match (database, namespace) {
     (Some(database), Some(namespace)) => DBAuthType::Database(Database {
-      database,
-      namespace,
+      database: database.to_string(),
+      namespace: namespace.to_string(),
       username,
       password,
     }),
     (_, Some(namespace)) => DBAuthType::Namespace(Namespace {
-      namespace,
+      namespace: namespace.to_string(),
       username,
       password,
     }),
@@ -908,23 +910,23 @@ fn infer_auth_scope<'a>(
 /// Used by configuration validation to compare a requested scope with the
 /// scope supported by supplied names. Do not use this value to authenticate;
 /// the empty strings are not fallback credentials.
-fn scope_from_str(value: &str) -> std::result::Result<DBAuthType<'_>, String> {
+fn scope_from_str(value: &str) -> std::result::Result<DBAuthType, String> {
   match value {
     "memory" => Ok(DBAuthType::Memory),
     "root" => Ok(DBAuthType::Root(Root {
-      username: "",
-      password: "",
+      username: String::new(),
+      password: String::new(),
     })),
     "namespace" => Ok(DBAuthType::Namespace(Namespace {
-      namespace: "",
-      username: "",
-      password: "",
+      namespace: String::new(),
+      username: String::new(),
+      password: String::new(),
     })),
     "database" => Ok(DBAuthType::Database(Database {
-      namespace: "",
-      database: "",
-      username: "",
-      password: "",
+      namespace: String::new(),
+      database: String::new(),
+      username: String::new(),
+      password: String::new(),
     })),
     _ => Err("Unknown database authentication method".into()),
   }

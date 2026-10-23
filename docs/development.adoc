@@ -161,15 +161,15 @@ The table maps the removed runner's checks to their Rust coverage. Existing test
 
 These retained-state tests reopen the same embedded database. They do not prove external WebSocket connectivity, server authentication, operating-system process restarts, log output, or the executable's five-second schedule. Earlier smoke-run reports remain historical evidence; they are not results from this suite.
 
-For a deployment check, build with `cargo build` and use a dedicated RouterOS/Cloudflare fixture and SurrealDB 2.x test service, never production credentials. With the normal one-cycle command, save state, stop the process, and restart against the same database. Check unchanged-credential reuse, omitted declarations, changed credentials without any option, a provider change and an incompatible database. Rejected startup must leave the database unchanged and make no provider record requests. Also check that invalid provider credentials do not change the `credentials` row.
+For a deployment check, build with `cargo build` and use a dedicated RouterOS/Cloudflare fixture and SurrealDB 3.3 or later test service, never production credentials. With the normal one-cycle command, save state, stop the process, and restart against the same database. Check unchanged-credential reuse, omitted declarations, changed credentials without any option, a provider change and an incompatible database. Rejected startup must leave the database unchanged and make no provider record requests. Also check that invalid provider credentials do not change the `credentials` row.
 
 For preview, seed state with the normal command, save the application tables and schema, then preview changed declarations and replacement credentials. Preview needs no option for them. The source must remain unchanged, and the normal command must also accept the replacement credentials. Preview an absent location and check that it creates no namespace/database. Exercise root, namespace and database logins separately.
 
 To check the executable's output and schedule, run `rosddns <options> preview --loop=false`, then `preview --loop=true` and interrupt after repeated cycles. Normal output must suppress identical reports without stopping reads; `--log-level debug` must show each accepted cycle. Exercise `dry-run` and `diff` too. Inspect the fixture request log for GET-only DNS traffic rather than relying on the report's wording.
 
-=== Local SurrealDB 2.7.0 fixture
+=== Local SurrealDB 3.3.4 fixture
 
-The repository's `docker-compose.yml` starts SurrealDB 2.7.0 on `127.0.0.1:8000`, with root credentials `root` / `password`. A named volume retains state across container restarts and `docker compose down`. This is a local test service with publicly known passwords, not a production configuration.
+The repository's `docker-compose.yml` starts SurrealDB 3.3.4 on `127.0.0.1:8000`, with root credentials `root` / `password`. The development shell deliberately has no `surreal` server: nixpkgs ships 3.0.0, which the application refuses. Automated tests use the embedded engine and need no server. A named volume retains state across container restarts and `docker compose down`. This is a local test service with publicly known passwords, not a production configuration.
 
 [source,shell]
 ----

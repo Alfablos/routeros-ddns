@@ -396,7 +396,7 @@ mod tests {
           .await
           .unwrap(),
       );
-      let before: surrealdb::Value = connection
+      let before: surrealdb::types::Value = connection
         .query("SELECT * FROM credentials;")
         .await
         .unwrap()
@@ -423,7 +423,7 @@ mod tests {
       };
       assert!(error.contains(expected), "unexpected error: {error}");
       assert_eq!(store.load().await.unwrap(), retained);
-      let after: surrealdb::Value = connection
+      let after: surrealdb::types::Value = connection
         .query("SELECT * FROM credentials;")
         .await
         .unwrap()
@@ -438,7 +438,7 @@ mod tests {
         "router-secret",
       ] {
         assert!(!error.contains(secret));
-        assert!(!after.to_string().contains(secret));
+        assert!(!surrealdb::types::ToSql::to_sql(&after).contains(secret));
       }
     }
   }
