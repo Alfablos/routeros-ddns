@@ -27,7 +27,10 @@
 //! 2. [`open`] connects, authenticates when external, selects a namespace
 //!    and database, and calls [`SurrealStore::open`].
 //! 3. `open` initializes an empty database or checks the entire existing schema
-//!    without repairing it. Unknown or incompatible databases are rejected.
+//!    without repairing it. Unknown or incompatible databases are rejected. A
+//!    database at an older schema version is migrated only when the caller's
+//!    [`MigrationPolicy`] names the application's version; see
+//!    [Schema versions and migrations](#schema-versions-and-migrations).
 //! 4. Startup calls [`Store::check_provider`] before accepting provider
 //!    observations, then the controller loads state and saves accepted cycles.
 //!
@@ -94,12 +97,45 @@
 //! Schema reuse is fail-closed: the version marker alone is insufficient. `open`
 //! checks table names and actual definitions, including fields, indexes, events
 //! and permissions, so a legacy cleanup event or missing uniqueness constraint
-//! cannot silently change behavior. There is no migration or automatic reset;
-//! a schema change requires an explicit compatibility decision and, for an
-//! incompatible database, a separate fresh database.
+//! cannot silently change behavior. A database that matches no known schema
+//! version is never repaired or reset; it needs a separate fresh database.
+//!
+//! # Schema versions and migrations
+//!
+//! `ddns_schema:current` holds the schema version, [`SCHEMA_VERSION`] in a
+//! database this application created. When an operator keeps an external
+//! database across an upgrade, the database can hold an older version. The
+//! library ships the steps between versions, but it runs them only when the
+//! caller asks for it with [`MigrationPolicy::MigrateTo`] and the application's
+//! version. A migration rewrites a database that the operator may share or back
+//! up, so it must never happen as a side effect of an upgrade or a restart.
+//!
+//! The caller's consent names a version instead of being a `true`/`false`
+//! switch. A switch would stay valid for every later upgrade: a container that
+//! restarts with the same environment, or a continuous deployment that ships a
+//! newer image, would migrate again without anyone deciding it. Consent for
+//! version 2 authorizes exactly the migration to version 2.
+//!
+//! | Stored version | Policy | Result |
+//! | --- | --- | --- |
+//! | none (empty database) | any | The current schema is created. |
+//! | same as the application | any | Opens normally; consent has no effect. |
+//! | older | [`MigrationPolicy::Refuse`] | [`Error::MigrationRequired`]; nothing is written. |
+//! | older | `MigrateTo` another version | [`Error::MigrationRequired`]; nothing is written. |
+//! | older | `MigrateTo` the application's version | Migrated in one transaction, then opened. |
+//! | newer | any | [`Error::NewerSchema`]; downgrades are not supported. |
+//!
+//! A migration runs every step, sets the new version marker and checks the
+//! resulting definitions inside one SurrealDB transaction, and commits only when
+//! the definitions match the new version exactly. A failed step or a mismatch
+//! cancels the transaction, definitions included, and leaves the database at
+//! its old version, unchanged ([`Error::MigrationFailed`]). Downgrades are not
+//! possible, so operators back up an external database first. [`SurrealStore::preview`] migrates its in-memory copy
+//! without consent, so the operator can see the result first.
 //!
 //! Maintenance checks live in `tests/storage.rs` (round trips, rollback,
-//! compatibility, retained-state reopening and the provider check) and
+//! compatibility, retained-state reopening and the provider check), the
+//! migration unit tests in `src/db/migration/tests.rs`, and
 //! `tests/reconciliation.rs` (cycles using a real isolated store). Startup tests
 //! also check that credential changes keep retained state and that a refused
 //! startup leaves it unchanged.
@@ -114,7 +150,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 use surrealdb::IndexedResults;
@@ -122,6 +158,8 @@ use surrealdb::engine::any::{self, Any};
 use surrealdb::opt::QueryResult;
 use surrealdb::opt::auth::{Database, Namespace, Root, Token};
 use surrealdb::{Connection, Surreal};
+
+mod migration;
 
 /// Namespace used by embedded stores and by external connections when omitted.
 pub const DEFAULT_NAMESPACE: &str = "ddns";
@@ -224,14 +262,58 @@ impl Ord for DBAuthType {
 /// Configuration diagnostics intentionally omit the supplied secrets.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+  /// A SurrealDB connection, sign-in, query or transaction failure.
   #[error("Database error: {0}")]
   Database(#[source] Box<surrealdb::Error>),
+  /// Application state could not be converted to or from stored rows.
   #[error("State serialization error: {0}")]
   Serialization(#[from] serde_json::Error),
+  /// The database matches no known schema version exactly; nothing was written.
   #[error(
-    "Incompatible database: {0}; use a fresh, separate database (no migration or reset is performed)"
+    "Incompatible database: {0}; use a fresh, separate database (no repair or reset is performed)"
   )]
   IncompatibleSchema(String),
+  /// The database uses an older schema version and the caller did not consent
+  /// to migrating it to the application's version. Nothing was written.
+  #[error(
+    "the database uses schema version {database} and this application uses version {application}{}; the database was not modified",
+    consent_note(*consent, *application)
+  )]
+  MigrationRequired {
+    /// Version stored in the database.
+    database: u32,
+    /// Version this application reads and writes.
+    application: u32,
+    /// Version named by the caller's consent, if any.
+    consent: Option<u32>,
+  },
+  /// The database uses a newer schema version than the application.
+  /// Downgrades are not supported, with or without consent.
+  #[error(
+    "the database uses schema version {database}, newer than version {application} of this application; downgrades are not supported, use a release that supports version {database}"
+  )]
+  NewerSchema {
+    /// Version stored in the database.
+    database: u32,
+    /// Version this application reads and writes.
+    application: u32,
+  },
+  /// A migration step failed, or its result did not match the new version's
+  /// definitions; the transaction was cancelled and the database is unchanged
+  /// at version `from`.
+  #[error(
+    "migrating the database from schema version {from} to {to} failed and was cancelled; the database is unchanged at version {from}: {source}"
+  )]
+  MigrationFailed {
+    /// Version before the attempt, still stored.
+    from: u32,
+    /// Version the migration aimed at.
+    to: u32,
+    /// The failure that cancelled the transaction.
+    #[source]
+    source: Box<Error>,
+  },
+  /// The database belongs to another DNS provider; nothing was written.
   #[error("The stored DNS provider differs from the configured provider; use a separate database")]
   ProviderMismatch,
   /// The external server runs a SurrealDB release older than
@@ -242,6 +324,50 @@ pub enum Error {
     minor = MINIMUM_SERVER_VERSION.1
   )]
   UnsupportedServer(String),
+}
+
+fn consent_note(consent: Option<u32>, application: u32) -> String {
+  match consent {
+    Some(consent) if consent != application => {
+      format!("; the migration consent names version {consent}, not {application}")
+    }
+    _ => String::new(),
+  }
+}
+
+/// Whether [`SurrealStore::open_with`] may migrate an older database.
+///
+/// See [Schema versions and migrations](self#schema-versions-and-migrations)
+/// for every case. `rosddns` builds this value from `--migrate-db=<version>` or
+/// `MIGRATE_DB=<version>`; the library never reads options itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MigrationPolicy {
+  /// Refuse a database at an older schema version without writing to it.
+  #[default]
+  Refuse,
+  /// Migrate an older database, but only when this names the application's
+  /// version, [`SCHEMA_VERSION`]. Any other value refuses like
+  /// [`Self::Refuse`], so consent left in a configuration does not authorize
+  /// a later migration to another version.
+  MigrateTo(u32),
+}
+
+impl MigrationPolicy {
+  fn consent(self) -> Option<u32> {
+    match self {
+      Self::Refuse => None,
+      Self::MigrateTo(version) => Some(version),
+    }
+  }
+}
+
+/// A schema migration that opening or previewing a store performed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchemaMigration {
+  /// Version the database had before the migration.
+  pub from: u32,
+  /// Version the database has now, the application's version.
+  pub to: u32,
 }
 
 impl From<surrealdb::Error> for Error {
@@ -280,12 +406,14 @@ pub trait Store: Send + Sync {
 #[derive(Clone)]
 pub struct SurrealStore {
   db: Arc<Surreal<Any>>,
+  migration: Option<SchemaMigration>,
 }
 
-/// Version of the storage contract, checked alongside the actual definitions.
-/// Incrementing this is not a migration; unsupported versions are rejected.
-const SCHEMA_VERSION: u32 = 1;
-/// Exact allowed table set. Additional tables are rejected even if empty because
+/// Schema version this application reads and writes, checked alongside the
+/// actual definitions. Raising it requires a new migration step; see
+/// [Schema versions and migrations](self#schema-versions-and-migrations).
+pub const SCHEMA_VERSION: u32 = 1;
+/// Exact table set of schema version 1. Additional tables are rejected even if empty because
 /// this store owns a dedicated database, not a subset of a shared application's
 /// schema. See the module-level table guide for each table's purpose/lifetime.
 const TABLES: [&str; 7] = [
@@ -305,7 +433,7 @@ const TABLES: [&str; 7] = [
 ///   `credentials.provider` refuses reuse with a different provider.
 ///   `credentials.method/fingerprints` are version 1 columns kept only for schema
 ///   validity: the method is written but not compared, and `fingerprints` is
-///   always written empty until a version 2 migration (RD-49) drops both.
+///   always written empty until the version 2 migration drops both.
 /// - `key.name` and `key.ip_version` mirror [`RecordKey`]. SQL record IDs are
 ///   derived from this key (plus source for declarations); DNS-provider IDs are
 ///   data inside observation values, never the identity of a desired record.
@@ -390,15 +518,6 @@ DEFINE FIELD key.ip_version ON unmanaged TYPE int;
 DEFINE INDEX unmanaged_key ON unmanaged FIELDS key UNIQUE;
 "#;
 
-/// Decoded `INFO FOR DB` / `INFO FOR TABLE` metadata, not application rows.
-///
-/// The outer key is a definition category (e.g. `tables`, `fields`, `indexes`,
-/// `events`); each inner map associates a definition name with its formatted
-/// SurrealQL definition. `open` compares these definitions with the ones that
-/// [`SCHEMA`] produces in an empty database, to detect structural drift that
-/// the stored version number cannot reveal.
-type SchemaInfo = BTreeMap<String, BTreeMap<String, String>>;
-
 /// Decode one statement result through serde.
 ///
 /// The application's state types implement `Serialize`/`Deserialize`, not
@@ -433,54 +552,24 @@ fn bindable<T: Serialize + ?Sized>(value: &T) -> Result<serde_json::Value> {
   Ok(strip(serde_json::to_value(value)?))
 }
 
-/// Every table, field, index and event definition of the application tables,
-/// formatted by the engine that holds them.
-async fn table_definitions(db: &Surreal<Any>) -> Result<BTreeSet<String>> {
-  let mut response = db.query("INFO FOR DB;").await?.check()?;
-  let info: Option<SchemaInfo> = take(&mut response, 0)?;
-  let info = info
-    .ok_or_else(|| Error::IncompatibleSchema("database introspection returned no result".into()))?;
-  let mut definitions: BTreeSet<String> = info
-    .get("tables")
-    .map(|tables| tables.values().cloned().collect())
-    .unwrap_or_default();
-  for table in TABLES {
-    let mut response = db
-      .query(format!("INFO FOR TABLE {table};"))
-      .await?
-      .check()?;
-    let info: Option<SchemaInfo> = take(&mut response, 0)?;
-    let info = info
-      .ok_or_else(|| Error::IncompatibleSchema("table introspection returned no result".into()))?;
-    definitions.extend(info.into_values().flat_map(BTreeMap::into_values));
-  }
-  Ok(definitions)
-}
-
-/// The definitions [`SCHEMA`] produces in a fresh embedded database.
-///
-/// SurrealDB 3 has no public statement formatter, so the expected text comes
-/// from the embedded engine itself. A server that formats the same definitions
-/// differently is refused, never repaired.
-async fn expected_definitions() -> Result<BTreeSet<String>> {
-  let db = any::connect("memory").await?;
-  db.use_ns(DEFAULT_NAMESPACE)
-    .use_db(DEFAULT_DATABASE)
-    .await?;
-  db.query(SCHEMA).await?.check()?;
-  table_definitions(&db).await
-}
-
 impl SurrealStore {
   /// Create a fresh embedded database and initialize it through the same schema
   /// gate as external databases. Each call is isolated; keep the connection
   /// alive to simulate a restart rather than calling this again.
   pub async fn memory() -> Result<Self> {
-    let db = Arc::new(any::connect("memory").await?);
-    db.use_ns(DEFAULT_NAMESPACE)
-      .use_db(DEFAULT_DATABASE)
-      .await?;
-    Self::open(db).await
+    Self::memory_in(migration::VERSIONS).await
+  }
+
+  async fn memory_in(versions: &[migration::Version]) -> Result<Self> {
+    let db = Arc::new(migration::memory().await?);
+    Self::open_in(db, MigrationPolicy::Refuse, versions).await
+  }
+
+  /// Open a selected connection and refuse a database at an older schema version.
+  ///
+  /// The same as [`Self::open_with`] with [`MigrationPolicy::Refuse`].
+  pub async fn open(db: Arc<Surreal<Any>>) -> Result<Self> {
+    Self::open_with(db, MigrationPolicy::Refuse).await
   }
 
   /// Open a selected connection without modifying any existing unrecognized schema or data.
@@ -491,105 +580,83 @@ impl SurrealStore {
   /// definitions exist; existing users/access definitions are allowed because
   /// external database authentication may require them.
   ///
-  /// Reuse requires the exact table set, a supported `ddns_schema:current`
-  /// version, and matching table/field/index/event definitions. All checks on an
-  /// existing database are read-only. Missing introspection results are errors,
-  /// not evidence that the database is empty.
+  /// Reuse requires the exact table set, a known `ddns_schema:current` version,
+  /// and matching table/field/index/event definitions for that version. A
+  /// database at an older version is migrated only when `policy` names
+  /// [`SCHEMA_VERSION`]; [`Self::migration`] then reports it. The checks are
+  /// read-only, and a refusal writes nothing.
   ///
-  /// Definitions are compared with the ones the application schema produces in a fresh
-  /// embedded database. Sets remove ordering differences, not semantic differences.
-  /// This conservative check can reject a server/SDK formatting difference or
-  /// deliberate customization; it does not attempt to prove schema equivalence.
-  /// Callers receive [`Error::IncompatibleSchema`] rather than an automatic repair.
-  pub async fn open(db: Arc<Surreal<Any>>) -> Result<Self> {
-    if !Self::has_compatible_schema(&db).await? {
-      // The schema and marker must appear together or not at all.
-      db.query("BEGIN TRANSACTION;")
-        .query(SCHEMA)
-        .query("CREATE ddns_schema:current CONTENT { version: $version };")
-        .query("COMMIT TRANSACTION;")
-        .bind(("version", SCHEMA_VERSION))
-        .await?
-        .check()?;
-    }
-    Ok(Self { db })
+  /// Definitions are compared with the ones the version's schema produces in a
+  /// fresh embedded database. This conservative check can reject a server/SDK formatting
+  /// difference or deliberate customization; it does not attempt to prove
+  /// schema equivalence. Callers receive [`Error::IncompatibleSchema`] rather
+  /// than an automatic repair.
+  pub async fn open_with(db: Arc<Surreal<Any>>, policy: MigrationPolicy) -> Result<Self> {
+    Self::open_in(db, policy, migration::VERSIONS).await
+  }
+
+  async fn open_in(
+    db: Arc<Surreal<Any>>,
+    policy: MigrationPolicy,
+    versions: &[migration::Version],
+  ) -> Result<Self> {
+    let application = migration::latest(versions);
+    let migration = match migration::inspect(&db, versions).await? {
+      migration::Stored::Empty => {
+        migration::initialize(&db, application).await?;
+        None
+      }
+      migration::Stored::At(number) if number == application.number => None,
+      migration::Stored::At(number) => match policy {
+        MigrationPolicy::MigrateTo(target) if target == application.number => {
+          Some(migration::migrate(&db, versions, number).await?)
+        }
+        _ => {
+          return Err(Error::MigrationRequired {
+            database: number,
+            application: application.number,
+            consent: policy.consent(),
+          });
+        }
+      },
+    };
+    Ok(Self { db, migration })
   }
 
   /// Copy a selected source into a fresh in-memory store without writing to it.
   ///
   /// Empty sources stay empty, including their schema and namespace/database
-  /// definitions. Existing sources pass the same read-only compatibility gate
-  /// as [`Self::open`]; incompatible schema and read failures are returned
-  /// without repair. The snapshot and provider metadata are copied, so
+  /// definitions. Existing sources pass the same read-only schema gate as
+  /// [`Self::open`]; incompatible schema and read failures are returned
+  /// without repair. Definitions and rows are copied, so
   /// [`Store::check_provider`] refuses a different provider on the result, but
   /// saves and metadata updates affect only its isolated database.
+  ///
+  /// A source at an older schema version is migrated in the copy without
+  /// consent, so that the operator can see the effect of a migration before
+  /// applying it; [`Self::migration`] reports it. A newer source is refused.
   ///
   /// The source must already be authenticated and selected. Its connection is
   /// not retained by the returned store. Copying assumes the same single-writer
   /// model as normal startup; it is not a backup of a concurrently changing DB.
   pub async fn preview(db: Arc<Surreal<Any>>) -> Result<Self> {
-    if !Self::has_compatible_schema(&db).await? {
-      return Self::memory().await;
-    }
-    let source = Self { db };
-    let state = source.load().await?;
-    let mut response = source
-      .db
-      .query("SELECT * OMIT id FROM ONLY credentials:current;")
-      .await?
-      .check()?;
-    let provider: Option<ProviderMetadata> = take(&mut response, 0)?;
-    let preview = Self::memory().await?;
-    preview.save(&state).await?;
-    if let Some(provider) = provider {
-      preview.check_provider(&provider).await?;
-    }
-    Ok(preview)
+    Self::preview_in(db, migration::VERSIONS).await
   }
 
-  /// Read-only schema gate: `false` means empty, `true` means compatible.
-  async fn has_compatible_schema(db: &Surreal<Any>) -> Result<bool> {
-    let mut response = db.query("INFO FOR DB;").await?.check()?;
-    let info: Option<SchemaInfo> = take(&mut response, 0)?;
-    let info = info.ok_or_else(|| {
-      Error::IncompatibleSchema("database introspection returned no result".into())
-    })?;
-    // Existing authentication definitions are legitimate in an external database.
-    if info.iter().any(|(kind, definitions)| {
-      !matches!(kind.as_str(), "tables" | "users" | "accesses") && !definitions.is_empty()
-    }) {
-      return Err(Error::IncompatibleSchema(
-        "unrecognized database definitions".into(),
-      ));
-    }
-    let tables = info.get("tables").ok_or_else(|| {
-      Error::IncompatibleSchema("database table information is unavailable".into())
-    })?;
-    if tables.is_empty() {
-      return Ok(false);
-    }
-    if tables.keys().map(String::as_str).collect::<BTreeSet<_>>() != BTreeSet::from(TABLES) {
-      return Err(Error::IncompatibleSchema(
-        "unrecognized application tables".into(),
-      ));
-    }
-    let mut response = db
-      .query("SELECT VALUE version FROM ONLY ddns_schema:current;")
-      .await?
-      .check()?;
-    let version: Option<u32> = take(&mut response, 0)?;
-    if version != Some(SCHEMA_VERSION) {
-      return Err(Error::IncompatibleSchema(
-        "missing or unsupported schema version".into(),
-      ));
-    }
-    // Comparing actual definitions (not only the marker) catches missing constraints/events.
-    if table_definitions(db).await? != expected_definitions().await? {
-      return Err(Error::IncompatibleSchema(
-        "actual table definitions do not match this application schema".into(),
-      ));
-    }
-    Ok(true)
+  async fn preview_in(db: Arc<Surreal<Any>>, versions: &[migration::Version]) -> Result<Self> {
+    let number = match migration::inspect(&db, versions).await? {
+      migration::Stored::Empty => return Self::memory_in(versions).await,
+      migration::Stored::At(number) => number,
+    };
+    let version = migration::version(versions, number).expect("inspect returns a known version");
+    let copy = Arc::new(migration::copy(&db, version).await?);
+    let consent = MigrationPolicy::MigrateTo(migration::latest(versions).number);
+    Self::open_in(copy, consent, versions).await
+  }
+
+  /// The migration that opening or previewing this store performed, if any.
+  pub fn migration(&self) -> Option<SchemaMigration> {
+    self.migration
   }
 }
 
@@ -884,18 +951,19 @@ pub enum AuthScope {
 
 /// Open the configured store.
 ///
-/// [`DatabaseOptions::Memory`] creates an isolated embedded store.
-/// [`DatabaseOptions::External`] signs in at the selected scope, selects the
-/// namespace and database, then applies the `open` schema gate.
+/// [`DatabaseOptions::Memory`] creates an isolated embedded store; `policy` has
+/// no effect on it. [`DatabaseOptions::External`] signs in at the selected
+/// scope, selects the namespace and database, then applies the
+/// [`SurrealStore::open_with`] schema gate with `policy`.
 ///
 /// This does not check the stored DNS provider: startup must separately call
 /// [`Store::check_provider`] before the first provider observation. Connection
 /// and login failures are returned without retrying or exiting the process.
-pub async fn open(options: &DatabaseOptions) -> Result<SurrealStore> {
+pub async fn open(options: &DatabaseOptions, policy: MigrationPolicy) -> Result<SurrealStore> {
   match options {
     DatabaseOptions::Memory => SurrealStore::memory().await,
     DatabaseOptions::External(external) => match connect(external, false).await? {
-      Some(db) => SurrealStore::open(db).await,
+      Some(db) => SurrealStore::open_with(db, policy).await,
       None => unreachable!("a writable connection always selects its location"),
     },
   }
@@ -904,7 +972,8 @@ pub async fn open(options: &DatabaseOptions) -> Result<SurrealStore> {
 /// Create an isolated preview store from the configured source.
 ///
 /// Compatible persisted state and provider metadata seed the returned
-/// in-memory store; an empty or absent source stays unmodified. Root logins
+/// in-memory store, migrated there when the source uses an older schema
+/// version; an empty or absent source stays unmodified. Root logins
 /// inspect namespace and database catalogs before selecting them, and namespace
 /// logins inspect the database catalog. Database-scoped login already requires
 /// both locations to exist. Missing locations yield an empty preview only when

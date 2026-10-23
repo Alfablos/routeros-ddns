@@ -118,6 +118,9 @@ pub struct DBConfig {
   pub database: Option<String>,
   #[arg(long, visible_aliases = ["database-namespace", "ns"])]
   pub db_namespace: Option<String>,
+  /// Consent to migrate an older database to this schema version (only the application's version is accepted).
+  #[arg(long, value_name = "VERSION", require_equals = true)]
+  pub migrate_db: Option<u32>,
 }
 
 /// RouterOS options accepted on the command line, before environment merging.

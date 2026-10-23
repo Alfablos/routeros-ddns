@@ -48,7 +48,7 @@ Keep the individual layers' responsibilities visible:
 |Whether the concrete HTTP client uses only GET, or whether a real RouterOS response is decoded correctly.
 
 |`crates/rosddns/tests/storage.rs`
-|Round trips, atomic replacement, fresh/compatible/incompatible opening, retained-state reopening and the provider check through `Store`; preview copies state and provider metadata without changing the source.
+|Round trips, atomic replacement, fresh/compatible/incompatible/newer opening, consent left set on a current database, retained-state reopening and the provider check through `Store`; preview copies state and provider metadata without changing the source. Migration chains are checked by unit tests in `crates/routeros_ddns/src/db/migration/tests.rs` with test-only schema versions.
 |Whether the executable constructs the right clients or explains results correctly.
 
 |`crates/rosddns/tests/preview.rs`
@@ -153,7 +153,7 @@ The table maps the removed runner's checks to their Rust coverage. Existing test
 |`refused_startup_preserves_retained_state_and_credentials_without_network_reads` calls the production preparation function with a reopened database.
 
 |Unrecognized or incompatible database is not reset
-|`populated_unrecognized_database_is_rejected_without_mutation`, `compatible_marker_does_not_hide_structural_drift`, and `incompatible_version_does_not_reset_retained_state`.
+|`populated_unrecognized_database_is_rejected_without_mutation`, `compatible_marker_does_not_hide_structural_drift`, and `newer_version_is_refused_with_and_without_consent_and_keeps_retained_state`.
 
 |Real provider requests are read-only; secrets do not appear in reports or stored state
 |HTTP and preview tests record actual requests, including missing/different/removed records. Startup, config-dump and storage tests cover their respective error and credential outputs.

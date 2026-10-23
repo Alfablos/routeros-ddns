@@ -96,11 +96,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .collect();
   let preview = matches!(cli.command, Some(configuration::cli::Cmd::Preview));
   let db_options = configuration::database_options(&configuration::parse_db_config(&db_config)?)?;
+  let policy = configuration::migration_policy(&config)?;
   let store = Arc::new(if preview {
     db::open_preview(&db_options).await?
   } else {
-    db::open(&db_options).await?
+    db::open(&db_options, policy)
+      .await
+      .map_err(database_error)?
   });
+  if let Some(migration) = store.migration() {
+    if preview {
+      println!(
+        "Preview: the copy of the database was migrated from schema version {} to {}; the persistent database is unchanged.",
+        migration.from, migration.to
+      );
+    } else {
+      log::info!(
+        "Migrated the database from schema version {} to {}.",
+        migration.from,
+        migration.to
+      );
+    }
+  }
   let declarations = source_mapping
     .into_values()
     .flat_map(HashMap::into_values)
@@ -152,6 +169,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       return Ok(());
     }
     tokio::time::sleep(ROUTER_POLL_INTERVAL).await;
+  }
+}
+
+/// Add the option that gives migration consent to a refused older database.
+///
+/// The library does not know the option names, so the executable adds them.
+fn database_error(error: db::Error) -> Box<dyn std::error::Error> {
+  match error {
+    db::Error::MigrationRequired { application, .. } => format!(
+      "{error}. To migrate, back up an external database, then restart with \
+       --migrate-db={application} or MIGRATE_DB={application}. Run `rosddns preview` \
+       first to see the migrated state without changing the database."
+    )
+    .into(),
+    error => error.into(),
   }
 }
 
@@ -227,6 +259,36 @@ mod tests {
   use routeros_ddns::routeros::ROSAuth;
   use routeros_ddns::routeros::TransportPolicy;
   use serde_json::{Value, json};
+
+  #[test]
+  fn a_refused_older_database_names_both_versions_and_the_option_that_migrates_it() {
+    for consent in [None, Some(3)] {
+      let message = database_error(db::Error::MigrationRequired {
+        database: 1,
+        application: 2,
+        consent,
+      })
+      .to_string();
+      assert!(
+        message.contains("the database uses schema version 1 and this application uses version 2")
+      );
+      assert!(
+        message.contains("--migrate-db=2 or MIGRATE_DB=2"),
+        "{message}"
+      );
+      assert!(message.contains("not modified"));
+      assert_eq!(
+        message.contains("names version 3, not 2"),
+        consent.is_some()
+      );
+    }
+    let newer = database_error(db::Error::NewerSchema {
+      database: 3,
+      application: 2,
+    })
+    .to_string();
+    assert!(!newer.contains("--migrate-db"), "{newer}");
+  }
 
   #[test]
   fn configuration_dump_removes_credentials_without_erasing_ordinary_settings() {

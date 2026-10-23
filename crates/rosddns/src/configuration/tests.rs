@@ -31,6 +31,7 @@ fn cli() -> CLIConfig {
       db_endpoint: None,
       database: None,
       db_namespace: None,
+      migrate_db: None,
     },
     r#loop: None,
     command: None,
@@ -972,6 +973,7 @@ fn invalid_unicode_is_rejected_for_mappings_booleans_and_credentials() {
     "ROUTEROS_CA_CERT",
     "ALLOW_PROVIDER_HTTP",
     "DNS_PROVIDER_CREDENTIALS",
+    "MIGRATE_DB",
   ] {
     let result = parse_with_env(&authenticated_cli(), &|name| {
       if name == key {
@@ -1188,4 +1190,47 @@ fn database_options_select_memory_or_a_typed_external_login() {
   let mut missing_endpoint = db_map(&base);
   missing_endpoint.remove("endpoint");
   assert!(database_options(&missing_endpoint).is_err());
+}
+
+#[test]
+fn migration_consent_names_a_version_from_the_cli_or_the_environment() {
+  let (config, _) = parse_with_env(&authenticated_cli(), &environment(&[])).unwrap();
+  assert_eq!(migration_policy(&config).unwrap(), MigrationPolicy::Refuse);
+
+  let (config, _) =
+    parse_with_env(&authenticated_cli(), &environment(&[("MIGRATE_DB", "2")])).unwrap();
+  assert_eq!(
+    migration_policy(&config).unwrap(),
+    MigrationPolicy::MigrateTo(2)
+  );
+
+  // The CLI takes priority over the environment.
+  let mut cli = authenticated_cli();
+  cli.db_config.migrate_db = Some(3);
+  let (config, _) = parse_with_env(&cli, &environment(&[("MIGRATE_DB", "2")])).unwrap();
+  assert_eq!(
+    migration_policy(&config).unwrap(),
+    MigrationPolicy::MigrateTo(3)
+  );
+
+  // Consent is a version, not a switch.
+  for value in ["true", "v2", "", "-1", "2.0"] {
+    assert_message(
+      parse_with_env(&authenticated_cli(), &environment(&[("MIGRATE_DB", value)])),
+      &["migrate_db", "schema version number"],
+    );
+  }
+}
+
+#[test]
+fn migrate_db_on_the_command_line_takes_a_version_number() {
+  use clap::Parser;
+  let parse = |arguments: &[&str]| {
+    CLIConfig::try_parse_from(["rosddns"].iter().chain(arguments))
+      .map(|cli| cli.db_config.migrate_db)
+  };
+  assert_eq!(parse(&["--migrate-db=2"]).unwrap(), Some(2));
+  assert_eq!(parse(&[]).unwrap(), None);
+  assert!(parse(&["--migrate-db=true"]).is_err());
+  assert!(parse(&["--migrate-db"]).is_err());
 }

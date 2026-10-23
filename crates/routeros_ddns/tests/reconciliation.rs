@@ -1580,7 +1580,11 @@ async fn save_failure_on_first_cycle_does_not_activate_rejected_annotations() {
 #[tokio::test]
 async fn typed_options_built_in_rust_run_a_cycle_without_configuration_parsing() {
   let mut fixture = Fixture::new().await;
-  fixture.store = Arc::new(db::open(&DatabaseOptions::Memory).await.unwrap());
+  fixture.store = Arc::new(
+    db::open(&DatabaseOptions::Memory, db::MigrationPolicy::Refuse)
+      .await
+      .unwrap(),
+  );
   fixture.annotations(vec![bare(OTHER, Source::Annotation)]);
   let mut options = CycleOptions::default();
   options.annotations = false;

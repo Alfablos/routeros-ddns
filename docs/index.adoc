@@ -88,7 +88,7 @@ New gaps should identify the specific unanswered question, its decision source, 
 
 === Decisions that remain future work
 
-Provider writes, deletion authorization/retries, history/housekeeping, migration, multiple writers/providers, IPv6 and a full rate-limit/backoff subsystem are outside this phase. Their current limits are explained in xref:operator-guide.adoc#limitations[the operator guide] and xref:architecture.adoc#current-scope[the architecture scope].
+Provider writes, deletion authorization/retries, history/housekeeping, multiple writers/providers, IPv6 and a full rate-limit/backoff subsystem are outside this phase. Their current limits are explained in xref:operator-guide.adoc#limitations[the operator guide] and xref:architecture.adoc#current-scope[the architecture scope].
 RouterOS HTTPS verification and explicit HTTP/TLS exceptions are implemented by https://antoniogalanti.atlassian.net/browse/RD-18[RD-18]. See xref:operator-guide.adoc#routeros-transport-matrix[the exact compatibility matrix]; provider transport controls remain separate work.
 The xref:development.adoc#testing-strategy[testing guide] explicitly lists what the current fixtures do not prove.
 

@@ -53,6 +53,7 @@ use config::{Config, ConfigBuilder as Cbuilder, ConfigError};
 use indexmap::IndexMap;
 use routeros_ddns::db::{
   AuthScope, DBAuthType, DEFAULT_DATABASE, DEFAULT_NAMESPACE, DatabaseOptions, ExternalDatabase,
+  MigrationPolicy,
 };
 use routeros_ddns::ddns::state::ProviderMetadata;
 use routeros_ddns::ddns::{CycleOptions, OverlapPolicy};
@@ -221,7 +222,8 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
     .set_override_option("database.endpoint", cli.db_config.db_endpoint.clone())?
     .set_override_option("database.namespace", cli.db_config.db_namespace.clone())?
     .set_override_option("database.name", cli.db_config.database.clone())?
-    .set_override_option("database.auth_type", cli.db_config.db_auth_type.clone())?;
+    .set_override_option("database.auth_type", cli.db_config.db_auth_type.clone())?
+    .set_override_option("migrate_db", cli.db_config.migrate_db)?;
   Ok((config.build()?, mapping))
 }
 
@@ -326,7 +328,8 @@ fn from_env_with(
     .set_override_option("database.password", env("DATABASE_PASSWORD").ok())?
     .set_override_option("database.namespace", env("DATABASE_NAMESPACE").ok())?
     .set_override_option("database.name", env("DATABASE_NAME").ok())?
-    .set_override_option("database.auth_type", env("DATABASE_AUTH_TYPE").ok())?;
+    .set_override_option("database.auth_type", env("DATABASE_AUTH_TYPE").ok())?
+    .set_override_option("migrate_db", schema_version_env("MIGRATE_DB", env)?)?;
   Ok((config.build()?, mapping))
 }
 
@@ -517,6 +520,22 @@ fn non_empty_path_env(
       Err(ConfigError::Message(format!("{option} must not be empty")))
     }
     Ok(path) => Ok(Some(path)),
+    Err(std::env::VarError::NotPresent) => Ok(None),
+    Err(_) => Err(ConfigError::Message(format!("{key} is not valid Unicode"))),
+  }
+}
+
+/// Read an optional schema version number, such as `MIGRATE_DB=2`.
+fn schema_version_env(
+  key: &str,
+  env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+) -> Result<Option<u32>> {
+  match env(key) {
+    Ok(value) => value.trim().parse().map(Some).map_err(|_| {
+      ConfigError::Message(format!(
+        "{key} must be a schema version number, for example {key}=2; got {value:?}"
+      ))
+    }),
     Err(std::env::VarError::NotPresent) => Ok(None),
     Err(_) => Err(ConfigError::Message(format!("{key} is not valid Unicode"))),
   }
@@ -729,6 +748,23 @@ pub fn cycle_options(config: &Config) -> Result<CycleOptions> {
   };
   options.annotations = config.get_bool("annotations_support")?;
   Ok(options)
+}
+
+/// Migration consent from the `migrate_db` key, set by `--migrate-db=<version>`
+/// or `MIGRATE_DB=<version>` (the CLI takes priority).
+///
+/// A missing key refuses migrations. A version is passed on unchanged: the
+/// library accepts only its own schema version and refuses any other, so a
+/// value left in a container's configuration cannot authorize a later
+/// migration to another version.
+pub fn migration_policy(config: &Config) -> Result<MigrationPolicy> {
+  match config.get::<u32>("migrate_db") {
+    Ok(version) => Ok(MigrationPolicy::MigrateTo(version)),
+    Err(ConfigError::NotFound(_)) => Ok(MigrationPolicy::Refuse),
+    Err(_) => Err(ConfigError::Message(
+      "--migrate-db / MIGRATE_DB must be a schema version number, for example MIGRATE_DB=2".into(),
+    )),
+  }
 }
 
 /// Typed storage choice from a map already checked by [`parse_db_config`].

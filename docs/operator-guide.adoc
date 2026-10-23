@@ -44,7 +44,7 @@ cargo run --package routeros_ddns --bin rosddns -- <same-options>
 
 Preview runs once by default. An explicit `LOOP=true` or `--loop=true` enables polling; the CLI value wins over the environment. Put application options before the subcommand. `--loop` is the exception: it works before or after it.
 
-Preview never changes DNS or the configured persistent database. With external storage, it reads the saved state and provider metadata into a separate in-memory database. Polls update only that copy, which disappears when the process exits. Preview does not create a missing namespace/database, initialize an empty source, or repair an incompatible schema. Connection, login and schema errors still fail startup.
+Preview never changes DNS or the configured persistent database. With external storage, it reads the saved state and provider metadata into a separate in-memory database. Polls update only that copy, which disappears when the process exits. Preview does not create a missing namespace/database, initialize an empty source, or repair an incompatible schema. It migrates its copy of an older database without consent, so you can see the result before you migrate (<<database-migrations>>). Connection, login and schema errors still fail startup.
 
 The provider check applies to the copy: a provider change is refused in preview too. Credential changes need no confirmation, and they do not change the original credentials row.
 
@@ -269,9 +269,55 @@ The exact contracts are link:generated/rosddns_config/configuration/fn.parse_db_
 
 === Schema ownership and durable state
 
-A fresh application database is initialized with the schema. A recognized compatible database is reopened and reused without rebuilding it. An incompatible schema, or an unrecognized populated database, is refused before schema/data modification: there is no automatic migration, reset or overwrite. Authentication success alone does not authorize treating arbitrary existing tables as this application's database.
+A fresh application database is initialized with the schema. A recognized compatible database is reopened and reused without rebuilding it. An incompatible schema, or an unrecognized populated database, is refused before schema/data modification: there is no automatic repair, reset or overwrite. A database at an older schema version is migrated only with your consent; see <<database-migrations>>. Authentication success alone does not authorize treating arbitrary existing tables as this application's database.
 
 Use a dedicated database for one provider/account combination and one running writer. Concurrent writers are unsupported; atomic snapshot persistence does not provide multi-process ownership or conflict resolution. The provider check refuses a database that belongs to another provider, but it does not infer account identity from a token. Choose separate data locations for genuinely separate accounts. See link:generated/routeros_ddns/db/index.html[the existing detailed storage documentation] and xref:architecture.adoc#storage[storage startup and snapshot persistence].
+
+[#database-migrations]
+=== Database schema migrations
+
+The database stores the version of its schema, the layout of its tables. Each release of the application reads and writes one schema version. When you keep an external database across an upgrade, the new release can find a database at an older version. The application then needs a *migration*: a set of steps that rewrites the tables and rows into the new layout.
+
+A migration runs only when you ask for it, and only towards the version you name. Give consent with `--migrate-db=<version>` or `MIGRATE_DB=<version>`, for example `MIGRATE_DB=2`. The CLI option takes priority over the environment variable. The value must be the application's schema version, a plain number.
+
+==== Why consent names a version
+
+Consent is not a `true`/`false` switch, because a switch stays valid for every later upgrade. Two examples:
+
+* A container restarts with the same environment. With a switch such as `MIGRATE_DB=true`, a later image would migrate the database again at the next restart, and nobody would have decided it.
+* A continuous deployment ships a newer image. With a switch left in the deployment, the new image would migrate the database as soon as it starts.
+
+A value that names one version authorizes exactly one migration target. `MIGRATE_DB=2` left in a container's configuration authorizes the migration to version 2 and nothing else: a later release with version 3 refuses to start until you change the value to `3`.
+
+==== What happens at startup
+
+[cols="2,2,4",options="header"]
+|===
+|Database version |Consent |Result
+|None (empty database) |Any |The application creates its schema.
+|Same as the application |Any, or none |The database opens normally. Consent that is still set has no effect, so a container that restarts with `MIGRATE_DB=2` after the migration starts normally.
+|Older |None |Startup fails and the database is not modified. The message names both versions and the option, for example: `the database uses schema version 1 and this application uses version 2; the database was not modified. To migrate, back up an external database, then restart with --migrate-db=2 or MIGRATE_DB=2. Run `rosddns preview` first to see the migrated state without changing the database.`
+|Older |Another version, for example `MIGRATE_DB=3` |Startup fails in the same way, and the message adds `the migration consent names version 3, not 2`. The database is not modified.
+|Older |The application's version |The application runs every step from the stored version to its own in one transaction, sets the new version in the same transaction, checks the result, then starts normally. The log shows `Migrated the database from schema version 1 to 2.`
+|Newer |Any, or none |Startup fails and the database is not modified. Downgrades are not supported; use a release that supports the stored version.
+|===
+
+A database that matches no known version exactly, for example one with an edited field or an extra table, is refused as before, with or without consent. It is never repaired or reset.
+
+==== Preview a migration first
+
+<<preview>> reads an older database into its separate in-memory copy and migrates that copy without consent. The output states it, for example `Preview: the copy of the database was migrated from schema version 1 to 2; the persistent database is unchanged.` The reports that follow show the migrated state. The configured database is not modified.
+
+[source,bash]
+----
+rosddns preview
+----
+
+==== Failures and backups
+
+The steps and the new version run in one transaction. Before it commits, the application reads the migrated definitions inside the same transaction and checks them with the same full definition check as a new database. If any step fails, for example because a stored row cannot be converted, or the definitions do not match, the transaction is cancelled and the database stays at its old version, unchanged. Startup then fails with `migrating the database from schema version 1 to 2 failed and was cancelled; the database is unchanged at version 1`, followed by the cause.
+
+Downgrades are not possible: an older release refuses a migrated database. *Back up an external database before you migrate it*, for example with `surreal export`, so that you can return to the old release.
 
 [#credential-changes]
 == Credential changes and provider changes
@@ -442,6 +488,7 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`DATABASE_NAMESPACE` |Explicit namespace |Login inference uses presence; selection defaults to `ddns`.
 |`DATABASE_NAME` |Explicit database name |Login inference uses presence; selection defaults to `ddns`.
 |`DATABASE_AUTH_TYPE` |`root`, `namespace`, `database` |Infer from explicit names if omitted; supplying it is an external hint.
+|`MIGRATE_DB` |Schema version number, for example `2` |Unset: an older database is refused. Only the application's version migrates; see <<database-migrations>>.
 |===
 
 See link:generated/rosddns_config/configuration/fn.from_env.html[`configuration::from_env`] for the recognized environment inputs.
@@ -476,6 +523,7 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--db-namespace` |String |`--database-namespace`, `--ns`.
 |`--database` |String |`--db`, `--db-name`, `--database-name`, `--dbname`.
 |`--db-auth-type` |`root`, `namespace`, `database` |`--database-auth-type`, `--database-authentication-type`.
+|`--migrate-db` |Schema version number; unset |Use `--migrate-db=2`. Consent to migrate an older database; see <<database-migrations>>.
 |`--help` |Presence flag |`-h`; shows command usage.
 |===
 
@@ -491,7 +539,7 @@ This phase implements real reads, declaration/desired/observed separation, curre
 * DNS-provider create, update or delete requests, deletion evaluation, pending-deletion queues or scheduling. NoDelete is retained policy data, not active deletion logic.
 * Change-history retention, audit logs, history housekeeping or machine-readable reconciliation output. The configuration JSON dump is not a report API.
 * Provider-owned rate limiting, bounded retries/backoff or special 429 handling. Polling recovery is the current mechanism.
-* Database migration/reset, alternate storage backends, or concurrent writers to one application database.
+* Database reset or repair, downgrades to an older schema version, alternate storage backends, or concurrent writers to one application database. Migrations to a newer schema version run only with consent (<<database-migrations>>).
 * IPv6, multiple addresses per interface, interface failover, or additional DNS providers.
 * Automatic certificate provisioning or renewal, provider-specific transport permission flags, or any general production-readiness claim.
 

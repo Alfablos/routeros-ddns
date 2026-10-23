@@ -1,6 +1,8 @@
 use config::{Config, File, FileFormat};
 use rosddns_config::configuration;
-use routeros_ddns::db::{self, DatabaseOptions, Error, Store, SurrealStore};
+use routeros_ddns::db::{
+  self, DatabaseOptions, Error, MigrationPolicy, SCHEMA_VERSION, Store, SurrealStore,
+};
 use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{
   CurrentState, Declaration, DesiredRecord, Observation, ProviderMetadata, ProviderRecord,
@@ -192,6 +194,34 @@ async fn fresh_and_compatible_reopen_preserve_distinct_snapshot_values() {
 }
 
 #[tokio::test]
+async fn consent_left_set_after_a_migration_has_no_effect_on_a_current_database() {
+  let db = connection().await;
+  let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
+  assert_eq!(store.migration(), None);
+  let expected = state();
+  store.save(&expected).await.unwrap();
+  let before = (
+    database_catalogs(&db).await,
+    application_contents(&db).await,
+  );
+  for policy in [
+    MigrationPolicy::MigrateTo(SCHEMA_VERSION),
+    MigrationPolicy::MigrateTo(SCHEMA_VERSION + 1),
+  ] {
+    let reopened = SurrealStore::open_with(Arc::clone(&db), policy)
+      .await
+      .unwrap();
+    assert_eq!(reopened.migration(), None);
+    assert_eq!(reopened.load().await.unwrap(), expected);
+    let after = (
+      database_catalogs(&db).await,
+      application_contents(&db).await,
+    );
+    assert_eq!(after, before);
+  }
+}
+
+#[tokio::test]
 async fn populated_unrecognized_database_is_rejected_without_mutation() {
   let db = connection().await;
   db.query("CREATE unrelated:keep CONTENT { value: 'preserve me' };")
@@ -241,7 +271,7 @@ async fn compatible_marker_does_not_hide_structural_drift() {
 }
 
 #[tokio::test]
-async fn incompatible_version_does_not_reset_retained_state() {
+async fn newer_version_is_refused_with_and_without_consent_and_keeps_retained_state() {
   let db = connection().await;
   let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
   let expected = state();
@@ -251,11 +281,23 @@ async fn incompatible_version_does_not_reset_retained_state() {
     .unwrap()
     .check()
     .unwrap();
-  assert!(SurrealStore::open(Arc::clone(&db)).await.is_err());
   let before = application_contents(&db).await;
+  for policy in [
+    MigrationPolicy::Refuse,
+    MigrationPolicy::MigrateTo(SCHEMA_VERSION),
+    MigrationPolicy::MigrateTo(999),
+  ] {
+    assert!(matches!(
+      SurrealStore::open_with(Arc::clone(&db), policy).await,
+      Err(Error::NewerSchema {
+        database: 999,
+        application: SCHEMA_VERSION
+      })
+    ));
+  }
   assert!(matches!(
     SurrealStore::preview(Arc::clone(&db)).await,
-    Err(Error::IncompatibleSchema(_))
+    Err(Error::NewerSchema { .. })
   ));
   assert_eq!(application_contents(&db).await, before);
   let version: Option<u32> = db
