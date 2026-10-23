@@ -3439,6 +3439,7 @@ dependencies = [
  "parking_lot",
  "regex",
  "reqwest",
+ "routeros_ddns",
  "secrecy",
  "serde",
  "serde_json",

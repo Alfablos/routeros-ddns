@@ -31,6 +31,8 @@
 //! [documentation index](../../index.html) maps first-phase decisions to
 //! explanations; API listings alone are not a complete account of the design.
 
+#[cfg(feature = "conformance")]
+pub mod conformance;
 pub mod db;
 pub mod ddns;
 pub mod parser;
