@@ -949,6 +949,8 @@ async fn connect(
       password,
     }),
   };
+  // `wss://` uses rustls, which needs the process cryptography chosen first.
+  crate::transport::install_crypto_provider();
   let db = Arc::new(any::connect(external.endpoint.as_str()).await?);
   let version = db.version().await?;
   if !supported_server(version.major, version.minor) {

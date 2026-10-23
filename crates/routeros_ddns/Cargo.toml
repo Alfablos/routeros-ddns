@@ -20,7 +20,7 @@ regex = { version = "1.13", default-features = false }
 base64 = { version = "0.23.1", default-features = true }
 serde = { version = "1.0.229", features = ["derive"] }
 ipnetwork = { version = "0.21", default-features = false }
-surrealdb = { version = "3.3.4", default-features = false, features = ["kv-mem", "protocol-ws"] }
+surrealdb = { version = "3.3.4", default-features = false, features = ["kv-mem", "protocol-ws", "rustls"] }
 futures = { version = "0.3", default-features = false }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 secrecy = "0.10"
