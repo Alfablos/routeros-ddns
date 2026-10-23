@@ -1,7 +1,9 @@
 //! Cloudflare DNS provider.
 //!
 //! [`CloudFlareClient`] implements [`routeros_ddns::provider::Provider`] with
-//! GET-only reads; writes return "not implemented yet" until RD-64. Build it with
+//! exact-name reads and with create, update, delete and batch writes. The
+//! application does not call the writes yet: the reconciliation cycle stays
+//! read-only until the write epic. Build it with
 //! [`CloudFlareClient::new`] from a [`CloudflareAuth`] parsed with `str::parse`.
 
 mod api;

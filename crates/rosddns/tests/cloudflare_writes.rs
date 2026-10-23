@@ -1,0 +1,321 @@
+//! Cloudflare writes against a stateful fake Cloudflare API (RD-64).
+//!
+//! The conformance suite proves the provider contract; request-level tests prove
+//! the exact HTTP method, path and body Cloudflare receives. The fake reflects our
+//! reading of Cloudflare's documentation; only a live test (RD-42 layer 4) can
+//! show that this reading is right.
+
+mod support;
+
+use routeros_ddns::conformance::{ConformanceConfig, check};
+use routeros_ddns::ddns::state::RecordKey;
+use routeros_ddns::provider::{
+  Change, NewRecord, Provider, ProviderError, RecordChange, RecordId, SettingChange, SettingValue,
+};
+use routeros_ddns::transport::TransportPolicy;
+use routeros_ddns_providers::cloudflare::{CloudFlareClient, CloudflareAuth};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use support::{FakeCloudflare, Request, TestServer};
+
+const TOKEN: &str = "write-test-token-never-log";
+const GLOBAL_KEY: &str = "write-test-global-key-never-log";
+
+fn fake() -> (FakeCloudflare, TestServer) {
+  let fake = FakeCloudflare::new(&[
+    ("zone-test", "test.example"),
+    ("zone-other", "other.example"),
+  ]);
+  let server = TestServer::http(fake.handler());
+  (fake, server)
+}
+
+fn client(server: &TestServer, credentials: &str) -> CloudFlareClient {
+  let auth: CloudflareAuth = credentials.parse().unwrap();
+  CloudFlareClient::new(
+    auth,
+    Some(&format!("{}/client/v4", server.base())),
+    TransportPolicy::Http,
+  )
+  .unwrap()
+}
+
+fn token_client(server: &TestServer) -> CloudFlareClient {
+  client(
+    server,
+    &format!("token:test.example:{TOKEN},token:other.example:{TOKEN}"),
+  )
+}
+
+fn conformance_config() -> ConformanceConfig {
+  let mut config = ConformanceConfig::new(
+    [
+      RecordKey::new("conformance-a.test.example", 4),
+      RecordKey::new("conformance-b.test.example", 4),
+      RecordKey::new("conformance-c.test.example", 4),
+    ],
+    "192.0.2.10".parse().unwrap(),
+    "192.0.2.20".parse().unwrap(),
+  );
+  config.forbidden_strings = vec![
+    TOKEN.into(),
+    GLOBAL_KEY.into(),
+    "operator@example.com".into(),
+  ];
+  config
+}
+
+fn writes(server: &TestServer) -> Vec<Request> {
+  server
+    .requests()
+    .into_iter()
+    .filter(|request| request.method != "GET")
+    .collect()
+}
+
+#[tokio::test]
+async fn cloudflare_passes_the_conformance_suite_with_tokens_and_a_global_key() {
+  for credentials in [
+    format!("token:test.example:{TOKEN}"),
+    format!("global:operator@example.com:{GLOBAL_KEY}"),
+  ] {
+    let (fake, server) = fake();
+    check(&client(&server, &credentials), &conformance_config())
+      .await
+      .unwrap();
+    assert!(fake.records().is_empty(), "the suite left records behind");
+    for request in server.requests() {
+      let body = request
+        .body
+        .map(|body| body.to_string())
+        .unwrap_or_default();
+      assert!(!body.contains(TOKEN) && !body.contains(GLOBAL_KEY));
+    }
+  }
+}
+
+fn new_record(name: &str, settings: &[(&str, SettingValue)]) -> NewRecord {
+  NewRecord {
+    key: RecordKey::new(name, 4),
+    address: "192.0.2.10".parse().unwrap(),
+    ttl: Some(300),
+    settings: settings
+      .iter()
+      .map(|(key, value)| (key.to_string(), value.clone()))
+      .collect(),
+  }
+}
+
+#[tokio::test]
+async fn create_update_and_delete_send_the_documented_requests() {
+  let (_fake, server) = fake();
+  let provider = token_client(&server);
+  let created = provider
+    .create(&new_record(
+      "home.test.example",
+      &[
+        ("proxied", SettingValue::Bool(false)),
+        ("comment", SettingValue::Text("router".into())),
+      ],
+    ))
+    .await
+    .unwrap();
+  assert_eq!(created.id.as_str(), "zone-test/rec-1");
+
+  // An address-only update sends only the address.
+  provider
+    .update(
+      &created.id,
+      &RecordChange {
+        address: Some("192.0.2.20".parse().unwrap()),
+        ..RecordChange::default()
+      },
+    )
+    .await
+    .unwrap();
+  // A cleared comment is sent as null, never as an empty string.
+  let cleared = provider
+    .update(
+      &created.id,
+      &RecordChange {
+        settings: BTreeMap::from([("comment".to_string(), SettingChange::Remove)]),
+        ..RecordChange::default()
+      },
+    )
+    .await
+    .unwrap();
+  assert!(!cleared.settings.contains_key("comment"));
+  provider.delete(&created.id).await.unwrap();
+
+  let writes = writes(&server);
+  let summary: Vec<(String, String, Option<Value>)> = writes
+    .into_iter()
+    .map(|request| (request.method, request.path, request.body))
+    .collect();
+  assert_eq!(
+    summary,
+    vec![
+      (
+        "POST".into(),
+        "/client/v4/zones/zone-test/dns_records".into(),
+        Some(json!({
+          "type": "A", "name": "home.test.example", "content": "192.0.2.10",
+          "ttl": 300, "proxied": false, "comment": "router"
+        })),
+      ),
+      (
+        "PATCH".into(),
+        "/client/v4/zones/zone-test/dns_records/rec-1".into(),
+        Some(json!({"content": "192.0.2.20"})),
+      ),
+      (
+        "PATCH".into(),
+        "/client/v4/zones/zone-test/dns_records/rec-1".into(),
+        Some(json!({"comment": null})),
+      ),
+      (
+        "DELETE".into(),
+        "/client/v4/zones/zone-test/dns_records/rec-1".into(),
+        None,
+      ),
+    ]
+  );
+}
+
+#[tokio::test]
+async fn an_empty_comment_is_never_sent_and_unknown_settings_are_refused() {
+  let (_fake, server) = fake();
+  let provider = token_client(&server);
+  for settings in [
+    vec![("comment", SettingValue::Text(String::new()))],
+    vec![("tags", SettingValue::Text("home".into()))],
+    vec![("proxied", SettingValue::Text("yes".into()))],
+  ] {
+    assert!(matches!(
+      provider
+        .create(&new_record("home.test.example", &settings))
+        .await,
+      Err(ProviderError::InvalidSetting { .. })
+    ));
+  }
+  assert!(writes(&server).is_empty());
+}
+
+#[tokio::test]
+async fn missing_records_are_not_found_and_unknown_zones_need_a_read_first() {
+  let (_fake, server) = fake();
+  let provider = token_client(&server);
+  let created = provider
+    .create(&new_record("home.test.example", &[]))
+    .await
+    .unwrap();
+  provider.delete(&created.id).await.unwrap();
+  assert!(matches!(
+    provider.delete(&created.id).await,
+    Err(ProviderError::NotFound { .. })
+  ));
+  assert!(matches!(
+    provider.update(&created.id, &RecordChange::default()).await,
+    Err(ProviderError::NotFound { .. })
+  ));
+  // A fresh client with tokens has not looked up zone-other yet.
+  let fresh = token_client(&server);
+  assert!(matches!(
+    fresh.delete(&RecordId::new("zone-other/rec-9")).await,
+    Err(ProviderError::AccessDenied { .. })
+  ));
+  assert!(matches!(
+    fresh.delete(&RecordId::new("not-a-cloudflare-id")).await,
+    Err(ProviderError::InvalidRequest { .. })
+  ));
+}
+
+#[tokio::test]
+async fn independent_changes_in_one_zone_use_one_batch_and_keep_their_order() {
+  let (fake, server) = fake();
+  let provider = token_client(&server);
+  let a = provider
+    .create(&new_record("a.test.example", &[]))
+    .await
+    .unwrap();
+  let b = provider
+    .create(&new_record("b.test.example", &[]))
+    .await
+    .unwrap();
+  let before = writes(&server).len();
+
+  let changes = [
+    Change::Create(new_record("c.test.example", &[])),
+    Change::Update(
+      b.id.clone(),
+      RecordChange {
+        address: Some("192.0.2.20".parse().unwrap()),
+        ..RecordChange::default()
+      },
+    ),
+    Change::Delete(a.id.clone()),
+  ];
+  let outcomes = provider.apply(&changes).await.unwrap();
+  assert_eq!(outcomes.len(), 3);
+  assert_eq!(
+    outcomes[0].as_ref().unwrap().as_ref().unwrap().key,
+    RecordKey::new("c.test.example", 4)
+  );
+  assert_eq!(
+    outcomes[1].as_ref().unwrap().as_ref().unwrap().address,
+    "192.0.2.20".parse::<std::net::IpAddr>().unwrap()
+  );
+  assert!(outcomes[2].as_ref().unwrap().is_none());
+
+  let batch = &writes(&server)[before..];
+  assert_eq!(batch.len(), 1, "expected exactly one batch request");
+  assert_eq!(
+    batch[0].path,
+    "/client/v4/zones/zone-test/dns_records/batch"
+  );
+  assert_eq!(
+    batch[0].body,
+    Some(json!({
+      "deletes": [{"id": "rec-1"}],
+      "patches": [{"id": "rec-2", "content": "192.0.2.20"}],
+      "posts": [{"type": "A", "name": "c.test.example", "content": "192.0.2.10", "ttl": 300}],
+    }))
+  );
+  let names: Vec<String> = fake
+    .records()
+    .iter()
+    .map(|record| record["name"].as_str().unwrap().to_string())
+    .collect();
+  assert_eq!(names, vec!["b.test.example", "c.test.example"]);
+}
+
+#[tokio::test]
+async fn changes_to_the_same_record_run_one_by_one_in_order() {
+  let (_fake, server) = fake();
+  let provider = token_client(&server);
+  let b = provider
+    .create(&new_record("b.test.example", &[]))
+    .await
+    .unwrap();
+  let before = writes(&server).len();
+  // Cloudflare runs deletes before patches; batching these would fail the patch.
+  let outcomes = provider
+    .apply(&[
+      Change::Update(
+        b.id.clone(),
+        RecordChange {
+          address: Some("192.0.2.20".parse().unwrap()),
+          ..RecordChange::default()
+        },
+      ),
+      Change::Delete(b.id.clone()),
+    ])
+    .await
+    .unwrap();
+  assert!(outcomes.iter().all(Result::is_ok));
+  let methods: Vec<String> = writes(&server)[before..]
+    .iter()
+    .map(|request| request.method.clone())
+    .collect();
+  assert_eq!(methods, vec!["PATCH", "DELETE"]);
+}

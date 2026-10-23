@@ -63,3 +63,30 @@ impl CFRecordResponse {
     self.comment.as_ref()
   }
 }
+
+/// Envelope of a response whose `result` is one object, not a list.
+#[derive(Deserialize)]
+pub(super) struct CFSingleResponse<R> {
+  pub success: bool,
+  #[serde(default)]
+  pub errors: Vec<Value>,
+  pub result: Option<R>,
+}
+
+/// `result` of `POST /zones/{zone_id}/dns_records/batch`, one list per operation kind.
+#[derive(Deserialize)]
+pub(super) struct CFBatchResult {
+  #[serde(default)]
+  pub deletes: Vec<CFDeleted>,
+  #[serde(default)]
+  pub patches: Vec<CFRecordResponse>,
+  #[serde(default)]
+  pub posts: Vec<CFRecordResponse>,
+}
+
+/// A deleted record in a batch result; only the identifier is used.
+#[derive(Deserialize)]
+pub(super) struct CFDeleted {
+  #[allow(dead_code)] // Present in Cloudflare's response; outcomes need no field.
+  pub id: Option<String>,
+}

@@ -36,6 +36,8 @@ secrecy = "0.10"
 surrealdb = { version = "2.7.0", default-features = false, features = ["kv-mem", "protocol-ws"] }
 
 [dev-dependencies]
+# Run the provider conformance suite against Cloudflare and the fake API.
+routeros_ddns = { path = "../routeros_ddns", features = ["conformance"] }
 parking_lot = { version = "0.12", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 axum-server = { version = "0.8", default-features = false, features = ["tls-rustls"] }

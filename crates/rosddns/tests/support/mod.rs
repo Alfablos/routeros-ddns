@@ -22,6 +22,8 @@ pub struct Request {
   pub query: Option<String>,
   pub authorization: Option<String>,
   pub headers: BTreeMap<String, String>,
+  /// JSON request body, when the request had one.
+  pub body: Option<Value>,
 }
 
 impl Request {
@@ -31,18 +33,19 @@ impl Request {
     url
   }
 
-  fn from_http(request: &HttpRequest) -> Self {
+  fn from_parts(request: &axum::http::request::Parts, body: &[u8]) -> Self {
     let headers: BTreeMap<_, _> = request
-      .headers()
+      .headers
       .iter()
       .map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap().to_owned()))
       .collect();
     Self {
-      method: request.method().as_str().to_owned(),
-      path: request.uri().path().to_owned(),
-      query: request.uri().query().map(str::to_owned),
+      method: request.method.as_str().to_owned(),
+      path: request.uri.path().to_owned(),
+      query: request.uri.query().map(str::to_owned),
       authorization: headers.get("authorization").cloned(),
       headers,
+      body: (!body.is_empty()).then(|| serde_json::from_slice(body).unwrap_or(Value::Null)),
     }
   }
 }
@@ -141,7 +144,11 @@ impl TestServer {
       let collected = collected.clone();
       let handler = handler.clone();
       async move {
-        let request = Request::from_http(&request);
+        let (parts, body) = request.into_parts();
+        let body = axum::body::to_bytes(body, 1 << 20)
+          .await
+          .unwrap_or_default();
+        let request = Request::from_parts(&parts, &body);
         collected.lock().push(request.clone());
         let mut response = handler(request);
         // Force every request through a fresh handshake, including after a
@@ -257,5 +264,217 @@ pub fn cloudflare_credentials(method: &str, zones: &Value) -> String {
       .collect::<Vec<_>>()
       .join(","),
     other => panic!("unknown Cloudflare method {other}"),
+  }
+}
+
+/// Stateful fake of the Cloudflare v4 DNS API, mounted under `/client/v4`.
+///
+/// It stores A records per zone and answers zone lookup by name, exact-name
+/// record reads, create (`POST`), update (`PATCH`), delete (`DELETE`) and the
+/// batch endpoint. Batches follow Cloudflare's documented order (deletes, then
+/// patches, then posts) and are all-or-nothing. A cleared comment is accepted as
+/// JSON `null`; an empty string is stored as given, so tests can detect it.
+#[derive(Clone)]
+pub struct FakeCloudflare {
+  state: Arc<Mutex<FakeState>>,
+}
+
+struct FakeState {
+  zones: Vec<(String, String)>,
+  records: BTreeMap<(String, String), Value>,
+  next_id: u64,
+}
+
+/// Cloudflare's error body for a record that does not exist.
+fn record_missing() -> (u16, Value) {
+  (
+    404,
+    serde_json::json!({"success": false, "errors": [{"code": 81044, "message": "Record does not exist."}], "result": null}),
+  )
+}
+
+fn envelope(result: Value) -> (u16, Value) {
+  let info = result
+    .as_array()
+    .map(|items| serde_json::json!({"page": 1, "total_pages": u32::from(!items.is_empty())}));
+  let mut body =
+    serde_json::json!({"success": true, "errors": [], "messages": [], "result": result});
+  if let Some(info) = info {
+    body["result_info"] = info;
+  }
+  (200, body)
+}
+
+impl FakeCloudflare {
+  /// Zones as `(id, name)` pairs.
+  pub fn new(zones: &[(&str, &str)]) -> Self {
+    Self {
+      state: Arc::new(Mutex::new(FakeState {
+        zones: zones
+          .iter()
+          .map(|(id, name)| (id.to_string(), name.to_string()))
+          .collect(),
+        records: BTreeMap::new(),
+        next_id: 0,
+      })),
+    }
+  }
+
+  /// Every stored record, as Cloudflare returns it.
+  pub fn records(&self) -> Vec<Value> {
+    self.state.lock().records.values().cloned().collect()
+  }
+
+  /// A handler for [`TestServer::http`] or [`TestServer::https`].
+  pub fn handler(&self) -> impl Fn(Request) -> (u16, Value) + Send + Sync + 'static {
+    let state = self.state.clone();
+    move |request| state.lock().handle(&request)
+  }
+}
+
+impl FakeState {
+  fn create(&mut self, zone: &str, body: &Value) -> Value {
+    self.next_id += 1;
+    let id = format!("rec-{}", self.next_id);
+    let mut record = serde_json::json!({
+      "id": id,
+      "type": body["type"].as_str().unwrap_or("A"),
+      "name": body["name"],
+      "content": body["content"],
+      "ttl": body.get("ttl").cloned().unwrap_or(serde_json::json!(1)),
+      "proxied": body.get("proxied").cloned().unwrap_or(Value::Bool(false)),
+    });
+    if let Some(comment) = body.get("comment").filter(|comment| !comment.is_null()) {
+      record["comment"] = comment.clone();
+    }
+    self.records.insert((zone.into(), id), record.clone());
+    record
+  }
+
+  fn patch(record: &mut Value, body: &Value) {
+    for field in ["content", "ttl", "proxied", "name"] {
+      if let Some(value) = body.get(field) {
+        record[field] = value.clone();
+      }
+    }
+    if let Some(comment) = body.get("comment") {
+      if comment.is_null() {
+        record.as_object_mut().unwrap().remove("comment");
+      } else {
+        record["comment"] = comment.clone();
+      }
+    }
+  }
+
+  fn handle(&mut self, request: &Request) -> (u16, Value) {
+    let url = request.url();
+    let query = |key: &str| {
+      url
+        .query_pairs()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.into_owned())
+    };
+    let segments: Vec<&str> = url
+      .path()
+      .trim_start_matches("/client/v4/")
+      .split('/')
+      .collect();
+    let empty = Value::Null;
+    let body = request.body.as_ref().unwrap_or(&empty);
+    match (request.method.as_str(), segments.as_slice()) {
+      ("GET", ["zones"]) => envelope(Value::Array(
+        self
+          .zones
+          .iter()
+          .filter(|(_, name)| query("name").is_none_or(|filter| &filter == name))
+          .map(|(id, name)| serde_json::json!({"id": id, "name": name}))
+          .collect(),
+      )),
+      ("GET", ["zones", zone, "dns_records"]) => envelope(Value::Array(
+        self
+          .records
+          .iter()
+          .filter(|((record_zone, _), record)| {
+            record_zone == zone
+              && query("name.exact").is_none_or(|name| record["name"] == name.as_str())
+              && query("type").is_none_or(|kind| record["type"] == kind.as_str())
+          })
+          .map(|(_, record)| record.clone())
+          .collect(),
+      )),
+      ("POST", ["zones", zone, "dns_records"]) => {
+        let record = self.create(zone, body);
+        envelope(record)
+      }
+      ("PATCH", ["zones", zone, "dns_records", id]) => {
+        match self.records.get_mut(&(zone.to_string(), id.to_string())) {
+          Some(record) => {
+            Self::patch(record, body);
+            envelope(record.clone())
+          }
+          None => record_missing(),
+        }
+      }
+      ("DELETE", ["zones", zone, "dns_records", id]) => {
+        match self.records.remove(&(zone.to_string(), id.to_string())) {
+          Some(_) => envelope(serde_json::json!({"id": id})),
+          None => record_missing(),
+        }
+      }
+      ("POST", ["zones", zone, "dns_records", "batch"]) => {
+        let list = |key: &str| {
+          body
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        };
+        let (deletes, patches, posts) = (list("deletes"), list("patches"), list("posts"));
+        // All-or-nothing: every referenced record must exist before anything changes.
+        let mut pending = self.records.clone();
+        for item in &deletes {
+          let key = (
+            zone.to_string(),
+            item["id"].as_str().unwrap_or_default().to_string(),
+          );
+          if pending.remove(&key).is_none() {
+            return record_missing();
+          }
+        }
+        for item in &patches {
+          let key = (
+            zone.to_string(),
+            item["id"].as_str().unwrap_or_default().to_string(),
+          );
+          if !pending.contains_key(&key) {
+            return record_missing();
+          }
+        }
+        let mut result = serde_json::json!({"deletes": [], "patches": [], "posts": [], "puts": []});
+        for item in &deletes {
+          let key = (zone.to_string(), item["id"].as_str().unwrap().to_string());
+          let record = self.records.remove(&key).unwrap();
+          result["deletes"].as_array_mut().unwrap().push(record);
+        }
+        for item in &patches {
+          let key = (zone.to_string(), item["id"].as_str().unwrap().to_string());
+          let record = self.records.get_mut(&key).unwrap();
+          Self::patch(record, item);
+          result["patches"]
+            .as_array_mut()
+            .unwrap()
+            .push(record.clone());
+        }
+        for item in &posts {
+          let record = self.create(zone, item);
+          result["posts"].as_array_mut().unwrap().push(record);
+        }
+        envelope(result)
+      }
+      _ => (
+        404,
+        serde_json::json!({"success": false, "errors": [{"code": 7003}]}),
+      ),
+    }
   }
 }
