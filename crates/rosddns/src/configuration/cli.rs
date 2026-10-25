@@ -26,6 +26,9 @@ pub struct CLIConfig {
   /// Add a PEM CA certificate to the normal DNS provider trust roots (HTTPS only).
   #[arg(long, value_name = "PATH")]
   pub provider_ca_cert: Option<String>,
+  /// Repeatable. Replace the provider's request limits: REQUESTS/DURATION (for example 1200/5m), or `off`.
+  #[arg(long, value_name = "REQUESTS/DURATION|off")]
+  pub provider_rate_limit: Vec<String>,
   /// Log verbosity.
   #[arg(long, short = 'v', value_name = "LEVEL", alias = "verbosity")]
   pub log_level: Option<log::LevelFilter>,

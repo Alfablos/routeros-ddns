@@ -13,7 +13,7 @@ use routeros_ddns::ddns::{
 };
 use routeros_ddns::provider::{
   self, Change, NewRecord, Provider as ProviderTrait, ProviderError, ReadResult, RecordChange,
-  RecordId, SettingKind, SettingSpec, SettingValue,
+  RecordId, RequestLimit, SettingKind, SettingSpec, SettingValue,
 };
 
 const HOME: &str = "home.example.com";
@@ -156,6 +156,7 @@ impl DNSRecord {
 struct Provider {
   response: Mutex<Result<Vec<DNSRecord>, &'static str>>,
   fields: &'static [&'static str],
+  budget: Vec<RequestLimit>,
 }
 
 const ALL_SETTINGS: &[SettingSpec] = &[
@@ -200,6 +201,10 @@ impl ProviderTrait for Provider {
 
   async fn delete(&self, _id: &RecordId) -> Result<(), ProviderError> {
     unreachable!("the read-only controller never writes")
+  }
+
+  fn request_budget(&self) -> Vec<RequestLimit> {
+    self.budget.clone()
   }
 
   fn settings(&self) -> &[SettingSpec] {
@@ -281,6 +286,7 @@ impl Fixture {
       provider: Arc::new(Provider {
         response: Mutex::new(Ok(Vec::new())),
         fields: &["ttl", "proxied", "comment"],
+        budget: Vec::new(),
       }),
     }
   }
@@ -804,6 +810,7 @@ async fn unsupported_explicit_false_and_empty_are_rejected_but_policy_is_not_a_c
   fixture.provider = Arc::new(Provider {
     response: Mutex::new(Ok(Vec::new())),
     fields: &["ttl"],
+    budget: Vec::new(),
   });
   let before = fixture.store.load().await.unwrap();
   for (field, declaration) in [
@@ -1814,4 +1821,59 @@ fn generic_setting_rules_apply_to_every_kind() {
     assert!(error.contains(expected), "{annotation}: {error}");
     assert!(error.contains("home.example.com"), "{annotation}: {error}");
   }
+}
+
+#[tokio::test]
+async fn periodic_reads_over_the_request_budget_fail_startup_and_name_the_minimum_interval() {
+  use std::num::NonZeroU32;
+  use std::time::Duration;
+  // 10 requests per minute; one request per name per read (the default estimate).
+  let mut fixture = Fixture::new().await;
+  fixture.provider = Arc::new(Provider {
+    response: Mutex::new(Ok(Vec::new())),
+    fields: &["ttl", "proxied", "comment"],
+    budget: vec![RequestLimit {
+      requests: NonZeroU32::new(10).unwrap(),
+      per: Duration::from_secs(60),
+    }],
+  });
+  let names = vec![
+    bare("a.example.com", Source::CLI),
+    bare("b.example.com", Source::CLI),
+    bare("c.example.com", Source::CLI),
+  ];
+  // Three names every 5 s are 36 requests per minute; they fit once every 18 s.
+  for overlap in [OverlapPolicy::Reject, OverlapPolicy::MergeByPriority] {
+    let mut options = CycleOptions::default();
+    options.overlap = overlap;
+    options.provider_reads_every = Some(Duration::from_secs(5));
+    let Err(DDNSControllerError::Validation(error)) =
+      fixture.controller(options, names.clone()).await
+    else {
+      panic!("startup accepted reads over the budget");
+    };
+    assert!(error.contains("costs 3 requests"), "{error}");
+    assert!(
+      error.contains("about 36 requests per 1m, above its limit of 10 per 1m"),
+      "{error}"
+    );
+    assert!(error.contains("at most once every 18s"), "{error}");
+  }
+  // Exactly at the limit is accepted; without an interval nothing is checked.
+  let mut options = CycleOptions::default();
+  options.provider_reads_every = Some(Duration::from_secs(18));
+  let mut controller = fixture.controller(options, names.clone()).await.unwrap();
+  assert!(
+    fixture
+      .controller(CycleOptions::default(), names)
+      .await
+      .is_ok()
+  );
+  // The check runs again when declarations change: one more annotated name no longer fits.
+  fixture.cycle(&mut controller).await;
+  fixture.annotations(vec![bare("d.example.com", Source::Annotation)]);
+  let Err(DDNSControllerError::Validation(error)) = controller.poll(true).await else {
+    panic!("a cycle over the budget was accepted");
+  };
+  assert!(error.contains("at most once every 24s"), "{error}");
 }

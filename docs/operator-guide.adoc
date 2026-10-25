@@ -488,8 +488,37 @@ Cloudflare limits its API to 1,200 requests per 5 minutes per user account or to
 Cloudflare returned HTTP 429 (too many requests), but this application sent only 812 of the 1200 requests allowed in the last 5 minutes. Cloudflare counts every request made by the same user account. Another client may be using the Cloudflare API with this account, or Cloudflare may have lowered its limit. Lower the limit with `--provider-rate-limit`, for example `600/5m`.
 ----
 
-The numbers are real. Our count includes requests sent up to one request timeout (30 seconds) before the window, because they can still reach Cloudflare inside it. When you run other tools against the same account, give this application a lower share of the limit. The `--provider-rate-limit` option that sets it is not available yet in this version; until then, reduce the number of declared records or the polling frequency.
+The numbers are real. Our count includes requests sent up to one request timeout (30 seconds) before the window, because they can still reach Cloudflare inside it. When you run other tools against the same account, give this application a lower share of the limit with `--provider-rate-limit`, for example `--provider-rate-limit 600/5m --provider-rate-limit 200/1s`.
 ====
+
+==== Changing the limits
+
+`--provider-rate-limit REQUESTS/DURATION` replaces *all* the limits the provider declares. Repeat it for several limits; in the environment, separate them with commas. `DURATION` is a positive integer with `ms`, `s`, `m` or `h`. The command-line value wins over the environment.
+
+[source,shell]
+----
+# Leave half of Cloudflare's per-account limit to other tools:
+rosddns --provider-rate-limit 600/5m --provider-rate-limit 200/1s ...
+export PROVIDER_RATE_LIMIT=600/5m,200/1s
+
+# Cloudflare raised its limit before this application was updated:
+export PROVIDER_RATE_LIMIT=2400/5m,200/1s
+
+# No limiter (HTTP 429 and Retry-After are still honoured):
+export PROVIDER_RATE_LIMIT=off
+----
+
+A malformed value, such as `0/5m`, `10/0s`, `10/5x` or `off` combined with a limit, is a configuration error. Use `off` only when something else limits the requests; Cloudflare still answers HTTP 429 when its own limit is reached.
+
+==== Startup check of the periodic reads
+
+Each polling cycle reads every declared name (5-second interval). At startup, and again whenever the declarations change, the application estimates the requests one read costs, with the provider's own accounting (for Cloudflare: one request per name plus the zone lookups), and compares the rate with every limit. If the reads alone would exceed a limit, every window would be throttled and the application would never keep up, so startup fails in strict and non-strict mode. The message states the shortest interval at which the reads fit, for example:
+
+----
+The periodic provider reads exceed the request budget: one read of 120 records from provider cloudflare costs 122 requests; reading every 5s needs about 7320 requests per 5m, above its limit of 1200 per 5m. The reads fit only when they run at most once every 30500ms. Declare fewer records, or raise the provider's request limit if the provider really allows more
+----
+
+There is no option to accept such a configuration: declare fewer records, or set the real limit with `--provider-rate-limit` if the provider allows more. A burst of writes, for example after a WAN address change, is not checked: the limiter only delays it. When an annotation change makes a running cycle exceed the budget, that cycle is refused like any invalid declaration and polling continues with the last accepted state.
 
 See link:generated/routeros_ddns_providers/cloudflare/struct.CloudFlareClient.html#method.with_request_limits[`CloudFlareClient::with_request_limits`] and link:generated/routeros_ddns/provider/trait.Provider.html#method.request_budget[`Provider::request_budget`].
 
@@ -526,6 +555,7 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`DATABASE_NAMESPACE` |Explicit namespace |Login inference uses presence; selection defaults to `ddns`.
 |`DATABASE_NAME` |Explicit database name |Login inference uses presence; selection defaults to `ddns`.
 |`DATABASE_AUTH_TYPE` |`root`, `namespace`, `database` |Infer from explicit names if omitted; supplying it is an external hint.
+|`PROVIDER_RATE_LIMIT` |Comma-separated `REQUESTS/DURATION` limits, or `off` |Unset: the provider's declared limits (Cloudflare `1200/5m,200/1s`). See <<provider-request-limits>>.
 |`MIGRATE_DB` |Schema version number, for example `2` |Unset: an older database is refused. Only the application's version migrates; see <<database-migrations>>.
 |===
 
@@ -550,6 +580,7 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--allow-provider-http` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. Required for an `http://` provider endpoint; see <<provider-connections>>.
 |`--skip-provider-tls-verify` |Optional boolean; false |Bare flag means true. HTTPS only; see <<provider-connections>>.
 |`--provider-ca-cert` |Path |PEM CA added to the provider trust roots. HTTPS only.
+|`--provider-rate-limit` |Repeatable `REQUESTS/DURATION`, or `off`; unset |Replaces the provider's declared limits. See <<provider-request-limits>>.
 |`--interface-mapping` |Repeatable mapping value |`-m`, `--iface-mapping`, `--mapping`, `--map`.
 |`--strict` |Boolean; true |Optional value; bare flag means true. Use `--strict=false` to disable.
 |`--priority-fallback` |Boolean; true |Optional value; bare flag means true.

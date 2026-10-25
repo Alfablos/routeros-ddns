@@ -220,3 +220,11 @@ fn retry_after_reads_seconds_and_ignores_dates() {
   );
   assert_eq!(retry_after(&headers), None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn with_the_limiter_off_no_request_waits() {
+  let gate = gate(RequestLimits::Off);
+  let start = Instant::now();
+  let times = send_times(&gate, start, 2_000).await;
+  assert!(times.iter().all(|&time| time == 0));
+}

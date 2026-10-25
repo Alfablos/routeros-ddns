@@ -200,7 +200,9 @@ async fn prepare_controller(
   // The provider declares its settings, so CLI and environment declarations are
   // checked here, before the stored provider name is touched.
   let declarations = declarations_for(&subdomains, provider.as_ref())?;
-  let options = configuration::cycle_options(config)?;
+  let mut options = configuration::cycle_options(config)?;
+  // The periodic provider reads must fit the provider's request limits.
+  options.provider_reads_every = Some(PROVIDER_CHECK_INTERVAL);
   let metadata = configuration::provider_metadata(config)?;
   store.check_provider(&metadata).await?;
   Ok(DDNSController::new(store, router, provider, options, declarations).await?)

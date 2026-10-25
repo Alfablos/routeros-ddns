@@ -19,6 +19,7 @@ fn cli() -> CLIConfig {
     allow_provider_http: None,
     skip_provider_tls_verify: None,
     provider_ca_cert: None,
+    provider_rate_limit: Vec::new(),
     log_level: None,
     interface_mapping: Vec::new(),
     strict: None,
@@ -974,6 +975,7 @@ fn invalid_unicode_is_rejected_for_mappings_booleans_and_credentials() {
     "ALLOW_PROVIDER_HTTP",
     "DNS_PROVIDER_CREDENTIALS",
     "MIGRATE_DB",
+    "PROVIDER_RATE_LIMIT",
   ] {
     let result = parse_with_env(&authenticated_cli(), &|name| {
       if name == key {
@@ -1233,4 +1235,65 @@ fn migrate_db_on_the_command_line_takes_a_version_number() {
   assert_eq!(parse(&[]).unwrap(), None);
   assert!(parse(&["--migrate-db=true"]).is_err());
   assert!(parse(&["--migrate-db"]).is_err());
+}
+
+#[test]
+fn provider_rate_limits_come_from_the_cli_or_the_environment() {
+  use std::num::NonZeroU32;
+  use std::time::Duration;
+  let limit = |requests, per| RequestLimit {
+    requests: NonZeroU32::new(requests).unwrap(),
+    per,
+  };
+  let (config, _) = parse_with_env(&authenticated_cli(), &environment(&[])).unwrap();
+  assert_eq!(request_limits(&config).unwrap(), RequestLimits::Declared);
+
+  let (config, _) = parse_with_env(
+    &authenticated_cli(),
+    &environment(&[("PROVIDER_RATE_LIMIT", "1200/5m, 200/1s")]),
+  )
+  .unwrap();
+  assert_eq!(
+    request_limits(&config).unwrap(),
+    RequestLimits::Custom(vec![
+      limit(1200, Duration::from_secs(300)),
+      limit(200, Duration::from_secs(1)),
+    ])
+  );
+
+  // The CLI wins over the environment; every unit is accepted.
+  let mut cli = authenticated_cli();
+  cli.provider_rate_limit = vec!["600/5m".into(), "10/1500ms".into(), "5000/1h".into()];
+  let (config, _) = parse_with_env(&cli, &environment(&[("PROVIDER_RATE_LIMIT", "off")])).unwrap();
+  assert_eq!(
+    request_limits(&config).unwrap(),
+    RequestLimits::Custom(vec![
+      limit(600, Duration::from_secs(300)),
+      limit(10, Duration::from_millis(1500)),
+      limit(5000, Duration::from_secs(3600)),
+    ])
+  );
+  cli.provider_rate_limit = vec!["off".into()];
+  let (config, _) = parse_with_env(&cli, &environment(&[])).unwrap();
+  assert_eq!(request_limits(&config).unwrap(), RequestLimits::Off);
+
+  for value in [
+    "0/5m",
+    "10/0s",
+    "10/5x",
+    "10",
+    "/5m",
+    "ten/5m",
+    "10/m",
+    "off,10/5m",
+    "",
+  ] {
+    assert_message(
+      parse_with_env(
+        &authenticated_cli(),
+        &environment(&[("PROVIDER_RATE_LIMIT", value)]),
+      ),
+      &["provider_rate_limit", "requests/duration"],
+    );
+  }
 }

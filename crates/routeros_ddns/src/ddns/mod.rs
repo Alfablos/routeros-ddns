@@ -12,12 +12,13 @@
 use crate::db::{self, Store};
 use crate::ddns::state::Source;
 use crate::provider::{
-  Change, NewRecord, Provider, RecordChange, RecordId, SettingChange, SettingValue,
+  Change, NewRecord, Provider, RecordChange, RecordId, RequestPlan, SettingChange, SettingValue,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter, Write};
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 
 pub(crate) mod model;
@@ -101,14 +102,19 @@ pub struct CycleOptions {
   /// Whether RouterOS interface comments (`@ddns(...)` annotations) are read as
   /// declarations. Strict mode does not turn unavailable addresses into errors.
   pub annotations: bool,
+  /// How often the caller reads the provider. When set, construction and every
+  /// cycle check that these periodic reads fit the provider's request limits
+  /// (see [`check_request_budget`]); `None` skips the check.
+  pub provider_reads_every: Option<Duration>,
 }
 
 impl Default for CycleOptions {
-  /// Rejects cross-source overlaps and reads annotations.
+  /// Rejects cross-source overlaps, reads annotations and skips the budget check.
   fn default() -> Self {
     Self {
       overlap: OverlapPolicy::Reject,
       annotations: true,
+      provider_reads_every: None,
     }
   }
 }
@@ -509,8 +515,19 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       ));
     }
     sort_declarations(&mut declarations);
-    merge_declarations(&declarations, options, provider.as_ref())?;
+    let (desired, _) = merge_declarations(&declarations, options, provider.as_ref())?;
     let state = store.load().await?;
+    if let Some(interval) = options.provider_reads_every {
+      // The first cycle reads the declared names and the formerly managed ones.
+      let names: BTreeSet<RecordKey> = desired
+        .iter()
+        .map(|record| record.key.clone())
+        .chain(state.unmanaged.iter().cloned())
+        .collect();
+      let names: Vec<_> = names.into_iter().collect();
+      check_request_budget(provider.as_ref(), &names, interval)
+        .map_err(DDNSControllerError::Validation)?;
+    }
     Ok(Self {
       store,
       router,
@@ -653,6 +670,11 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       .into_iter()
       .chain(unmanaged.iter().cloned())
       .collect();
+    if let Some(interval) = self.options.provider_reads_every {
+      let names: Vec<RecordKey> = keys.iter().cloned().collect();
+      check_request_budget(self.provider.as_ref(), &names, interval)
+        .map_err(DDNSControllerError::Validation)?;
+    }
     let refresh_provider = refresh_provider
       || !self.initialized
       || declarations != self.state.declarations
@@ -775,6 +797,73 @@ pub fn declarations_for(
     Ok(declarations)
   } else {
     Err(DDNSControllerError::Validation(errors.join("; ")))
+  }
+}
+
+/// Check that reading `names` from `provider` every `interval` fits every request
+/// limit the provider declares ([`Provider::request_budget`]).
+///
+/// One read costs [`Provider::estimate_requests`] for those names. Over a limit's
+/// window that is `cost * per / interval` requests on average; when that exceeds
+/// the limit, every window is throttled and the reads never keep up, so the
+/// configuration is refused. The error states the shortest interval that fits:
+/// `cost * per / requests`, rounded up to the millisecond. Only periodic reads are
+/// checked; a burst of writes (for example after a WAN address change) is only
+/// delayed by the provider's limiter. Integer arithmetic only.
+pub fn check_request_budget(
+  provider: &impl Provider,
+  names: &[RecordKey],
+  interval: Duration,
+) -> Result<(), String> {
+  let cost = provider.estimate_requests(&RequestPlan {
+    reads: names,
+    writes: &[],
+  });
+  if cost == 0 {
+    return Ok(());
+  }
+  let mut errors = Vec::new();
+  for limit in provider.request_budget() {
+    let requests = u128::from(limit.requests.get());
+    let per = limit.per.as_nanos();
+    let cost = u128::from(cost);
+    if cost * per <= requests * interval.as_nanos().max(1) {
+      continue;
+    }
+    let needed = (cost * per).div_ceil(interval.as_nanos().max(1));
+    let minimum_ms = (cost * per).div_ceil(requests * 1_000_000);
+    let minimum = Duration::from_millis(u64::try_from(minimum_ms).unwrap_or(u64::MAX));
+    errors.push(format!(
+      "one read of {} records from provider {} costs {cost} requests; reading every {} needs about {needed} requests per {}, above its limit of {requests} per {}. The reads fit only when they run at most once every {}. Declare fewer records, or raise the provider's request limit if the provider really allows more",
+      names.len(),
+      provider.name(),
+      short_duration(interval),
+      short_duration(limit.per),
+      short_duration(limit.per),
+      short_duration(minimum),
+    ));
+  }
+  if errors.is_empty() {
+    Ok(())
+  } else {
+    Err(format!(
+      "The periodic provider reads exceed the request budget: {}",
+      errors.join("; ")
+    ))
+  }
+}
+
+/// `5m`, `1s`, `1500ms`: the duration syntax of request limits.
+fn short_duration(duration: Duration) -> String {
+  let millis = duration.as_millis();
+  if millis > 0 && millis.is_multiple_of(3_600_000) {
+    format!("{}h", millis / 3_600_000)
+  } else if millis > 0 && millis.is_multiple_of(60_000) {
+    format!("{}m", millis / 60_000)
+  } else if millis > 0 && millis.is_multiple_of(1_000) {
+    format!("{}s", millis / 1_000)
+  } else {
+    format!("{millis}ms")
   }
 }
 

@@ -58,6 +58,7 @@ use routeros_ddns::db::{
 use routeros_ddns::ddns::state::ProviderMetadata;
 use routeros_ddns::ddns::{CycleOptions, OverlapPolicy};
 use routeros_ddns::ddns::{Interface, Subdomain};
+use routeros_ddns::provider::{RequestLimit, RequestLimits};
 use routeros_ddns::routeros::ROSAuth;
 use routeros_ddns::transport::{TransportError, TransportPolicy};
 use routeros_ddns_providers::cloudflare::DNSProviderError;
@@ -207,6 +208,10 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
     )?
     .set_override_option("provider_transport.ca_cert", cli.provider_ca_cert.clone())?
     .set_override_option(
+      "provider_rate_limit",
+      (!cli.provider_rate_limit.is_empty()).then(|| cli.provider_rate_limit.join(",")),
+    )?
+    .set_override_option(
       "annotations_support",
       cli.ros_config.ignore_annotations.map(|v| !v),
     )?
@@ -273,6 +278,18 @@ fn from_env_with(
         "--provider-ca-cert / PROVIDER_CA_CERT",
         env,
       )?,
+    )?
+    .set_override_option(
+      "provider_rate_limit",
+      match env("PROVIDER_RATE_LIMIT") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => {
+          return Err(ConfigError::Message(
+            "PROVIDER_RATE_LIMIT is not valid Unicode".into(),
+          ));
+        }
+      },
     )?
     .set_override_option("log_level", env("LOG_LEVEL").ok())?
     .set_override_option(
@@ -505,6 +522,7 @@ pub fn check_config(config: &Config) -> Result<()> {
 
   ros_transport(config)?;
   provider_transport(config)?;
+  request_limits(config)?;
 
   Ok(())
 }
@@ -885,9 +903,71 @@ pub async fn provider_from_config(
         Err(_) => return Err(invalid("dns.endpoint must be an HTTP(S) base URL".into())),
       };
       let transport = provider_transport(config).map_err(|error| invalid(error.to_string()))?;
-      CloudFlareClient::new(auth, endpoint.as_deref(), transport)
+      let limits = request_limits(config).map_err(|error| invalid(error.to_string()))?;
+      CloudFlareClient::new(auth, endpoint.as_deref(), transport)?.with_request_limits(limits)
     }
   }
+}
+
+/// The provider request limits from `--provider-rate-limit` / `PROVIDER_RATE_LIMIT`
+/// (the CLI wins over the environment).
+///
+/// No value keeps the limits the provider declares. A value is `off`, or one or
+/// more `REQUESTS/DURATION` limits, repeated on the command line or separated by
+/// commas in the environment; `REQUESTS` is a positive integer and `DURATION` a
+/// positive integer with the unit `ms`, `s`, `m` or `h` (for example `1200/5m`).
+/// They replace every declared limit. There is no way to accept a configuration
+/// over budget: the right number is the fix.
+pub fn request_limits(config: &Config) -> Result<RequestLimits> {
+  let value = match config.get_string("provider_rate_limit") {
+    Ok(value) => value,
+    Err(ConfigError::NotFound(_)) => return Ok(RequestLimits::Declared),
+    Err(error) => return Err(error),
+  };
+  let invalid = |reason: &str| {
+    ConfigError::Message(format!(
+      "--provider-rate-limit / PROVIDER_RATE_LIMIT must be REQUESTS/DURATION (for example 1200/5m), repeated for several limits, or off; got {value:?}: {reason}"
+    ))
+  };
+  let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+  if parts.contains(&"off") {
+    return if parts.len() == 1 {
+      Ok(RequestLimits::Off)
+    } else {
+      Err(invalid("off cannot be combined with limits"))
+    };
+  }
+  let mut limits = Vec::new();
+  for part in parts {
+    let (requests, duration) = part
+      .split_once('/')
+      .ok_or_else(|| invalid(&format!("{part:?} has no `/`")))?;
+    let requests = requests.parse::<std::num::NonZeroU32>().map_err(|_| {
+      invalid(&format!(
+        "{requests:?} is not a positive number of requests"
+      ))
+    })?;
+    let digits = duration.trim_end_matches(|character: char| character.is_ascii_alphabetic());
+    let amount: u64 = digits
+      .parse()
+      .map_err(|_| invalid(&format!("{duration:?} is not a duration such as 5m")))?;
+    let per = match &duration[digits.len()..] {
+      "ms" => std::time::Duration::from_millis(amount),
+      "s" => std::time::Duration::from_secs(amount),
+      "m" => std::time::Duration::from_secs(amount.saturating_mul(60)),
+      "h" => std::time::Duration::from_secs(amount.saturating_mul(3600)),
+      unit => {
+        return Err(invalid(&format!(
+          "unknown duration unit {unit:?}; use ms, s, m or h"
+        )));
+      }
+    };
+    if per.is_zero() {
+      return Err(invalid("the duration must be longer than zero"));
+    }
+    limits.push(RequestLimit { requests, per });
+  }
+  Ok(RequestLimits::Custom(limits))
 }
 
 /// Check the plain-HTTP permission for the provider API and report whether it is used.
