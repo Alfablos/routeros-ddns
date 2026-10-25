@@ -210,7 +210,10 @@ async fn main() {
   let blamed_note = classify(400, None, Some("note"), "note is too long".into());
   assert!(matches!(blamed_note, ProviderError::InvalidSetting { .. }));
   let blamed_address = classify(400, None, Some("address"), "bad address".into());
-  assert!(matches!(blamed_address, ProviderError::InvalidRequest { .. }));
+  assert!(matches!(
+    blamed_address,
+    ProviderError::InvalidRequest { .. }
+  ));
 
   println!(
     "{} at {} keeps the steps of the provider guide",

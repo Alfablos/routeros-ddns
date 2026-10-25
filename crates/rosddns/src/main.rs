@@ -96,6 +96,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .collect();
   let preview = matches!(cli.command, Some(configuration::cli::Cmd::Preview));
   let db_options = configuration::database_options(&configuration::parse_db_config(&db_config)?)?;
+  if let Some(warning) = configuration::database_warning(&db_options) {
+    eprintln!("WARNING: {warning}");
+  }
   let policy = configuration::migration_policy(&config)?;
   let store = Arc::new(if preview {
     db::open_preview(&db_options).await?

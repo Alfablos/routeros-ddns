@@ -146,6 +146,7 @@
 //! `cargo doc --no-deps --document-private-items`.
 //!
 use crate::ddns::state::{CurrentState, Observation, ProviderMetadata, ProviderRecord, RecordKey};
+use crate::transport::{TransportError, TransportPolicy};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -324,6 +325,10 @@ pub enum Error {
     minor = MINIMUM_SERVER_VERSION.1
   )]
   UnsupportedServer(String),
+  /// The endpoint, the transport policy or the CA file cannot be used; found
+  /// before any connection attempt.
+  #[error("Database transport: {0}")]
+  Transport(#[from] crate::transport::TransportError),
 }
 
 fn consent_note(consent: Option<u32>, application: u32) -> String {
@@ -975,10 +980,12 @@ impl Store for SurrealStore {
 ///
 /// ```
 /// use routeros_ddns::db::{AuthScope, DatabaseOptions, ExternalDatabase};
+/// use routeros_ddns::transport::TransportPolicy;
 /// use secrecy::SecretString;
 ///
 /// let options = DatabaseOptions::External(ExternalDatabase {
-///   endpoint: "ws://127.0.0.1:8000".into(),
+///   endpoint: "wss://db.example:8000".into(),
+///   transport: TransportPolicy::Verified { ca_cert: Some("/etc/ddns/db-ca.pem".into()) },
 ///   scope: AuthScope::Database,
 ///   username: "db_user".into(),
 ///   password: SecretString::from("password"),
@@ -1003,8 +1010,19 @@ pub enum DatabaseOptions {
 /// password is a [`SecretString`], so `Debug` output never shows it.
 #[derive(Clone, Debug)]
 pub struct ExternalDatabase {
-  /// Server URL, for example `ws://127.0.0.1:8000`.
+  /// Server URL, `wss://` or `ws://`, for example `wss://db.example:8000`.
   pub endpoint: String,
+  /// How to secure the connection, checked against the endpoint before connecting:
+  /// [`TransportPolicy::Verified`] or [`TransportPolicy::Unverified`] for
+  /// `wss://`, [`TransportPolicy::Http`] for `ws://`
+  /// ([`TransportPolicy::validate_websocket_endpoint`]).
+  ///
+  /// <div class="warning">
+  ///
+  /// With `ws://` the password and the stored data travel without encryption.
+  ///
+  /// </div>
+  pub transport: TransportPolicy,
   /// Level at which the user is defined on the server.
   pub scope: AuthScope,
   /// SurrealDB user name.
@@ -1038,6 +1056,8 @@ pub enum AuthScope {
 /// This does not check the stored DNS provider: startup must separately call
 /// [`Store::check_provider`] before the first provider observation. Connection
 /// and login failures are returned without retrying or exiting the process.
+/// Before connecting, [`ExternalDatabase::transport`] is checked against the
+/// endpoint and its CA file is loaded; a problem is [`Error::Transport`].
 pub async fn open(options: &DatabaseOptions, policy: MigrationPolicy) -> Result<SurrealStore> {
   match options {
     DatabaseOptions::Memory => SurrealStore::memory().await,
@@ -1097,9 +1117,19 @@ async fn connect(
       password,
     }),
   };
-  // `wss://` uses rustls, which needs the process cryptography chosen first.
-  crate::transport::install_crypto_provider();
-  let db = Arc::new(any::connect(external.endpoint.as_str()).await?);
+  let endpoint =
+    url::Url::parse(&external.endpoint).map_err(|_| TransportError::InvalidWebSocketEndpoint)?;
+  external.transport.validate_websocket_endpoint(&endpoint)?;
+  let db = Arc::new(match external.transport.rustls_config()? {
+    Some(tls) => {
+      any::connect((
+        external.endpoint.as_str(),
+        surrealdb::opt::Config::new().rustls(tls),
+      ))
+      .await?
+    }
+    None => any::connect(external.endpoint.as_str()).await?,
+  });
   let version = db.version().await?;
   if !supported_server(version.major, version.minor) {
     return Err(Error::UnsupportedServer(version.to_string()));

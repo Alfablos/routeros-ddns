@@ -268,7 +268,7 @@ With no DB options, the application uses an isolated in-memory SurrealDB. No ext
 
 Any supplied endpoint, username, password, namespace, database name *or auth type* changes the implicit internal default to external. This is based on presence, not whether the combination is complete. Consequently `--db-auth-type root` alone selects the external path and is rejected for missing credentials; it is not ignored in memory mode. Explicit `--db-type internal --db-auth-type root` conflicts, just like explicit internal plus an endpoint or namespace.
 
-External storage requires an endpoint and username/password; there is no inferred server endpoint. The external client needs a SurrealDB server 3.3 or later, over `ws://` or `wss://`. `wss://` uses rustls with the Mozilla root certificates built into the binary, so it needs no system trust store and works in a minimal container. The server certificate must chain to one of those public roots: a database server with a private CA or a self-signed certificate is refused (`invalid peer certificate: UnknownIssuer`), and there is no database CA option yet. `ws://` sends the database password unencrypted. Startup refuses an older server with `the database server runs SurrealDB 3.0.0; this application needs SurrealDB 3.3 or later`: a 3.0 server cannot save a snapshot twice, because inside one transaction it refuses to recreate a record that was just deleted. A database kept by a SurrealDB 2 server needs SurrealDB's own upgrade path or a fresh database. Supply a complete connection configuration rather than expecting a scoped name or auth type to manufacture credentials. Authentication scope is inferred from *explicitly supplied* names before the data-selection defaults are applied:
+External storage requires an endpoint and username/password; there is no inferred server endpoint. The external client needs a SurrealDB server 3.3 or later, over `ws://` or `wss://`. `wss://` verifies the server against the Mozilla roots built into the binary, so it needs no system trust store and works in a minimal container; for a private CA or a self-signed certificate use the database transport options (<<database-transport>>). `ws://` sends the database password unencrypted and prints a warning at startup. Startup refuses an older server with `the database server runs SurrealDB 3.0.0; this application needs SurrealDB 3.3 or later`: a 3.0 server cannot save a snapshot twice, because inside one transaction it refuses to recreate a record that was just deleted. A database kept by a SurrealDB 2 server needs SurrealDB's own upgrade path or a fresh database. Supply a complete connection configuration rather than expecting a scoped name or auth type to manufacture credentials. Authentication scope is inferred from *explicitly supplied* names before the data-selection defaults are applied:
 
 [cols="2,2,3",options="header"]
 |===
@@ -502,7 +502,36 @@ Every other combination stops startup with a non-zero exit status in both strict
 
 An `http://` provider endpoint sends the provider credentials without encryption, so it requires `--allow-provider-http`/`ALLOW_PROVIDER_HTTP`. Without that permission, startup stops with a non-zero exit status before any provider request, in both strict and non-strict mode. The error names the `http://` scheme and the option; it does not repeat the endpoint or any credential. With the permission, the application prints one warning to stderr at startup, including when the log level is `off`; polling does not repeat it. The check runs after CLI/environment merging: a bare flag means true, and `--allow-provider-http=false` overrides `ALLOW_PROVIDER_HTTP=true`. With an HTTPS endpoint the permission is an error.
 
-Both HTTP clients have a 30-second request timeout. This is not a 30-second whole-cycle deadline: multiple record/page requests and storage operations can extend a cycle. There is no timeout CLI option. The DNS provider client retries temporary failures and honours HTTP 429 (<<provider-request-limits>>); the RouterOS client does not retry. External DB transport is separately selected with `ws://`/`wss://`. Read-only provider behavior limits mutations, not credential disclosure or query-volume risks. See link:generated/routeros_ddns/transport/enum.TransportPolicy.html[`TransportPolicy`], link:generated/routeros_ddns/routeros/client/struct.ROSClient.html#method.new[`ROSClient::new`], and <<limitations>>.
+Both HTTP clients have a 30-second request timeout. This is not a 30-second whole-cycle deadline: multiple record/page requests and storage operations can extend a cycle. There is no timeout CLI option. The DNS provider client retries temporary failures and honours HTTP 429 (<<provider-request-limits>>); the RouterOS client does not retry. The database connection has its own options (<<database-transport>>). Read-only provider behavior limits mutations, not credential disclosure or query-volume risks. See link:generated/routeros_ddns/transport/enum.TransportPolicy.html[`TransportPolicy`], link:generated/routeros_ddns/routeros/client/struct.ROSClient.html#method.new[`ROSClient::new`], and <<limitations>>.
+
+[#database-transport]
+=== Database connection
+
+An external SurrealDB database follows the same rules with its own options. The endpoint scheme selects the row: `wss://` is the encrypted connection, like `https://`, and `ws://` is the plain one, like `http://`.
+
+[cols="1,2,3",options="header"]
+|===
+|Endpoint |Options |Result
+|`wss://` |none |Certificate and hostname verification against the Mozilla roots built into the binary.
+|`wss://` |`--db-ca-cert PATH` / `DATABASE_CA_CERT` |The PEM CA is added to the built-in roots; hostname checks stay. For a database server with a private CA.
+|`wss://` |`--skip-db-tls-verify` / `DATABASE_SKIP_TLS_VERIFY` |Encrypted, but anyone on the path can impersonate the database and read its password; one warning at startup.
+|`ws://` |none needed |No encryption: the database password and the stored state travel in clear text. One warning at startup.
+|===
+
+Every other combination stops startup before any connection: a CA option or skipped verification with a `ws://` endpoint, the CA option together with skipped verification, an empty CA path, and an endpoint that is not `ws://` or `wss://`. Like the other database options, either TLS option selects external storage when `--db-type` is omitted, and conflicts with an explicit `--db-type internal`. A CA file that cannot be read, or holds no PEM certificate, stops startup before the connection.
+
+[WARNING]
+====
+Unlike RouterOS and the provider, plain `ws://` needs no permission option: existing deployments keep working, and the only notice is this warning on stderr, printed at startup even when the log level is `off`:
+
+----
+WARNING: The database uses plain ws://. The database password and the stored state are sent without TLS encryption; use wss://.
+----
+
+Use `ws://` only to a database on the same host or a trusted network. The owner decided this on 2026-10-23 (RD-72), to be revisited when the application leaves the refactoring phase.
+====
+
+The database trusts the built-in Mozilla roots, while the HTTP clients of RouterOS and the provider use the operating system's roots. A later release applies one rule to every connection: the bundle named by `SSL_CERT_FILE` when set, otherwise the built-in roots. See link:generated/routeros_ddns/db/struct.ExternalDatabase.html[`ExternalDatabase`] and link:generated/routeros_ddns/transport/enum.TransportPolicy.html#method.rustls_config[`TransportPolicy::rustls_config`].
 
 [#provider-request-limits]
 === Provider request limits, HTTP 429 and retries
@@ -582,12 +611,14 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`STRICT` |Boolean |`true`; refuses to start when the first cycle finds a problem you can fix, and rejects cross-source overlap (<<strict-mode>>).
 |`PRIORITY_FALLBACK` |Boolean |`true`; merging still requires strict=false.
 |`DATABASE_TYPE` |`internal` or `external`; compatibility `internal-default` |Implicit internal; external hints change that default. `internal-default` preserves inference, unlike explicit `internal`.
-|`DATABASE_ENDPOINT` |SurrealDB WebSocket URL |Required for external connection; no endpoint default.
+|`DATABASE_ENDPOINT` |SurrealDB WebSocket URL, `wss://` or `ws://` |Required for external connection; no endpoint default. `ws://` prints a warning (<<database-transport>>).
 |`DATABASE_USER` |External login username |Required for external authentication.
 |`DATABASE_PASSWORD` |External login password |Required for external authentication. Read only from the environment.
 |`DATABASE_NAMESPACE` |Explicit namespace |Login inference uses presence; selection defaults to `ddns`.
 |`DATABASE_NAME` |Explicit database name |Login inference uses presence; selection defaults to `ddns`.
 |`DATABASE_AUTH_TYPE` |`root`, `namespace`, `database` |Infer from explicit names if omitted; supplying it is an external hint.
+|`DATABASE_CA_CERT` |Path to a PEM CA file for the database |Unset; `wss://` only; added to the built-in roots. An external hint (<<database-transport>>).
+|`DATABASE_SKIP_TLS_VERIFY` |Boolean; skip database certificate verification |`false`; `wss://` only; cannot be combined with `DATABASE_CA_CERT`. An external hint.
 |`PROVIDER_RATE_LIMIT` |Comma-separated `REQUESTS/DURATION` limits, or `off` |Unset: the provider's declared limits (Cloudflare `1200/5m,200/1s`). See <<provider-request-limits>>.
 |`MIGRATE_DB` |Schema version number, for example `2` |Unset: an older database is refused. Only the application's version migrates; see <<database-migrations>>.
 |===
@@ -625,6 +656,8 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--db-namespace` |String |`--database-namespace`, `--ns`.
 |`--database` |String |`--db`, `--db-name`, `--database-name`, `--dbname`.
 |`--db-auth-type` |`root`, `namespace`, `database` |`--database-auth-type`, `--database-authentication-type`.
+|`--db-ca-cert` |Path |`--database-ca-cert`. PEM CA added to the built-in roots. `wss://` only.
+|`--skip-db-tls-verify` |Boolean; false |`--skip-database-tls-verify`. Optional value with `=`; bare flag means true. `wss://` only.
 |`--migrate-db` |Schema version number; unset |Use `--migrate-db=2`. Consent to migrate an older database; see <<database-migrations>>.
 |`--help` |Presence flag |`-h`; shows command usage.
 |===

@@ -50,7 +50,11 @@ mod tests {
 
   #[test]
   fn debug_output_hides_the_password() {
-    let auth = ROSAuth::new("https://router.test".into(), "admin".into(), "s3cret".into());
+    let auth = ROSAuth::new(
+      "https://router.test".into(),
+      "admin".into(),
+      "s3cret".into(),
+    );
     let shown = format!("{auth:?}");
     assert!(shown.contains("admin") && !shown.contains("s3cret"));
   }

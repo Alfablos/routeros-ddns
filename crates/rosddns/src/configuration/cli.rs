@@ -135,6 +135,12 @@ pub struct DBConfig {
   /// Namespace in an external SurrealDB (default: ddns).
   #[arg(long, visible_aliases = ["database-namespace", "ns"])]
   pub db_namespace: Option<String>,
+  /// Add a PEM CA certificate to the built-in roots for a wss:// database.
+  #[arg(long, value_name = "PATH", visible_aliases = ["database-ca-cert"])]
+  pub db_ca_cert: Option<String>,
+  /// Disable database certificate verification (wss:// only).
+  #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true, visible_aliases = ["skip-database-tls-verify"])]
+  pub skip_db_tls_verify: Option<bool>,
   /// Consent to migrate an older database to this schema version (only the application's version is accepted).
   #[arg(long, value_name = "VERSION", require_equals = true)]
   pub migrate_db: Option<u32>,

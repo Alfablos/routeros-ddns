@@ -17,8 +17,27 @@
 //! Every other combination is an error: an `http://` endpoint without
 //! [`TransportPolicy::Http`], and [`TransportPolicy::Http`] with an `https://` endpoint.
 //! See the [operator compatibility matrix](../../../operator-guide.html#routeros-transport-matrix).
+//!
+//! The same policy applies to a WebSocket endpoint, such as an external
+//! database: `wss://` follows the `https://` rows and `ws://` the `http://` row
+//! ([`TransportPolicy::validate_websocket_endpoint`]).
+//!
+//! # Trusted roots
+//!
+//! [`TransportPolicy::rustls_config`] builds the rustls configuration a client
+//! uses: the Mozilla roots built into the binary plus the extra CA file. The
+//! database connection uses it today. The HTTP clients still use the operating
+//! system's roots through reqwest; decision RD-70 moves every connection to one
+//! rule (the `SSL_CERT_FILE` bundle when set, otherwise the built-in roots) in
+//! the release stage, by changing this function.
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::path::PathBuf;
+use std::sync::Arc;
 use url::Url;
 
 /// Exactly one transport mode applies; TLS exceptions cannot coexist with HTTP.
@@ -50,11 +69,14 @@ pub enum TransportError {
   /// The endpoint is not an absolute `http://` or `https://` URL with a host.
   #[error("the endpoint must be an absolute HTTP or HTTPS URL with a host")]
   InvalidEndpoint,
-  /// An `http://` endpoint needs [`TransportPolicy::Http`].
-  #[error("an http:// endpoint requires the explicit plain-HTTP permission")]
+  /// The endpoint is not an absolute `ws://` or `wss://` URL with a host.
+  #[error("the endpoint must be an absolute ws:// or wss:// URL with a host")]
+  InvalidWebSocketEndpoint,
+  /// An `http://` or `ws://` endpoint needs [`TransportPolicy::Http`].
+  #[error("a plain http:// or ws:// endpoint requires the explicit plain-transport permission")]
   HttpNotPermitted,
-  /// [`TransportPolicy::Http`] was chosen for an `https://` endpoint.
-  #[error("the plain-HTTP permission is only valid with an http:// endpoint")]
+  /// [`TransportPolicy::Http`] was chosen for an `https://` or `wss://` endpoint.
+  #[error("the plain-transport permission is only valid with an http:// or ws:// endpoint")]
   HttpPermissionWithHttps,
   /// The CA file could not be read.
   #[error("unable to read the CA certificate file: {0}")]
@@ -90,6 +112,63 @@ impl TransportPolicy {
     }
   }
 
+  /// Check that this policy may be used with a WebSocket `endpoint`: `wss://`
+  /// like `https://` and `ws://` like `http://` in the matrix above.
+  pub fn validate_websocket_endpoint(&self, endpoint: &Url) -> Result<(), TransportError> {
+    if endpoint.host_str().is_none() || !matches!(endpoint.scheme(), "ws" | "wss") {
+      return Err(TransportError::InvalidWebSocketEndpoint);
+    }
+    match (self, endpoint.scheme()) {
+      (Self::Http, "ws") | (Self::Verified { .. } | Self::Unverified, "wss") => Ok(()),
+      (Self::Http, _) => Err(TransportError::HttpPermissionWithHttps),
+      _ => Err(TransportError::HttpNotPermitted),
+    }
+  }
+
+  /// The rustls client configuration for this policy, or `None` for
+  /// [`TransportPolicy::Http`], which uses no TLS.
+  ///
+  /// [`TransportPolicy::Verified`] trusts the Mozilla roots built into the
+  /// binary plus the certificates of the extra CA file; hostname checks stay.
+  /// [`TransportPolicy::Unverified`] accepts any server certificate but still
+  /// checks the handshake signatures. Installs the process cryptography first
+  /// ([`install_crypto_provider`]).
+  pub fn rustls_config(&self) -> Result<Option<ClientConfig>, TransportError> {
+    install_crypto_provider();
+    let builder = ClientConfig::builder();
+    let config = match self {
+      Self::Http => return Ok(None),
+      Self::Verified { .. } => {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Some(pem) = self.ca_pem()? {
+          let mut added = 0;
+          for certificate in CertificateDer::pem_slice_iter(&pem) {
+            let certificate = certificate.map_err(|_| TransportError::CaInvalid)?;
+            roots
+              .add(certificate)
+              .map_err(|_| TransportError::CaInvalid)?;
+            added += 1;
+          }
+          if added == 0 {
+            return Err(TransportError::CaInvalid);
+          }
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+      }
+      Self::Unverified => {
+        let provider = CryptoProvider::get_default()
+          .cloned()
+          .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        builder
+          .dangerous()
+          .with_custom_certificate_verifier(Arc::new(AnyServerCertificate(provider)))
+          .with_no_client_auth()
+      }
+    };
+    Ok(Some(config))
+  }
+
   /// Startup warning for an insecure policy, or `None` for verified HTTPS.
   ///
   /// `peer` names the server, for example `RouterOS` or `The DNS provider API`.
@@ -119,5 +198,115 @@ impl TransportPolicy {
         .map_err(|error| TransportError::CaUnreadable(error.kind().to_string())),
       _ => Ok(None),
     }
+  }
+}
+
+/// Certificate verifier of [`TransportPolicy::Unverified`]: any server
+/// certificate is accepted, but the handshake signatures are still checked with
+/// the provider's algorithms, so the peer must hold the certificate's key.
+#[derive(Debug)]
+struct AnyServerCertificate(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AnyServerCertificate {
+  fn verify_server_cert(
+    &self,
+    _end_entity: &CertificateDer<'_>,
+    _intermediates: &[CertificateDer<'_>],
+    _server_name: &ServerName<'_>,
+    _ocsp_response: &[u8],
+    _now: UnixTime,
+  ) -> Result<ServerCertVerified, rustls::Error> {
+    Ok(ServerCertVerified::assertion())
+  }
+
+  fn verify_tls12_signature(
+    &self,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+  ) -> Result<HandshakeSignatureValid, rustls::Error> {
+    verify_tls12_signature(
+      message,
+      cert,
+      dss,
+      &self.0.signature_verification_algorithms,
+    )
+  }
+
+  fn verify_tls13_signature(
+    &self,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+  ) -> Result<HandshakeSignatureValid, rustls::Error> {
+    verify_tls13_signature(
+      message,
+      cert,
+      dss,
+      &self.0.signature_verification_algorithms,
+    )
+  }
+
+  fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+    self.0.signature_verification_algorithms.supported_schemes()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{TransportError, TransportPolicy};
+  use url::Url;
+
+  #[test]
+  fn websocket_endpoints_follow_the_https_and_http_rows() {
+    let verified = TransportPolicy::default();
+    let check = |policy: &TransportPolicy, endpoint: &str| {
+      policy.validate_websocket_endpoint(&Url::parse(endpoint).unwrap())
+    };
+    assert_eq!(check(&verified, "wss://db.example:8000"), Ok(()));
+    assert_eq!(
+      check(&TransportPolicy::Unverified, "wss://db.example"),
+      Ok(())
+    );
+    assert_eq!(check(&TransportPolicy::Http, "ws://127.0.0.1:8000"), Ok(()));
+    assert_eq!(
+      check(&verified, "ws://127.0.0.1:8000"),
+      Err(TransportError::HttpNotPermitted)
+    );
+    assert_eq!(
+      check(&TransportPolicy::Http, "wss://db.example"),
+      Err(TransportError::HttpPermissionWithHttps)
+    );
+    for endpoint in ["https://db.example", "mem://"] {
+      assert_eq!(
+        check(&verified, endpoint),
+        Err(TransportError::InvalidWebSocketEndpoint),
+        "{endpoint}"
+      );
+    }
+  }
+
+  #[test]
+  fn only_tls_policies_build_a_rustls_configuration() {
+    assert!(TransportPolicy::Http.rustls_config().unwrap().is_none());
+    assert!(
+      TransportPolicy::Unverified
+        .rustls_config()
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+      TransportPolicy::default()
+        .rustls_config()
+        .unwrap()
+        .is_some()
+    );
+    let unreadable = TransportPolicy::Verified {
+      ca_cert: Some("/nonexistent/ca.pem".into()),
+    };
+    assert!(matches!(
+      unreadable.rustls_config(),
+      Err(TransportError::CaUnreadable(_))
+    ));
   }
 }

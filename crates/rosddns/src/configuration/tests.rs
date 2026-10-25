@@ -31,6 +31,8 @@ fn cli() -> CLIConfig {
       db_endpoint: None,
       database: None,
       db_namespace: None,
+      db_ca_cert: None,
+      skip_db_tls_verify: None,
       migrate_db: None,
     },
     r#loop: None,
@@ -1043,6 +1045,8 @@ fn explicit_memory_rejects_each_external_hint_from_either_source() {
     ("DATABASE_NAME", "records"),
     ("DATABASE_NAMESPACE", "ddns"),
     ("DATABASE_AUTH_TYPE", "root"),
+    ("DATABASE_CA_CERT", "/etc/ddns/db-ca.pem"),
+    ("DATABASE_SKIP_TLS_VERIFY", "true"),
   ] {
     let mut cli = authenticated_cli();
     cli.db_config.db_type = Some(DBLocation::Internal);
@@ -1056,6 +1060,8 @@ fn explicit_memory_rejects_each_external_hint_from_either_source() {
       "DATABASE_NAME" => cli.db_config.database = Some(value.into()),
       "DATABASE_NAMESPACE" => cli.db_config.db_namespace = Some(value.into()),
       "DATABASE_AUTH_TYPE" => cli.db_config.db_auth_type = Some(value.into()),
+      "DATABASE_CA_CERT" => cli.db_config.db_ca_cert = Some(value.into()),
+      "DATABASE_SKIP_TLS_VERIFY" => cli.db_config.skip_db_tls_verify = Some(true),
       _ => unreachable!(),
     }
     assert_message(
@@ -1130,6 +1136,108 @@ fn db_map(entries: &[(&str, &str)]) -> HashMap<String, String> {
     .iter()
     .map(|(key, value)| (key.to_string(), value.to_string()))
     .collect()
+}
+
+/// External database options after CLI/environment merging, on top of a login.
+fn external_transport(cli: &CLIConfig, values: &[(&str, &str)]) -> Result<DatabaseOptions> {
+  let mut all = vec![
+    ("DATABASE_USER", "db_user"),
+    ("DATABASE_PASSWORD", "secret"),
+  ];
+  all.extend_from_slice(values);
+  database_options(&database(cli, &all)?)
+}
+
+fn transport_of(options: &DatabaseOptions) -> &TransportPolicy {
+  match options {
+    DatabaseOptions::External(external) => &external.transport,
+    DatabaseOptions::Memory => panic!("external options selected memory"),
+  }
+}
+
+#[test]
+fn database_tls_options_select_the_transport_from_cli_or_environment() {
+  let wss = ("DATABASE_ENDPOINT", "wss://db.example:8000");
+  let ca = ("DATABASE_CA_CERT", "/etc/ddns/env-ca.pem");
+  let cli = authenticated_cli();
+
+  let verified = external_transport(&cli, &[wss]).unwrap();
+  assert_eq!(transport_of(&verified), &TransportPolicy::default());
+  assert_eq!(database_warning(&verified), None);
+
+  let env_ca = external_transport(&cli, &[wss, ca]).unwrap();
+  assert_eq!(
+    transport_of(&env_ca),
+    &TransportPolicy::Verified {
+      ca_cert: Some("/etc/ddns/env-ca.pem".into())
+    }
+  );
+  // The command line wins over the environment.
+  let mut cli_ca = authenticated_cli();
+  cli_ca.db_config.db_ca_cert = Some("/etc/ddns/cli-ca.pem".into());
+  assert_eq!(
+    transport_of(&external_transport(&cli_ca, &[wss, ca]).unwrap()),
+    &TransportPolicy::Verified {
+      ca_cert: Some("/etc/ddns/cli-ca.pem".into())
+    }
+  );
+
+  let skip = ("DATABASE_SKIP_TLS_VERIFY", "true");
+  let unverified = external_transport(&cli, &[wss, skip]).unwrap();
+  assert_eq!(transport_of(&unverified), &TransportPolicy::Unverified);
+  assert!(
+    database_warning(&unverified)
+      .unwrap()
+      .contains("verification is disabled")
+  );
+  let mut cli_keeps_verification = authenticated_cli();
+  cli_keeps_verification.db_config.skip_db_tls_verify = Some(false);
+  assert_eq!(
+    transport_of(&external_transport(&cli_keeps_verification, &[wss, skip]).unwrap()),
+    &TransportPolicy::default()
+  );
+
+  // Plain ws:// needs no permission (RD-72 decision) but always warns.
+  let plain = external_transport(&cli, &[("DATABASE_ENDPOINT", "ws://127.0.0.1:8000")]).unwrap();
+  assert_eq!(transport_of(&plain), &TransportPolicy::Http);
+  let warning = database_warning(&plain).unwrap();
+  assert!(warning.contains("ws://") && warning.contains("password"));
+  assert!(!warning.contains("secret"));
+  assert_eq!(database_warning(&DatabaseOptions::Memory), None);
+}
+
+#[test]
+fn database_tls_options_reject_ws_conflicts_and_bad_values() {
+  let cli = authenticated_cli();
+  let ws = ("DATABASE_ENDPOINT", "ws://127.0.0.1:8000");
+  let wss = ("DATABASE_ENDPOINT", "wss://db.example:8000");
+  let ca = ("DATABASE_CA_CERT", "/etc/ddns/db-ca.pem");
+  let skip = ("DATABASE_SKIP_TLS_VERIFY", "true");
+  assert_message(
+    external_transport(&cli, &[ws, ca]),
+    &["wss://", "db-ca-cert"],
+  );
+  assert_message(
+    external_transport(&cli, &[ws, skip]),
+    &["wss://", "skip-db-tls-verify"],
+  );
+  assert_message(
+    external_transport(&cli, &[wss, ca, skip]),
+    &["skip-db-tls-verify", "conflicts", "db-ca-cert"],
+  );
+  assert_message(
+    external_transport(&cli, &[("DATABASE_ENDPOINT", "https://db.example")]),
+    &["ws:// or wss://"],
+  );
+  assert_message(
+    external_transport(&cli, &[("DATABASE_ENDPOINT", "not a url")]),
+    &["ws:// or wss://"],
+  );
+  assert_message(
+    external_transport(&cli, &[wss, ("DATABASE_CA_CERT", " ")]),
+    &["db-ca-cert", "empty"],
+  );
+  assert!(external_transport(&cli, &[wss, ("DATABASE_SKIP_TLS_VERIFY", "maybe")]).is_err());
 }
 
 #[test]

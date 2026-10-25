@@ -230,6 +230,8 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
     .set_override_option("database.namespace", cli.db_config.db_namespace.clone())?
     .set_override_option("database.name", cli.db_config.database.clone())?
     .set_override_option("database.auth_type", cli.db_config.db_auth_type.clone())?
+    .set_override_option("database.ca_cert", cli.db_config.db_ca_cert.clone())?
+    .set_override_option("database.skip_tls_verify", cli.db_config.skip_db_tls_verify)?
     .set_override_option("migrate_db", cli.db_config.migrate_db)?;
   Ok((config.build()?, mapping))
 }
@@ -348,6 +350,14 @@ fn from_env_with(
     .set_override_option("database.namespace", env("DATABASE_NAMESPACE").ok())?
     .set_override_option("database.name", env("DATABASE_NAME").ok())?
     .set_override_option("database.auth_type", env("DATABASE_AUTH_TYPE").ok())?
+    .set_override_option(
+      "database.ca_cert",
+      non_empty_path_env("DATABASE_CA_CERT", "--db-ca-cert / DATABASE_CA_CERT", env)?,
+    )?
+    .set_override_option(
+      "database.skip_tls_verify",
+      parse_boolean_env("DATABASE_SKIP_TLS_VERIFY", env)?,
+    )?
     .set_override_option("migrate_db", schema_version_env("MIGRATE_DB", env)?)?;
   Ok((config.build()?, mapping))
 }
@@ -355,7 +365,8 @@ fn from_env_with(
 /// Select storage mode and validate the requested SurrealDB login scope.
 ///
 /// Input is the already merged `database` table, with string keys `type`,
-/// `endpoint`, `user`, `password`, `namespace`, `name`, and `auth_type`.
+/// `endpoint`, `user`, `password`, `namespace`, `name`, `auth_type`, `ca_cert` and
+/// `skip_tls_verify`.
 /// The returned copy preserves supplied values and replaces `type` and, for
 /// external storage, `auth_type` with the selected choices. No connection,
 /// sign-in, schema inspection or default namespace/database creation occurs.
@@ -363,7 +374,8 @@ fn from_env_with(
 /// # Storage selection
 ///
 /// `internal-default` means memory was implicit. Presence of **any** endpoint,
-/// user, password, namespace, database name or authentication scope changes that
+/// user, password, namespace, database name, authentication scope, CA path or
+/// skip-verification flag changes that
 /// choice to `external`; empty strings still count as supplied values.
 /// The same options conflict with an explicit `internal` request.
 /// With no hints, the implicit default becomes `internal`.
@@ -436,7 +448,9 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
     || db_password.is_some()
     || db_name.is_some()
     || db_namespace.is_some()
-    || config.contains_key("auth_type");
+    || config.contains_key("auth_type")
+    || config.contains_key("ca_cert")
+    || config.contains_key("skip_tls_verify");
 
   if auth_type_external_based_on_data {
     match db_type.as_str() {
@@ -788,12 +802,82 @@ pub fn migration_policy(config: &Config) -> Result<MigrationPolicy> {
   }
 }
 
+/// The transport of an external database, from its endpoint scheme and the
+/// `ca_cert` and `skip_tls_verify` keys (see [`database_options`]).
+fn database_transport(endpoint: &str, config: &HashMap<String, String>) -> Result<TransportPolicy> {
+  const ENDPOINT: &str = "--db-endpoint / DATABASE_ENDPOINT";
+  const CA_CERT: &str = "--db-ca-cert / DATABASE_CA_CERT";
+  const SKIP_VERIFY: &str = "--skip-db-tls-verify / DATABASE_SKIP_TLS_VERIFY";
+  let ca_cert = match config.get("ca_cert") {
+    Some(path) if path.trim().is_empty() => {
+      return Err(ConfigError::Message(format!("{CA_CERT} must not be empty")));
+    }
+    Some(path) => Some(PathBuf::from(path)),
+    None => None,
+  };
+  let skip_tls_verify = match config.get("skip_tls_verify") {
+    Some(value) => value
+      .parse::<bool>()
+      .map_err(|_| ConfigError::Message(format!("{SKIP_VERIFY} must be a bool (true or false)")))?,
+    None => false,
+  };
+  let url = Url::parse(endpoint).map_err(|_| {
+    ConfigError::Message(format!(
+      "{ENDPOINT} must be an absolute ws:// or wss:// URL with a host"
+    ))
+  })?;
+  let transport = match url.scheme() {
+    "ws" if skip_tls_verify || ca_cert.is_some() => {
+      return Err(ConfigError::Message(format!(
+        "{CA_CERT} and {SKIP_VERIFY} need a wss:// database endpoint; {ENDPOINT} uses ws://"
+      )));
+    }
+    "ws" => TransportPolicy::Http,
+    _ if skip_tls_verify && ca_cert.is_some() => {
+      return Err(ConfigError::Message(format!(
+        "{SKIP_VERIFY} conflicts with {CA_CERT}"
+      )));
+    }
+    _ if skip_tls_verify => TransportPolicy::Unverified,
+    _ => TransportPolicy::Verified { ca_cert },
+  };
+  transport.validate_websocket_endpoint(&url).map_err(|_| {
+    ConfigError::Message(format!(
+      "{ENDPOINT} must be an absolute ws:// or wss:// URL with a host"
+    ))
+  })?;
+  Ok(transport)
+}
+
+/// Startup warning for an insecure database connection, or `None`.
+///
+/// `ws://` is allowed without a permission, so the warning is the only notice
+/// that the database password travels without encryption.
+pub fn database_warning(options: &DatabaseOptions) -> Option<String> {
+  let DatabaseOptions::External(external) = options else {
+    return None;
+  };
+  match external.transport {
+    TransportPolicy::Http => Some(
+      "The database uses plain ws://. The database password and the stored state are sent without TLS encryption; use wss://."
+        .into(),
+    ),
+    _ => external.transport.warning("The database"),
+  }
+}
+
 /// Typed storage choice from a map already checked by [`parse_db_config`].
 ///
 /// `internal` selects [`DatabaseOptions::Memory`]. `external` requires an
 /// endpoint, user, password and `auth_type`; namespace and database names
 /// default to [`DEFAULT_NAMESPACE`] and [`DEFAULT_DATABASE`] for selection, but
 /// a namespace or database login scope requires the names it signs in to.
+///
+/// The endpoint must be `wss://` or `ws://`. `wss://` is verified against the
+/// built-in roots plus `ca_cert`, or not verified with `skip_tls_verify`; the
+/// two conflict. `ws://` is allowed without a permission (owner decision on
+/// RD-72, 2026-10-23), and the TLS options are errors with it; see
+/// [`database_warning`] for the startup warning.
 pub fn database_options(config: &HashMap<String, String>) -> Result<DatabaseOptions> {
   let required = |key: &str| -> Result<String> {
     config
@@ -831,8 +915,10 @@ pub fn database_options(config: &HashMap<String, String>) -> Result<DatabaseOpti
           ));
         }
       };
+      let endpoint = required("endpoint")?;
       Ok(DatabaseOptions::External(ExternalDatabase {
-        endpoint: required("endpoint")?,
+        transport: database_transport(&endpoint, config)?,
+        endpoint,
         scope,
         username,
         password,
