@@ -12,8 +12,8 @@ use routeros_ddns::ddns::{
   RecordAction, RecordReport, RouterReadError, RouterReader, Subdomain, SubdomainConfig,
 };
 use routeros_ddns::provider::{
-  self, NewRecord, Provider as ProviderTrait, ProviderError, ReadResult, RecordChange, RecordId,
-  SettingKind, SettingSpec, SettingValue,
+  self, Change, NewRecord, Provider as ProviderTrait, ProviderError, ReadResult, RecordChange,
+  RecordId, SettingKind, SettingSpec, SettingValue,
 };
 
 const HOME: &str = "home.example.com";
@@ -496,7 +496,7 @@ async fn explicit_false_and_empty_override_lower_values_until_fields_disappear()
     && *change.requested() == FieldValue::Boolean(false)));
   assert!(changes.iter().any(|change| change.field() == "comment"
     && *change.observed() == FieldValue::Text("lower".into())
-    && *change.requested() == FieldValue::Text(String::new())));
+    && *change.requested() == FieldValue::Removed));
 
   fixture.annotations(vec![bare(HOME, Source::Annotation)]);
   let (report, state) = fixture.cycle(&mut controller).await;
@@ -588,10 +588,22 @@ async fn creates_use_provider_defaults_without_turning_them_into_desired_fields(
       &BTreeMap::from([("proxied".to_string(), SettingValue::Bool(false))])
     );
     let text = report.render(None, true);
-    assert!(text.contains("  ttl: 1 (provider default)"), "{text}");
     assert!(
-      text.contains("  proxied: false (provider default)"),
+      text.contains(
+        "  Proposed change (unapplied): create: address 192.0.2.10, \
+         ttl: 1 (provider default), proxied: false (provider default)\n"
+      ),
       "{text}"
+    );
+    // The create carries the labelled defaults.
+    assert_eq!(
+      record.change(),
+      Some(&Change::Create(NewRecord {
+        key: RecordKey::new(HOME, 4),
+        address: ADDRESS.parse().unwrap(),
+        ttl: Some(1),
+        settings: BTreeMap::from([("proxied".to_string(), SettingValue::Bool(false))]),
+      }))
     );
     assert!(!text.contains("comment: "), "{text}");
     assert_eq!(

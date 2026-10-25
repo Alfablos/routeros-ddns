@@ -9,7 +9,9 @@ use routeros_ddns::ddns::state::{CurrentState, Declaration, RecordKey};
 use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, FieldValue, RecordAction, RecordReport,
 };
-use routeros_ddns::provider::SettingValue;
+use routeros_ddns::provider::{
+  Change, NewRecord, RecordChange, RecordId, SettingChange, SettingValue,
+};
 use routeros_ddns::routeros::{ROSAuth, ROSClient, TransportPolicy};
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use serde_json::{Value, json};
@@ -331,7 +333,7 @@ async fn preview_matches_normal_proposals_repeated_reads_and_restart_removal_wit
     change,
     "comment",
     FieldValue::Text("provider-owned".into()),
-    FieldValue::Text("".into()),
+    FieldValue::Removed,
   );
   let keep = result(&first, "keep.example.com");
   assert_eq!(keep.action(), RecordAction::Unchanged);
@@ -447,5 +449,78 @@ async fn preview_matches_normal_blocking_for_unavailable_addresses_and_failed_pr
   assert_eq!(retained.len(), 1);
   assert_eq!(retained[0].address(), OLD_ADDRESS);
   assert_eq!(source.load().await.unwrap(), before);
+  endpoint.assert_read_only();
+}
+
+#[tokio::test]
+async fn preview_builds_the_update_a_later_epic_will_apply_and_renders_it() {
+  // `home.example.com` points to the old address with `comment: old`; the
+  // annotation clears the comment and RouterOS reports a new address.
+  let mut responses = Responses::new(vec![record(
+    "home.example.com",
+    OLD_ADDRESS,
+    60,
+    false,
+    "old",
+  )]);
+  responses.annotation = "@ddns(home.example.com<comment=>)".into();
+  let endpoint = Endpoint::new(responses);
+  let (db, source) = source().await;
+  let before = source.load().await.unwrap();
+  let (mut preview, mut normal, _) = pair(&endpoint, db, &before, Vec::new()).await;
+  let report = preview.sync().await.unwrap();
+  assert_eq!(report, normal.sync().await.unwrap());
+  let home = result(&report, "home.example.com");
+  assert_eq!(home.action(), RecordAction::Update);
+  // Only the changed fields; the cleared comment is a removal, never `""`.
+  assert_eq!(
+    home.change(),
+    Some(&Change::Update(
+      RecordId::new("zone-example/record-home.example.com"),
+      RecordChange {
+        address: Some(ADDRESS.parse().unwrap()),
+        ttl: None,
+        settings: BTreeMap::from([("comment".to_string(), SettingChange::Remove)]),
+      },
+    ))
+  );
+  let text = report.render(None, true);
+  assert!(
+    text.contains(&format!(
+      "  Proposed change (unapplied): update zone-example/record-home.example.com: \
+       address \"{OLD_ADDRESS}\" -> \"{ADDRESS}\", comment removed\n"
+    )),
+    "{text}"
+  );
+  assert_eq!(source.load().await.unwrap(), before);
+  endpoint.assert_read_only();
+}
+
+#[tokio::test]
+async fn preview_builds_the_create_with_the_labelled_provider_defaults() {
+  let mut responses = Responses::new(Vec::new());
+  responses.annotation = "@ddns(new.example.com<comment=;proxied>)".into();
+  let endpoint = Endpoint::new(responses);
+  let (db, source) = source().await;
+  let before = source.load().await.unwrap();
+  let (mut preview, _, _) = pair(&endpoint, db, &before, Vec::new()).await;
+  let report = preview.sync().await.unwrap();
+  let new = result(&report, "new.example.com");
+  assert_eq!(new.action(), RecordAction::Create);
+  // A cleared comment is left out of a new record; the TTL is Cloudflare's default.
+  assert_eq!(
+    new.change(),
+    Some(&Change::Create(NewRecord {
+      key: RecordKey::new("new.example.com", 4),
+      address: ADDRESS.parse().unwrap(),
+      ttl: Some(1),
+      settings: BTreeMap::from([("proxied".to_string(), SettingValue::Bool(true))]),
+    }))
+  );
+  assert!(
+    report.render(None, true).contains(&format!(
+      "  Proposed change (unapplied): create: address {ADDRESS}, ttl: 1 (provider default), proxied: true\n"
+    ))
+  );
   endpoint.assert_read_only();
 }

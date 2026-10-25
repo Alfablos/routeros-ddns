@@ -11,7 +11,9 @@
 
 use crate::db::{self, Store};
 use crate::ddns::state::Source;
-use crate::provider::{Provider, SettingValue};
+use crate::provider::{
+  Change, NewRecord, Provider, RecordChange, RecordId, SettingChange, SettingValue,
+};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter, Write};
@@ -149,6 +151,8 @@ pub enum FieldValue {
   Boolean(bool),
   /// An integer provider setting.
   Integer(i64),
+  /// A requested removal ([`SettingChange::Remove`]): the value will be absent.
+  Removed,
 }
 
 impl From<&SettingValue> for FieldValue {
@@ -172,6 +176,7 @@ impl Display for FieldValue {
       Self::Number(value) => write!(f, "{value}"),
       Self::Boolean(value) => write!(f, "{value}"),
       Self::Integer(value) => write!(f, "{value}"),
+      Self::Removed => f.write_str("removed"),
     }
   }
 }
@@ -232,11 +237,22 @@ pub struct RecordReport {
   observed: Observation<Vec<ProviderRecord>>,
   differences: Vec<FieldDifference>,
   create_defaults: Option<CreateDefaults>,
+  change: Option<Change>,
   reason: Option<String>,
   declarations: Vec<Declaration>,
 }
 
 impl RecordReport {
+  /// The exact write a later epic will pass to [`Provider::apply`] for this
+  /// record: [`Change::Create`] for a create proposal, [`Change::Update`] with
+  /// only the changed fields for an update proposal, `None` otherwise. The
+  /// report's differences and text are derived from it. Nothing executes it in
+  /// this version, and deletions are not evaluated, so there is no
+  /// [`Change::Delete`].
+  pub fn change(&self) -> Option<&Change> {
+    self.change.as_ref()
+  }
+
   pub fn key(&self) -> &RecordKey {
     &self.key
   }
@@ -390,26 +406,53 @@ impl CycleReport {
         }
         None => output.push_str("  Observed: no successful provider observation.\n"),
       }
-      for difference in &record.differences {
+      if let Some(change) = &record.change {
         writeln!(
           output,
-          "  {}: observed {} -> requested {}",
-          difference.field, difference.observed, difference.requested
+          "  Proposed change (unapplied): {}",
+          change_text(record, change)
         )
         .expect("writing to String cannot fail");
       }
-      if let Some(defaults) = &record.create_defaults {
-        if let Some(ttl) = defaults.ttl {
-          writeln!(output, "  ttl: {ttl} (provider default)")
-            .expect("writing to String cannot fail");
-        }
-        for (key, value) in &defaults.settings {
-          writeln!(output, "  {key}: {value} (provider default)")
-            .expect("writing to String cannot fail");
-        }
-      }
     }
     output
+  }
+}
+
+/// One line for a proposed write, for example
+/// `update zone/1: address 192.0.2.1 -> 192.0.2.10, comment removed` or
+/// `create: address 192.0.2.10, ttl: 1 (provider default)`.
+fn change_text(record: &RecordReport, change: &Change) -> String {
+  match change {
+    Change::Create(new) => {
+      let defaults = record.create_defaults.as_ref();
+      let label = |default: bool| if default { " (provider default)" } else { "" };
+      let mut fields = vec![format!("address {}", new.address)];
+      if let Some(ttl) = new.ttl {
+        let default = defaults.is_some_and(|defaults| defaults.ttl == Some(ttl));
+        fields.push(format!("ttl: {ttl}{}", label(default)));
+      }
+      for (key, value) in &new.settings {
+        let default = defaults.is_some_and(|defaults| defaults.settings.contains_key(key));
+        fields.push(format!("{key}: {value}{}", label(default)));
+      }
+      format!("create: {}", fields.join(", "))
+    }
+    Change::Update(id, _) => {
+      let fields: Vec<_> = record
+        .differences
+        .iter()
+        .map(|difference| match difference.requested {
+          FieldValue::Removed => format!("{} removed", difference.field),
+          _ => format!(
+            "{} {} -> {}",
+            difference.field, difference.observed, difference.requested
+          ),
+        })
+        .collect();
+      format!("update {id}: {}", fields.join(", "))
+    }
+    Change::Delete(id) => format!("delete {id}"),
   }
 }
 
@@ -892,6 +935,7 @@ fn make_report(
     observed,
     differences: Vec::new(),
     create_defaults: None,
+    change: None,
     reason: None,
     declarations,
   };
@@ -914,13 +958,16 @@ fn make_report(
     report.reason = Some("No successful current provider observation".into());
     return report;
   };
-  let Some(address) = &desired.address else {
+  let Some(address) = desired
+    .address
+    .as_deref()
+    .and_then(|address| address.parse::<std::net::IpAddr>().ok())
+  else {
     report.reason = Some("No usable current IPv4 address".into());
     return report;
   };
   if observed.is_empty() {
-    report.action = RecordAction::Create;
-    report.create_defaults = Some(CreateDefaults {
+    let defaults = CreateDefaults {
       ttl: desired
         .ttl
         .is_none()
@@ -937,7 +984,23 @@ fn make_report(
             .map(|value| (spec.key.to_string(), value))
         })
         .collect(),
-    });
+    };
+    // A cleared setting is left out of a new record: an empty value is never sent.
+    let mut settings: BTreeMap<_, _> = desired
+      .settings
+      .iter()
+      .filter(|(_, value)| **value != SettingValue::Text(String::new()))
+      .map(|(key, value)| (key.clone(), value.clone()))
+      .collect();
+    settings.extend(defaults.settings.clone());
+    report.change = Some(Change::Create(NewRecord {
+      key: desired.key.clone(),
+      address,
+      ttl: desired.ttl.or(defaults.ttl),
+      settings,
+    }));
+    report.create_defaults = Some(defaults);
+    report.action = RecordAction::Create;
     return report;
   }
   if observed.len() != 1 {
@@ -948,47 +1011,74 @@ fn make_report(
     return report;
   }
   let observed = &observed[0];
-  let mut compare = |field: &str, observed, requested| {
-    if observed != requested {
-      report.differences.push(FieldDifference {
-        field: field.to_string(),
-        observed,
-        requested,
-      });
-    }
-  };
-  compare(
-    "address",
-    FieldValue::Text(observed.address.clone()),
-    FieldValue::Text(address.clone()),
-  );
-  if let Some(ttl) = desired.ttl {
-    compare(
-      "ttl",
-      observed.ttl.map_or(FieldValue::Absent, FieldValue::Number),
-      FieldValue::Number(ttl),
-    );
+  // Only the fields that differ; everything else stays as the provider has it.
+  let mut change = RecordChange::default();
+  if observed.address.parse::<std::net::IpAddr>().ok() != Some(address) {
+    change.address = Some(address);
+  }
+  if let Some(ttl) = desired.ttl
+    && observed.ttl != Some(ttl)
+  {
+    change.ttl = Some(ttl);
   }
   for (key, requested) in &desired.settings {
-    let observed = observed.settings.get(key);
-    // A cleared text setting matches a record without it: an empty value cannot exist.
-    if *requested == SettingValue::Text(String::new())
-      && observed.is_none_or(|value| *value == SettingValue::Text(String::new()))
-    {
-      continue;
+    let current = observed.settings.get(key);
+    if *requested == SettingValue::Text(String::new()) {
+      // Clearing: a record without the value, or with an empty one, already matches.
+      if current.is_some_and(|value| *value != SettingValue::Text(String::new())) {
+        change.settings.insert(key.clone(), SettingChange::Remove);
+      }
+    } else if current != Some(requested) {
+      change
+        .settings
+        .insert(key.clone(), SettingChange::Set(requested.clone()));
     }
-    compare(
-      key,
-      observed.map_or(FieldValue::Absent, FieldValue::from),
-      FieldValue::from(requested),
-    );
   }
-  report.action = if report.differences.is_empty() {
-    RecordAction::Unchanged
+  report.differences = differences(observed, &change);
+  if report.differences.is_empty() {
+    report.action = RecordAction::Unchanged;
   } else {
-    RecordAction::Update
-  };
+    report.action = RecordAction::Update;
+    report.change = Some(Change::Update(
+      RecordId::new(observed.provider_id.clone()),
+      change,
+    ));
+  }
   report
+}
+
+/// The report's field differences, read from a proposed update and the record
+/// it changes: address, TTL, then settings in key order.
+fn differences(observed: &ProviderRecord, change: &RecordChange) -> Vec<FieldDifference> {
+  let mut differences = Vec::new();
+  if let Some(address) = change.address {
+    differences.push(FieldDifference {
+      field: "address".into(),
+      observed: FieldValue::Text(observed.address.clone()),
+      requested: FieldValue::Text(address.to_string()),
+    });
+  }
+  if let Some(ttl) = change.ttl {
+    differences.push(FieldDifference {
+      field: "ttl".into(),
+      observed: observed.ttl.map_or(FieldValue::Absent, FieldValue::Number),
+      requested: FieldValue::Number(ttl),
+    });
+  }
+  for (key, setting) in &change.settings {
+    differences.push(FieldDifference {
+      field: key.clone(),
+      observed: observed
+        .settings
+        .get(key)
+        .map_or(FieldValue::Absent, FieldValue::from),
+      requested: match setting {
+        SettingChange::Set(value) => FieldValue::from(value),
+        SettingChange::Remove => FieldValue::Removed,
+      },
+    });
+  }
+  differences
 }
 
 /// Failure of a complete cycle or construction, never a partially accepted report.

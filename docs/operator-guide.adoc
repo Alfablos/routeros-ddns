@@ -163,11 +163,11 @@ The desired record is:
 |Address |`198.51.100.7` |Numerical value comes from the current RouterOS address observation. Address provenance identifies Annotation as the declaration selecting the interface; it does not mean the annotation contained the IP.
 |TTL |`600` |CLI; annotation omitted TTL, so it cannot hide the CLI value.
 |Proxied |`false` |Annotation; explicit false overrides environment true.
-|Comment |Empty string |Annotation; explicitly empty overrides CLI text.
+|Comment |Cleared (`comment=`) |Annotation; an explicit clear overrides CLI text. An existing comment would be removed; no empty comment is created.
 |NoDelete |`false` |Environment; both higher-priority declarations omitted it.
 |===
 
-Now change the annotation to `@ddns(home.example.com<comment=>)`. Its proxy field is omitted, so retained environment `proxied=true` becomes effective; the CLI supplied no proxy setting. The annotation still supplies the empty comment and selects the interface. If the annotation disappears altogether in a successful read, CLI selects the interface and supplies `comment=CLI`, CLI TTL stays 600, and environment still supplies proxying and NoDelete. If a restarted process also removes the CLI declaration, the environment declaration supplies all its fields. Finally, if no source declares that name, it becomes left unmanaged rather than deleted.
+Now change the annotation to `@ddns(home.example.com<comment=>)`. Its proxy field is omitted, so retained environment `proxied=true` becomes effective; the CLI supplied no proxy setting. The annotation still supplies the cleared comment and selects the interface. If the annotation disappears altogether in a successful read, CLI selects the interface and supplies `comment=CLI`, CLI TTL stays 600, and environment still supplies proxying and NoDelete. If a restarted process also removes the CLI declaration, the environment declaration supplies all its fields. Finally, if no source declares that name, it becomes left unmanaged rather than deleted.
 
 Removing a field and setting it to false/empty are therefore different operations. A removed high-priority field permits lower-priority fallback; an explicit false or empty field blocks that fallback. If all sources omit TTL/proxy/comment, those desired fields remain unspecified. If all omit NoDelete, its effective value becomes true *after* merging, with no supplying-source entry for that implicit default. Filling NoDelete=true into each declaration before merging would incorrectly hide an explicit lower-priority false.
 
@@ -336,7 +336,7 @@ Downgrades are not possible: an older release refuses a migrated database. *Back
 [#credential-changes]
 == Credential changes and provider changes
 
-Credential changes need no confirmation and keep the stored state. This includes token rotation, another person's token, added or removed zones and a changed authentication method. The provider decides access on every call, so a credential without access makes the provider read fail and blocks the affected records. The application stores no secret and no hash of a secret. New runs write an empty `fingerprints` object. Hashes from older runs are ignored and replaced when the provider check next accepts the configuration; preview does not change them in the source.
+Credential changes need no confirmation and keep the stored state. This includes token rotation, another person's token, added or removed zones and a changed authentication method. The provider decides access on every call, so a credential without access makes the provider read fail and blocks the affected records. The application stores no secret and no hash of a secret: the database keeps only the provider name. Hashes written by older runs disappear with the migration to schema version 2 (<<database-migrations>>).
 
 The database records the provider name on first use and refuses a different provider. A provider change needs a new database, because stored provider settings have meaning only for the provider that wrote them. The refusal happens before any provider request. In <<preview>>, the same provider check applies to the temporary copy. Running two instances with separate databases on the same zones is not supported. See link:generated/routeros_ddns/ddns/state/struct.ProviderMetadata.html[`ProviderMetadata`], link:generated/routeros_ddns/db/struct.SurrealStore.html#method.check_provider[`SurrealStore::check_provider`], and xref:architecture.adoc#startup[startup ordering].
 
@@ -348,14 +348,16 @@ The first accepted cycle prints a full report. At debug or trace logging, every 
 [cols="2,4",options="header"]
 |===
 |Result |Meaning
-|`create (proposed, unapplied)` |A successful current provider read returned no matching A record, and a usable desired address exists. The report shows requested settings and separate provider create defaults.
-|`update (proposed, unapplied)` |Exactly one observed A record differs from requested fields. Observed and requested values are shown per changed field. An unapplied update remains an update on later cycles.
+|`create (proposed, unapplied)` |A successful current provider read returned no matching A record, and a usable desired address exists. The `Proposed change` line shows the record that would be created: requested settings, and values taken from the provider labelled `(provider default)`. A cleared setting is left out of a new record.
+|`update (proposed, unapplied)` |Exactly one observed A record differs from requested fields. The `Proposed change` line names the provider record and shows only the changed fields, for example `update zone-1/record-7: address "192.0.2.1" -> "192.0.2.10", comment removed`. A cleared setting is shown as `removed`. An unapplied update remains an update on later cycles.
 |`unchanged (matches requested state)` |Exactly one observed record matches the address and every explicitly requested provider field. It need not match unspecified fields.
 |`blocked` |The desired record cannot safely be compared now: unavailable address, stale dependent annotations, failed/no successful provider observation, or ambiguous matching A records. Last successful observations may be retained but are marked stale and are not treated as current proof.
 |`left unmanaged` |No current declaration requires a previously managed name. The provider record is left untouched; deletion evaluation and execution do not occur.
 |===
 
 The address is always compared when a usable desired address exists. TTL, proxied and comment are compared only when supplied by some declaration after merging. Omitted fields on an existing record preserve the observed provider value conceptually; they do not request resetting it to a default. An absent/null provider comment and an empty provider comment both satisfy an explicitly empty requested comment. NoDelete is displayed as application policy and is not a provider-field difference.
+
+The `Proposed change` line is printed from the exact write that a later version will send to the provider (`Change::Create` or `Change::Update`, see link:generated/routeros_ddns/ddns/struct.RecordReport.html#method.change[`RecordReport::change`]). This version only prints it; nothing is sent, and deletions are not evaluated.
 
 For a proposed create, the report lists every value the new record would take from the provider instead of from a declaration, each labelled `(provider default)`, for example `ttl: 1 (provider default)` and `proxied: false (provider default)` for Cloudflare. Cloudflare has no comment default, so none is shown. These defaults are not requested settings: they are not inserted into the declarations or desired record. Since no request is sent, the report is not evidence that Cloudflare accepted the proposed TTL or created the record.
 

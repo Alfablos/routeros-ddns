@@ -15,7 +15,7 @@ RouterOS verifies HTTPS certificates by default. Plain HTTP requires `--allow-ro
 
 * Declarations come from RouterOS annotations (comments), `--mapping` flags, and environment variables, merged per field by priority (annotation > CLI > environment) with strict-mode and fallback rules.
 * Polling reads RouterOS interfaces/addresses and periodically refreshes Cloudflare observations over HTTP GET, compares them with desired state, and persists accepted snapshots.
-* Results are reported as `create (proposed, unapplied)`, `update (proposed, unapplied)`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates.
+* Results are reported as `create (proposed, unapplied)`, `update (proposed, unapplied)`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates and the exact proposed write (`Change`) printed for creates and updates.
 * State is kept in an isolated in-memory database by default, or in an external SurrealDB database (server 3.3 or later) that survives restarts. Fresh databases are initialized; compatible databases are reopened; older schema versions are migrated only with explicit consent (`--migrate-db=<version>`); incompatible ones are rejected without modification.
 
 == Quick start

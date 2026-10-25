@@ -36,7 +36,10 @@
 //!
 //! [`Provider::create`], [`Provider::update`], [`Provider::delete`] and
 //! [`Provider::apply`] define the write contract. The application does not call
-//! them in this version; it only reports proposed changes.
+//! them in this version. It does build the exact [`Change`] values it would pass
+//! to [`Provider::apply`] and prints them as proposals
+//! ([`crate::ddns::RecordReport::change`]), so the write types already have a
+//! production caller.
 //!
 //! The implementation plan and the reasons for each rule are in the
 //! [architecture guide](../../../architecture.html#provider-reads).
