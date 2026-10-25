@@ -308,7 +308,7 @@ run-flake:
       -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>"
 
 docs:
-  cargo doc --no-deps --document-private-items && \
+  cargo doc --no-deps --document-private-items --features routeros_ddns/conformance && \
   doc_dir="$(cargo metadata --no-deps --format-version 1 | jq -r '.target_directory')/doc" && \
   rm -rf docs/generated && mkdir -p docs/generated && \
   cp -a "$doc_dir/." docs/generated/

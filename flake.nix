@@ -65,7 +65,8 @@
                 baseName = baseNameOf name;
                 # tests/ is needed too: the check phase compiles src/main.rs, which
                 # includes tests/support/mod.rs, and the tests read tests/assets/.
-                isInSrc = (builtins.match ".*/(src|tests)($|/.*)" (toString name)) != null;
+                # examples/ too: routeros_ddns declares its example in Cargo.toml.
+                isInSrc = (builtins.match ".*/(src|tests|examples)($|/.*)" (toString name)) != null;
                 # Keep crates/ and each crates/<package>/ so the filter can reach their files.
                 isPackageDir =
                   type == "directory" && (builtins.match ".*/crates(/[^/]+)?" (toString name)) != null;

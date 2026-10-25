@@ -16,7 +16,8 @@
 //! - [`ddns::state`]: declarations, desired state, observed values, and current
 //!   snapshots, including field meanings and validation limits.
 //! - [`ddns`]: controller, reader, and reporting APIs.
-//! - [`provider`]: the DNS provider contract that built-in and user providers implement.
+//! - [`provider`]: the DNS provider contract that built-in and user providers
+//!   implement; the [provider guide](../../provider-guide.html) explains how.
 //! - [`parser`]: the declaration syntax shared by `rosddns` and annotations.
 //!
 //! This package has no built-in provider and reads no CLI flags or environment

@@ -41,8 +41,12 @@
 //! ([`crate::ddns::RecordReport::change`]), so the write types already have a
 //! production caller.
 //!
-//! The implementation plan and the reasons for each rule are in the
-//! [architecture guide](../../../architecture.html#provider-reads).
+//! To write a provider, follow the [provider guide](../../../provider-guide.html):
+//! it walks through a complete example (`examples/custom_provider.rs`), explains
+//! how to classify errors, declare settings and enforce request limits, and how
+//! to run the conformance suite (module `conformance`, Cargo feature
+//! `conformance`). The reasons for each rule
+//! are in the [architecture guide](../../../architecture.html#provider-reads).
 
 use crate::ddns::state::RecordKey;
 use std::collections::BTreeMap;

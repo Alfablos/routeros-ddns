@@ -9,6 +9,7 @@ These guides and Rustdoc describe the same application at different depths. A sh
 * xref:../README.adoc[Project overview and quick start]
 * xref:operator-guide.adoc[Operator guide] — inputs, complete source-merging examples, validation, authentication, reports, polling and troubleshooting.
 * xref:architecture.adoc[Architecture and reconciliation decisions] — why the state is separated, startup and cycle order, failure handling, persistence and provider-read responsibilities.
+* xref:provider-guide.adoc[Provider guide] — write your own DNS provider: the contract, a worked example, error categories, settings, request limits, transport and the conformance suite.
 * xref:development.adoc[Contributor guide] — direct Rust tests, separate deployment checks and the combined documentation build.
 * link:flow.svg[Sequence diagram] — a compact view of the runtime flow; link:basic_flow.md[Mermaid source].
 * link:generated/routeros_ddns/index.html[Generated library documentation] and link:generated/rosddns/index.html[generated executable documentation].
@@ -60,6 +61,10 @@ Each row now has a process explanation and a more detailed implementation contra
 |How are provider zones, pages, records and errors handled?
 |xref:architecture.adoc#provider-reads[Read-client responsibilities] and xref:operator-guide.adoc#transport-security[transport limits]
 |link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`], link:generated/routeros_ddns_providers/cloudflare/struct.CloudFlareClient.html[`CloudFlareClient`] and link:generated/routeros_ddns/routeros/client/struct.ROSClient.html[`ROSClient`]
+
+|How do I write my own provider, and what must it promise?
+|xref:provider-guide.adoc[Provider guide] with the HomeDns worked example, and xref:operator-guide.adoc#privacy[what the application reads]
+|link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`], link:generated/routeros_ddns/provider/enum.ProviderError.html[`ProviderError`] and link:generated/routeros_ddns/conformance/index.html[`conformance`]
 
 |What does a configuration dump prove?
 |xref:operator-guide.adoc#dump-config[Dump contents, redaction and validation limits]

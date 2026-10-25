@@ -17,7 +17,7 @@ cargo hack check --each-feature --exclude-no-default-features --workspace
 
 The workspace has three application packages. `routeros_ddns` is the core library: reconciliation cycle, storage, RouterOS client and the provider contract; it reads no CLI flags or environment variables. `routeros_ddns_providers` holds the built-in providers, one Cargo feature per provider (`cloudflare`). `rosddns` is the executable with command-line and environment parsing; its features forward to the providers package (`default = ["cloudflare"]`, plus `all-providers`), and it refuses to build without a provider. `cargo hack` checks every feature alone and all together; `--exclude-no-default-features` skips the provider-less build of `rosddns`, which fails on purpose.
 
-The core library's reconciliation tests live in `crates/routeros_ddns/tests/`, together with `conformance.rs`, which runs the public conformance suite (Cargo feature `conformance`, unstable until 1.0) against the in-memory reference provider `MemoryProvider` in `tests/support/`. Each deliberate bug of `MemoryProvider` must make the suite fail with the promise it breaks. The core enables the feature for its own tests with a dev-dependency on itself. The tests that need configuration parsing or the Cloudflare client live in `crates/rosddns/tests/`, together with the shared HTTP fixture in `tests/support/` (where shared test code should live is open in RD-58).
+The core library's reconciliation tests live in `crates/routeros_ddns/tests/`, together with `conformance.rs`, which runs the public conformance suite (Cargo feature `conformance`, unstable until 1.0) against the in-memory reference provider `MemoryProvider` in `tests/support/`. Each deliberate bug of `MemoryProvider` must make the suite fail with the promise it breaks. The provider guide's worked example, `crates/routeros_ddns/examples/custom_provider.rs`, is built with `test = true`, so `cargo test` also runs the suite against it; the guide includes its code with tagged `include::` regions, so the guide shows only code that compiles and keeps the contract. The core enables the feature for its own tests with a dev-dependency on itself. The tests that need configuration parsing or the Cloudflare client live in `crates/rosddns/tests/`, together with the shared HTTP fixture in `tests/support/` (where shared test code should live is open in RD-58).
 
 These automated tests need no live credentials or external services.
 Each test owns its data and controls its readers; a passing run must not depend on the operator's exported credentials or another test's database.
@@ -228,7 +228,7 @@ For a noninteractive build, use `nix develop -c just docs`.
 
 The existing justfile evaluates its development environment exports for every recipe. `ROUTEROS_ENDPOINT`, `ROUTEROS_USER`, `ROUTEROS_PASSWORD`, `CLOUDFLARE_GLOBAL_API_KEY_MAPPING`, `CLOUDFLARE_API_TOKEN_MAPPING` and `DATABASE_ENDPOINT` must therefore be set. Empty values suffice for a documentation-only build; no router, provider or database credentials are used by `docs`. Do not use those empty values for application run recipes.
 
-The recipe builds Rustdoc including private items, copies Cargo's documentation output into `docs/generated/`, and renders `README.adoc` and the guides beside their sources.
+The recipe builds Rustdoc including private items and the `conformance` feature (so the provider guide can link to the conformance suite), copies Cargo's documentation output into `docs/generated/`, and renders `README.adoc` and the guides beside their sources.
 Open `README.html` or `docs/index.html` in a browser. The linked tree is:
 
 [source,text]
@@ -238,6 +238,7 @@ docs/
   index.html
   operator-guide.html
   architecture.html
+  provider-guide.html
   development.html
   flow.svg
   basic_flow.md
@@ -274,6 +275,7 @@ The executable has its own link:generated/rosddns/index.html[Rustdoc page] for s
 * Guide API links start at `generated/routeros_ddns/` or `generated/rosddns/`. The README uses `xref:{doc-guides}/generated/routeros_ddns/index.html`. Rustdoc links back out of `generated/` to the guide HTML using the number of parent directories appropriate to that module.
 * Use Rustdoc intra-doc links for Rust symbols where possible. Public Rustdoc cannot directly link private implementation items through an intra-doc link; the combined private-item output can still be linked explicitly from guides.
 * Check rendered links and fragments, not merely whether an `.adoc` source file exists. Exercise guide -> function/type -> guide navigation in a browser.
+* `docs/provider-guide.adoc` includes code from `crates/routeros_ddns/examples/custom_provider.rs` through `// tag::NAME[]` regions. Change a tag in both files; Asciidoctor reports a missing tag as a warning, so `--failure-level WARN` catches it. Viewers that do not process includes (for example a Git forge's preview) show no code there; read the rendered HTML.
 * Describe implemented behavior separately from a long-term decision or deferred feature. A Jira task's existence does not mean its fix shipped.
 * Keep user-facing Clap help separate from internal API prose. Derive macros interpret doc comments as help metadata; flattened argument groups must not replace the parent command description. Smoke-run `rosddns --help` after changing those docs.
 

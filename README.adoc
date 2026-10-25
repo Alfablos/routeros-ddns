@@ -41,6 +41,7 @@ Generate the documentation with `just docs` inside `nix develop` (or run `nix de
 Start with xref:{doc-guides}/index.adoc[the documentation index].
 The xref:{doc-guides}/operator-guide.adoc[operator guide] explains configuration, source merging, database authentication, credential and provider changes, reports and recovery with examples.
 The xref:{doc-guides}/architecture.adoc[architecture guide] follows startup and a complete cycle, including decisions, failure boundaries and storage ownership.
+The xref:{doc-guides}/provider-guide.adoc[provider guide] explains how to write your own DNS provider: the rules of the provider contract, a worked example that compiles, and the conformance suite.
 The xref:{doc-guides}/development.adoc[contributor guide] explains the testing strategy and builds the guides and Rustdoc as one linked documentation set.
 The guides introduce the process and then link to the exact API contracts; Rustdoc repeats useful context and links back.
 

@@ -237,6 +237,30 @@ Zone discovery is performed during reads, not client construction, allowing late
 
 Troubleshoot a blocked provider read by checking token coverage, actual zone accessibility and permissions, response/status failures, then duplicate matching records. A 403 or malformed response is not evidence that the DNS record is absent. Unrelated records fetched by the API are not adopted into managed state. See link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`], xref:architecture.adoc#provider-reads[the provider-read process], and <<reports>> for classification.
 
+[#privacy]
+== Privacy: what the application reads
+
+The application handles no more DNS data than it needs. At the DNS provider it reads only:
+
+* the A records of the names declared now (command line, environment and RouterOS annotations), and
+* the A records of names it managed before that are no longer declared, so that the report can say they are left unmanaged.
+
+It never lists the zones of your account or the records of a zone, even when the credentials allow it. Cloudflare looks a zone up by name (`GET /zones?name=`; with a global key it tries each parent name, for example `home.example.com` and then `example.com`) and reads records with an exact-name filter. The application therefore cannot see the other records in your zones, and the database stores nothing about them. Every provider must keep this rule; see xref:provider-guide.adoc#privacy-rule[the provider guide].
+
+At RouterOS the application reads the interfaces, their comments and their IPv4 addresses, because a `@ddns(...)` annotation can be on any interface.
+
+*The cost of this choice.* Cloudflare cannot read several exact names in one request, so each cycle costs one request per name, plus the zone lookups of that cycle. Reading whole zones would cost about one request per zone, but it would hand the application every record in them. The project accepts the higher request count; do not expect a later version to list zones to save requests.
+The cost limits how many names one instance can read. The provider is read every 5 seconds, which is 60 cycles in 5 minutes. With Cloudflare's 1,200 requests per 5 minutes, one cycle can use at most 20 requests: for example 18 names in 2 zones with per-zone tokens. A larger configuration fails the startup check of <<provider-request-limits>>, and the message states the interval at which the reads would fit.
+
+[#zones-and-instances]
+== Delegated subdomains and several instances
+
+*Delegated subdomains.* Declare each name with the provider that hosts the zone containing it. Example: Cloudflare hosts `example.com`, and `sub.example.com` is delegated to another DNS service by NS records. A record for `host.sub.example.com` created in the Cloudflare zone lies below the delegation point, so resolvers never see it (RFC 1034, RFC 2181). The application does not check for delegation; a record in the wrong zone simply has no effect.
+
+*Records at two providers* need two instances, one per provider, each with its own database. Give each instance only its own names. Every instance reads the same RouterOS comments, and an instance treats a name its credentials do not cover as a configuration error: strict mode refuses to start, and non-strict mode blocks the name in every cycle. So declare the names of at least one instance with `--interface-mapping` or `INTERFACE_MAPPING`, and run that instance with `--ignore-annotations=true`.
+
+*Two instances on the same zones are not supported*, not even with separate databases. Each database records only what its own instance manages, so neither instance can see the other's records, and both would act on the same names. Both instances would also share the provider's account limit while each counts only its own requests (<<provider-request-limits>>). Run one instance per set of zones.
+
 [#database-authentication]
 == Database selection, authentication and reuse
 
@@ -527,7 +551,7 @@ Each polling cycle reads every declared name (5-second interval). At startup, an
 The periodic provider reads exceed the request budget: one read of 120 records from provider cloudflare costs 122 requests; reading every 5s needs about 7320 requests per 5m, above its limit of 1200 per 5m. The reads fit only when they run at most once every 30500ms. Declare fewer records, or raise the provider's request limit if the provider really allows more
 ----
 
-There is no option to accept such a configuration: declare fewer records, or set the real limit with `--provider-rate-limit` if the provider allows more. A burst of writes, for example after a WAN address change, is not checked: the limiter only delays it. When an annotation change makes a running cycle exceed the budget, that cycle is refused like any invalid declaration and polling continues with the last accepted state.
+There is no option to accept such a configuration: declare fewer records, or set the real limit with `--provider-rate-limit` if the provider allows more. A burst of writes, for example after a WAN address change, is not checked: the limiter only delays it. When an annotation change makes a running cycle exceed the budget, that whole cycle is refused, unlike an invalid declaration, which blocks only its own record; polling continues with the last accepted state.
 
 See link:generated/routeros_ddns_providers/cloudflare/struct.CloudFlareClient.html#method.with_request_limits[`CloudFlareClient::with_request_limits`] and link:generated/routeros_ddns/provider/trait.Provider.html#method.request_budget[`Provider::request_budget`].
 
@@ -617,7 +641,8 @@ This phase implements real reads, declaration/desired/observed separation, curre
 * DNS-provider create, update or delete requests, deletion evaluation, pending-deletion queues or scheduling. NoDelete is retained policy data, not active deletion logic.
 * Change-history retention, audit logs, history housekeeping or machine-readable reconciliation output. The configuration JSON dump is not a report API.
 * Database reset or repair, downgrades to an older schema version, alternate storage backends, or concurrent writers to one application database. Migrations to a newer schema version run only with consent (<<database-migrations>>).
-* IPv6, multiple addresses per interface, interface failover, or additional DNS providers.
+* IPv6, multiple addresses per interface, interface failover, or built-in DNS providers other than Cloudflare. You can write your own provider with the library: see xref:provider-guide.adoc[the provider guide].
+* Several instances on the same zones (<<zones-and-instances>>).
 * Automatic certificate provisioning or renewal, provider-specific transport permission flags, or any general production-readiness claim.
 
 These are explicit boundaries, not features implied by a stored field, a proposed action, or a ticket's existence. See xref:architecture.adoc#current-scope[current scope] and xref:architecture.adoc#decisions[decision rationale] for how the first-phase implementation fits the longer-term direction.

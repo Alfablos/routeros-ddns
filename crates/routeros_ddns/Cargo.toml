@@ -26,6 +26,12 @@ futures = { version = "0.3", default-features = false }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 secrecy = "0.10"
 
+[[example]]
+# The provider guide's worked example. `test = true` runs its conformance test
+# with the other tests, so the code the guide includes keeps the contract.
+name = "custom_provider"
+test = true
+
 [features]
 # Public provider conformance suite (unstable until 1.0).
 conformance = []
