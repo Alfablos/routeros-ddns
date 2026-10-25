@@ -395,6 +395,16 @@ fn desired<'a>(state: &'a CurrentState, name: &str) -> &'a DesiredRecord {
     .unwrap()
 }
 
+/// Every user error of a report, one message per line.
+fn user_errors(report: &CycleReport) -> String {
+  report
+    .errors()
+    .iter()
+    .map(|error| error.message().to_string())
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
 fn validation(error: DDNSControllerError) -> String {
   match error {
     DDNSControllerError::Validation(message) => message,
@@ -750,58 +760,65 @@ async fn identical_overlap_is_rejected_unless_the_policy_merges_by_priority() {
   for options in [CycleOptions::default(), fallback()] {
     let fixture = Fixture::new().await;
     fixture.annotations(vec![bare(HOME, Source::Annotation)]);
-    let before = fixture.store.load().await.unwrap();
     let mut controller = fixture
-      .controller(options, vec![bare(HOME, Source::CLI)])
+      .controller(
+        options,
+        vec![bare(HOME, Source::CLI), bare(OTHER, Source::CLI)],
+      )
       .await
       .unwrap();
+    let (report, state) = fixture.cycle(&mut controller).await;
+    // The other record is reconciled either way.
+    assert_eq!(result(&report, OTHER).action(), RecordAction::Create);
     if options.overlap == OverlapPolicy::Reject {
-      let message = validation(controller.sync().await.unwrap_err());
+      // The overlap blocks only its own record, with a user error.
+      let home = result(&report, HOME);
+      assert_eq!(home.action(), RecordAction::Blocked);
+      assert!(home.reason().unwrap().starts_with("Configuration error"));
+      let message = user_errors(&report);
       assert!(message.contains(HOME));
       assert!(message.contains("CLI"));
       assert!(message.contains("Annotation"));
-      assert_eq!(fixture.store.load().await.unwrap(), before);
     } else {
-      let (report, state) = fixture.cycle(&mut controller).await;
       assert_eq!(result(&report, HOME).action(), RecordAction::Create);
       assert!(!report.warnings().is_empty());
-      assert_eq!(state.declarations().len(), 2);
+      assert!(report.errors().is_empty());
     }
+    assert_eq!(state.declarations().len(), 3);
   }
 }
 
 #[tokio::test]
 async fn normalized_duplicate_source_keys_and_competing_interfaces_are_errors() {
-  let fixture = Fixture::new().await;
-  let before = fixture.store.load().await.unwrap();
-  let duplicate = fixture
-    .controller(
-      fallback(),
+  for (inputs, expected) in [
+    (
       vec![
         bare("HOME.EXAMPLE.COM.", Source::CLI),
         bare(HOME, Source::CLI),
       ],
-    )
-    .await;
-  let message = validation(duplicate.err().expect("duplicate declaration accepted"));
-  assert!(message.contains(HOME));
-  assert!(message.contains("CLI"));
-  assert_eq!(fixture.store.load().await.unwrap(), before);
-
-  let competing = fixture
-    .controller(
-      fallback(),
+      ["Duplicate declaration", "CLI"],
+    ),
+    (
       vec![
         bare(HOME, Source::CLI),
         declaration(HOME, "backup", Source::Env, None, None, None, None),
       ],
-    )
-    .await;
-  let message = validation(competing.err().expect("competing interfaces accepted"));
-  assert!(message.contains(HOME));
-  assert!(message.contains("wan"));
-  assert!(message.contains("backup"));
-  assert_eq!(fixture.store.load().await.unwrap(), before);
+      ["wan", "backup"],
+    ),
+  ] {
+    let fixture = Fixture::new().await;
+    let mut inputs = inputs;
+    inputs.push(bare(OTHER, Source::CLI));
+    let mut controller = fixture.controller(fallback(), inputs).await.unwrap();
+    let (report, _) = fixture.cycle(&mut controller).await;
+    assert_eq!(result(&report, HOME).action(), RecordAction::Blocked);
+    assert_eq!(result(&report, OTHER).action(), RecordAction::Create);
+    let message = user_errors(&report);
+    assert!(message.contains(HOME), "{message}");
+    for part in expected {
+      assert!(message.contains(part), "{message}");
+    }
+  }
 }
 
 #[tokio::test]
@@ -812,7 +829,6 @@ async fn unsupported_explicit_false_and_empty_are_rejected_but_policy_is_not_a_c
     fields: &["ttl"],
     budget: Vec::new(),
   });
-  let before = fixture.store.load().await.unwrap();
   for (field, declaration) in [
     (
       "proxied",
@@ -823,15 +839,15 @@ async fn unsupported_explicit_false_and_empty_are_rejected_but_policy_is_not_a_c
       declaration(HOME, "wan", Source::CLI, None, None, Some(""), None),
     ),
   ] {
-    let error = fixture
+    let mut controller = fixture
       .controller(CycleOptions::default(), vec![declaration])
       .await
-      .err()
-      .expect("unsupported field accepted");
-    let message = validation(error);
-    assert!(message.contains(field));
-    assert!(message.contains("controlled-provider"));
-    assert_eq!(fixture.store.load().await.unwrap(), before);
+      .unwrap();
+    let (report, _) = fixture.cycle(&mut controller).await;
+    assert_eq!(result(&report, HOME).action(), RecordAction::Blocked);
+    let message = user_errors(&report);
+    assert!(message.contains(field), "{message}");
+    assert!(message.contains("controlled-provider"), "{message}");
   }
   let mut controller = fixture
     .controller(
@@ -850,6 +866,7 @@ async fn unsupported_explicit_false_and_empty_are_rejected_but_policy_is_not_a_c
     .unwrap();
   let (report, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&report, HOME).action(), RecordAction::Create);
+  assert!(report.errors().is_empty());
   assert!(!desired(&state, HOME).no_delete());
   assert!(result(&report, HOME).differences().is_empty());
 }
@@ -1042,7 +1059,7 @@ async fn annotation_failures_do_not_establish_or_erase_a_successful_baseline() {
 }
 
 #[tokio::test]
-async fn invalid_snapshots_never_partially_replace_the_accepted_state() {
+async fn invalid_declarations_block_only_their_records_and_invalid_reads_keep_the_accepted_state() {
   let fixture = Fixture::new().await;
   fixture.annotations(vec![bare(HOME, Source::Annotation)]);
   let mut controller = fixture
@@ -1051,26 +1068,41 @@ async fn invalid_snapshots_never_partially_replace_the_accepted_state() {
     .unwrap();
   let (_, accepted) = fixture.cycle(&mut controller).await;
 
+  // A duplicate in the annotations blocks that record; the other one goes on.
   fixture.annotations(vec![
     bare(OTHER, Source::Annotation),
     bare(HOME, Source::Annotation),
     bare("HOME.EXAMPLE.COM.", Source::Annotation),
   ]);
-  let message = validation(controller.sync().await.unwrap_err());
-  assert!(message.contains(HOME));
-  assert_eq!(fixture.store.load().await.unwrap(), accepted);
+  let (report, _) = fixture.cycle(&mut controller).await;
+  assert!(user_errors(&report).contains(HOME));
+  assert_eq!(result(&report, HOME).action(), RecordAction::Blocked);
+  assert_eq!(result(&report, OTHER).action(), RecordAction::Create);
 
+  // An unreadable comment keeps the last accepted annotations as stale and
+  // blocks their records, with a user error; nothing else stops.
   *fixture.router.annotations.lock() = Reply::Invalid("unknown annotation option");
-  validation(controller.sync().await.unwrap_err());
-  assert_eq!(fixture.store.load().await.unwrap(), accepted);
+  let (report, _) = fixture.cycle(&mut controller).await;
+  assert!(user_errors(&report).contains("unknown annotation option"));
+  assert_eq!(result(&report, OTHER).action(), RecordAction::Blocked);
+  assert!(
+    result(&report, OTHER)
+      .reason()
+      .unwrap()
+      .contains("stale after a failed read")
+  );
 
+  // An invalid address read still rejects the whole cycle: it is not about one record.
   fixture.annotations(vec![bare(OTHER, Source::Annotation)]);
   *fixture.router.addresses.lock() = Reply::Invalid("multiple IPv4 addresses for wan");
+  let saved = fixture.store.load().await.unwrap();
   validation(controller.sync().await.unwrap_err());
-  assert_eq!(fixture.store.load().await.unwrap(), accepted);
+  assert_eq!(fixture.store.load().await.unwrap(), saved);
+  assert_ne!(saved, accepted);
 
   *fixture.router.addresses.lock() = Reply::Value(snapshot(&[("wan", ADDRESS)], &[]));
   let (recovered, state) = fixture.cycle(&mut controller).await;
+  assert!(recovered.errors().is_empty());
   assert_eq!(state.declarations(), &[bare(OTHER, Source::Annotation)]);
   assert_eq!(result(&recovered, OTHER).action(), RecordAction::Create);
   assert_eq!(

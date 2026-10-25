@@ -78,7 +78,7 @@ A cycle builds a candidate snapshot before replacing the accepted one. It does n
 . Compare the candidate desired state and observations to build report records. A provider error or ambiguous observation can block comparison even when the router address is available.
 . Save the complete candidate snapshot through `Store::save`. Only after that succeeds does the controller publish its in-memory state, annotation baseline and initialized flag, and return the report.
 
-Saving before publication makes the API's accepted current state agree with the persisted snapshot. If validation fails earlier, no partially merged desired state is accepted. If storage fails, the new state/report is not published as a successful cycle. This is not a transaction across HTTP services: successful reads have happened and client caches may have changed, but no provider mutation is part of the cycle.
+Saving before publication makes the API's accepted current state agree with the persisted snapshot. An invalid declaration or a credential problem does not stop the cycle: it blocks only its records and becomes a user error of the report. The few whole-cycle failures (an invalid address read, a request budget exceeded) publish nothing. If storage fails, the new state/report is not published as a successful cycle. This is not a transaction across HTTP services: successful reads have happened and client caches may have changed, but no provider mutation is part of the cycle.
 
 A full snapshot replacement is intentionally simpler than a second reconciliation algorithm inside SQL. It costs writes proportional to the tracked snapshot and does not eliminate network costs; output suppression is not an optimization that skips polling or persistence.
 
@@ -112,7 +112,7 @@ Read link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`D
 |Return the error instead of silently continuing with an unpersisted accepted state.
 |===
 
-Strict mode is about declaration overlap in this phase. It is not a switch that turns missing IPs into fatal errors, nor a way to disable syntax, duplicate or capability checks. The earlier design question about missing-IP strictness was settled by the first-phase requirement to keep polling unavailable mappings.
+Strict mode is a startup check (RD-37): the first complete cycle must have no problem the user can fix (invalid declarations, uncovered names, rejected credentials, denied access), otherwise `rosddns` lists them all and exits. During a run every such problem stays confined to its records in both modes, and strict mode prints the notice that it will prevent the next start. Strict mode also rejects cross-source overlaps. It is not a switch that turns missing IPs or temporary provider failures into fatal errors, nor a way to disable syntax, duplicate or capability checks. See xref:operator-guide.adoc#strict-mode[strict mode]. The earlier design question about missing-IP strictness was settled by the first-phase requirement to keep polling unavailable mappings.
 
 Unknown mapping fields are rejected by parsing. Known provider fields are checked against the selected provider when declarations are validated, even if the requested value is false or an empty string. `NoDelete` belongs to application policy, not the provider's list of supported settings. The precise error ownership is documented by link:generated/routeros_ddns/parser/struct.DomainParser.html[`DomainParser`] and link:generated/routeros_ddns/ddns/enum.DDNSControllerError.html[`DDNSControllerError`].
 

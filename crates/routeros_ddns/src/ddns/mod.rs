@@ -12,7 +12,8 @@
 use crate::db::{self, Store};
 use crate::ddns::state::Source;
 use crate::provider::{
-  Change, NewRecord, Provider, RecordChange, RecordId, RequestPlan, SettingChange, SettingValue,
+  Change, NewRecord, Provider, ProviderError, RecordChange, RecordId, RequestPlan, SettingChange,
+  SettingValue,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,6 +103,11 @@ pub struct CycleOptions {
   /// Whether RouterOS interface comments (`@ddns(...)` annotations) are read as
   /// declarations. Strict mode does not turn unavailable addresses into errors.
   pub annotations: bool,
+  /// Strict mode (`--strict`). The library uses it only for the report: each
+  /// [`UserError`] is printed with the notice that it will prevent the next start.
+  /// Refusing to start is the caller's decision, after the first cycle
+  /// ([`CycleReport::errors`]).
+  pub strict: bool,
   /// How often the caller reads the provider. When set, construction and every
   /// cycle check that these periodic reads fit the provider's request limits
   /// (see [`check_request_budget`]); `None` skips the check.
@@ -114,6 +120,7 @@ impl Default for CycleOptions {
     Self {
       overlap: OverlapPolicy::Reject,
       annotations: true,
+      strict: false,
       provider_reads_every: None,
     }
   }
@@ -301,9 +308,47 @@ impl RecordReport {
 pub struct CycleReport {
   records: Vec<RecordReport>,
   warnings: Vec<String>,
+  errors: Vec<UserError>,
+  strict: bool,
+}
+
+/// A problem the user can fix: an invalid declaration, a name the credentials do
+/// not cover, credentials the provider rejected, or access it denied.
+///
+/// It blocks only the records it names (or, without a key, the annotations it
+/// concerns); the rest of the cycle goes on. In strict mode a caller refuses to
+/// start while the first cycle has any. Temporary, developer and unknown
+/// provider failures are never user errors: they only block their records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserError {
+  key: Option<RecordKey>,
+  message: String,
+}
+
+impl UserError {
+  /// The record concerned, when the problem is about one record.
+  pub fn key(&self) -> Option<&RecordKey> {
+    self.key.as_ref()
+  }
+
+  /// What is wrong and what the user can do, naming the provider when relevant.
+  pub fn message(&self) -> &str {
+    &self.message
+  }
+}
+
+impl Display for UserError {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.message)
+  }
 }
 
 impl CycleReport {
+  /// Problems the user can fix, found in this cycle, in a stable order.
+  pub fn errors(&self) -> &[UserError] {
+    &self.errors
+  }
+
   pub fn records(&self) -> &[RecordReport] {
     &self.records
   }
@@ -332,10 +377,24 @@ impl CycleReport {
       })
       .collect();
     let warnings_changed = previous.is_none_or(|old| old.warnings != self.warnings);
-    if !full && changed.is_empty() && !warnings_changed {
+    // User errors are printed every cycle, even when nothing else changed.
+    if !full && changed.is_empty() && !warnings_changed && self.errors.is_empty() {
       return String::new();
     }
     let mut output = String::from("Read-only DNS reconciliation; all proposals are unapplied.\n");
+    for error in &self.errors {
+      let notice = if self.strict {
+        " In strict mode, this error will prevent the next start."
+      } else {
+        ""
+      };
+      writeln!(
+        output,
+        "Error: {}.{notice}",
+        error.message.trim_end_matches('.')
+      )
+      .expect("writing to String cannot fail");
+    }
     if full || warnings_changed {
       for warning in &self.warnings {
         writeln!(output, "Warning: {warning}").expect("writing to String cannot fail");
@@ -485,16 +544,25 @@ pub struct DDNSController<S, R, P> {
   provider: Arc<P>,
   options: CycleOptions,
   inputs: Vec<Declaration>,
+  invalid_inputs: Vec<InvalidDeclaration>,
   annotations: Option<Vec<Declaration>>,
+  invalid_annotations: Vec<InvalidDeclaration>,
+  /// The declared names of the last credential check and its user errors.
+  coverage: Option<(BTreeSet<RecordKey>, Vec<UserError>)>,
+  /// User errors of the last provider read, kept until the next read.
+  read_errors: Vec<UserError>,
   state: CurrentState,
   initialized: bool,
 }
 
 impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
-  /// Validates current startup declarations, then loads the stored observation baseline.
+  /// Takes the current startup declarations, then loads the stored observation baseline.
   ///
   /// Accepts CLI/environment inputs, not historical or supplied annotation declarations.
-  /// Sorting and complete merge validation happen before storage load. Construction
+  /// Invalid declarations do not fail construction: the first cycle blocks their
+  /// records and reports them ([`CycleReport::errors`]), so that a strict caller can
+  /// list every problem at once. Construction fails only for an annotation passed
+  /// as an input, a request budget the periodic reads exceed, and storage errors. Construction
   /// performs no router/provider reads and activates no stored annotation baseline.
   /// Current inputs replace historical inputs on the first accepted cycle; persisted
   /// observations still support stale evidence and formerly managed reporting.
@@ -515,7 +583,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       ));
     }
     sort_declarations(&mut declarations);
-    let (desired, _) = merge_declarations(&declarations, options, provider.as_ref())?;
+    let (desired, _, _) = merge_declarations(&declarations, &[], options, provider.as_ref());
     let state = store.load().await?;
     if let Some(interval) = options.provider_reads_every {
       // The first cycle reads the declared names and the formerly managed ones.
@@ -534,10 +602,86 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       provider,
       options,
       inputs: declarations,
+      invalid_inputs: Vec::new(),
       annotations: None,
+      invalid_annotations: Vec::new(),
+      coverage: None,
+      read_errors: Vec::new(),
       state,
       initialized: false,
     })
+  }
+
+  /// CLI or environment declarations that the provider refused
+  /// ([`declarations_for`]). Their records are blocked and reported as
+  /// [`UserError`]s in every cycle, while the valid declarations are reconciled.
+  pub fn with_invalid_inputs(mut self, invalid: Vec<InvalidDeclaration>) -> Self {
+    self.invalid_inputs = invalid;
+    self
+  }
+
+  /// Ask the provider whether the credentials cover the declared names
+  /// ([`Provider::check_credentials`]) at the first cycle and whenever the set of
+  /// declared names changes, then block the names it reports.
+  ///
+  /// A failed annotation read keeps the last accepted annotations, so it never
+  /// looks like a change to an empty set. When the check itself fails, nothing is
+  /// blocked, a warning says so, and the next cycle asks again; the reads still
+  /// show which names work.
+  async fn check_credentials(&mut self, desired: &mut [DesiredRecord], warnings: &mut Vec<String>) {
+    let names: BTreeSet<RecordKey> = desired.iter().map(|record| record.key.clone()).collect();
+    if self
+      .coverage
+      .as_ref()
+      .is_none_or(|(checked, _)| *checked != names)
+    {
+      let list: Vec<RecordKey> = names.iter().cloned().collect();
+      match self.provider.check_credentials(&list).await {
+        Ok(uncovered) => {
+          let mut errors = Vec::new();
+          for (key, error) in uncovered {
+            let message = format!(
+              "Cannot manage {} with provider {}: {error}",
+              key.name,
+              self.provider.name()
+            );
+            if user_fixable(&error) {
+              errors.push(UserError {
+                key: Some(key),
+                message,
+              });
+            } else {
+              warnings.push(message);
+            }
+          }
+          self.coverage = Some((names, errors));
+        }
+        Err(error) => {
+          warnings.push(format!(
+            "The credential check with provider {} failed; the reads show which names work: {error}",
+            self.provider.name()
+          ));
+          self.coverage = None;
+        }
+      }
+    }
+    let Some((_, errors)) = &self.coverage else {
+      return;
+    };
+    for record in desired {
+      let reasons: Vec<&str> = errors
+        .iter()
+        .filter(|error| error.key.as_ref() == Some(&record.key))
+        .map(|error| error.message.as_str())
+        .collect();
+      if !reasons.is_empty() {
+        let reasons = reasons.join("; ");
+        record.blocked = Some(match record.blocked.take() {
+          Some(previous) => format!("{previous}; {reasons}"),
+          None => reasons,
+        });
+      }
+    }
   }
 
   /// One complete finite read-only reconciliation, including a fresh provider read.
@@ -548,11 +692,17 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   /// Router polling and periodic provider reconciliation have independent scheduling.
   /// Input changes and the first cycle always force a provider refresh.
   ///
-  /// Processing order is annotations, complete declaration validation/field merging,
-  /// router addresses, provider observations, classification, then snapshot save.
-  /// Any validation error rejects the whole attempt: no partial desired state,
-  /// annotation baseline or report is published. Save failure likewise prevents
-  /// in-memory publication; read failures instead become stale observations.
+  /// Processing order is annotations, declaration validation/field merging, the
+  /// credential check, router addresses, provider observations, classification,
+  /// then snapshot save.
+  ///
+  /// Errors are confined: an invalid declaration, an unreadable annotation
+  /// comment, a name the credentials do not cover, rejected credentials or denied
+  /// access block only the records they concern and are returned as
+  /// [`CycleReport::errors`] in every cycle; the other records are reconciled.
+  /// Only a reader contract violation, an invalid address read, a request budget
+  /// the periodic reads exceed, and a storage failure reject the whole attempt;
+  /// then nothing is published or saved.
   ///
   /// A failed annotation read retains only a baseline successfully accepted in this
   /// run, never historical annotations after restart. Dependent mappings are blocked.
@@ -567,7 +717,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   /// See [observation lifecycle](../../../architecture.html#observation-lifecycle).
   pub async fn poll(&mut self, refresh_provider: bool) -> Result<CycleReport, DDNSControllerError> {
     let mut annotations = self.annotations.clone();
+    let mut invalid_annotations = self.invalid_annotations.clone();
     let mut annotation_failure = None;
+    let mut errors = Vec::new();
     if self.options.annotations {
       match self.router.annotations().await {
         Ok(current) => {
@@ -579,12 +731,21 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
               "Router annotations must identify their source as Annotation".into(),
             ));
           }
-          let mut current = declarations_for(&current, self.provider.as_ref())?;
+          let (mut current, invalid) = declarations_for(&current, self.provider.as_ref());
           sort_declarations(&mut current);
           annotations = Some(current);
+          invalid_annotations = invalid;
         }
         Err(RouterReadError::Read(error)) => annotation_failure = Some(error),
-        Err(RouterReadError::Invalid(error)) => return Err(DDNSControllerError::Validation(error)),
+        // An unreadable comment is confined like a failed read: the last accepted
+        // annotations stay, as stale, and only the records they declare are blocked.
+        Err(RouterReadError::Invalid(error)) => {
+          errors.push(UserError {
+            key: None,
+            message: format!("RouterOS annotations cannot be used: {error}"),
+          });
+          annotation_failure = Some(error);
+        }
       }
     }
     let mut declarations = self.inputs.clone();
@@ -592,8 +753,26 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       declarations.extend(annotations.iter().cloned());
     }
     sort_declarations(&mut declarations);
-    let (mut desired, mut warnings) =
-      merge_declarations(&declarations, self.options, self.provider.as_ref())?;
+    let invalid: Vec<InvalidDeclaration> = self
+      .invalid_inputs
+      .iter()
+      .chain(&invalid_annotations)
+      .cloned()
+      .collect();
+    let (mut desired, mut warnings, declaration_errors) = merge_declarations(
+      &declarations,
+      &invalid,
+      self.options,
+      self.provider.as_ref(),
+    );
+    // A duplicate within one source is reported above; only the first one of
+    // each (record, source) is kept, as storage has one row per pair.
+    declarations.dedup_by(|later, first| later.key == first.key && later.source == first.source);
+    errors.extend(declaration_errors);
+    self.check_credentials(&mut desired, &mut warnings).await;
+    if let Some((_, coverage)) = &self.coverage {
+      errors.extend(coverage.iter().cloned());
+    }
     if let Some(error) = &annotation_failure {
       warnings.push(format!(
         "Annotation read failed; {}: {error}",
@@ -617,7 +796,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       ));
     }
     for record in &mut desired {
-      let mut blocked = Vec::new();
+      // A configuration or credential problem found above stays the first reason.
+      let mut blocked: Vec<String> = record.blocked.take().into_iter().collect();
       if let Some(error) = &router.error {
         blocked.push(format!("Router address read failed: {error}"));
       } else if let Some(snapshot) = &router.value {
@@ -684,29 +864,51 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     if refresh_provider {
       // One read for every key: the provider decides how failures are scoped,
       // and a failed name keeps its previous value as stale evidence.
-      let names: Vec<RecordKey> = keys.iter().cloned().collect();
+      // A name with a configuration or credential error is not read: the read
+      // could not succeed, and its request would count against the limits.
+      let skipped: BTreeSet<&RecordKey> = errors
+        .iter()
+        .filter_map(|error| error.key.as_ref())
+        .collect();
+      let names: Vec<RecordKey> = keys
+        .iter()
+        .filter(|key| !skipped.contains(key))
+        .cloned()
+        .collect();
+      let declared: BTreeSet<&RecordKey> = desired.iter().map(|record| &record.key).collect();
+      self.read_errors.clear();
+      let mut read_error = |key: &RecordKey, error: &ProviderError| {
+        if user_fixable(error) && declared.contains(key) {
+          self.read_errors.push(UserError {
+            key: Some(key.clone()),
+            message: format!(
+              "Cannot read {} from provider {}: {error}",
+              key.name,
+              self.provider.name()
+            ),
+          });
+        }
+        error.to_string()
+      };
       let (mut found, failures) = match self.provider.read(&names).await {
         Ok(result) => (
           result.records,
           result
             .failures
-            .into_iter()
-            .map(|(key, error)| (key, error.to_string()))
-            .collect(),
+            .iter()
+            .map(|(key, error)| (key.clone(), read_error(key, error)))
+            .collect::<BTreeMap<_, _>>(),
         ),
-        Err(error) => {
-          let error = error.to_string();
-          (
-            Vec::new(),
-            names
-              .iter()
-              .map(|key| (key.clone(), error.clone()))
-              .collect::<BTreeMap<_, _>>(),
-          )
-        }
+        Err(error) => (
+          Vec::new(),
+          names
+            .iter()
+            .map(|key| (key.clone(), read_error(key, &error)))
+            .collect::<BTreeMap<_, _>>(),
+        ),
       };
       found.retain(|record| record.address.is_ipv4());
-      for key in &keys {
+      for key in &names {
         let observation = match failures.get(key) {
           Some(error) => Observation::failed(
             observations
@@ -769,35 +971,73 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     }
     warnings.sort();
     warnings.dedup();
+    errors.extend(self.read_errors.iter().cloned());
+    errors.sort_by(|a, b| (&a.key, &a.message).cmp(&(&b.key, &b.message)));
+    errors.dedup();
     self.store.save(&state).await?;
     self.state = state;
     self.annotations = annotations;
+    self.invalid_annotations = invalid_annotations;
     self.initialized = true;
-    Ok(CycleReport { records, warnings })
+    Ok(CycleReport {
+      records,
+      warnings,
+      errors,
+      strict: self.options.strict,
+    })
   }
 }
 
-/// Check parsed declarations against the provider and collect every error.
+/// Whether the user can fix this provider failure: rejected credentials, denied
+/// access or missing coverage, or a value they declared. Temporary, developer and
+/// unknown failures only block their records.
+fn user_fixable(error: &ProviderError) -> bool {
+  matches!(
+    error,
+    ProviderError::CredentialsRejected { .. }
+      | ProviderError::AccessDenied { .. }
+      | ProviderError::InvalidSetting { .. }
+  )
+}
+
+/// Check parsed declarations against the provider, keeping the refused ones apart.
 ///
 /// Callers outside the library (for example `rosddns` for CLI and environment
 /// mappings) use the same rules through [`Declaration::from_subdomain`].
 pub fn declarations_for(
   subdomains: &[Subdomain],
   provider: &impl Provider,
-) -> Result<Vec<Declaration>, DDNSControllerError> {
+) -> (Vec<Declaration>, Vec<InvalidDeclaration>) {
   let mut declarations = Vec::with_capacity(subdomains.len());
-  let mut errors = Vec::new();
+  let mut invalid = Vec::new();
   for subdomain in subdomains {
     match Declaration::from_subdomain(subdomain, provider) {
       Ok(declaration) => declarations.push(declaration),
-      Err(error) => errors.push(error),
+      Err(message) => invalid.push(InvalidDeclaration {
+        key: RecordKey::new(subdomain.name(), 4),
+        interface: subdomain.interface().into(),
+        source: *subdomain.source(),
+        message,
+      }),
     }
   }
-  if errors.is_empty() {
-    Ok(declarations)
-  } else {
-    Err(DDNSControllerError::Validation(errors.join("; ")))
-  }
+  (declarations, invalid)
+}
+
+/// A declaration the provider refused, for example an unknown setting key.
+///
+/// Its record is reported as blocked with this message, and the other records
+/// go on; see [`DDNSController::with_invalid_inputs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidDeclaration {
+  /// Record the declaration named.
+  pub key: RecordKey,
+  /// Interface the declaration named.
+  pub interface: String,
+  /// Where the declaration came from.
+  pub source: Source,
+  /// Why it was refused, naming the provider.
+  pub message: String,
 }
 
 /// Check that reading `names` from `provider` every `interval` fits every request
@@ -878,53 +1118,73 @@ fn sort_declarations(declarations: &mut [Declaration]) {
   });
 }
 
-/// Validate every declaration before accepting any merged output.
+/// Validate every declaration and merge the valid ones per key.
 ///
-/// Group by normalized key, accumulate all capability/IPv4/duplicate/interface/overlap
-/// errors, and reject the entire result if any exist. Allowed overlap chooses each
-/// explicit field independently by Annotation > CLI > Env; false and cleared text
-/// settings are supplied values, not omission. Provider defaults never enter desired fields.
-/// NoDelete defaults to true only after merging and is application policy, not a
-/// provider capability. Address provenance names the declaration selecting the
-/// interface; the numerical address is supplied later by the router observation.
+/// Group by normalized key and collect every capability, IPv4, duplicate,
+/// interface and overlap problem, plus the declarations that the provider
+/// refused (`invalid`). A key with a problem still gets a desired record, but
+/// it is blocked with the reason and its problems become [`UserError`]s: one
+/// invalid declaration never stops the other records. Allowed overlap chooses
+/// each explicit field independently by Annotation > CLI > Env; false and
+/// cleared text settings are supplied values, not omission. Provider defaults
+/// never enter desired fields. NoDelete defaults to true only after merging and
+/// is application policy, not a provider capability. Address provenance names
+/// the declaration selecting the interface; the numerical address is supplied
+/// later by the router observation.
 fn merge_declarations(
   declarations: &[Declaration],
+  invalid: &[InvalidDeclaration],
   options: CycleOptions,
   provider: &impl Provider,
-) -> Result<(Vec<DesiredRecord>, Vec<String>), DDNSControllerError> {
+) -> (Vec<DesiredRecord>, Vec<String>, Vec<UserError>) {
   let mut groups: BTreeMap<&RecordKey, Vec<&Declaration>> = BTreeMap::new();
-  let mut errors = Vec::new();
+  let mut problems: BTreeMap<RecordKey, Vec<String>> = BTreeMap::new();
+  let mut problem = |key: &RecordKey, message: String| {
+    problems.entry(key.clone()).or_default().push(message);
+  };
   for declaration in declarations {
     if declaration.key.ip_version != 4 {
-      errors.push(format!(
-        "{} uses unsupported IPv{}; this increment supports IPv4 only",
-        declaration.key.name, declaration.key.ip_version
-      ));
+      problem(
+        &declaration.key,
+        format!(
+          "{} uses unsupported IPv{}; this increment supports IPv4 only",
+          declaration.key.name, declaration.key.ip_version
+        ),
+      );
     }
     if let Some(ttl) = declaration.ttl
       && let Err(error) = provider.validate_ttl(ttl)
     {
-      errors.push(format!(
-        "Field ttl explicitly supplied by {} for {} is unsupported by provider {}: {error}",
-        declaration.source,
-        declaration.key.name,
-        provider.name()
-      ));
-    }
-    for field in declaration.settings.keys() {
-      if !provider.settings().iter().any(|spec| spec.key == field) {
-        errors.push(format!(
-          "Field {field} explicitly supplied by {} for {} is unsupported by provider {}",
+      problem(
+        &declaration.key,
+        format!(
+          "Field ttl explicitly supplied by {} for {} is unsupported by provider {}: {error}",
           declaration.source,
           declaration.key.name,
           provider.name()
-        ));
+        ),
+      );
+    }
+    for field in declaration.settings.keys() {
+      if !provider.settings().iter().any(|spec| spec.key == field) {
+        problem(
+          &declaration.key,
+          format!(
+            "Field {field} explicitly supplied by {} for {} is unsupported by provider {}",
+            declaration.source,
+            declaration.key.name,
+            provider.name()
+          ),
+        );
       }
     }
     groups
       .entry(&declaration.key)
       .or_default()
       .push(declaration);
+  }
+  for refused in invalid {
+    problem(&refused.key, refused.message.clone());
   }
   let mut desired = Vec::with_capacity(groups.len());
   let mut warnings = Vec::new();
@@ -938,10 +1198,13 @@ fn merge_declarations(
     let mut sources = BTreeSet::new();
     for declaration in &declarations {
       if !sources.insert(declaration.source) {
-        errors.push(format!(
-          "Duplicate declaration for {} IPv{} within source {}: {inputs}",
-          key.name, key.ip_version, declaration.source
-        ));
+        problem(
+          key,
+          format!(
+            "Duplicate declaration for {} IPv{} within source {}: {inputs}",
+            key.name, key.ip_version, declaration.source
+          ),
+        );
       }
     }
     let first = declarations[0];
@@ -949,17 +1212,23 @@ fn merge_declarations(
       .iter()
       .any(|declaration| declaration.interface != first.interface)
     {
-      errors.push(format!(
-        "Competing interfaces for {} IPv{}: {inputs}",
-        key.name, key.ip_version
-      ));
+      problem(
+        key,
+        format!(
+          "Competing interfaces for {} IPv{}: {inputs}",
+          key.name, key.ip_version
+        ),
+      );
     }
     if sources.len() > 1 {
       if options.overlap == OverlapPolicy::Reject {
-        errors.push(format!(
-          "Overlapping declarations for {} IPv{}: {inputs}; the overlap policy rejects cross-source overlaps",
-          key.name, key.ip_version
-        ));
+        problem(
+          key,
+          format!(
+            "Overlapping declarations for {} IPv{}: {inputs}; the overlap policy rejects cross-source overlaps",
+            key.name, key.ip_version
+          ),
+        );
       } else {
         warnings.push(format!("Overlapping declarations for {} IPv{}: {inputs}; merging explicitly supplied fields by Annotation > CLI > Env", key.name, key.ip_version));
       }
@@ -999,10 +1268,32 @@ fn merge_declarations(
     }
     desired.push(record);
   }
-  if !errors.is_empty() {
-    return Err(DDNSControllerError::Validation(errors.join("; ")));
+  // A key whose only declarations the provider refused still needs a record,
+  // so that it is reported as blocked rather than silently missing.
+  for refused in invalid {
+    if !desired.iter().any(|record| record.key == refused.key) {
+      desired.push(
+        DesiredRecord::new(refused.key.clone(), refused.interface.clone()).with_sources(
+          BTreeMap::from([
+            ("interface".into(), refused.source),
+            ("address".into(), refused.source),
+          ]),
+        ),
+      );
+    }
   }
-  Ok((desired, warnings))
+  desired.sort_by(|a, b| a.key.cmp(&b.key));
+  let mut errors = Vec::new();
+  for record in &mut desired {
+    if let Some(messages) = problems.remove(&record.key) {
+      record.blocked = Some(format!("Configuration error: {}", messages.join("; ")));
+      errors.extend(messages.into_iter().map(|message| UserError {
+        key: Some(record.key.clone()),
+        message,
+      }));
+    }
+  }
+  (desired, warnings, errors)
 }
 
 /// Classify without mutation: unmanaged first, then blocked/failed/unknown evidence,

@@ -193,16 +193,25 @@ A missing interface, a disabled interface/address, or an interface with no usabl
 
 There are different error boundaries:
 
-[cols="2,4",options="header"]
+[cols="2,2,2",options="header"]
 |===
-|Condition |Operational outcome
-|Startup parsing or controller-construction validation error |Startup stops. Fix CLI/environment syntax, provider selection, overlapping initial declarations, or other invalid configuration before restarting.
-|Live validation error, e.g. malformed annotation or a new forbidden overlap |The whole cycle is rejected: no partial desired snapshot is accepted. Loop mode reports the error and tries another cycle; one-shot mode exits with an error.
-|Unavailable address or recoverable RouterOS/provider read failure |A cycle can complete with warnings/blocked records and stale observations. No false create/removal is inferred from a failed read.
-|Storage failure or client/database setup failure |Fatal error, not a blocked record. The process exits rather than claiming a persisted successful cycle.
+|Condition |Strict (`--strict=true`, default) |Non-strict
+|At startup: a problem you can fix — an invalid declaration in the CLI, environment or an interface comment (unknown setting, bad value, duplicate, forbidden overlap, competing interfaces), a name no configured credential covers, credentials the provider rejects, or access it denies |The first complete cycle runs, then the application lists *every* such problem and exits with a non-zero status. |The affected records are blocked and reported; every other record is reconciled.
+|During a run: the same kinds of problem, for example a comment edited by someone else or a token revoked |Confined: only the affected records (or, for a revoked token, the names of its zone) are blocked; the error is printed every cycle with the notice "In strict mode, this error will prevent the next start."; polling continues. |Confined in the same way, without the notice.
+|Temporary failures (timeouts, 5xx, HTTP 429), provider bugs or unexpected responses, unavailable addresses |Never an exit. The affected records are blocked; observations stay stale until a read succeeds. |Same.
+|Periodic reads over the request budget (<<provider-request-limits>>) |Startup stops; during a run the cycle is refused. |Same.
+|Storage failure, an invalid RouterOS address read, or client/database setup failure |Fatal error, not a blocked record. |Same.
 |===
 
-Correcting a rejected live cycle causes a visible recovery report even if its result matches the last valid cycle. Strictness controls declaration overlaps, not all failure severity. See link:generated/routeros_ddns/ddns/enum.DDNSControllerError.html[`DDNSControllerError`], link:generated/routeros_ddns/ddns/struct.CycleOptions.html[`CycleOptions`], and xref:architecture.adoc#cycle[cycle acceptance].
+An unreadable interface comment is treated like a failed annotation read: the last accepted annotations stay active as stale, their records are blocked, and the error says why. A name with a configuration or credential problem is not read from the provider, so it costs no request. When the problem is fixed (the comment corrected, the token accepted again) the next cycle reads and reconciles the record without a restart.
+
+[IMPORTANT]
+.A runtime error comes back at the next start
+====
+Strict mode is a startup check; a running instance keeps updating every zone that still works. The accepted limit: an error tolerated at runtime prevents the next start in strict mode. Example: on Tuesday someone mistypes an interface comment (`@ddns(home.example.com<proxid=true>)`). The running instance blocks that record, keeps updating the others, and prints the error with the notice every cycle. On Saturday a power cut reboots the router and the host; the application restarts, the first cycle finds the typo, and strict mode refuses to start, so no record is updated until the comment is fixed. Watch for the notice in the output, or run with `--strict=false` if you prefer the instance to start with the broken record blocked.
+====
+
+Strictness also controls declaration overlaps (the table above). See link:generated/routeros_ddns/ddns/struct.CycleReport.html#method.errors[`CycleReport::errors`], link:generated/routeros_ddns/ddns/enum.DDNSControllerError.html[`DDNSControllerError`], and link:generated/routeros_ddns/provider/trait.Provider.html#method.check_credentials[`Provider::check_credentials`].
 
 [#cloudflare-authentication]
 == Cloudflare authentication and provider reads
@@ -383,7 +392,7 @@ Consider an external database containing yesterday's annotation `@ddns(old.examp
 
 A read failure is not an empty snapshot. Similarly, an address read failure retains its last successful observation for explanation but blocks current desired addresses; stale numerical addresses are not fallback targets. A provider failure retains its previous observed records as stale and blocks comparison until a successful read. A successfully read disabled/missing interface retains its declaration and blocks the mapping without terminating polling. These distinctions keep temporary outages from becoming destructive configuration edits or misleading creates.
 
-A live validation error is different: the entire invalid cycle is refused and the previously accepted snapshot is not partially replaced. Loop mode retries after the normal sleep and prints recovery. Storage failures are fatal rather than another recoverable read warning. Restart is not a continuation of a previous process's annotation baseline, even though durable observations remain available for context.
+An invalid declaration or a credential problem blocks only its records and is reported every cycle (<<strict-mode>>). Only a few conditions refuse a whole cycle (an invalid address read, a request budget exceeded); then the previously accepted snapshot is not partially replaced, and loop mode retries after the normal sleep and prints recovery. Storage failures are fatal rather than another recoverable read warning. Restart is not a continuation of a previous process's annotation baseline, even though durable observations remain available for context.
 
 A provider read that still fails after the client's own bounded retries (<<provider-request-limits>>) is recorded as a failure; a later polling refresh makes another attempt. Frequent read-only polling consumes API requests: each cycle reads every declared name. See link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`], link:generated/routeros_ddns/ddns/state/struct.Observation.html[`Observation`], and xref:architecture.adoc#observation-lifecycle[the lifecycle contract].
 

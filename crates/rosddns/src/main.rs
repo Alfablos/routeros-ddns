@@ -130,6 +130,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
   }
   let with_loop = config.get_bool("loop")?;
+  let strict = config.get_bool("strict")?;
+  let mut started = false;
   let debug = log_level >= LevelFilter::Debug;
   let mut previous: Option<CycleReport> = None;
   let mut previous_error: Option<String> = None;
@@ -148,6 +150,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
           stdout.write_all(output.as_bytes())?;
           stdout.flush()?;
         }
+        // Strict mode is a startup check: the first complete cycle must have no
+        // problem the user can fix. Later problems only block their records.
+        if !started && strict && !report.errors().is_empty() {
+          return Err(strict_start_error(&report).into());
+        }
+        started = true;
         previous = Some(report);
         previous_error = None;
       }
@@ -169,6 +177,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tokio::time::sleep(ROUTER_POLL_INTERVAL).await;
   }
+}
+
+/// Every problem of the first cycle, one per line, for a refused strict start.
+fn strict_start_error(report: &CycleReport) -> String {
+  let problems: Vec<String> = report
+    .errors()
+    .iter()
+    .map(|error| format!("- {}", error.message().trim_end_matches('.')))
+    .collect();
+  format!(
+    "Strict mode refuses to start: the first cycle found {} problem(s) the configuration must fix:\n{}\nFix them, or start without --strict to block only the affected records.",
+    problems.len(),
+    problems.join("\n")
+  )
 }
 
 /// Add the option that gives migration consent to a refused older database.
@@ -199,13 +221,17 @@ async fn prepare_controller(
   let provider = Arc::new(configuration::provider_from_config(config).await?);
   // The provider declares its settings, so CLI and environment declarations are
   // checked here, before the stored provider name is touched.
-  let declarations = declarations_for(&subdomains, provider.as_ref())?;
+  let (declarations, invalid) = declarations_for(&subdomains, provider.as_ref());
   let mut options = configuration::cycle_options(config)?;
   // The periodic provider reads must fit the provider's request limits.
   options.provider_reads_every = Some(PROVIDER_CHECK_INTERVAL);
   let metadata = configuration::provider_metadata(config)?;
   store.check_provider(&metadata).await?;
-  Ok(DDNSController::new(store, router, provider, options, declarations).await?)
+  Ok(
+    DDNSController::new(store, router, provider, options, declarations)
+      .await?
+      .with_invalid_inputs(invalid),
+  )
 }
 
 #[cfg(test)]
@@ -830,5 +856,223 @@ mod tests {
         assert!(!row.to_string().contains(secret));
       }
     }
+  }
+
+  /// RouterOS plus Cloudflare with two token zones (example.com, example.net).
+  /// The interface comment can change, and zone example.net's token can be
+  /// rejected (HTTP 401) while `rejected` is set.
+  struct Rd26 {
+    server: support::TestServer,
+    comment: Arc<parking_lot::Mutex<String>>,
+    rejected: Arc<std::sync::atomic::AtomicBool>,
+  }
+
+  impl Rd26 {
+    fn new(comment: &str) -> Self {
+      use std::sync::atomic::Ordering;
+      let comment = Arc::new(parking_lot::Mutex::new(comment.to_string()));
+      let rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+      let (shown, refused) = (Arc::clone(&comment), Arc::clone(&rejected));
+      let server = support::TestServer::http(move |request| {
+        let ok = |result: Value| {
+          (
+            200,
+            json!({"success": true, "errors": [], "messages": [], "result": result,
+              "result_info": {"page": 1, "total_pages": 1, "per_page": 50, "count": 0, "total_count": 0}}),
+          )
+        };
+        let url = request.url();
+        let zone_name = url
+          .query_pairs()
+          .find(|(key, _)| key == "name")
+          .map(|(_, value)| value.into_owned());
+        match url.path() {
+          "/rest/interface" => (
+            200,
+            json!([{".id": "*1", "name": "wan", "disabled": "false", "comment": *shown.lock()}]),
+          ),
+          "/rest/ip/address" => (
+            200,
+            json!([{".id": "*2", "interface": "wan", "disabled": "false", "address": "192.0.2.10/24"}]),
+          ),
+          "/client/v4/zones"
+            if zone_name.as_deref() == Some("example.net") && refused.load(Ordering::SeqCst) =>
+          {
+            (
+              401,
+              json!({"success": false, "errors": [{"code": 10000}], "result": null}),
+            )
+          }
+          "/client/v4/zones" => match zone_name.as_deref() {
+            Some("example.com") => ok(json!([{"id": "zone-com", "name": "example.com"}])),
+            Some("example.net") => ok(json!([{"id": "zone-net", "name": "example.net"}])),
+            _ => ok(json!([])),
+          },
+          "/client/v4/zones/zone-com/dns_records" | "/client/v4/zones/zone-net/dns_records" => {
+            ok(json!([]))
+          }
+          _ => (404, json!({"error": "unexpected fixture path"})),
+        }
+      });
+      Self {
+        server,
+        comment,
+        rejected,
+      }
+    }
+
+    fn config(&self, strict: bool) -> Config {
+      Config::builder()
+        .add_source(config::File::from_str(
+          &json!({
+            "dns": {
+              "provider": "cloudflare",
+              "endpoint": format!("{}/client/v4", self.server.base()),
+              "credentials": "token:example.com:com-token,token:example.net:net-token"
+            },
+            "provider_transport": {"allow_http": true},
+            "strict": strict,
+            "priority_fallback": true,
+            "annotations_support": true
+          })
+          .to_string(),
+          config::FileFormat::Json,
+        ))
+        .build()
+        .unwrap()
+    }
+
+    async fn controller(
+      &self,
+      strict: bool,
+      cli: &[&str],
+    ) -> DDNSController<db::SurrealStore, ROSClient, CloudFlareClient> {
+      use routeros_ddns::ddns::state::Source;
+      let router = Arc::new(
+        ROSClient::new(
+          ROSAuth::new(self.server.base(), "fixture".into(), "router-secret".into()),
+          TransportPolicy::Http,
+        )
+        .unwrap(),
+      );
+      let store = Arc::new(db::SurrealStore::memory().await.unwrap());
+      let subdomains = cli
+        .iter()
+        .map(|name| Subdomain::new(name.to_string(), "wan".into(), Source::CLI))
+        .collect();
+      prepare_controller(&self.config(strict), store, router, subdomains)
+        .await
+        .unwrap()
+    }
+  }
+
+  fn action(report: &CycleReport, name: &str) -> routeros_ddns::ddns::RecordAction {
+    report
+      .records()
+      .iter()
+      .find(|record| record.key().name() == name)
+      .unwrap_or_else(|| panic!("no record for {name}"))
+      .action()
+  }
+
+  #[tokio::test]
+  async fn a_strict_start_lists_every_problem_of_the_first_cycle() {
+    // An unknown setting in the interface comment and a name outside every token zone.
+    let fixture = Rd26::new("uplink @ddns(a.example.com<colour=red>)");
+    let mut controller = fixture
+      .controller(true, &["b.example.org", "c.example.com"])
+      .await;
+    let report = controller.sync().await.unwrap();
+    assert_eq!(report.errors().len(), 2, "{:?}", report.errors());
+    let message = strict_start_error(&report);
+    assert!(
+      message.contains("Strict mode refuses to start"),
+      "{message}"
+    );
+    assert!(message.contains("2 problem(s)"), "{message}");
+    assert!(
+      message.contains("Field colour is unsupported by provider cloudflare"),
+      "{message}"
+    );
+    assert!(message.contains("a.example.com"), "{message}");
+    assert!(
+      message
+        .contains("no Cloudflare credentials are configured for a zone containing b.example.org"),
+      "{message}"
+    );
+    // The valid record was still reconciled in that first cycle.
+    assert_eq!(
+      action(&report, "c.example.com"),
+      routeros_ddns::ddns::RecordAction::Create
+    );
+  }
+
+  #[tokio::test]
+  async fn an_error_after_a_strict_start_is_confined_and_printed_every_cycle_with_the_notice() {
+    let fixture = Rd26::new("uplink @ddns(a.example.com)");
+    let mut controller = fixture.controller(true, &["c.example.com"]).await;
+    let first = controller.sync().await.unwrap();
+    assert!(first.errors().is_empty());
+    *fixture.comment.lock() = "uplink @ddns(a.example.com<colour=red>)".into();
+    let mut previous = first;
+    for _ in 0..2 {
+      let report = controller.sync().await.unwrap();
+      assert_eq!(report.errors().len(), 1);
+      assert_eq!(
+        action(&report, "a.example.com"),
+        routeros_ddns::ddns::RecordAction::Blocked
+      );
+      assert_eq!(
+        action(&report, "c.example.com"),
+        routeros_ddns::ddns::RecordAction::Create
+      );
+      // Printed every cycle, also when nothing else changed.
+      let text = report.render(Some(&previous), false);
+      assert!(
+        text.contains("Field colour is unsupported by provider cloudflare")
+          && text.contains("In strict mode, this error will prevent the next start."),
+        "{text}"
+      );
+      previous = report;
+    }
+  }
+
+  #[tokio::test]
+  async fn a_rejected_token_blocks_only_its_zone_and_recovers_without_restart() {
+    use std::sync::atomic::Ordering;
+    let fixture = Rd26::new("");
+    fixture.rejected.store(true, Ordering::SeqCst);
+    let mut controller = fixture
+      .controller(false, &["a.example.com", "d.example.net"])
+      .await;
+    for _ in 0..2 {
+      let report = controller.sync().await.unwrap();
+      assert_eq!(
+        action(&report, "d.example.net"),
+        routeros_ddns::ddns::RecordAction::Blocked
+      );
+      assert_eq!(
+        action(&report, "a.example.com"),
+        routeros_ddns::ddns::RecordAction::Create
+      );
+      let errors: Vec<_> = report
+        .errors()
+        .iter()
+        .map(|error| error.message())
+        .collect();
+      assert_eq!(errors.len(), 1, "{errors:?}");
+      assert!(errors[0].contains("Cannot read d.example.net from provider cloudflare"));
+      assert!(errors[0].contains("credentials rejected"), "{errors:?}");
+      // Non-strict: no notice about the next start.
+      assert!(!report.render(None, true).contains("In strict mode"));
+    }
+    // The token works again: the blocked name is read and reconciled.
+    fixture.rejected.store(false, Ordering::SeqCst);
+    let report = controller.sync().await.unwrap();
+    assert!(report.errors().is_empty(), "{:?}", report.errors());
+    assert_eq!(
+      action(&report, "d.example.net"),
+      routeros_ddns::ddns::RecordAction::Create
+    );
   }
 }

@@ -990,6 +990,34 @@ impl Provider for CloudFlareClient {
     Some(CLOUDFLARE_DEFAULT_TTL)
   }
 
+  /// Check, without a request, that a credential covers each name: a global API
+  /// key covers every name; with tokens, a name outside every configured zone is
+  /// [`ProviderError::AccessDenied`]. Rejected tokens and denied zones show up in
+  /// the first read, with their own category.
+  async fn check_credentials(
+    &self,
+    names: &[RecordKey],
+  ) -> std::result::Result<BTreeMap<RecordKey, ProviderError>, ProviderError> {
+    Ok(
+      names
+        .iter()
+        .filter(|key| self.auth.for_name(key.name()).is_err())
+        .map(|key| {
+          (
+            key.clone(),
+            ProviderError::AccessDenied {
+              zone: None,
+              detail: format!(
+                "no Cloudflare credentials are configured for a zone containing {}; add a `token:ZONE:TOKEN` entry for its zone to DNS_PROVIDER_CREDENTIALS",
+                key.name()
+              ),
+            },
+          )
+        })
+        .collect(),
+    )
+  }
+
   /// Cloudflare's documented limits, or the ones set with
   /// [`CloudFlareClient::with_request_limits`]; empty when the limiter is off.
   fn request_budget(&self) -> Vec<RequestLimit> {

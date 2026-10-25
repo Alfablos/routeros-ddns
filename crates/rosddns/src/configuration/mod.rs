@@ -765,6 +765,7 @@ pub fn cycle_options(config: &Config) -> Result<CycleOptions> {
     OverlapPolicy::Reject
   };
   options.annotations = config.get_bool("annotations_support")?;
+  options.strict = strict;
   Ok(options)
 }
 

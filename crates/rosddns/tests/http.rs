@@ -361,7 +361,6 @@ async fn invalid_live_overlap_and_competing_interfaces_never_reach_provider_http
   ] {
     let endpoint = Endpoint::new("@ddns(home.example.com)", Vec::new());
     let store = Arc::new(SurrealStore::memory().await.unwrap());
-    let before = store.load().await.unwrap();
     let mut controller = endpoint
       .controller(
         false,
@@ -370,7 +369,15 @@ async fn invalid_live_overlap_and_competing_interfaces_never_reach_provider_http
         store.clone(),
       )
       .await;
-    let error = controller.sync().await.unwrap_err().to_string();
+    // The record is blocked with a user error; the cycle itself is accepted.
+    let report = controller.sync().await.unwrap();
+    assert_eq!(result(&report, HOME).action(), RecordAction::Blocked);
+    let error = report
+      .errors()
+      .iter()
+      .map(|error| error.message().to_string())
+      .collect::<Vec<_>>()
+      .join("\n");
     assert!(error.contains(HOME));
     if interface == "wan" {
       assert!(error.contains("CLI"));
@@ -379,7 +386,7 @@ async fn invalid_live_overlap_and_competing_interfaces_never_reach_provider_http
       assert!(error.contains("wan"));
       assert!(error.contains("other"));
     }
+    // A name with a configuration error is never read.
     assert!(endpoint.provider_requests().is_empty());
-    assert_eq!(store.load().await.unwrap(), before);
   }
 }
