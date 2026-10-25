@@ -6,7 +6,7 @@
 //! [transport security](../../../../operator-guide.html#transport-security).
 
 use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH};
-use crate::ddns::state::{Declaration, RouterSnapshot};
+use crate::ddns::state::RouterSnapshot;
 use crate::ddns::{Interface, RouterReadError, RouterReader, Subdomain};
 use crate::routeros::Error;
 use crate::routeros::address::ROSIpAddress;
@@ -128,17 +128,11 @@ impl ROSClient {
 impl RouterReader for ROSClient {
   /// Annotation parse errors and duplicate interface names are invalid input;
   /// transport/status/deserialization errors are recoverable read failures.
-  async fn annotations(&self) -> Result<Vec<Declaration>, RouterReadError> {
+  async fn annotations(&self) -> Result<Vec<Subdomain>, RouterReadError> {
     self
       .get_annotated_interface_mapping()
       .await
-      .map(|mapping| {
-        mapping
-          .into_values()
-          .flatten()
-          .map(|subdomain| Declaration::from_subdomain(&subdomain))
-          .collect()
-      })
+      .map(|mapping| mapping.into_values().flatten().collect())
       .map_err(|error| match error {
         Error::ParseError(_) | Error::DuplicateInterfaceNameDetectedError(_) => {
           RouterReadError::Invalid(error.to_string())

@@ -7,12 +7,13 @@ use routeros_ddns::db::{Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{CurrentState, Declaration, RecordKey};
 use routeros_ddns::ddns::{
-  CycleOptions, CycleReport, DDNSController, FieldValue, RecordAction, RecordReport, Subdomain,
-  SubdomainConfig,
+  CycleOptions, CycleReport, DDNSController, FieldValue, RecordAction, RecordReport,
 };
+use routeros_ddns::provider::SettingValue;
 use routeros_ddns::routeros::{ROSAuth, ROSClient, TransportPolicy};
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use support::TestServer;
 use surrealdb::Surreal;
@@ -184,12 +185,18 @@ fn declaration(
   proxied: Option<bool>,
   comment: Option<&str>,
 ) -> Declaration {
-  Declaration::from_subdomain(&Subdomain::with_config(
-    name.into(),
-    "wan".into(),
-    SubdomainConfig::new(ttl, proxied, comment.map(str::to_owned), Some(false)),
-    Source::CLI,
-  ))
+  let mut settings = BTreeMap::new();
+  if let Some(proxied) = proxied {
+    settings.insert("proxied".into(), SettingValue::Bool(proxied));
+  }
+  if let Some(comment) = comment {
+    settings.insert("comment".into(), SettingValue::Text(comment.into()));
+  }
+  Declaration::new(RecordKey::new(name, 4), "wan", Source::CLI).with_settings(
+    ttl,
+    Some(false),
+    settings,
+  )
 }
 
 fn result<'a>(report: &'a CycleReport, name: &str) -> &'a RecordReport {
@@ -330,10 +337,7 @@ async fn preview_matches_normal_proposals_repeated_reads_and_restart_removal_wit
   assert_eq!(keep.action(), RecordAction::Unchanged);
   assert!(keep.differences().is_empty());
   let desired = keep.desired().unwrap();
-  assert_eq!(
-    (desired.ttl(), desired.proxied(), desired.comment()),
-    (None, None, None)
-  );
+  assert_eq!((desired.ttl(), desired.settings().is_empty()), (None, true));
   let retired = result(&first, "retired.example.com");
   assert_eq!(retired.action(), RecordAction::LeftUnmanaged);
   assert!(retired.desired().is_none());

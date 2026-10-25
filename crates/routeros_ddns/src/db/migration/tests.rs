@@ -1,9 +1,11 @@
 //! Migration checks against real, isolated in-memory SurrealDB databases.
 //!
-//! The application has one schema version today, so most tests use
-//! test-only version chains built on the real version 1 schema.
+//! Most tests use test-only version chains built on the real version 1 schema,
+//! so that they check the mechanism independently of the real steps. The tests
+//! at the end check the real version 1 to 2 step.
 use super::*;
 use crate::db::{Error, MigrationPolicy, SCHEMA_VERSION, SchemaMigration, SurrealStore};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use surrealdb::types::ToSql;
 
@@ -19,7 +21,7 @@ fn version_2() -> Version {
   Version {
     number: 2,
     tables: &TABLES,
-    schema: leak(format!("{SCHEMA}{NOTE_FIELD}")),
+    schema: leak(format!("{SCHEMA_V1}{NOTE_FIELD}")),
     step: NOTE_STEP,
   }
 }
@@ -41,7 +43,7 @@ fn chain() -> Vec<Version> {
 /// A version 1 database with one declaration and one credentials row.
 async fn version_1_database() -> Arc<Surreal<Any>> {
   let db = Arc::new(memory().await.unwrap());
-  SurrealStore::open(Arc::clone(&db)).await.unwrap();
+  initialize(&db, &VERSIONS[0]).await.unwrap();
   db.query(
     "CREATE declarations:home CONTENT { position: 0, key: { name: 'home.example.com.', \
      ip_version: 4 }, interface: 'ether1', source: 'cli', ttl: 120, comment: '' }; \
@@ -281,7 +283,168 @@ async fn a_preview_migrates_its_copy_without_consent_and_leaves_the_source_uncha
 #[tokio::test]
 async fn a_preview_of_a_current_database_copies_rows_without_a_migration() {
   let db = version_1_database().await;
-  let preview = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
+  let preview = SurrealStore::preview_in(Arc::clone(&db), &VERSIONS[..1])
+    .await
+    .unwrap();
   assert_eq!(preview.migration(), None);
   assert_eq!(snapshot(&preview.db).await, snapshot(&db).await);
+}
+
+/// A version 1 database with the rows a version 1 application wrote: settings in
+/// `proxied` and `comment` columns, including an explicit `false` and a cleared
+/// comment, and a provider observation with two records.
+async fn version_1_application_database() -> Arc<Surreal<Any>> {
+  let db = Arc::new(memory().await.unwrap());
+  initialize(&db, &VERSIONS[0]).await.unwrap();
+  db.query(
+    "CREATE credentials:current CONTENT { provider: 'cloudflare', method: 'api_token', \
+       fingerprints: {} };
+     CREATE declarations:cli CONTENT { position: 0, key: { name: 'home.example.com', ip_version: 4 }, \
+       interface: 'ether1', source: 'CLI', ttl: 120, proxied: false, comment: '' };
+     CREATE declarations:env CONTENT { position: 1, key: { name: 'home.example.com', ip_version: 4 }, \
+       interface: 'ether1', source: 'Env', comment: 'from env' };
+     CREATE desired:home CONTENT { position: 0, key: { name: 'home.example.com', ip_version: 4 }, \
+       interface: 'ether1', address: '192.0.2.2', ttl: 120, proxied: false, comment: '', \
+       no_delete: true, sources: { ttl: 'CLI', proxied: 'CLI', comment: 'CLI' } };
+     CREATE provider_observations:home CONTENT { key: { name: 'home.example.com', ip_version: 4 }, \
+       value: [ \
+         { key: { name: 'home.example.com', ip_version: 4 }, provider_id: 'zone/one', \
+           address: '192.0.2.1', ttl: 300, proxied: true, comment: 'old' }, \
+         { key: { name: 'home.example.com', ip_version: 4 }, provider_id: 'zone/two', \
+           address: '192.0.2.9' } ] };
+     CREATE provider_observations:failed CONTENT { key: { name: 'failed.example.com', ip_version: 4 }, \
+       error: 'timeout' };",
+  )
+  .await
+  .unwrap()
+  .check()
+  .unwrap();
+  db
+}
+
+#[tokio::test]
+async fn a_version_1_database_is_refused_without_consent_for_version_2() {
+  let db = version_1_application_database().await;
+  let before = snapshot(&db).await;
+  let error = SurrealStore::open(Arc::clone(&db)).await.err().unwrap();
+  assert!(
+    matches!(
+      error,
+      Error::MigrationRequired {
+        database: 1,
+        application: 2,
+        consent: None
+      }
+    ),
+    "{error}"
+  );
+  assert_eq!(snapshot(&db).await, before);
+}
+
+#[tokio::test]
+async fn the_version_1_to_2_step_moves_proxied_and_comment_into_settings() {
+  use crate::db::Store;
+  use crate::provider::SettingValue;
+  let db = version_1_application_database().await;
+  let store = SurrealStore::open_with(Arc::clone(&db), MigrationPolicy::MigrateTo(2))
+    .await
+    .unwrap();
+  assert_eq!(store.migration(), Some(SchemaMigration { from: 1, to: 2 }));
+  assert_eq!(marker(&db).await, Some(2));
+
+  let state = store.load().await.unwrap();
+  let text = |value: &str| SettingValue::Text(value.into());
+  let declarations: Vec<_> = state
+    .declarations()
+    .iter()
+    .map(|declaration| {
+      (
+        declaration.source(),
+        declaration.ttl(),
+        declaration.settings().clone(),
+      )
+    })
+    .collect();
+  assert_eq!(
+    declarations,
+    vec![
+      (
+        crate::ddns::state::Source::CLI,
+        Some(120),
+        BTreeMap::from([
+          ("comment".into(), text("")),
+          ("proxied".into(), SettingValue::Bool(false)),
+        ])
+      ),
+      (
+        crate::ddns::state::Source::Env,
+        None,
+        BTreeMap::from([("comment".into(), text("from env"))])
+      ),
+    ]
+  );
+  let desired = &state.desired()[0];
+  assert_eq!(
+    desired.settings(),
+    &BTreeMap::from([
+      ("comment".into(), text("")),
+      ("proxied".into(), SettingValue::Bool(false)),
+    ])
+  );
+  assert_eq!(
+    desired.sources().get("proxied"),
+    Some(&crate::ddns::state::Source::CLI)
+  );
+  let observed = state
+    .provider()
+    .values()
+    .find_map(|observation| observation.value())
+    .unwrap();
+  assert_eq!(
+    observed
+      .iter()
+      .map(|record| (
+        record.provider_id().to_string(),
+        record.ttl(),
+        record.settings().clone()
+      ))
+      .collect::<Vec<_>>(),
+    vec![
+      (
+        "zone/one".to_string(),
+        Some(300),
+        BTreeMap::from([
+          ("comment".into(), text("old")),
+          ("proxied".into(), SettingValue::Bool(true)),
+        ])
+      ),
+      ("zone/two".to_string(), None, BTreeMap::new()),
+    ]
+  );
+  let failed = state
+    .provider()
+    .values()
+    .find(|observation| observation.error().is_some())
+    .unwrap();
+  assert_eq!(failed.error(), Some("timeout"));
+  assert!(failed.value().is_none());
+
+  // The old columns are gone from rows and definitions.
+  let mut response = db
+    .query(
+      "SELECT * FROM credentials; SELECT * OMIT settings FROM declarations; \
+       SELECT * OMIT settings, sources FROM desired;",
+    )
+    .await
+    .unwrap();
+  for index in 0..3 {
+    let rows = response.take::<Value>(index).unwrap().to_sql();
+    for old in ["method", "fingerprints", "proxied", "comment"] {
+      assert!(!rows.contains(old), "{old} still in {rows}");
+    }
+  }
+  // Saving and reopening work on the migrated database.
+  store.save(&state).await.unwrap();
+  let reopened = SurrealStore::open(Arc::clone(&db)).await.unwrap();
+  assert_eq!(reopened.load().await.unwrap(), state);
 }

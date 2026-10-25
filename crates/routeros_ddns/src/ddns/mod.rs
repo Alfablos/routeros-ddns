@@ -37,7 +37,8 @@ use state::{
 pub trait RouterReader: Send + Sync {
   /// Reads the complete current annotation declarations, all with annotation provenance.
   /// An empty successful result removes the previous current-run annotation baseline.
-  fn annotations(&self) -> impl Future<Output = Result<Vec<Declaration>, RouterReadError>> + Send;
+  /// The controller checks their provider settings against the provider.
+  fn annotations(&self) -> impl Future<Output = Result<Vec<Subdomain>, RouterReadError>> + Send;
   /// Reads current IPv4 availability, including per-interface unavailability reasons.
   fn addresses(&self) -> impl Future<Output = Result<RouterSnapshot, RouterReadError>> + Send;
 }
@@ -138,10 +139,29 @@ impl Display for RecordAction {
 /// Typed comparison value; absence is distinct from false, zero and empty text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldValue {
+  /// The record has no value for this field.
   Absent,
+  /// Text, including the address; an empty text setting means "cleared".
   Text(String),
+  /// The TTL.
   Number(u32),
+  /// A true/false provider setting.
   Boolean(bool),
+  /// An integer provider setting.
+  Integer(i64),
+}
+
+impl From<&SettingValue> for FieldValue {
+  fn from(value: &SettingValue) -> Self {
+    match value {
+      SettingValue::Bool(value) => Self::Boolean(*value),
+      SettingValue::Int(value) => Self::Integer(*value),
+      SettingValue::Text(value) => Self::Text(value.clone()),
+      // `SettingValue` is non-exhaustive; show a later kind as text.
+      #[allow(unreachable_patterns)]
+      other => Self::Text(other.to_string()),
+    }
+  }
 }
 
 impl Display for FieldValue {
@@ -151,6 +171,7 @@ impl Display for FieldValue {
       Self::Text(value) => write!(f, "{value:?}"),
       Self::Number(value) => write!(f, "{value}"),
       Self::Boolean(value) => write!(f, "{value}"),
+      Self::Integer(value) => write!(f, "{value}"),
     }
   }
 }
@@ -158,14 +179,14 @@ impl Display for FieldValue {
 /// One requested field that differs from a successful, unambiguous observation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldDifference {
-  field: &'static str,
+  field: String,
   observed: FieldValue,
   requested: FieldValue,
 }
 
 impl FieldDifference {
-  pub fn field(&self) -> &'static str {
-    self.field
+  pub fn field(&self) -> &str {
+    &self.field
   }
 
   pub fn observed(&self) -> &FieldValue {
@@ -177,25 +198,23 @@ impl FieldDifference {
   }
 }
 
-/// Defaults used only for a proposed create, never promoted into requested fields.
+/// Provider defaults a proposed create would receive, never promoted into
+/// requested fields. Reports label each one `(provider default)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateDefaults {
   ttl: Option<u32>,
-  proxied: Option<bool>,
-  comment: Option<String>,
+  settings: BTreeMap<String, SettingValue>,
 }
 
 impl CreateDefaults {
+  /// TTL from [`Provider::default_ttl`], when no declaration requests one.
   pub fn ttl(&self) -> Option<u32> {
     self.ttl
   }
 
-  pub fn proxied(&self) -> Option<bool> {
-    self.proxied
-  }
-
-  pub fn comment(&self) -> Option<&str> {
-    self.comment.as_deref()
+  /// `create_default` of each setting no declaration requests.
+  pub fn settings(&self) -> &BTreeMap<String, SettingValue> {
+    &self.settings
   }
 }
 
@@ -319,20 +338,26 @@ impl CycleReport {
       for declaration in &record.declarations {
         writeln!(
           output,
-          "  Declaration: {} interface={:?}, ttl={:?}, proxied={:?}, comment={:?}, NoDelete={:?}",
+          "  Declaration: {} interface={:?}, ttl={:?}, NoDelete={:?}{}",
           declaration.source,
           declaration.interface,
           declaration.ttl,
-          declaration.proxied,
-          declaration.comment,
-          declaration.no_delete
+          declaration.no_delete,
+          settings_text(&declaration.settings)
         )
         .expect("writing to String cannot fail");
       }
       if let Some(desired) = &record.desired {
-        writeln!(output, "  Desired: interface={:?}, address={:?}, ttl={:?}, proxied={:?}, comment={:?}, NoDelete={}",
-          desired.interface, desired.address, desired.ttl, desired.proxied, desired.comment, desired.no_delete)
-          .expect("writing to String cannot fail");
+        writeln!(
+          output,
+          "  Desired: interface={:?}, address={:?}, ttl={:?}, NoDelete={}{}",
+          desired.interface,
+          desired.address,
+          desired.ttl,
+          desired.no_delete,
+          settings_text(&desired.settings)
+        )
+        .expect("writing to String cannot fail");
         for (field, source) in &desired.sources {
           writeln!(
             output,
@@ -354,12 +379,11 @@ impl CycleReport {
           for observed in observed {
             writeln!(
               output,
-              "  Observed: id={:?}, address={:?}, ttl={:?}, proxied={:?}, comment={:?}",
+              "  Observed: id={:?}, address={:?}, ttl={:?}{}",
               observed.provider_id,
               observed.address,
               observed.ttl,
-              observed.proxied,
-              observed.comment
+              settings_text(&observed.settings)
             )
             .expect("writing to String cannot fail");
           }
@@ -375,12 +399,26 @@ impl CycleReport {
         .expect("writing to String cannot fail");
       }
       if let Some(defaults) = &record.create_defaults {
-        writeln!(output, "  Provider create defaults (not requested settings): ttl={:?}, proxied={:?}, comment={:?}",
-          defaults.ttl, defaults.proxied, defaults.comment).expect("writing to String cannot fail");
+        if let Some(ttl) = defaults.ttl {
+          writeln!(output, "  ttl: {ttl} (provider default)")
+            .expect("writing to String cannot fail");
+        }
+        for (key, value) in &defaults.settings {
+          writeln!(output, "  {key}: {value} (provider default)")
+            .expect("writing to String cannot fail");
+        }
       }
     }
     output
   }
+}
+
+/// `, key=value` for each setting, in key order; empty for no settings.
+fn settings_text(settings: &BTreeMap<String, SettingValue>) -> String {
+  settings
+    .iter()
+    .map(|(key, value)| format!(", {key}={value}"))
+    .collect()
 }
 
 /// Stateful owner of accepted reconciliation snapshots, with read-only network readers.
@@ -472,15 +510,16 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     let mut annotation_failure = None;
     if self.options.annotations {
       match self.router.annotations().await {
-        Ok(mut current) => {
+        Ok(current) => {
           if current
             .iter()
-            .any(|declaration| declaration.source != Source::Annotation)
+            .any(|subdomain| *subdomain.source() != Source::Annotation)
           {
             return Err(DDNSControllerError::Validation(
               "Router annotations must identify their source as Annotation".into(),
             ));
           }
+          let mut current = declarations_for(&current, self.provider.as_ref())?;
           sort_declarations(&mut current);
           annotations = Some(current);
         }
@@ -617,12 +656,11 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
               .map(ProviderRecord::from)
               .collect();
             records.sort_by(|a, b| {
-              (&a.provider_id, &a.address, a.ttl, a.proxied, &a.comment).cmp(&(
+              (&a.provider_id, &a.address, a.ttl, &a.settings).cmp(&(
                 &b.provider_id,
                 &b.address,
                 b.ttl,
-                b.proxied,
-                &b.comment,
+                &b.settings,
               ))
             });
             Observation::success(records)
@@ -674,6 +712,29 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   }
 }
 
+/// Check parsed declarations against the provider and collect every error.
+///
+/// Callers outside the library (for example `rosddns` for CLI and environment
+/// mappings) use the same rules through [`Declaration::from_subdomain`].
+pub fn declarations_for(
+  subdomains: &[Subdomain],
+  provider: &impl Provider,
+) -> Result<Vec<Declaration>, DDNSControllerError> {
+  let mut declarations = Vec::with_capacity(subdomains.len());
+  let mut errors = Vec::new();
+  for subdomain in subdomains {
+    match Declaration::from_subdomain(subdomain, provider) {
+      Ok(declaration) => declarations.push(declaration),
+      Err(error) => errors.push(error),
+    }
+  }
+  if errors.is_empty() {
+    Ok(declarations)
+  } else {
+    Err(DDNSControllerError::Validation(errors.join("; ")))
+  }
+}
+
 /// Stable key/source/interface ordering keeps persisted inputs and report equality
 /// independent of HashMap iteration order; higher-priority sources appear first.
 fn sort_declarations(declarations: &mut [Declaration]) {
@@ -689,8 +750,8 @@ fn sort_declarations(declarations: &mut [Declaration]) {
 ///
 /// Group by normalized key, accumulate all capability/IPv4/duplicate/interface/overlap
 /// errors, and reject the entire result if any exist. Allowed overlap chooses each
-/// explicit field independently by Annotation > CLI > Env; false and empty comments
-/// are supplied values, not omission. Provider defaults never enter desired fields.
+/// explicit field independently by Annotation > CLI > Env; false and cleared text
+/// settings are supplied values, not omission. Provider defaults never enter desired fields.
 /// NoDelete defaults to true only after merging and is application policy, not a
 /// provider capability. Address provenance names the declaration selecting the
 /// interface; the numerical address is supplied later by the router observation.
@@ -718,11 +779,8 @@ fn merge_declarations(
         provider.name()
       ));
     }
-    for (field, explicit) in [
-      ("proxied", declaration.proxied.is_some()),
-      ("comment", declaration.comment.is_some()),
-    ] {
-      if explicit && !provider.settings().iter().any(|spec| spec.key == field) {
+    for field in declaration.settings.keys() {
+      if !provider.settings().iter().any(|spec| spec.key == field) {
         errors.push(format!(
           "Field {field} explicitly supplied by {} for {} is unsupported by provider {}",
           declaration.source,
@@ -779,9 +837,8 @@ fn merge_declarations(
       interface: first.interface.clone(),
       address: None,
       ttl: None,
-      proxied: None,
-      comment: None,
       no_delete: true,
+      settings: BTreeMap::new(),
       sources: BTreeMap::from([
         ("interface".into(), first.source),
         ("address".into(), first.source),
@@ -793,13 +850,11 @@ fn merge_declarations(
         record.ttl = declaration.ttl;
         record.sources.insert("ttl".into(), declaration.source);
       }
-      if record.proxied.is_none() && declaration.proxied.is_some() {
-        record.proxied = declaration.proxied;
-        record.sources.insert("proxied".into(), declaration.source);
-      }
-      if record.comment.is_none() && declaration.comment.is_some() {
-        record.comment = declaration.comment.clone();
-        record.sources.insert("comment".into(), declaration.source);
+      for (field, value) in &declaration.settings {
+        if !record.settings.contains_key(field) {
+          record.settings.insert(field.clone(), value.clone());
+          record.sources.insert(field.clone(), declaration.source);
+        }
       }
       if !record.sources.contains_key("no_delete")
         && let Some(no_delete) = declaration.no_delete
@@ -871,21 +926,17 @@ fn make_report(
         .is_none()
         .then(|| provider.default_ttl())
         .flatten(),
-      proxied: desired
-        .proxied
-        .is_none()
-        .then(|| {
-          provider
-            .settings()
-            .iter()
-            .find(|spec| spec.key == "proxied")
-            .and_then(|spec| match spec.create_default {
-              Some(SettingValue::Bool(value)) => Some(value),
-              _ => None,
-            })
+      settings: provider
+        .settings()
+        .iter()
+        .filter(|spec| !desired.settings.contains_key(spec.key))
+        .filter_map(|spec| {
+          spec
+            .create_default
+            .clone()
+            .map(|value| (spec.key.to_string(), value))
         })
-        .flatten(),
-      comment: None,
+        .collect(),
     });
     return report;
   }
@@ -897,10 +948,10 @@ fn make_report(
     return report;
   }
   let observed = &observed[0];
-  let mut compare = |field, observed, requested| {
+  let mut compare = |field: &str, observed, requested| {
     if observed != requested {
       report.differences.push(FieldDifference {
-        field,
+        field: field.to_string(),
         observed,
         requested,
       });
@@ -918,27 +969,19 @@ fn make_report(
       FieldValue::Number(ttl),
     );
   }
-  if let Some(proxied) = desired.proxied {
-    compare(
-      "proxied",
-      observed
-        .proxied
-        .map_or(FieldValue::Absent, FieldValue::Boolean),
-      FieldValue::Boolean(proxied),
-    );
-  }
-  if let Some(comment) = &desired.comment {
-    // Cloudflare represents an absent/cleared comment as either null or an empty string.
-    if observed.comment.as_deref().unwrap_or_default() != comment {
-      compare(
-        "comment",
-        observed
-          .comment
-          .clone()
-          .map_or(FieldValue::Absent, FieldValue::Text),
-        FieldValue::Text(comment.clone()),
-      );
+  for (key, requested) in &desired.settings {
+    let observed = observed.settings.get(key);
+    // A cleared text setting matches a record without it: an empty value cannot exist.
+    if *requested == SettingValue::Text(String::new())
+      && observed.is_none_or(|value| *value == SettingValue::Text(String::new()))
+    {
+      continue;
     }
+    compare(
+      key,
+      observed.map_or(FieldValue::Absent, FieldValue::from),
+      FieldValue::from(requested),
+    );
   }
   report.action = if report.differences.is_empty() {
     RecordAction::Unchanged

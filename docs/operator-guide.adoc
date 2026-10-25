@@ -81,16 +81,29 @@ A repeated normalized domain within a source is an error, even if both declarati
 
 === Settings and explicit values
 
-Separate settings with `;`. Keys are case-sensitive; the accepted spelling is `NoDelete`, not `no_delete` or `nodelete`.
+Separate settings with `;`. Keys are case-sensitive; the accepted spelling is `NoDelete`, not `no_delete` or `nodelete`. The application owns `ttl` and `NoDelete`. Every other key is a setting of the selected DNS provider: the provider declares which keys exist and the kind of each value (true/false, integer or text), and the same rules apply to every provider.
 
 [cols="1,2,4",options="header"]
 |===
 |Setting |Accepted form |Meaning
 |`ttl` |Unsigned integer, e.g. `ttl=300` |Requested TTL. Omission preserves an existing provider TTL; a proposed create instead displays the provider create default. The provider checks the value: Cloudflare accepts `1` (automatic) or 30 to 86400 seconds (30 to 59 need an Enterprise plan), and any other value is a configuration error.
-|`proxied` |`proxied=true` or `proxied=false` |Requested Cloudflare proxying. Explicit `false` is a request, not omission.
-|`comment` |`comment=text`, `comment=`, or bare `comment` |Text is retained as supplied after the `=`; empty or bare comment requests clearing it. Omission preserves an existing comment.
+|`proxied` (Cloudflare) |`proxied=true`, `proxied=false`, or bare `proxied` |Requested Cloudflare proxying. Bare means `true`. Explicit `false` is a request, not omission. A new record without it is created unproxied (provider default `false`).
+|`comment` (Cloudflare) |`comment=text`, `comment=`, or bare `comment` |Text is retained as supplied after the `=`; empty or bare comment *removes* the existing comment. Omission preserves an existing comment.
 |`NoDelete` |`NoDelete=true`, `NoDelete=false`, or bare `NoDelete` |Application policy, not a Cloudflare record field. Bare means true; omission receives a true default only after merging. Deletion evaluation is not implemented, including when false.
 |===
+
+The generic rules for provider settings:
+
+[cols="2,2,2,2",options="header"]
+|===
+|Written |true/false setting |Integer setting |Text setting
+|omitted |no change |no change |no change
+|`key=value` |`true` or `false` |a signed integer |the text
+|bare `key` |`true` |error |clears it, if the provider allows clearing; otherwise error
+|`key=` |error |error |clears it, if the provider allows clearing; otherwise error
+|===
+
+WARNING: `comment=` (or a bare `comment`) *removes* the existing comment from the DNS record. It never creates an empty comment, and no provider ever receives an empty value. The same holds for every text setting a provider declares as clearable. To keep an existing comment, leave the key out.
 
 An empty settings block (`home.example.com<>`) supplies no fields. Unknown or repeated keys and malformed numeric/boolean values are errors. Commas inside a settings block are comment content rather than record separators; semicolons delimit fields, and there is no escaping syntax for a semicolon in comment text. Nested or unbalanced angle brackets are invalid. Do not rely on parenthesis escaping inside an annotation: its closing `)` ends that annotation.
 
@@ -105,11 +118,12 @@ Examples that are rejected:
 |`wan:home.example.com<ttl=300;ttl=600>` |Repeated field, not last-value-wins.
 |`wan:home.example.com<proxied=no>` |Booleans must be `true` or `false`.
 |`wan:home.example.com<ttl=-1>` |TTL is unsigned.
-|`wan:home.example.com<nodelete=true>` |Unknown setting; use `NoDelete`.
+|`wan:home.example.com<nodelete=true>` |Unknown setting for the provider (the message names it); use `NoDelete`.
+|`wan:home.example.com<proxied=>` |`proxied` is true/false and cannot be cleared; use `proxied=false`.
 |`wan:home.example.com<ttl=300` |Unclosed settings block.
 |===
 
-Capability validation also rejects an explicitly supplied field that a provider does not support; an explicit false or empty value is still supplied and cannot bypass this rule. For current Cloudflare records, TTL, proxying and comment are supported; NoDelete remains separate application policy. See link:generated/routeros_ddns/ddns/state/struct.Declaration.html[`Declaration`], link:generated/routeros_ddns/ddns/state/struct.RecordKey.html[`RecordKey`], and xref:architecture.adoc#validation[validation boundaries].
+A key the selected provider does not declare is a configuration error that names the provider; an explicit false or empty value is still supplied and cannot bypass this rule. The check runs when the declaration meets the provider: at startup for CLI and environment mappings, and in each cycle for annotations. For current Cloudflare records, TTL, `proxied` and `comment` are supported; NoDelete remains separate application policy. See link:generated/routeros_ddns/ddns/state/struct.Declaration.html[`Declaration`], link:generated/routeros_ddns/ddns/state/struct.RecordKey.html[`RecordKey`], and xref:architecture.adoc#validation[validation boundaries].
 
 === RouterOS annotations
 
@@ -343,7 +357,7 @@ The first accepted cycle prints a full report. At debug or trace logging, every 
 
 The address is always compared when a usable desired address exists. TTL, proxied and comment are compared only when supplied by some declaration after merging. Omitted fields on an existing record preserve the observed provider value conceptually; they do not request resetting it to a default. An absent/null provider comment and an empty provider comment both satisfy an explicitly empty requested comment. NoDelete is displayed as application policy and is not a provider-field difference.
 
-For a proposed create, Cloudflare's displayed TTL default is `1` (automatic), proxying defaults to false, and there is no comment default. These are reported as *provider create defaults, not requested settings*: they are not inserted into the declarations or desired record. Since no request is sent, the report is not evidence that Cloudflare accepted the proposed TTL or created the record.
+For a proposed create, the report lists every value the new record would take from the provider instead of from a declaration, each labelled `(provider default)`, for example `ttl: 1 (provider default)` and `proxied: false (provider default)` for Cloudflare. Cloudflare has no comment default, so none is shown. These defaults are not requested settings: they are not inserted into the declarations or desired record. Since no request is sent, the report is not evidence that Cloudflare accepted the proposed TTL or created the record.
 
 Change selection compares semantic record reports, not just the action label: declarations, desired values/provenance, observations and stale/error state, differences, defaults and reasons can all change output. Changed warnings are printed even without changed records; warning clearance is reported explicitly. Stable repeated validation errors are suppressed outside debug, but recovery from an invalid cycle forces a full accepted report even if the last valid record results were identical. Reports describe current state, not retained audit history.
 

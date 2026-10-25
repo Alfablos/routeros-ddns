@@ -1,5 +1,6 @@
 use crate::ddns::state::Source;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq, Hash)]
@@ -73,66 +74,66 @@ impl Display for Subdomain {
   }
 }
 
+/// Settings block of one declaration (`<ttl=60;proxied;NoDelete>`), as parsed.
+///
+/// Provider settings are kept as written until the declaration meets the
+/// provider ([`crate::ddns::state::Declaration::from_subdomain`]).
 #[derive(Serialize, Deserialize, Debug, Clone, Default, Eq, PartialEq, Hash)]
 pub struct SubdomainConfig {
   ttl: Option<u32>,
-  proxied: Option<bool>,
-  comment: Option<String>,
   no_delete: Option<bool>,
+  /// Provider settings as written: `Some(text)` for `key=text` (the text may be
+  /// empty), `None` for a bare `key`. The provider gives them a kind later.
+  settings: BTreeMap<String, Option<String>>,
 }
 
 impl SubdomainConfig {
-  pub fn new(
-    ttl: Option<u32>,
-    proxied: Option<bool>,
-    comment: Option<String>,
-    no_delete: Option<bool>,
-  ) -> Self {
+  /// Settings block with the two keys the library owns, `ttl` and `NoDelete`.
+  pub fn new(ttl: Option<u32>, no_delete: Option<bool>) -> Self {
     Self {
       ttl,
-      proxied,
-      comment,
       no_delete,
+      settings: BTreeMap::new(),
     }
+  }
+
+  /// Add a provider setting as written: `Some("x")` for `key=x`, `Some("")` for
+  /// `key=`, `None` for a bare `key`.
+  pub fn with_setting(mut self, key: impl Into<String>, value: Option<&str>) -> Self {
+    self.settings.insert(key.into(), value.map(str::to_owned));
+    self
   }
 
   pub fn ttl(&self) -> &Option<u32> {
     &self.ttl
   }
 
-  pub fn proxied(&self) -> &Option<bool> {
-    &self.proxied
-  }
-
-  pub fn comment(&self) -> Option<&String> {
-    self.comment.as_ref()
-  }
-
   pub fn no_delete(&self) -> Option<bool> {
     self.no_delete
+  }
+
+  /// Provider settings as written, before validation against the provider.
+  pub fn settings(&self) -> &BTreeMap<String, Option<String>> {
+    &self.settings
   }
 }
 
 impl Display for SubdomainConfig {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    write!(f, "<")?;
-    let mut separator = "";
+    let mut fields = Vec::new();
     if let Some(ttl) = self.ttl {
-      write!(f, "{separator}ttl={ttl}")?;
-      separator = ";";
+      fields.push(format!("ttl={ttl}"));
     }
-    if let Some(proxied) = self.proxied {
-      write!(f, "{separator}proxied={proxied}")?;
-      separator = ";";
-    }
-    if let Some(comment) = &self.comment {
-      write!(f, "{separator}comment={comment}")?;
-      separator = ";";
+    for (key, value) in &self.settings {
+      fields.push(match value {
+        Some(value) => format!("{key}={value}"),
+        None => key.clone(),
+      });
     }
     if let Some(no_delete) = self.no_delete {
-      write!(f, "{separator}NoDelete={no_delete}")?;
+      fields.push(format!("NoDelete={no_delete}"));
     }
-    write!(f, ">")
+    write!(f, "<{}>", fields.join(";"))
   }
 }
 

@@ -8,7 +8,7 @@ use routeros_ddns::ddns::state::{
   CurrentState, Declaration, DesiredRecord, Observation, ProviderMetadata, ProviderRecord,
   RecordKey, RouterSnapshot,
 };
-use routeros_ddns::ddns::{Subdomain, SubdomainConfig};
+use routeros_ddns::provider::SettingValue;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -27,30 +27,34 @@ async fn connection() -> Arc<Surreal<Any>> {
   db
 }
 
+/// Cloudflare-style `proxied` and `comment` settings.
+fn settings(proxied: bool, comment: &str) -> BTreeMap<String, SettingValue> {
+  BTreeMap::from([
+    ("proxied".into(), SettingValue::Bool(proxied)),
+    ("comment".into(), SettingValue::Text(comment.into())),
+  ])
+}
+
 fn state() -> CurrentState {
   let key = RecordKey::new("Home.Example.com.", 4);
   let declarations = vec![
-    Declaration::from_subdomain(&Subdomain::new(
-      "home.example.com".into(),
-      "ether1".into(),
+    Declaration::new(
+      RecordKey::new("home.example.com", 4),
+      "ether1",
       Source::Annotation,
-    )),
-    Declaration::from_subdomain(&Subdomain::with_config(
-      "home.example.com".into(),
-      "ether1".into(),
-      SubdomainConfig::new(Some(120), Some(false), Some(String::new()), Some(false)),
-      Source::CLI,
-    )),
+    ),
+    Declaration::new(RecordKey::new("home.example.com", 4), "ether1", Source::CLI).with_settings(
+      Some(120),
+      Some(false),
+      settings(false, ""),
+    ),
   ];
   let desired = DesiredRecord::new(key.clone(), "ether1")
     .with_address(Some("192.0.2.2".into()))
-    .with_settings(Some(120), Some(false), Some(String::new()), false)
+    .with_settings(Some(120), settings(false, ""), false)
     .with_sources(BTreeMap::from([("ttl".into(), Source::CLI)]));
-  let observed = ProviderRecord::new(key.clone(), "provider-record-id", "192.0.2.1").with_settings(
-    Some(300),
-    Some(true),
-    Some("provider comment".into()),
-  );
+  let observed = ProviderRecord::new(key.clone(), "provider-record-id", "192.0.2.1")
+    .with_settings(Some(300), settings(true, "provider comment"));
   CurrentState::new(
     declarations,
     vec![desired],
@@ -76,9 +80,9 @@ fn state() -> CurrentState {
   )
 }
 
-// `ProviderMetadata` holds only the provider name and the authentication method
-// that the provider parsed from the credentials, so tests that vary zones and
-// secrets prove that credential changes are accepted, not that secrets are compared.
+// `ProviderMetadata` holds only the provider name, so tests that vary methods,
+// zones and secrets prove that credential changes are accepted, not that secrets
+// are compared.
 fn credentials(provider: &str, method: &str, zones: Value) -> ProviderMetadata {
   let zones = zones.as_object().unwrap();
   let value = match method {
@@ -100,7 +104,7 @@ fn credentials(provider: &str, method: &str, zones: Value) -> ProviderMetadata {
 }
 
 async fn credentials_row(db: &Surreal<Any>) -> Value {
-  db.query("SELECT provider, method, fingerprints FROM ONLY credentials:current;")
+  db.query("SELECT * OMIT id FROM ONLY credentials:current;")
     .await
     .unwrap()
     .take::<Option<Value>>(0)
@@ -178,10 +182,9 @@ async fn fresh_and_compatible_reopen_preserve_distinct_snapshot_values() {
   let reopened = SurrealStore::open(db).await.unwrap();
   let loaded = reopened.load().await.unwrap();
   assert_eq!(loaded, expected);
-  assert_eq!(loaded.declarations()[0].proxied(), None);
-  assert_eq!(loaded.declarations()[1].proxied(), Some(false));
-  assert_eq!(loaded.declarations()[0].comment(), None);
-  assert_eq!(loaded.declarations()[1].comment(), Some(""));
+  // An omitted setting, an explicit false and a cleared comment stay distinct.
+  assert!(loaded.declarations()[0].settings().is_empty());
+  assert_eq!(loaded.declarations()[1].settings(), &settings(false, ""));
   assert_ne!(
     loaded.desired()[0].address(),
     loaded.provider().values().find_map(|observation| {
@@ -383,7 +386,7 @@ async fn credential_additions_removals_and_rotations_are_accepted_without_resett
 }
 
 #[tokio::test]
-async fn method_changes_are_accepted_and_provider_changes_are_refused() {
+async fn credential_method_changes_are_accepted_and_provider_changes_are_refused() {
   let db = connection().await;
   let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
   let expected = state();
@@ -406,18 +409,21 @@ async fn method_changes_are_accepted_and_provider_changes_are_refused() {
     json!({"global": "two@example.com:rotated-key"}),
   );
   store.check_provider(&rotated).await.unwrap();
-  assert_eq!(credentials_row(&db).await["method"], "global_api_key");
   let token = credentials("cloudflare", "api_token", json!({"example.com": "token"}));
   store.check_provider(&token).await.unwrap();
-  assert_eq!(credentials_row(&db).await["method"], "api_token");
   store.check_provider(&rotated).await.unwrap();
-  assert_eq!(credentials_row(&db).await["method"], "global_api_key");
+  assert_eq!(
+    credentials_row(&db).await,
+    json!({"provider": "cloudflare"})
+  );
   store.check_provider(&token).await.unwrap();
-  let other = ProviderMetadata::new("another-provider", token.method());
+  let other = ProviderMetadata::new("another-provider");
   let error = reject_provider_without_mutation(&store, &db, &other).await;
   assert!(matches!(error, Error::ProviderMismatch));
-  assert_eq!(credentials_row(&db).await["provider"], "cloudflare");
-  assert_eq!(credentials_row(&db).await["method"], "api_token");
+  assert_eq!(
+    credentials_row(&db).await,
+    json!({"provider": "cloudflare"})
+  );
   drop(store);
   let reopened = SurrealStore::open(Arc::clone(&db)).await.unwrap();
   reopened.check_provider(&token).await.unwrap();
@@ -444,7 +450,7 @@ async fn provider_name_case_and_credentials_do_not_change_provider_metadata() {
 }
 
 #[tokio::test]
-async fn new_database_records_provider_and_method_with_empty_placeholder() {
+async fn new_database_records_only_the_provider_name() {
   let db = connection().await;
   let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
   let token = credentials(
@@ -454,56 +460,8 @@ async fn new_database_records_provider_and_method_with_empty_placeholder() {
   );
   store.check_provider(&token).await.unwrap();
   let row = credentials_row(&db).await;
-  assert_eq!(
-    row,
-    json!({"provider": "cloudflare", "method": "api_token", "fingerprints": {}})
-  );
+  assert_eq!(row, json!({"provider": "cloudflare"}));
   assert!(!row.to_string().contains("token-secret"));
-}
-
-#[tokio::test]
-async fn legacy_credential_hashes_are_ignored_and_cleared() {
-  let db = connection().await;
-  let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
-  let expected = state();
-  store.save(&expected).await.unwrap();
-  db.query(
-    "UPSERT credentials:current CONTENT { provider: 'cloudflare', method: 'api_token', \
-     fingerprints: { 'example.com': 'abc' } };",
-  )
-  .await
-  .unwrap()
-  .check()
-  .unwrap();
-  assert_eq!(
-    credentials_row(&db).await["fingerprints"],
-    json!({"example.com": "abc"})
-  );
-  let preview = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
-  assert_eq!(preview.load().await.unwrap(), expected);
-  let another = ProviderMetadata::new("another-provider", "api_token");
-  assert!(matches!(
-    preview.check_provider(&another).await,
-    Err(Error::ProviderMismatch)
-  ));
-  assert_eq!(
-    credentials_row(&db).await["fingerprints"],
-    json!({"example.com": "abc"})
-  );
-  let token = credentials(
-    "cloudflare",
-    "api_token",
-    json!({"example.com": "new-token"}),
-  );
-  store.check_provider(&token).await.unwrap();
-  assert_eq!(
-    credentials_row(&db).await,
-    json!({"provider": "cloudflare", "method": "api_token", "fingerprints": {}})
-  );
-  let other = ProviderMetadata::new("another-provider", "api_token");
-  let error = reject_provider_without_mutation(&store, &db, &other).await;
-  assert!(matches!(error, Error::ProviderMismatch));
-  assert_eq!(store.load().await.unwrap(), expected);
 }
 
 #[tokio::test]
@@ -553,7 +511,7 @@ async fn preview_copies_snapshot_and_provider_without_retaining_source_connectio
   assert_eq!(Arc::strong_count(&db), references);
   assert_eq!(preview.load().await.unwrap(), expected);
   // The copied provider name still refuses a different provider in the preview.
-  let other = ProviderMetadata::new("another-provider", original.method());
+  let other = ProviderMetadata::new("another-provider");
   assert!(matches!(
     preview.check_provider(&other).await,
     Err(Error::ProviderMismatch)
@@ -604,7 +562,10 @@ async fn preview_credential_changes_do_not_change_original_credentials_row() {
   );
   preview.check_provider(&global).await.unwrap();
   assert_eq!(application_contents(&db).await, before);
-  assert_eq!(credentials_row(&db).await["method"], "api_token");
+  assert_eq!(
+    credentials_row(&db).await,
+    json!({"provider": "cloudflare"})
+  );
 }
 
 #[tokio::test]
@@ -690,4 +651,80 @@ async fn invalid_connection_options_are_rejected_before_any_store_opens() {
       "invalid connection options were accepted: {options:?}"
     );
   }
+}
+
+#[tokio::test]
+async fn every_setting_kind_an_omission_a_cleared_value_and_per_key_provenance_round_trip() {
+  let db = connection().await;
+  let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
+  let key = RecordKey::new("kinds.example.com", 4);
+  let typed = BTreeMap::from([
+    ("proxied".to_string(), SettingValue::Bool(false)),
+    ("weight".to_string(), SettingValue::Int(-7)),
+    ("label".to_string(), SettingValue::Text("blue".into())),
+    ("comment".to_string(), SettingValue::Text(String::new())),
+  ]);
+  let declarations = vec![
+    Declaration::new(key.clone(), "ether1", Source::Annotation).with_settings(
+      None,
+      None,
+      BTreeMap::from([("weight".to_string(), SettingValue::Int(-7))]),
+    ),
+    Declaration::new(key.clone(), "ether1", Source::CLI).with_settings(
+      Some(60),
+      None,
+      typed.clone(),
+    ),
+    Declaration::new(key.clone(), "ether1", Source::Env),
+  ];
+  let desired = DesiredRecord::new(key.clone(), "ether1")
+    .with_settings(Some(60), typed.clone(), true)
+    .with_sources(BTreeMap::from([
+      ("ttl".into(), Source::CLI),
+      ("weight".into(), Source::Annotation),
+      ("proxied".into(), Source::CLI),
+      ("label".into(), Source::CLI),
+      ("comment".into(), Source::CLI),
+    ]));
+  let observed = ProviderRecord::new(key.clone(), "id", "192.0.2.1").with_settings(Some(1), typed);
+  let expected = CurrentState::new(
+    declarations,
+    vec![desired],
+    Observation::default(),
+    BTreeMap::from([(key, Observation::success(vec![observed]))]),
+    Vec::new(),
+  );
+  store.save(&expected).await.unwrap();
+  drop(store);
+  let loaded = SurrealStore::open(Arc::clone(&db))
+    .await
+    .unwrap()
+    .load()
+    .await
+    .unwrap();
+  assert_eq!(loaded, expected);
+  // Native SurrealDB types, not strings: `false`, `-7`, `'blue'` and `''`.
+  let stored: SurrealValue = db
+    .query("SELECT VALUE settings FROM ONLY desired:{ name: 'kinds.example.com', ip_version: 4 };")
+    .await
+    .unwrap()
+    .take(0)
+    .unwrap();
+  let stored = stored.to_sql();
+  for native in [
+    "proxied: false",
+    "weight: -7",
+    "label: 'blue'",
+    "comment: ''",
+  ] {
+    assert!(stored.contains(native), "{native} missing in {stored}");
+  }
+  // The schema refuses any other value type.
+  assert!(
+    db.query("UPDATE desired SET settings.weight = [1];")
+      .await
+      .unwrap()
+      .check()
+      .is_err()
+  );
 }

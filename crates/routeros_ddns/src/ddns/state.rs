@@ -34,11 +34,16 @@
 //!
 //! # Presence is part of the request
 //!
-//! Declaration and desired `ttl`, `proxied`, and `comment` values use `Option`
-//! to distinguish omission from an explicit request. `None` means "do not choose
-//! this setting here"; `Some(false)` disables proxying and `Some("")` requests
-//! clearing a comment. For an existing provider record, a setting omitted by all
-//! declarations is preserved, not overwritten with a local default.
+//! Declarations and desired records hold `ttl` and a map of provider settings.
+//! A key absent from the map, like a `None` TTL, means "do not choose this setting
+//! here". A present key is a request: `proxied: false` disables proxying, and an
+//! empty text value `comment: ""` requests **removal** of the current value
+//! (never an empty value). For an existing provider record, a setting omitted by
+//! all declarations is preserved, not overwritten with a local default.
+//!
+//! The provider declares which settings exist and their kinds
+//! ([`crate::provider::Provider::settings`]); [`Declaration::from_subdomain`]
+//! applies the generic rules when a declaration meets the provider.
 //!
 //! For example, in non-strict priority-fallback mode an annotation supplying only
 //! proxying can combine with a CLI TTL/comment and an environment policy value.
@@ -84,6 +89,7 @@
 //! for inputs, field suppliers and recalculation after annotation changes.
 //!
 use crate::ddns::Subdomain;
+use crate::provider::{Provider, SettingKind, SettingValue};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -195,9 +201,10 @@ impl RecordKey {
 /// `(key, source)` is the declaration identity; the controller rejects duplicates
 /// within a source and rejects competing interfaces across sources.
 ///
-/// `None` means the source did not supply that setting. In particular, an empty
-/// comment, `proxied=false`, and `NoDelete=false` are not omissions. No defaults
-/// are applied here; see [`DesiredRecord`] for the effective merged result.
+/// `None`, or a key absent from `settings`, means the source did not supply that
+/// setting. In particular, a cleared text setting (`""`), `proxied=false`, and
+/// `NoDelete=false` are not omissions. No defaults are applied here; see
+/// [`DesiredRecord`] for the effective merged result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Declaration {
   /// Record requested by this declaration, independent of its source.
@@ -208,31 +215,82 @@ pub struct Declaration {
   pub(crate) source: Source,
   /// Explicit TTL request; `None` leaves lower-priority/provider values available.
   pub(crate) ttl: Option<u32>,
-  /// Explicit proxying request, preserving `Some(false)` distinctly from absence.
-  pub(crate) proxied: Option<bool>,
-  /// Explicit comment request; an empty string means clear, not preserve.
-  pub(crate) comment: Option<String>,
   /// Explicit application policy; omission is resolved only after source merging.
   pub(crate) no_delete: Option<bool>,
+  /// Explicit provider settings by key; an empty text value means "clear".
+  pub(crate) settings: BTreeMap<String, SettingValue>,
 }
 
 impl Declaration {
-  /// Copy a parsed declaration into the persisted model without filling defaults.
+  /// Assemble a declaration with no settings, for code that builds state directly.
+  ///
+  /// Nothing is checked against a provider; user input goes through
+  /// [`Self::from_subdomain`].
+  pub fn new(key: RecordKey, interface: impl Into<String>, source: Source) -> Self {
+    Self {
+      key,
+      interface: interface.into(),
+      source,
+      ttl: None,
+      no_delete: None,
+      settings: BTreeMap::new(),
+    }
+  }
+  /// Replace the explicit TTL, deletion policy and provider settings, unchecked.
+  pub fn with_settings(
+    mut self,
+    ttl: Option<u32>,
+    no_delete: Option<bool>,
+    settings: BTreeMap<String, SettingValue>,
+  ) -> Self {
+    self.ttl = ttl;
+    self.no_delete = no_delete;
+    self.settings = settings;
+    self
+  }
+  /// Check a parsed declaration against the provider's settings and copy it into
+  /// the persisted model, without filling defaults.
   ///
   /// A missing settings block and a block omitting a particular field both yield
-  /// `None` for that field. The record key is currently always IPv4. Parser and
-  /// controller validation, not this conversion, establish input validity.
-  pub fn from_subdomain(subdomain: &Subdomain) -> Self {
+  /// an omission. The record key is currently always IPv4. Each provider setting
+  /// follows the generic rules:
+  ///
+  /// | Written | `Bool` key | `Int` key | `Text { clearable: true }` | `Text { clearable: false }` |
+  /// | --- | --- | --- | --- | --- |
+  /// | omitted | no change | no change | no change | no change |
+  /// | `key=value` | [`Provider::parse_setting`] | [`Provider::parse_setting`] | [`Provider::parse_setting`] | [`Provider::parse_setting`] |
+  /// | bare `key` | `true` | error | cleared (`""`) | error |
+  /// | `key=` | error | error | cleared (`""`) | error |
+  ///
+  /// A key the provider does not declare is an error that names the provider.
+  /// Errors are configuration errors; the controller reports them all at once.
+  pub fn from_subdomain(subdomain: &Subdomain, provider: &impl Provider) -> Result<Self, String> {
     let config = subdomain.config();
-    Self {
+    let mut settings = BTreeMap::new();
+    let mut errors = Vec::new();
+    for (key, raw) in config.into_iter().flat_map(|config| config.settings()) {
+      match declared_setting(provider, key, raw.as_deref()) {
+        Ok(value) => {
+          settings.insert(key.clone(), value);
+        }
+        Err(error) => errors.push(format!(
+          "{error} (in the {} declaration for {})",
+          subdomain.source(),
+          subdomain.name()
+        )),
+      }
+    }
+    if !errors.is_empty() {
+      return Err(errors.join("; "));
+    }
+    Ok(Self {
       key: RecordKey::new(subdomain.name(), 4),
       interface: subdomain.interface().into(),
       source: *subdomain.source(),
       ttl: config.and_then(|config| *config.ttl()),
-      proxied: config.and_then(|config| *config.proxied()),
-      comment: config.and_then(|config| config.comment().cloned()),
       no_delete: config.and_then(|config| config.no_delete()),
-    }
+      settings,
+    })
   }
   pub fn key(&self) -> &RecordKey {
     &self.key
@@ -247,24 +305,54 @@ impl Declaration {
   pub fn ttl(&self) -> Option<u32> {
     self.ttl
   }
-  /// Explicit proxying value; `Some(false)` remains a request.
-  pub fn proxied(&self) -> Option<bool> {
-    self.proxied
-  }
-  /// Explicit comment, including an empty string for clearing.
-  pub fn comment(&self) -> Option<&str> {
-    self.comment.as_deref()
-  }
   /// Explicit deletion-policy value, before the effective default is resolved.
   pub fn no_delete(&self) -> Option<bool> {
     self.no_delete
+  }
+  /// Explicit provider settings; an empty text value requests clearing.
+  pub fn settings(&self) -> &BTreeMap<String, SettingValue> {
+    &self.settings
+  }
+}
+
+/// Apply the generic setting rules to one key as written (see
+/// [`Declaration::from_subdomain`]).
+fn declared_setting(
+  provider: &impl Provider,
+  key: &str,
+  raw: Option<&str>,
+) -> Result<SettingValue, String> {
+  let Some(spec) = provider.settings().iter().find(|spec| spec.key == key) else {
+    return Err(format!(
+      "Field {key} is unsupported by provider {}",
+      provider.name()
+    ));
+  };
+  let not_clearable = || {
+    format!(
+      "Field {key} of provider {} needs a value; only clearable text settings accept `{key}=` or a bare `{key}`",
+      provider.name()
+    )
+  };
+  match (raw, spec.kind) {
+    (None, SettingKind::Bool) => Ok(SettingValue::Bool(true)),
+    (None | Some(""), SettingKind::Text { clearable: true }) => {
+      Ok(SettingValue::Text(String::new()))
+    }
+    (None | Some(""), _) => Err(not_clearable()),
+    (Some(raw), _) => provider.parse_setting(key, raw).map_err(|error| {
+      format!(
+        "Field {key} is invalid for provider {}: {error}",
+        provider.name()
+      )
+    }),
   }
 }
 
 /// Effective requirements for a record, computed from current declarations.
 ///
 /// This is desired state, not a copy of a provider record. Unspecified provider
-/// settings remain `None` after merging so existing values are preserved.
+/// settings stay absent from `settings` after merging, so existing values are preserved.
 /// Provider defaults used in a proposed create belong to the report, not here.
 ///
 /// `sources` explains which declaration supplied each effective field. `blocked`
@@ -285,12 +373,11 @@ pub struct DesiredRecord {
   pub(crate) address: Option<String>,
   /// Requested TTL after merging, still absent if no declaration supplies it.
   pub(crate) ttl: Option<u32>,
-  /// Requested proxying after merging, with omission distinct from false.
-  pub(crate) proxied: Option<bool>,
-  /// Requested comment after merging, with omission distinct from clearing.
-  pub(crate) comment: Option<String>,
   /// Effective application policy; true when every declaration omits NoDelete.
   pub(crate) no_delete: bool,
+  /// Requested provider settings after merging, per key; an empty text value
+  /// requests clearing, and an absent key leaves the provider value alone.
+  pub(crate) settings: BTreeMap<String, SettingValue>,
   /// Effective field name to supplying source; implicit defaults have no entry.
   pub(crate) sources: BTreeMap<String, Source>,
   /// Target/input unavailability reason, not the result of a provider comparison.
@@ -309,9 +396,8 @@ impl DesiredRecord {
       interface: interface.into(),
       address: None,
       ttl: None,
-      proxied: None,
-      comment: None,
       no_delete: true,
+      settings: BTreeMap::new(),
       sources: BTreeMap::new(),
       blocked: None,
     }
@@ -328,13 +414,11 @@ impl DesiredRecord {
   pub fn with_settings(
     mut self,
     ttl: Option<u32>,
-    proxied: Option<bool>,
-    comment: Option<String>,
+    settings: BTreeMap<String, SettingValue>,
     no_delete: bool,
   ) -> Self {
     self.ttl = ttl;
-    self.proxied = proxied;
-    self.comment = comment;
+    self.settings = settings;
     self.no_delete = no_delete;
     self
   }
@@ -362,13 +446,9 @@ impl DesiredRecord {
   pub fn ttl(&self) -> Option<u32> {
     self.ttl
   }
-  /// Merged proxying requirement; omission is not a request for false.
-  pub fn proxied(&self) -> Option<bool> {
-    self.proxied
-  }
-  /// Merged comment requirement; `Some("")` requests clearing.
-  pub fn comment(&self) -> Option<&str> {
-    self.comment.as_deref()
+  /// Merged provider settings; an empty text value requests clearing.
+  pub fn settings(&self) -> &BTreeMap<String, SettingValue> {
+    &self.settings
   }
   /// Resolved application policy, with no provider-side deletion implication.
   pub fn no_delete(&self) -> bool {
@@ -376,8 +456,9 @@ impl DesiredRecord {
   }
   /// Supplying source for each effective field.
   ///
-  /// The controller currently uses `interface`, `address`, `ttl`, `proxied`,
-  /// `comment`, and `no_delete`. `address` identifies the declaration selecting
+  /// The controller uses `interface`, `address`, `ttl`, `no_delete` and each
+  /// provider setting key; `ttl` and `NoDelete` are reserved, so names cannot
+  /// collide. `address` identifies the declaration selecting
   /// the interface, not the origin of the numeric IP (which is RouterOS).
   /// Together with this record's key, the source identifies a retained
   /// declaration. Implicit defaults, such as an unsupplied NoDelete, have no entry.
@@ -397,9 +478,9 @@ impl DesiredRecord {
 /// choosing one or overwriting duplicates in a map. The controller can report
 /// that ambiguity instead of silently picking a record.
 ///
-/// Optional settings here describe what the provider adapter exposes, not what
-/// a user requested. `None` must not be interpreted as an instruction to clear
-/// a field or substitute a desired value. No NoDelete policy belongs here.
+/// Settings here describe what the provider reported, not what a user requested.
+/// An absent key must not be interpreted as an instruction to clear a field or
+/// substitute a desired value. No NoDelete policy belongs here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderRecord {
   /// Portable name/IP-version identity used to associate this record with a lookup.
@@ -410,10 +491,8 @@ pub struct ProviderRecord {
   pub(crate) address: String,
   /// Observed TTL when exposed by the provider adapter.
   pub(crate) ttl: Option<u32>,
-  /// Observed proxying flag when exposed by the provider adapter.
-  pub(crate) proxied: Option<bool>,
-  /// Observed optional comment; separate from a requested comment or clearing.
-  pub(crate) comment: Option<String>,
+  /// Declared settings the provider reported for this record.
+  pub(crate) settings: BTreeMap<String, SettingValue>,
 }
 
 impl ProviderRecord {
@@ -426,20 +505,17 @@ impl ProviderRecord {
       provider_id: provider_id.into(),
       address: address.into(),
       ttl: None,
-      proxied: None,
-      comment: None,
+      settings: BTreeMap::new(),
     }
   }
   /// Attach the provider's optional field values without applying desired settings.
   pub fn with_settings(
     mut self,
     ttl: Option<u32>,
-    proxied: Option<bool>,
-    comment: Option<String>,
+    settings: BTreeMap<String, SettingValue>,
   ) -> Self {
     self.ttl = ttl;
-    self.proxied = proxied;
-    self.comment = comment;
+    self.settings = settings;
     self
   }
   pub fn key(&self) -> &RecordKey {
@@ -456,38 +532,24 @@ impl ProviderRecord {
   pub fn ttl(&self) -> Option<u32> {
     self.ttl
   }
-  pub fn proxied(&self) -> Option<bool> {
-    self.proxied
-  }
-  pub fn comment(&self) -> Option<&str> {
-    self.comment.as_deref()
+  /// Settings the provider reported for this record.
+  pub fn settings(&self) -> &BTreeMap<String, SettingValue> {
+    &self.settings
   }
 }
 
 /// Copy a record returned by a [`crate::provider::Provider`] into the stored
 /// observation model.
 ///
-/// The provider identifier, address and TTL are copied. Of the provider's settings,
-/// this version stores `proxied` (a `Bool`) and `comment` (a `Text`); other keys and
-/// other value kinds are not stored. Generic setting storage replaces these two
-/// fields later (RD-65).
+/// The provider identifier, address, TTL and every reported setting are copied.
 impl From<&crate::provider::ProviderRecord> for ProviderRecord {
   fn from(record: &crate::provider::ProviderRecord) -> Self {
-    use crate::provider::SettingValue;
-    let proxied = match record.settings.get("proxied") {
-      Some(SettingValue::Bool(value)) => Some(*value),
-      _ => None,
-    };
-    let comment = match record.settings.get("comment") {
-      Some(SettingValue::Text(value)) => Some(value.clone()),
-      _ => None,
-    };
     Self::new(
       record.key.clone(),
       record.id.as_str(),
       record.address.to_string(),
     )
-    .with_settings(record.ttl, proxied, comment)
+    .with_settings(record.ttl, record.settings.clone())
   }
 }
 
@@ -725,35 +787,25 @@ mod provider_observations {
 /// compares only `provider`: stored provider settings have no meaning for
 /// another provider, so a different provider is refused.
 ///
-/// `method` is recorded only to keep the version 1 `credentials.method` column
-/// valid; it is not compared and stores no secret. This value stores no
-/// credential data, proves no account ownership, and grants no provider access:
+/// This value stores no credential data, proves no account ownership, and grants no provider access:
 /// the provider decides access on every call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderMetadata {
   /// Provider identity, lowercased by the constructor.
   pub(crate) provider: String,
-  /// Authentication method name; no secret data belongs in this field.
-  pub(crate) method: String,
 }
 
 impl ProviderMetadata {
-  /// Assemble metadata, lowercasing only the provider name.
+  /// Assemble metadata, lowercasing the provider name.
   ///
-  /// Does not verify method names. Normal startup in `rosddns` uses
-  /// its `configuration::provider_metadata`.
-  pub fn new(provider: impl Into<String>, method: impl Into<String>) -> Self {
+  /// Normal startup in `rosddns` uses its `configuration::provider_metadata`.
+  pub fn new(provider: impl Into<String>) -> Self {
     Self {
       provider: provider.into().to_ascii_lowercase(),
-      method: method.into(),
     }
   }
   /// Provider identity compared by the provider check.
   pub fn provider(&self) -> &str {
     &self.provider
-  }
-  /// Authentication method name, recorded but not compared.
-  pub fn method(&self) -> &str {
-    &self.method
   }
 }

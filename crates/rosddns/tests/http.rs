@@ -7,12 +7,13 @@ use routeros_ddns::db::{Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{Declaration, RecordKey};
 use routeros_ddns::ddns::{
-  CycleOptions, CycleReport, DDNSController, OverlapPolicy, RecordAction, RecordReport, Subdomain,
-  SubdomainConfig,
+  CycleOptions, CycleReport, DDNSController, OverlapPolicy, RecordAction, RecordReport,
 };
+use routeros_ddns::provider::SettingValue;
 use routeros_ddns::routeros::{ROSAuth, ROSClient, TransportPolicy};
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use support::{Request, TestServer};
 
@@ -180,16 +181,19 @@ fn record(name: &str, address: &str) -> Value {
 }
 
 fn declaration(name: &str, interface: &str, explicit: bool) -> Declaration {
-  Declaration::from_subdomain(&Subdomain::with_config(
-    name.into(),
-    interface.into(),
-    if explicit {
-      SubdomainConfig::new(Some(60), Some(false), Some(String::new()), Some(false))
-    } else {
-      SubdomainConfig::new(None, None, None, None)
-    },
-    Source::CLI,
-  ))
+  let declaration = Declaration::new(RecordKey::new(name, 4), interface, Source::CLI);
+  if explicit {
+    declaration.with_settings(
+      Some(60),
+      Some(false),
+      BTreeMap::from([
+        ("proxied".into(), SettingValue::Bool(false)),
+        ("comment".into(), SettingValue::Text(String::new())),
+      ]),
+    )
+  } else {
+    declaration
+  }
 }
 
 fn result<'a>(report: &'a CycleReport, name: &str) -> &'a RecordReport {

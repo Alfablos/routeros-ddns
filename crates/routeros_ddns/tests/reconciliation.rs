@@ -39,17 +39,71 @@ impl<T: Clone> Reply<T> {
 }
 
 struct Router {
-  annotations: Mutex<Reply<Vec<Declaration>>>,
+  annotations: Mutex<Reply<Vec<Subdomain>>>,
   addresses: Mutex<Reply<RouterSnapshot>>,
 }
 
 impl RouterReader for Router {
-  async fn annotations(&self) -> Result<Vec<Declaration>, RouterReadError> {
+  async fn annotations(&self) -> Result<Vec<Subdomain>, RouterReadError> {
     self.annotations.lock().read()
   }
 
   async fn addresses(&self) -> Result<RouterSnapshot, RouterReadError> {
     self.addresses.lock().read()
+  }
+}
+
+/// The annotation text a declaration came from, as RouterOS would return it: the
+/// controller types it again through the provider.
+fn as_written(declaration: &Declaration) -> Subdomain {
+  let config = declaration.settings().iter().fold(
+    SubdomainConfig::new(declaration.ttl(), declaration.no_delete()),
+    |config, (key, value)| {
+      let text = match value {
+        SettingValue::Bool(value) => value.to_string(),
+        SettingValue::Int(value) => value.to_string(),
+        SettingValue::Text(value) => value.clone(),
+        other => panic!("unexpected setting kind {other:?}"),
+      };
+      config.with_setting(key.clone(), Some(text.as_str()))
+    },
+  );
+  Subdomain::with_config(
+    declaration.key().name().into(),
+    declaration.interface().into(),
+    config,
+    declaration.source(),
+  )
+}
+
+/// Read the Cloudflare-style settings these tests use.
+trait Settings {
+  fn all(&self) -> &BTreeMap<String, SettingValue>;
+
+  fn proxied(&self) -> Option<bool> {
+    match self.all().get("proxied") {
+      Some(SettingValue::Bool(value)) => Some(*value),
+      _ => None,
+    }
+  }
+
+  fn comment(&self) -> Option<&str> {
+    match self.all().get("comment") {
+      Some(SettingValue::Text(value)) => Some(value),
+      _ => None,
+    }
+  }
+}
+
+impl Settings for DesiredRecord {
+  fn all(&self) -> &BTreeMap<String, SettingValue> {
+    self.settings()
+  }
+}
+
+impl Settings for routeros_ddns::ddns::state::ProviderRecord {
+  fn all(&self) -> &BTreeMap<String, SettingValue> {
+    self.settings()
   }
 }
 
@@ -247,7 +301,7 @@ impl Fixture {
   }
 
   fn annotations(&self, declarations: Vec<Declaration>) {
-    *self.router.annotations.lock() = Reply::Value(declarations);
+    *self.router.annotations.lock() = Reply::Value(declarations.iter().map(as_written).collect());
   }
 
   fn records(&self, records: Vec<DNSRecord>) {
@@ -298,12 +352,15 @@ fn declaration(
   comment: Option<&str>,
   no_delete: Option<bool>,
 ) -> Declaration {
-  Declaration::from_subdomain(&Subdomain::with_config(
-    name.into(),
-    interface.into(),
-    SubdomainConfig::new(ttl, proxied, comment.map(str::to_owned), no_delete),
-    source,
-  ))
+  let mut settings = BTreeMap::new();
+  if let Some(proxied) = proxied {
+    settings.insert("proxied".into(), SettingValue::Bool(proxied));
+  }
+  if let Some(comment) = comment {
+    settings.insert("comment".into(), SettingValue::Text(comment.into()));
+  }
+  Declaration::new(RecordKey::new(name, 4), interface, source)
+    .with_settings(ttl, no_delete, settings)
 }
 
 fn bare(name: &str, source: Source) -> Declaration {
@@ -525,6 +582,18 @@ async fn creates_use_provider_defaults_without_turning_them_into_desired_fields(
     let record = result(&report, HOME);
     assert_eq!(record.action(), RecordAction::Create);
     assert_eq!(record.create_defaults().unwrap().ttl(), Some(1));
+    // Each value a create would take from the provider is labelled as such.
+    assert_eq!(
+      record.create_defaults().unwrap().settings(),
+      &BTreeMap::from([("proxied".to_string(), SettingValue::Bool(false))])
+    );
+    let text = report.render(None, true);
+    assert!(text.contains("  ttl: 1 (provider default)"), "{text}");
+    assert!(
+      text.contains("  proxied: false (provider default)"),
+      "{text}"
+    );
+    assert!(!text.contains("comment: "), "{text}");
     assert_eq!(
       (
         desired(&state, HOME).ttl(),
@@ -1601,4 +1670,136 @@ async fn typed_options_built_in_rust_run_a_cycle_without_configuration_parsing()
       .iter()
       .all(|record| record.key() != &RecordKey::new(OTHER, 4))
   );
+}
+
+/// A provider with one setting of each kind, for the generic setting rules.
+struct EveryKind;
+
+const EVERY_KIND: &[SettingSpec] = &[
+  SettingSpec {
+    key: "proxied",
+    kind: SettingKind::Bool,
+    create_default: None,
+  },
+  SettingSpec {
+    key: "weight",
+    kind: SettingKind::Int,
+    create_default: None,
+  },
+  SettingSpec {
+    key: "comment",
+    kind: SettingKind::Text { clearable: true },
+    create_default: None,
+  },
+  SettingSpec {
+    key: "label",
+    kind: SettingKind::Text { clearable: false },
+    create_default: None,
+  },
+];
+
+impl ProviderTrait for EveryKind {
+  fn name(&self) -> &str {
+    "every-kind"
+  }
+
+  async fn read(&self, _names: &[RecordKey]) -> Result<ReadResult, ProviderError> {
+    Ok(ReadResult::default())
+  }
+
+  async fn create(&self, _record: &NewRecord) -> Result<provider::ProviderRecord, ProviderError> {
+    unreachable!("not called by these tests")
+  }
+
+  async fn update(
+    &self,
+    _id: &RecordId,
+    _change: &RecordChange,
+  ) -> Result<provider::ProviderRecord, ProviderError> {
+    unreachable!("not called by these tests")
+  }
+
+  async fn delete(&self, _id: &RecordId) -> Result<(), ProviderError> {
+    unreachable!("not called by these tests")
+  }
+
+  fn settings(&self) -> &[SettingSpec] {
+    EVERY_KIND
+  }
+}
+
+/// Parse one annotation and type it through the provider.
+fn typed(annotation: &str) -> Result<BTreeMap<String, SettingValue>, String> {
+  let subdomain = routeros_ddns::parser::DomainParser::parse_domain_spec(
+    annotation,
+    "wan".into(),
+    Source::Annotation,
+  )
+  .unwrap();
+  Declaration::from_subdomain(&subdomain, &EveryKind)
+    .map(|declaration| declaration.settings().clone())
+}
+
+#[test]
+fn generic_setting_rules_apply_to_every_kind() {
+  let settings = |pairs: &[(&str, SettingValue)]| {
+    pairs
+      .iter()
+      .map(|(key, value)| (key.to_string(), value.clone()))
+      .collect::<BTreeMap<_, _>>()
+  };
+  // Omitted keys request nothing.
+  assert_eq!(typed("home.example.com<ttl=60>"), Ok(BTreeMap::new()));
+  // Values parse by kind.
+  assert_eq!(
+    typed("home.example.com<proxied=false;weight=-5;comment=hi;label=a>"),
+    Ok(settings(&[
+      ("proxied", SettingValue::Bool(false)),
+      ("weight", SettingValue::Int(-5)),
+      ("comment", SettingValue::Text("hi".into())),
+      ("label", SettingValue::Text("a".into())),
+    ]))
+  );
+  // A bare Bool means true; a bare or empty clearable Text means "clear".
+  assert_eq!(
+    typed("home.example.com<proxied;comment>"),
+    Ok(settings(&[
+      ("proxied", SettingValue::Bool(true)),
+      ("comment", SettingValue::Text(String::new())),
+    ]))
+  );
+  assert_eq!(
+    typed("home.example.com<comment=>"),
+    Ok(settings(&[("comment", SettingValue::Text(String::new()))]))
+  );
+  // Configuration errors: unknown key (names the provider), bare or empty
+  // non-clearable keys, and values the kind refuses.
+  for (annotation, expected) in [
+    (
+      "home.example.com<colour=red>",
+      "Field colour is unsupported by provider every-kind",
+    ),
+    (
+      "home.example.com<proxied=>",
+      "Field proxied of provider every-kind needs a value",
+    ),
+    (
+      "home.example.com<weight>",
+      "Field weight of provider every-kind needs a value",
+    ),
+    (
+      "home.example.com<label>",
+      "Field label of provider every-kind needs a value",
+    ),
+    (
+      "home.example.com<label=>",
+      "Field label of provider every-kind needs a value",
+    ),
+    ("home.example.com<proxied=maybe>", "expected true or false"),
+    ("home.example.com<weight=many>", "expected an integer"),
+  ] {
+    let error = typed(annotation).unwrap_err();
+    assert!(error.contains(expected), "{annotation}: {error}");
+    assert!(error.contains("home.example.com"), "{annotation}: {error}");
+  }
 }

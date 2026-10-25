@@ -152,9 +152,9 @@ The `Store` interface accepts application values: load a snapshot, save a snapsh
 |===
 |Table |Responsibility
 |`ddns_schema` |Application schema version and compatibility marker.
-|`credentials` |Provider name and authentication method; version 1 `fingerprints` column kept empty.
-|`declarations` |Current explicit input retained by record key and source.
-|`desired` |Requested values, effective NoDelete, field suppliers and blocking reason.
+|`credentials` |Provider name only.
+|`declarations` |Current explicit input retained by record key and source; provider settings in one `settings` map.
+|`desired` |Requested values (TTL plus a `settings` map), effective NoDelete, field suppliers and blocking reason.
 |`router_observation` |Last address/availability value and read error.
 |`provider_observations` |Observed records per key, including successful empty and failed/stale reads.
 |`unmanaged` |Previously managed keys no longer requested, for reporting without deletion.
@@ -166,7 +166,9 @@ Opening storage distinguishes a fresh database from a recognized compatible one.
 
 One application writer owns one selected database. `Arc` shares connection lifetime, not write ownership. Two processes can replace each other's snapshots; the provider read/compare/update is not a multi-writer lock. Separate databases are required for separate provider/account setups, even if they share a server and namespace. Running two instances with separate databases on the same zones is not supported.
 
-Database login establishes access to that storage. A provider check protects the meaning of stored provider settings. The database records the provider name on first use and refuses a different provider with `ProviderMismatch`. No credential hash is computed, stored or compared, because a hash of a secret does not show that stored state is about the same provider objects. Version 1 keeps the `method` and `fingerprints` columns; the application writes the current method and an empty `fingerprints` object until the schema version 2 migration drops them. Hashes from older runs are ignored and cleared when the provider check next accepts the configuration.
+Database login establishes access to that storage. A provider check protects the meaning of stored provider settings. The database records the provider name on first use and refuses a different provider with `ProviderMismatch`. No credential hash is computed, stored or compared, because a hash of a secret does not show that stored state is about the same provider objects. Schema version 1 still had `method` and `fingerprints` columns; the migration to version 2 drops them, together with any hashes from older runs.
+
+Provider settings are stored generically (schema version 2). The provider declares its setting keys and their kinds; storage keeps one `settings` map per declaration, desired record and observed provider record, with native SurrealDB `bool`, `int` and `string` values, and the schema refuses other types. An empty string means "cleared": it is a real value, so a cleared setting cannot turn into an omission on the way through storage. Typed core fields (`ttl`, `NoDelete`, key, interface, address, blocked) keep their own columns, and provenance keeps one map for both. Because no provider can ship a migration for this database, the provider never defines the schema.
 
 Preview uses the same `SurrealStore` and controller, not a second comparison implementation. Startup reads the source once and copies its snapshot and provider metadata into isolated memory. A provider change is refused in preview too. Later accepted cycles affect only that copy. Fresh CLI/environment inputs and fresh annotations still replace old declarations under the normal rules.
 

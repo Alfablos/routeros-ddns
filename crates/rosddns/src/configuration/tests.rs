@@ -1,7 +1,6 @@
 use super::*;
 use crate::configuration::cli::RouterOSCliConfig;
 use crate::configuration::cli::{DBConfig, DBLocation};
-use routeros_ddns::ddns::state::Declaration;
 use secrecy::ExposeSecret;
 use std::env::VarError;
 
@@ -762,58 +761,61 @@ fn declarations_keep_source_and_omission_until_runtime_merging() {
     )]),
   )
   .unwrap();
+  // Parsing keeps provider settings as written; the provider types them later.
   let declarations = |source| {
-    let mut records: Vec<_> = mappings[&source]
-      .values()
-      .flatten()
-      .map(Declaration::from_subdomain)
-      .collect();
-    records.sort_by(|a, b| a.key().name().cmp(b.key().name()));
+    let mut records: Vec<_> = mappings[&source].values().flatten().cloned().collect();
+    records.sort_by(|a: &Subdomain, b| a.name().cmp(b.name()));
     records
+  };
+  let fields = |record: &Subdomain| {
+    let config = record.config();
+    (
+      config.and_then(|config| *config.ttl()),
+      config
+        .map(|config| config.settings().clone())
+        .unwrap_or_default(),
+      config.and_then(|config| config.no_delete()),
+    )
+  };
+  let written = |pairs: &[(&str, &str)]| {
+    pairs
+      .iter()
+      .map(|(key, value)| (key.to_string(), Some(value.to_string())))
+      .collect::<std::collections::BTreeMap<_, _>>()
   };
   let from_cli = declarations(Source::CLI);
   let from_env = declarations(Source::Env);
   assert_eq!(
-    from_cli.iter().map(|d| d.key().name()).collect::<Vec<_>>(),
+    from_cli.iter().map(|d| d.name()).collect::<Vec<_>>(),
     ["cli.example.com", "home.example.com"]
   );
   assert_eq!(
-    from_env.iter().map(|d| d.key().name()).collect::<Vec<_>>(),
+    from_env.iter().map(|d| d.name()).collect::<Vec<_>>(),
     ["env.example.com", "home.example.com"]
   );
   for (records, source) in [(&from_cli, Source::CLI), (&from_env, Source::Env)] {
     assert!(
       records
         .iter()
-        .all(|d| d.source() == source && d.interface() == "wan")
+        .all(|d| *d.source() == source && d.interface() == "wan")
     );
-    assert_eq!(
-      (
-        records[0].ttl(),
-        records[0].proxied(),
-        records[0].comment(),
-        records[0].no_delete()
-      ),
-      (None, None, None, None)
-    );
+    assert_eq!(fields(&records[0]), (None, Default::default(), None));
   }
   assert_eq!(
+    fields(&from_cli[1]),
     (
-      from_cli[1].ttl(),
-      from_cli[1].proxied(),
-      from_cli[1].comment(),
-      from_cli[1].no_delete()
-    ),
-    (Some(60), Some(false), Some("cli"), Some(false))
+      Some(60),
+      written(&[("proxied", "false"), ("comment", "cli")]),
+      Some(false)
+    )
   );
   assert_eq!(
+    fields(&from_env[1]),
     (
-      from_env[1].ttl(),
-      from_env[1].proxied(),
-      from_env[1].comment(),
-      from_env[1].no_delete()
-    ),
-    (Some(900), Some(true), Some("environment"), Some(true))
+      Some(900),
+      written(&[("proxied", "true"), ("comment", "environment")]),
+      Some(true)
+    )
   );
   assert!(!mappings.contains_key(&Source::Annotation));
   let (_, empty) = parse_with_env(&authenticated_cli(), &environment(&[])).unwrap();
@@ -824,12 +826,9 @@ fn declarations_keep_source_and_omission_until_runtime_merging() {
 #[test]
 fn provider_credentials_come_from_one_environment_value_parsed_by_the_provider() {
   let cli = authenticated_cli();
-  for (credentials, method) in [
-    ("global:operator@example.com:env-key", "global_api_key"),
-    (
-      "token:EXAMPLE.COM.:first-token, token:example.net:second-token",
-      "api_token",
-    ),
+  for credentials in [
+    "global:operator@example.com:env-key",
+    "token:EXAMPLE.COM.:first-token, token:example.net:second-token",
   ] {
     let (config, _) = parse_with_env(
       &cli,
@@ -838,7 +837,7 @@ fn provider_credentials_come_from_one_environment_value_parsed_by_the_provider()
     .unwrap();
     // rosddns keeps the value opaque; only the provider interprets it.
     assert_eq!(config.get_string("dns.credentials").unwrap(), credentials);
-    assert_eq!(provider_metadata(&config).unwrap().method(), method);
+    assert_eq!(provider_metadata(&config).unwrap().provider(), "cloudflare");
   }
 }
 
@@ -921,9 +920,10 @@ fn command_line_flags_that_carried_secrets_are_rejected() {
 #[test]
 fn invalid_mappings_fail_in_the_declaring_source() {
   for mapping in [
-    "wan:home.example.com<unsupported=false>",
+    // Syntax only: provider settings are checked later against the provider.
     "wan:home.example.com<ttl=invalid>",
-    "wan:home.example.com<proxied=maybe>",
+    "wan:home.example.com<9proxied=true>",
+    "wan:home.example.com<proxied=true;proxied=false>",
     "wan:home.example.com,HOME.EXAMPLE.COM.",
   ] {
     let mut cli = authenticated_cli();

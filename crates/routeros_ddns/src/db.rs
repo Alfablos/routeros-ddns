@@ -48,7 +48,7 @@
 //! | Table | Purpose and identity | Lifetime |
 //! | --- | --- | --- |
 //! | `ddns_schema` | `current` holds the supported schema version. | Created during initialization; never rewritten by a cycle. |
-//! | `credentials` | `current` holds provider identity and auth method (plus an empty version 1 `fingerprints` placeholder), not secrets. | Updated only by the provider check. |
+//! | `credentials` | `current` holds the provider name, not secrets. | Updated only by the provider check. |
 //! | `declarations` | One explicitly supplied declaration per `(record key, source)`. Keeps lower-priority inputs available for fallback. | Replaced by each accepted snapshot. |
 //! | `desired` | One effective target per record key, with supplying sources and any blocked reason. | Replaced by each accepted snapshot. |
 //! | `router_observation` | `current` holds the router address/unavailability snapshot and read error. | Replaced by each accepted snapshot, retaining a stale value when supplied by the controller. |
@@ -412,8 +412,8 @@ pub struct SurrealStore {
 /// Schema version this application reads and writes, checked alongside the
 /// actual definitions. Raising it requires a new migration step; see
 /// [Schema versions and migrations](self#schema-versions-and-migrations).
-pub const SCHEMA_VERSION: u32 = 1;
-/// Exact table set of schema version 1. Additional tables are rejected even if empty because
+pub const SCHEMA_VERSION: u32 = 2;
+/// Exact table set of schema versions 1 and 2. Additional tables are rejected even if empty because
 /// this store owns a dedicated database, not a subset of a shared application's
 /// schema. See the module-level table guide for each table's purpose/lifetime.
 const TABLES: [&str; 7] = [
@@ -430,41 +430,99 @@ const TABLES: [&str; 7] = [
 ///
 /// Field choices:
 /// - `ddns_schema.version` identifies the expected storage contract;
-///   `credentials.provider` refuses reuse with a different provider.
-///   `credentials.method/fingerprints` are version 1 columns kept only for schema
-///   validity: the method is written but not compared, and `fingerprints` is
-///   always written empty until the version 2 migration drops both.
+///   `credentials.provider` refuses reuse with a different provider, which also
+///   protects the meaning of stored provider settings.
 /// - `key.name` and `key.ip_version` mirror [`RecordKey`]. SQL record IDs are
 ///   derived from this key (plus source for declarations); DNS-provider IDs are
 ///   data inside observation values, never the identity of a desired record.
 /// - `position` preserves the order of Rust vectors across a database round trip.
 ///   It is not a timestamp, revision, or source-priority rank.
 /// - `declarations.interface/source` retain where each request came from;
-///   optional `ttl/proxied/comment/no_delete` retain exactly what it supplied.
+///   optional `ttl/no_delete` and the `settings` map retain exactly what it supplied.
 ///   Uniqueness on `(key, source)` allows cross-source declarations but not two
 ///   declarations of the same record within a source.
 /// - `desired.interface/address` is the resolved target; an absent address and
 ///   `blocked` reason represent an unusable mapping rather than reusing an old IP.
-///   `sources` maps each resolved field to its supplying source. Optional provider
-///   settings still mean "not requested"; `no_delete` is required because its
+///   `sources` maps each resolved field, provider setting keys included, to its
+///   supplying source. A provider setting absent from `settings` means "not
+///   requested"; `no_delete` is required because its
 ///   default has already been resolved in Rust. This does not enable deletion.
 /// - Observation `value/error` fields implement the four states in the module
 ///   guide. Router `value` contains interface-to-address and unavailability maps.
 ///   Provider `value` is a list: one lookup can return multiple provider records,
 ///   and storing all of them avoids silently choosing one. A successful empty
 ///   list differs from an absent value or failed read.
+/// - `settings` maps (declarations, desired records and each observed provider
+///   record) hold provider-declared keys with native `bool`, `int` or `string`
+///   values, and the schema refuses any other type. An empty string means
+///   "cleared"; it is a real value, so it cannot be lost as an omission.
 /// - `unmanaged` stores only a key and order. The separate provider-observation
 ///   table supplies any retained observed values for reporting that key.
 ///
 /// `SCHEMAFULL` constrains the outer row shape. `FLEXIBLE` is limited to maps with
 /// dynamic keys and nested observation payloads; Rust types handle their internal
-/// meaning. Map value types are constrained where uniform (`sources`, and the
-/// empty version 1 `fingerprints` placeholder). Unique key indexes reinforce the
+/// meaning. Map value types are constrained where uniform (`sources` and the
+/// `settings` maps). Unique key indexes reinforce the
 /// one-row-per-logical-key rule.
 /// Domain normalization, IPv4 support, source precedence, and provider capability
 /// validation stay in Rust instead of being duplicated as database events.
 // Only structural constraints live here. Reconciliation and source policy stay in Rust.
 const SCHEMA: &str = r#"
+DEFINE TABLE ddns_schema TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD version ON ddns_schema TYPE int;
+DEFINE TABLE credentials TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD provider ON credentials TYPE string;
+DEFINE TABLE declarations TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD position ON declarations TYPE int;
+DEFINE FIELD key ON declarations TYPE object;
+DEFINE FIELD key.name ON declarations TYPE string;
+DEFINE FIELD key.ip_version ON declarations TYPE int;
+DEFINE FIELD interface ON declarations TYPE string;
+DEFINE FIELD source ON declarations TYPE string;
+DEFINE FIELD ttl ON declarations TYPE option<int>;
+DEFINE FIELD no_delete ON declarations TYPE option<bool>;
+DEFINE FIELD settings ON declarations TYPE object FLEXIBLE;
+DEFINE FIELD settings.* ON declarations TYPE bool | int | string;
+DEFINE INDEX declaration_key_source ON declarations FIELDS key, source UNIQUE;
+DEFINE TABLE desired TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD position ON desired TYPE int;
+DEFINE FIELD key ON desired TYPE object;
+DEFINE FIELD key.name ON desired TYPE string;
+DEFINE FIELD key.ip_version ON desired TYPE int;
+DEFINE FIELD interface ON desired TYPE string;
+DEFINE FIELD address ON desired TYPE option<string>;
+DEFINE FIELD ttl ON desired TYPE option<int>;
+DEFINE FIELD no_delete ON desired TYPE bool;
+DEFINE FIELD settings ON desired TYPE object FLEXIBLE;
+DEFINE FIELD settings.* ON desired TYPE bool | int | string;
+DEFINE FIELD sources ON desired TYPE object FLEXIBLE;
+DEFINE FIELD sources.* ON desired TYPE string;
+DEFINE FIELD blocked ON desired TYPE option<string>;
+DEFINE INDEX desired_key ON desired FIELDS key UNIQUE;
+DEFINE TABLE router_observation TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD value ON router_observation TYPE option<object> FLEXIBLE;
+DEFINE FIELD error ON router_observation TYPE option<string>;
+DEFINE TABLE provider_observations TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD key ON provider_observations TYPE object;
+DEFINE FIELD key.name ON provider_observations TYPE string;
+DEFINE FIELD key.ip_version ON provider_observations TYPE int;
+DEFINE FIELD value ON provider_observations TYPE option<array>;
+DEFINE FIELD value.* ON provider_observations TYPE object FLEXIBLE;
+DEFINE FIELD value.*.settings ON provider_observations TYPE object FLEXIBLE;
+DEFINE FIELD value.*.settings.* ON provider_observations TYPE bool | int | string;
+DEFINE FIELD error ON provider_observations TYPE option<string>;
+DEFINE INDEX provider_key ON provider_observations FIELDS key UNIQUE;
+DEFINE TABLE unmanaged TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD position ON unmanaged TYPE int;
+DEFINE FIELD key ON unmanaged TYPE object;
+DEFINE FIELD key.name ON unmanaged TYPE string;
+DEFINE FIELD key.ip_version ON unmanaged TYPE int;
+DEFINE INDEX unmanaged_key ON unmanaged FIELDS key UNIQUE;
+"#;
+
+/// Schema version 1, kept unchanged because databases with it exist; the
+/// migration to version 2 starts from these exact definitions.
+const SCHEMA_V1: &str = r#"
 DEFINE TABLE ddns_schema TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD version ON ddns_schema TYPE int;
 DEFINE TABLE credentials TYPE NORMAL SCHEMAFULL;
@@ -516,6 +574,34 @@ DEFINE FIELD key ON unmanaged TYPE object;
 DEFINE FIELD key.name ON unmanaged TYPE string;
 DEFINE FIELD key.ip_version ON unmanaged TYPE int;
 DEFINE INDEX unmanaged_key ON unmanaged FIELDS key UNIQUE;
+"#;
+
+/// Version 1 to 2: `proxied` and `comment` move into a `settings` map in
+/// declarations, desired records and every stored provider observation, absent
+/// values stay absent and `comment: ""` stays (it still means "cleared"); the
+/// unused `credentials.method` and `credentials.fingerprints` disappear. In
+/// SCHEMAFULL tables a removed field's data stays until the row is written again,
+/// so each table is rewritten without the old fields.
+const STEP_1_TO_2: &str = r#"
+REMOVE FIELD fingerprints.* ON credentials;
+REMOVE FIELD fingerprints ON credentials;
+REMOVE FIELD method ON credentials;
+UPDATE credentials SET method = NONE, fingerprints = NONE;
+DEFINE FIELD settings ON declarations TYPE object FLEXIBLE;
+DEFINE FIELD settings.* ON declarations TYPE bool | int | string;
+UPDATE declarations SET settings = object::from_entries(array::filter([['proxied', proxied], ['comment', comment]], |$entry| $entry[1] != NONE));
+REMOVE FIELD proxied ON declarations;
+REMOVE FIELD comment ON declarations;
+UPDATE declarations SET proxied = NONE, comment = NONE;
+DEFINE FIELD settings ON desired TYPE object FLEXIBLE;
+DEFINE FIELD settings.* ON desired TYPE bool | int | string;
+UPDATE desired SET settings = object::from_entries(array::filter([['proxied', proxied], ['comment', comment]], |$entry| $entry[1] != NONE));
+REMOVE FIELD proxied ON desired;
+REMOVE FIELD comment ON desired;
+UPDATE desired SET proxied = NONE, comment = NONE;
+DEFINE FIELD value.*.settings ON provider_observations TYPE object FLEXIBLE;
+DEFINE FIELD value.*.settings.* ON provider_observations TYPE bool | int | string;
+UPDATE provider_observations SET value = value.map(|$record| object::extend(object::remove($record, ['proxied', 'comment']), { settings: object::from_entries(array::filter([['proxied', $record.proxied], ['comment', $record.comment]], |$entry| $entry[1] != NONE)) })) WHERE value != NONE;
 "#;
 
 /// Decode one statement result through serde.
@@ -865,21 +951,14 @@ impl Store for SurrealStore {
       .query("SELECT * OMIT id FROM ONLY credentials:current;")
       .await?
       .check()?;
-    // A version 1 row can still hold non-empty `fingerprints`; serde ignores them.
     let previous: Option<ProviderMetadata> = take(&mut response, 0)?;
     if previous.is_some_and(|previous| previous.provider != provider.provider) {
       return Err(Error::ProviderMismatch);
     }
-    // Schema version 1 still defines `method` and `fingerprints`. Write the method
-    // and an empty `fingerprints` object as a placeholder until a version 2
-    // migration (RD-49) drops both columns.
     self
       .db
-      .query(
-        "UPSERT credentials:current CONTENT { provider: $provider, method: $method, fingerprints: {} };",
-      )
+      .query("UPSERT credentials:current CONTENT { provider: $provider };")
       .bind(("provider", provider.provider.clone()))
-      .bind(("method", provider.method.clone()))
       .await?
       .check()?;
     Ok(())

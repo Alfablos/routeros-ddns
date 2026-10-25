@@ -95,17 +95,18 @@ impl DomainParser {
     }
   }
 
-  /// Keys are case-sensitive: ttl, proxied, comment and NoDelete only. Reject unknown
-  /// and repeated keys before interpreting their values, so typos never disappear.
-  /// TTL parses as u32 (not a provider-specific range); booleans use Rust bool syntax.
-  /// Bare NoDelete means true; bare/empty comment requests an empty comment.
+  /// Keys are case-sensitive. The library owns `ttl` (a u32, not a provider-specific
+  /// range) and `NoDelete` (bare means true); every other key is a provider setting,
+  /// kept as written: `key=text` or a bare `key`. The provider's declared settings
+  /// are checked later, when the declaration meets the provider, so an unknown key
+  /// still fails with a message that names the provider. Repeated keys and keys
+  /// that are not identifiers are rejected here, so typos never disappear.
   /// Values are not generally trimmed or escaped, and semicolons always split fields.
   /// An empty block preserves all omissions; a trailing empty field is invalid.
   fn parse_domain_config(domain: &str, config: &str) -> Result<SubdomainConfig, ParseError> {
     let mut ttl = None;
-    let mut proxied = None;
-    let mut comment = None;
     let mut no_delete = None;
+    let mut settings = Vec::new();
     let mut seen = HashSet::new();
     if config.trim().is_empty() {
       return Ok(SubdomainConfig::default());
@@ -116,8 +117,12 @@ impl DomainParser {
         Some((key, value)) => (key.trim(), Some(value)),
         None => (field, None),
       };
-      if !["ttl", "proxied", "comment", "NoDelete"].contains(&key) {
-        return Err(ParseError::UnknownField {
+      if !key.starts_with(|first: char| first.is_ascii_alphabetic())
+        || !key
+          .chars()
+          .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+      {
+        return Err(ParseError::InvalidFieldName {
           domain: domain.to_string(),
           field: key.to_string(),
         });
@@ -140,18 +145,6 @@ impl DomainParser {
               })?,
           );
         }
-        "proxied" => {
-          let value = value.unwrap_or_default();
-          proxied = Some(
-            value
-              .parse()
-              .map_err(|_| ParseError::DomainInvalidProxiedValue {
-                domain: domain.to_string(),
-                proxied: value.to_string(),
-              })?,
-          );
-        }
-        "comment" => comment = Some(value.unwrap_or_default().to_string()),
         "NoDelete" => {
           let value = value.unwrap_or("true");
           no_delete = Some(
@@ -163,10 +156,13 @@ impl DomainParser {
               })?,
           );
         }
-        _ => unreachable!(),
+        _ => settings.push((key, value)),
       }
     }
-    Ok(SubdomainConfig::new(ttl, proxied, comment, no_delete))
+    Ok(settings.into_iter().fold(
+      SubdomainConfig::new(ttl, no_delete),
+      |config, (key, value)| config.with_setting(key, value),
+    ))
   }
 }
 
@@ -276,15 +272,13 @@ pub enum ParseError {
   #[error("Unable to parse TTL value as u32 for domain `{domain}`. Offending value: `{ttl}`")]
   DomainInvalidTTLValue { domain: String, ttl: String },
   #[error(
-    "Unable to parse `proxied` value as boolean for domain `{domain}`. Offending value: `{proxied}`"
-  )]
-  DomainInvalidProxiedValue { domain: String, proxied: String },
-  #[error(
     "Unable to parse `NoDelete` value as boolean for domain `{domain}`. Offending value: `{no_delete}`"
   )]
   DomainInvalidNoDeleteValue { domain: String, no_delete: String },
-  #[error("Unknown field `{field}` for domain `{domain}`")]
-  UnknownField { domain: String, field: String },
+  #[error(
+    "Invalid field name `{field}` for domain `{domain}`; a name starts with a letter and contains letters, digits, `_` or `-`"
+  )]
+  InvalidFieldName { domain: String, field: String },
   #[error("Repeated field `{field}` for domain `{domain}`")]
   RepeatedField { domain: String, field: String },
   #[error("Duplicate normalized record `{name}`: `{first}` conflicts with `{second}`")]

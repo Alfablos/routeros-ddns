@@ -829,19 +829,15 @@ pub fn database_options(config: &HashMap<String, String>) -> Result<DatabaseOpti
   }
 }
 
-/// Provider name and authentication method of the effective DNS configuration.
+/// Provider name of the effective DNS configuration, lowercased.
 ///
-/// The provider name is lowercased. The method comes from the provider's own
-/// parsing of the credentials (Cloudflare: `global_api_key` or `api_token`); no
-/// secret leaves this function, and errors never repeat the input.
+/// The database stores only this name, so that a database is not reused with
+/// another provider. It reads no secret.
 pub fn provider_metadata(config: &Config) -> Result<ProviderMetadata> {
   let provider = config
     .get_string("dns.provider")
     .map_err(|_| ConfigError::Message("No DNS provider was specified".into()))?;
-  Ok(ProviderMetadata::new(
-    provider,
-    provider_auth_method(config)?,
-  ))
+  Ok(ProviderMetadata::new(provider))
 }
 
 /// Parse `dns.credentials` with the selected provider and return its method name.

@@ -319,3 +319,28 @@ async fn changes_to_the_same_record_run_one_by_one_in_order() {
     .collect();
   assert_eq!(methods, vec!["PATCH", "DELETE"]);
 }
+
+#[test]
+fn cloudflare_declares_proxied_and_a_clearable_comment_and_refuses_other_keys() {
+  use routeros_ddns::ddns::state::{Declaration, Source};
+  use routeros_ddns::parser::DomainParser;
+  let (_fake, server) = fake();
+  let cloudflare = token_client(&server);
+  let typed = |annotation: &str| {
+    let subdomain =
+      DomainParser::parse_domain_spec(annotation, "wan".into(), Source::Annotation).unwrap();
+    Declaration::from_subdomain(&subdomain, &cloudflare).map(|d| d.settings().clone())
+  };
+  assert_eq!(
+    typed("home.example.com<proxied;comment>").unwrap(),
+    BTreeMap::from([
+      ("comment".to_string(), SettingValue::Text(String::new())),
+      ("proxied".to_string(), SettingValue::Bool(true)),
+    ])
+  );
+  let error = typed("home.example.com<tags=a>").unwrap_err();
+  assert!(
+    error.contains("unsupported by provider cloudflare"),
+    "{error}"
+  );
+}

@@ -109,7 +109,13 @@ pub enum SettingKind {
 }
 
 /// Value of a provider setting.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+///
+/// Stored as a native SurrealDB `bool`, `int` or `string` (untagged), so the
+/// kinds stay distinct without a `{kind, value}` wrapper. Inside the library an
+/// empty [`Self::Text`] in a declaration or desired record means "cleared"; it is
+/// never sent to a provider.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
 #[non_exhaustive]
 pub enum SettingValue {
   /// A [`SettingKind::Bool`] value.
@@ -118,6 +124,16 @@ pub enum SettingValue {
   Int(i64),
   /// A [`SettingKind::Text`] value; never empty when the library sends it.
   Text(String),
+}
+
+impl Display for SettingValue {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Bool(value) => write!(f, "{value}"),
+      Self::Int(value) => write!(f, "{value}"),
+      Self::Text(value) => write!(f, "{value:?}"),
+    }
+  }
 }
 
 /// A setting the provider accepts besides the typed core (name, address, TTL).
@@ -355,6 +371,39 @@ pub trait Provider: Send + Sync {
   /// A declaration that supplies an undeclared key is a configuration error.
   fn settings(&self) -> &[SettingSpec] {
     &[]
+  }
+
+  /// Convert the text a user wrote after `key=` into a value of the declared kind.
+  ///
+  /// The library calls this only for a key listed in [`Self::settings`] and only
+  /// with non-empty text: it handles a bare `key` and an empty `key=` itself (see
+  /// [`SettingKind`]). The default parses by kind: `true`/`false` for
+  /// [`SettingKind::Bool`], a signed integer for [`SettingKind::Int`], and the text
+  /// unchanged for [`SettingKind::Text`]. Override it to normalize values or to
+  /// name the accepted values in the error; return
+  /// [`ProviderError::InvalidSetting`] for a refused value.
+  fn parse_setting(&self, key: &str, raw: &str) -> Result<SettingValue, ProviderError> {
+    let invalid = |detail: &str| ProviderError::InvalidSetting {
+      key: key.to_string(),
+      detail: format!("{detail}, got {raw:?}"),
+    };
+    match self
+      .settings()
+      .iter()
+      .find(|spec| spec.key == key)
+      .map(|spec| spec.kind)
+    {
+      Some(SettingKind::Bool) => raw
+        .parse()
+        .map(SettingValue::Bool)
+        .map_err(|_| invalid("expected true or false")),
+      Some(SettingKind::Int) => raw
+        .parse()
+        .map(SettingValue::Int)
+        .map_err(|_| invalid("expected an integer")),
+      Some(SettingKind::Text { .. }) => Ok(SettingValue::Text(raw.to_string())),
+      None => Err(invalid("not a setting of this provider")),
+    }
   }
 
   /// Check a TTL the user declared. Default: accept every value.

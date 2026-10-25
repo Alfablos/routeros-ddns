@@ -29,7 +29,7 @@
 //! [`SCHEMA_VERSION`](super::SCHEMA_VERSION). Keep every earlier version
 //! unchanged: they describe databases that already exist. The unit tests check
 //! that the versions are contiguous and that every step produces its version.
-use super::{Error, Result, SCHEMA, SchemaMigration, TABLES, take};
+use super::{Error, Result, SCHEMA, SCHEMA_V1, STEP_1_TO_2, SchemaMigration, TABLES, take};
 use std::collections::{BTreeMap, BTreeSet};
 use surrealdb::engine::any::{self, Any};
 use surrealdb::method::Transaction;
@@ -60,12 +60,20 @@ pub(super) struct Version {
 }
 
 /// Every schema version this application can open or migrate from, oldest first.
-pub(super) const VERSIONS: &[Version] = &[Version {
-  number: 1,
-  tables: &TABLES,
-  schema: SCHEMA,
-  step: "",
-}];
+pub(super) const VERSIONS: &[Version] = &[
+  Version {
+    number: 1,
+    tables: &TABLES,
+    schema: SCHEMA_V1,
+    step: "",
+  },
+  Version {
+    number: 2,
+    tables: &TABLES,
+    schema: SCHEMA,
+    step: STEP_1_TO_2,
+  },
+];
 
 /// What [`inspect`] found in a selected database.
 #[derive(Debug, PartialEq, Eq)]

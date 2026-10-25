@@ -25,8 +25,8 @@ use rosddns_config::configuration;
 use rosddns_config::configuration::cli::CLIConfig;
 use routeros_ddns::db;
 use routeros_ddns::db::Store;
-use routeros_ddns::ddns::state::Declaration;
-use routeros_ddns::ddns::{CycleReport, DDNSController, DDNSControllerError};
+use routeros_ddns::ddns::Subdomain;
+use routeros_ddns::ddns::{CycleReport, DDNSController, DDNSControllerError, declarations_for};
 use routeros_ddns::routeros::ROSClient;
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use simple_logger::SimpleLogger;
@@ -118,13 +118,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       );
     }
   }
-  let declarations = source_mapping
+  let subdomains = source_mapping
     .into_values()
     .flat_map(HashMap::into_values)
     .flatten()
-    .map(|subdomain| Declaration::from_subdomain(&subdomain))
     .collect();
-  let mut controller = prepare_controller(&config, store, router, declarations).await?;
+  let mut controller = prepare_controller(&config, store, router, subdomains).await?;
   if preview {
     println!(
       "Preview: no DNS changes are applied; the persistent database is unchanged. Results describe current observations, not a saved execution plan."
@@ -194,10 +193,13 @@ async fn prepare_controller(
   config: &Config,
   store: Arc<db::SurrealStore>,
   router: Arc<ROSClient>,
-  declarations: Vec<Declaration>,
+  subdomains: Vec<Subdomain>,
 ) -> Result<DDNSController<db::SurrealStore, ROSClient, CloudFlareClient>, Box<dyn std::error::Error>>
 {
   let provider = Arc::new(configuration::provider_from_config(config).await?);
+  // The provider declares its settings, so CLI and environment declarations are
+  // checked here, before the stored provider name is touched.
+  let declarations = declarations_for(&subdomains, provider.as_ref())?;
   let options = configuration::cycle_options(config)?;
   let metadata = configuration::provider_metadata(config)?;
   store.check_provider(&metadata).await?;
@@ -255,6 +257,7 @@ fn redact_config(value: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use routeros_ddns::ddns::state::Declaration;
   use routeros_ddns::ddns::state::ProviderMetadata;
   use routeros_ddns::routeros::ROSAuth;
   use routeros_ddns::routeros::TransportPolicy;
@@ -403,11 +406,7 @@ mod tests {
 
     let endpoint = support::TestServer::http(|_| (500, json!({"unexpected": "request"})));
     let key = RecordKey::new("home.example.com", 4);
-    let declaration = Declaration::from_subdomain(&Subdomain::new(
-      "home.example.com".into(),
-      "wan".into(),
-      Source::CLI,
-    ));
+    let declaration = Declaration::new(RecordKey::new("home.example.com", 4), "wan", Source::CLI);
     let retained = CurrentState::new(
       vec![declaration.clone()],
       vec![DesiredRecord::new(key.clone(), "wan").with_address(Some("192.0.2.10".into()))],
@@ -449,7 +448,7 @@ mod tests {
       );
       store.save(&retained).await.unwrap();
       store
-        .check_provider(&ProviderMetadata::new(saved_provider, "global_api_key"))
+        .check_provider(&ProviderMetadata::new(saved_provider))
         .await
         .unwrap();
       drop(store);
@@ -476,7 +475,11 @@ mod tests {
         &config,
         Arc::clone(&store),
         router,
-        vec![declaration.clone()],
+        vec![Subdomain::new(
+          "home.example.com".into(),
+          "wan".into(),
+          Source::CLI,
+        )],
       )
       .await
       {
@@ -627,11 +630,6 @@ mod tests {
         .unwrap(),
       )
     };
-    let declaration = Declaration::from_subdomain(&Subdomain::new(
-      "home.example.com".into(),
-      "wan".into(),
-      Source::CLI,
-    ));
     let connection = Arc::new(surrealdb::engine::any::connect("memory").await.unwrap());
     connection
       .use_ns("restart_test")
@@ -647,7 +645,11 @@ mod tests {
       &config,
       Arc::clone(&store),
       router(),
-      vec![declaration.clone()],
+      vec![Subdomain::new(
+        "home.example.com".into(),
+        "wan".into(),
+        Source::CLI,
+      )],
     )
     .await
     .unwrap();
@@ -664,10 +666,18 @@ mod tests {
         .await
         .unwrap(),
     );
-    let mut restarted =
-      prepare_controller(&rotated, Arc::clone(&store), router(), vec![declaration])
-        .await
-        .unwrap();
+    let mut restarted = prepare_controller(
+      &rotated,
+      Arc::clone(&store),
+      router(),
+      vec![Subdomain::new(
+        "home.example.com".into(),
+        "wan".into(),
+        Source::CLI,
+      )],
+    )
+    .await
+    .unwrap();
     let report = restarted.sync().await.unwrap();
     let record = &report.records()[0];
     assert_eq!(record.action(), RecordAction::Blocked);
@@ -684,16 +694,13 @@ mod tests {
     assert_eq!(saved.desired(), retained.desired());
     assert_eq!(saved.provider()[&key], *record.observed());
     let row: Value = connection
-      .query("SELECT provider, method, fingerprints FROM ONLY credentials:current;")
+      .query("SELECT * OMIT id FROM ONLY credentials:current;")
       .await
       .unwrap()
       .take::<Option<Value>>(0)
       .unwrap()
       .unwrap();
-    assert_eq!(
-      row,
-      json!({"provider": "cloudflare", "method": "global_api_key", "fingerprints": {}})
-    );
+    assert_eq!(row, json!({"provider": "cloudflare"}));
     let requests = endpoint.requests();
     assert!(requests.iter().all(|request| request.method == "GET"));
     assert!(requests[start..].iter().any(|request| {
@@ -721,11 +728,7 @@ mod tests {
 
     let endpoint = support::TestServer::http(|_| (500, json!({"unexpected": "request"})));
     let key = RecordKey::new("home.example.com", 4);
-    let declaration = Declaration::from_subdomain(&Subdomain::new(
-      "home.example.com".into(),
-      "wan".into(),
-      Source::CLI,
-    ));
+    let declaration = Declaration::new(RecordKey::new("home.example.com", 4), "wan", Source::CLI);
     let retained = CurrentState::new(
       vec![declaration.clone()],
       vec![DesiredRecord::new(key.clone(), "wan").with_address(Some("192.0.2.10".into()))],
@@ -775,7 +778,11 @@ mod tests {
           &config,
           Arc::clone(&store),
           router(),
-          vec![declaration.clone()],
+          vec![Subdomain::new(
+            "home.example.com".into(),
+            "wan".into(),
+            Source::CLI,
+          )],
         )
         .await
         .unwrap(),
@@ -793,7 +800,11 @@ mod tests {
           &config,
           Arc::clone(&store),
           router(),
-          vec![declaration.clone()],
+          vec![Subdomain::new(
+            "home.example.com".into(),
+            "wan".into(),
+            Source::CLI,
+          )],
         )
         .await
         .unwrap(),
@@ -801,16 +812,13 @@ mod tests {
       assert_eq!(store.load().await.unwrap(), retained);
       assert!(endpoint.requests().is_empty());
       let row: Value = connection
-        .query("SELECT provider, method, fingerprints FROM ONLY credentials:current;")
+        .query("SELECT * OMIT id FROM ONLY credentials:current;")
         .await
         .unwrap()
         .take::<Option<Value>>(0)
         .unwrap()
         .unwrap();
-      assert_eq!(
-        row,
-        json!({"provider": "cloudflare", "method": second.0, "fingerprints": {}})
-      );
+      assert_eq!(row, json!({"provider": "cloudflare"}));
       for secret in [
         "token-a-secret",
         "token-b-secret",
