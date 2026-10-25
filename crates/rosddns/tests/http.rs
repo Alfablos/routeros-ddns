@@ -1,3 +1,7 @@
+//! Full cycles over real HTTP against fake RouterOS and Cloudflare servers:
+//! authentication, drift, failure and recovery, and proof that invalid
+//! declarations never reach the provider and that the cycle sends only reads.
+
 mod support;
 
 use config::Config;

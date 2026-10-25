@@ -1,3 +1,6 @@
+//! RouterOS transport policy over real TLS: certificate checks, private CAs,
+//! explicit unverified HTTPS and HTTP, redirects, and recovery after TLS failures.
+
 mod support;
 
 use axum::http::{StatusCode, header};

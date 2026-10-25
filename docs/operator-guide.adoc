@@ -579,7 +579,7 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`DNS_PROVIDER_CREDENTIALS` |Provider-defined; Cloudflare: comma-separated `global:EMAIL:KEY` or `token:ZONE:TOKEN` entries |Required. Read only from the environment; parsed by the selected provider.
 |`LOG_LEVEL` |`off`, `error`, `warn`, `info`, `debug`, `trace` |INFO; debug/trace prints full reports each cycle.
 |`LOOP` |Boolean |`true`; false means one cycle.
-|`STRICT` |Boolean |`true`; controls cross-source overlap.
+|`STRICT` |Boolean |`true`; refuses to start when the first cycle finds a problem you can fix, and rejects cross-source overlap (<<strict-mode>>).
 |`PRIORITY_FALLBACK` |Boolean |`true`; merging still requires strict=false.
 |`DATABASE_TYPE` |`internal` or `external`; compatibility `internal-default` |Implicit internal; external hints change that default. `internal-default` preserves inference, unlike explicit `internal`.
 |`DATABASE_ENDPOINT` |SurrealDB WebSocket URL |Required for external connection; no endpoint default.
@@ -619,7 +619,7 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--priority-fallback` |Boolean; true |Optional value; bare flag means true.
 |`--loop` |Boolean; false for preview, true otherwise |Value required; `--loop=false` runs one cycle. Works before or after the subcommand.
 |`--log-level` |Log level; INFO |`-v`, `--verbosity`; `-v debug`, not a repeatable verbosity counter.
-|`--db-type` |`internal`, `external`; compatibility `internal-default` |`--database-type`; `internal-default` keeps implicit-default external inference rather than asserting internal storage.
+|`--db-type` |`internal`, `external`; compatibility `internal-default` |`--database-type`; `internal-default` keeps implicit-default external inference rather than asserting internal storage; it is accepted but not listed in `--help`.
 |`--db-endpoint` |`ws://` or `wss://` URL |`--database-endpoint`.
 |`--db-user` |String |`--database-user`, `--db-username`, `--database-username`.
 |`--db-namespace` |String |`--database-namespace`, `--ns`.

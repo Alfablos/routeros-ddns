@@ -42,3 +42,6 @@ parking_lot = { version = "0.12", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 axum-server = { version = "0.8", default-features = false, features = ["tls-rustls"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "time"] }
+
+[lints]
+workspace = true

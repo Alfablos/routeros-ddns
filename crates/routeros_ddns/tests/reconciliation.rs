@@ -1,3 +1,7 @@
+//! Reconciliation rules with an in-memory router and provider: per-field source
+//! merging, provider defaults, update differences, drift, overlap and duplicate
+//! errors, and errors confined to the affected records.
+
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;

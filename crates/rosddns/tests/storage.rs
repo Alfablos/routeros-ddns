@@ -1,3 +1,7 @@
+//! Database lifecycle with the SurrealDB store: fresh and compatible
+//! reopen, schema migrations with consent, refusal of unknown or newer schemas,
+//! atomic snapshots, and the provider check.
+
 use config::{Config, File, FileFormat};
 use rosddns_config::configuration;
 use routeros_ddns::db::{

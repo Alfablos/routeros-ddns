@@ -41,3 +41,6 @@ conformance = []
 routeros_ddns = { path = ".", features = ["conformance"] }
 parking_lot = { version = "0.12", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "time"] }
+
+[lints]
+workspace = true

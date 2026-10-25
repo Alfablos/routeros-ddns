@@ -1,6 +1,8 @@
 //! RouterOS REST reads adapted to declarations and IPv4 availability snapshots.
 //!
-//! Annotation syntax errors reject a cycle, while failed reads retain stale evidence.
+//! An annotation syntax error is invalid input and a failed read is a read
+//! failure; in both cases the controller keeps the last accepted annotations as
+//! stale and blocks only their records.
 //! A successful snapshot can still mark individual interfaces unavailable.
 //! See [polling recovery](../../../../operator-guide.html#polling-recovery) and
 //! [transport security](../../../../operator-guide.html#transport-security).

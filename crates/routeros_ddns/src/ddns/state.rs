@@ -292,12 +292,15 @@ impl Declaration {
       settings,
     })
   }
+  /// The normalized name and IP version this declaration requests.
   pub fn key(&self) -> &RecordKey {
     &self.key
   }
+  /// The interface whose IPv4 address the record should carry.
   pub fn interface(&self) -> &str {
     &self.interface
   }
+  /// Where the declaration came from: annotation, CLI or environment.
   pub fn source(&self) -> Source {
     self.source
   }
@@ -432,9 +435,11 @@ impl DesiredRecord {
     self.blocked = blocked;
     self
   }
+  /// The normalized name and IP version of the record.
   pub fn key(&self) -> &RecordKey {
     &self.key
   }
+  /// The interface chosen by the merged declarations.
   pub fn interface(&self) -> &str {
     &self.interface
   }
@@ -518,6 +523,7 @@ impl ProviderRecord {
     self.settings = settings;
     self
   }
+  /// The normalized name and IP version of the observed record.
   pub fn key(&self) -> &RecordKey {
     &self.key
   }
@@ -529,6 +535,7 @@ impl ProviderRecord {
   pub fn address(&self) -> &str {
     &self.address
   }
+  /// TTL in seconds, when the provider reports one.
   pub fn ttl(&self) -> Option<u32> {
     self.ttl
   }

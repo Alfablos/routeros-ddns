@@ -1,3 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+
+[workspace.lints.rust]
+# Every public item is documented (definition of done); see RD-57.
+missing_docs = "deny"

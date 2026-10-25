@@ -71,6 +71,7 @@ use std::path::PathBuf;
 use surrealdb::opt::auth::{Database, Namespace, Root};
 use url::Url;
 
+/// Clap definitions of the command-line options.
 pub mod cli;
 
 #[cfg(test)]
@@ -79,6 +80,7 @@ use routeros_ddns::parser::parse_interface_mapping;
 
 pub use routeros_ddns::ddns::state::Source;
 
+/// Result of configuration parsing and validation.
 pub type Result<T> = core::result::Result<T, ConfigError>;
 
 type SourceMappings = HashMap<Source, HashMap<Interface, Vec<Subdomain>>>;
@@ -1050,6 +1052,7 @@ fn scope_from_str(value: &str) -> std::result::Result<DBAuthType, String> {
 #[serde(rename_all = "lowercase")]
 #[serde(try_from = "String")]
 pub enum DNSProvider {
+  /// Cloudflare, from `routeros_ddns_providers`.
   CloudFlare,
 }
 

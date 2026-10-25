@@ -19,11 +19,15 @@
 //! - [`provider`]: the DNS provider contract that built-in and user providers
 //!   implement; the [provider guide](../../provider-guide.html) explains how.
 //! - [`parser`]: the declaration syntax shared by `rosddns` and annotations.
+//! - [`routeros`]: RouterOS authentication, interface/address values, and reads.
+//! - [`transport`]: the HTTPS/HTTP policy shared by RouterOS and provider clients.
+//! - [`validators`]: DNS-name validation and normalization.
+//! - `conformance` (Cargo feature `conformance`): checks that a provider keeps
+//!   the contract.
 //!
 //! This package has no built-in provider and reads no CLI flags or environment
 //! variables. Cloudflare lives in `routeros_ddns_providers`; command-line and
 //! environment parsing live in the `rosddns` executable.
-//! - [`routeros`]: RouterOS authentication, interface/address values, and reads.
 //!
 //! Generate with `just docs` inside `nix develop` to include the
 //! private helpers used by maintainers. For working links in both directions,
@@ -42,7 +46,3 @@ pub mod routeros;
 pub mod transport;
 mod utils;
 pub mod validators;
-
-pub use utils::StringMapping;
-
-pub const DDNS_ANNOTATION_TAG_STR: &str = "ddns:";

@@ -4,14 +4,18 @@ use clap::{Parser, Subcommand};
 use indexmap::IndexMap;
 use std::fmt::{Display, Formatter};
 
+/// Command-line options, before environment merging. `None` means the flag was
+/// not given, so an environment value can still apply.
 #[derive(Parser)]
 #[command(
   about = "Read-only RouterOS-to-Cloudflare DNS reconciliation.",
   long_about = None
 )]
 pub struct CLIConfig {
+  /// RouterOS connection and annotation options.
   #[command(flatten)]
   pub ros_config: RouterOSCliConfig,
+  /// DNS provider; `cloudflare` is the only built-in provider.
   #[arg(short, long, value_name = "PROVIDER", aliases = ["dns-provider"])]
   pub provider: Option<String>,
   /// Override the read-only DNS API base URL (Cloudflare v4 by default).
@@ -37,21 +41,24 @@ pub struct CLIConfig {
   /// Example: pppoe1:my.domain.com pppoe1:first.domain.com,second.domain.com
   #[arg(long, short = 'm', value_name = "INTERFACE:DNS_RECORD(S)", aliases = ["iface-mapping", "mapping", "map"])]
   pub interface_mapping: Vec<String>,
-  /// Reject declarations of the same record from different sources (default: true).
+  /// Refuse to start if the first cycle finds a problem you can fix, and reject the same record from different sources (default: true).
   #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true")]
   pub strict: Option<bool>,
   /// Merge explicitly supplied fields by source priority in non-strict mode (default: true).
   #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true")]
   pub priority_fallback: Option<bool>,
+  /// Database selection and login options.
   #[command(flatten)]
   pub db_config: DBConfig,
   /// Keep polling. Defaults to false for preview, true without a subcommand.
   #[arg(long, value_name = "BOOLEAN", global = true)]
   pub r#loop: Option<bool>,
+  /// `preview` or `dump-config`; without one, the application runs the reconciliation.
   #[command(subcommand)]
   pub command: Option<Cmd>,
 }
 
+/// Subcommands; without one, `rosddns` runs the reconciliation.
 #[derive(Subcommand, Clone)]
 pub enum Cmd {
   /// Show proposed DNS changes without changing DNS or the persistent database.
@@ -75,13 +82,15 @@ pub enum Cmd {
 pub enum DBLocation {
   /// Connect to an independently running SurrealDB service.
   External,
-  // The user passed "internal" as a parameter
+  /// Keep state in memory for this run only.
   Internal,
-  // The user did not pass a parameter, so we use the default value
+  /// Not given: memory, unless database connection options select external.
+  #[value(hide = true)]
   InternalDefault,
 }
 
 impl DBLocation {
+  /// The value as written on the command line, for example `external`.
   pub fn as_str(&self) -> &str {
     match self {
       Self::External => "external",
@@ -108,17 +117,22 @@ impl Display for DBLocation {
 #[derive(Args)]
 #[command(about = None, long_about = None)]
 pub struct DBConfig {
+  /// Where state is stored: `internal` (memory, the default) or `external`.
   #[arg(long, visible_aliases = ["database-type"])]
   pub db_type: Option<DBLocation>,
+  /// User for an external database; the password comes only from DATABASE_PASSWORD.
   #[arg(long, visible_aliases = ["database-user", "db-username", "database-username"])]
   pub db_user: Option<String>,
   /// Authentication scope for an external database.
   #[arg(long, visible_aliases = ["database-auth-type", "database-authentication-type"], value_parser = [PossibleValue::new("root"), PossibleValue::new("database"), PossibleValue::new("namespace")])]
   pub db_auth_type: Option<String>,
+  /// External SurrealDB endpoint, ws:// or wss://.
   #[arg(long, visible_aliases = ["database-endpoint"])]
   pub db_endpoint: Option<String>,
+  /// Database name in an external SurrealDB (default: ddns).
   #[arg(long, visible_aliases = ["db", "db-name", "database-name", "dbname"])]
   pub database: Option<String>,
+  /// Namespace in an external SurrealDB (default: ddns).
   #[arg(long, visible_aliases = ["database-namespace", "ns"])]
   pub db_namespace: Option<String>,
   /// Consent to migrate an older database to this schema version (only the application's version is accepted).
@@ -130,10 +144,13 @@ pub struct DBConfig {
 #[derive(Args)]
 #[group(multiple = true)]
 pub struct RouterOSCliConfig {
+  /// RouterOS REST endpoint; HTTPS unless --allow-ros-http is given.
   #[arg(long, value_name = "PROTOCOL://ADDRESS:PORT", aliases = ["ros-endpoint"])]
   pub routeros_endpoint: Option<String>,
+  /// RouterOS user (default: admin); the password comes only from ROUTEROS_PASSWORD.
   #[arg(long, value_name = "STRING", aliases = ["routeros-username", "ros-user", "ros-username"])]
   pub routeros_user: Option<String>,
+  /// Ignore @ddns(...) annotations in RouterOS interface comments (default: false).
   #[arg(long, value_name = "BOOLEAN", aliases = ["no-annotations"])]
   pub ignore_annotations: Option<bool>,
   /// Permit plaintext HTTP to RouterOS (incompatible with TLS options).

@@ -259,32 +259,66 @@ pub enum ParseError {
   /// A CLI or environment mapping is malformed; the text explains why.
   #[error("{0}")]
   Mapping(String),
+  /// The specification is not `DOMAIN` or `DOMAIN<...>` with one closed,
+  /// non-nested settings block, or an annotation has no closing `)`.
   #[error(
     "Malformed domain specification: `{0}`; expected DOMAIN or DOMAIN<ttl=60;proxied=false;comment=;NoDelete=true>"
   )]
   DomainInvalidSpec(String),
+  /// The DNS name is invalid.
   #[error("Validation error for domain `{domain_string}` while parsing: `{source}`")]
   DomainValidationError {
+    /// The name as written.
     domain_string: String,
+    /// Why the name is invalid.
     #[source]
     source: validators::ValidationError,
   },
+  /// `ttl=` is not an unsigned 32-bit integer.
   #[error("Unable to parse TTL value as u32 for domain `{domain}`. Offending value: `{ttl}`")]
-  DomainInvalidTTLValue { domain: String, ttl: String },
+  DomainInvalidTTLValue {
+    /// The DNS name.
+    domain: String,
+    /// The value as written.
+    ttl: String,
+  },
+  /// `NoDelete=` is not `true` or `false`.
   #[error(
     "Unable to parse `NoDelete` value as boolean for domain `{domain}`. Offending value: `{no_delete}`"
   )]
-  DomainInvalidNoDeleteValue { domain: String, no_delete: String },
+  DomainInvalidNoDeleteValue {
+    /// The DNS name.
+    domain: String,
+    /// The value as written.
+    no_delete: String,
+  },
+  /// A setting key does not start with a letter or contains other characters
+  /// than letters, digits, `_` or `-`.
   #[error(
     "Invalid field name `{field}` for domain `{domain}`; a name starts with a letter and contains letters, digits, `_` or `-`"
   )]
-  InvalidFieldName { domain: String, field: String },
+  InvalidFieldName {
+    /// The DNS name.
+    domain: String,
+    /// The key as written.
+    field: String,
+  },
+  /// The same key appears twice in one settings block; the last value does not win.
   #[error("Repeated field `{field}` for domain `{domain}`")]
-  RepeatedField { domain: String, field: String },
+  RepeatedField {
+    /// The DNS name.
+    domain: String,
+    /// The repeated key.
+    field: String,
+  },
+  /// The same normalized name appears twice in one source.
   #[error("Duplicate normalized record `{name}`: `{first}` conflicts with `{second}`")]
   DuplicateRecord {
+    /// The normalized name.
     name: String,
+    /// The first declaration, as `interface:specification`.
     first: String,
+    /// The second declaration, as `interface:specification`.
     second: String,
   },
 }

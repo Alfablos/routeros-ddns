@@ -1,3 +1,6 @@
+//! Preview against normal runs: the same proposals and blocking, the exact
+//! `Change` values a later epic will apply, and no writes to stored state.
+
 mod support;
 
 use config::Config;

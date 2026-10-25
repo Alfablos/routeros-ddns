@@ -10,3 +10,6 @@ tokio = { version = "1.53", default-features = false, features = ["time"] }
 
 [dev-dependencies]
 tokio = { version = "1.53", default-features = false, features = ["time", "test-util", "macros", "rt"] }
+
+[lints]
+workspace = true

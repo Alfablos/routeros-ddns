@@ -3,6 +3,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 
+/// One parsed declaration: a DNS name, the interface whose address it should
+/// carry, where it came from, and its settings block as written.
+///
+/// The parser produces it from a CLI or environment mapping or a RouterOS
+/// annotation. [`crate::ddns::state::Declaration::from_subdomain`] then checks
+/// it against the provider.
 #[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq, Hash)]
 pub struct Subdomain {
   name: String,
@@ -13,6 +19,8 @@ pub struct Subdomain {
 }
 
 impl Subdomain {
+  /// A declaration without a settings block. `name` is expected normalized
+  /// (see [`crate::validators::domains::normalize_domain`]).
   pub fn new(name: String, interface: String, source: Source) -> Self {
     Self {
       name,
@@ -23,6 +31,7 @@ impl Subdomain {
     }
   }
 
+  /// A declaration with a settings block (`name<...>`), even an empty one.
   pub fn with_config(
     name: String,
     interface: String,
@@ -35,32 +44,24 @@ impl Subdomain {
     }
   }
 
+  /// The DNS name.
   pub fn name(&self) -> &str {
     &self.name
   }
 
+  /// The interface whose IPv4 address the record should carry.
   pub fn interface(&self) -> &str {
     &self.interface
   }
 
+  /// The settings block, or `None` when the declaration had none.
   pub fn config(&self) -> Option<&SubdomainConfig> {
     self.config.as_ref()
   }
 
+  /// Where the declaration came from: annotation, CLI or environment.
   pub fn source(&self) -> &Source {
     &self.source
-  }
-
-  pub fn enabled(&self) -> bool {
-    self.enabled
-  }
-
-  pub fn enable(&mut self) {
-    self.enabled = true;
-  }
-
-  pub fn disable(&mut self) {
-    self.enabled = false;
   }
 }
 
@@ -104,10 +105,12 @@ impl SubdomainConfig {
     self
   }
 
+  /// The `ttl` written in the block, in seconds, if any.
   pub fn ttl(&self) -> &Option<u32> {
     &self.ttl
   }
 
+  /// The `NoDelete` value written in the block, if any; a bare `NoDelete` is `true`.
   pub fn no_delete(&self) -> Option<bool> {
     self.no_delete
   }
@@ -137,6 +140,10 @@ impl Display for SubdomainConfig {
   }
 }
 
+/// An interface named by declarations of one source, used to group them.
+///
+/// It is a name only; whether the interface exists and has an address comes
+/// from the RouterOS snapshot of each cycle.
 #[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq, Hash)]
 pub struct Interface {
   name: String,
@@ -145,6 +152,7 @@ pub struct Interface {
 }
 
 impl Interface {
+  /// The interface `name` as declared by `source`.
   pub fn new(name: String, source: Source) -> Self {
     Self {
       name,
@@ -153,24 +161,14 @@ impl Interface {
     }
   }
 
+  /// The interface name as written; not lowercased.
   pub fn name(&self) -> &str {
     &self.name
   }
 
+  /// The source whose declarations name this interface.
   pub fn source(&self) -> &Source {
     &self.source
-  }
-
-  pub fn enabled(&self) -> bool {
-    self.enabled
-  }
-
-  pub fn enable(&mut self) {
-    self.enabled = true;
-  }
-
-  pub fn disable(&mut self) {
-    self.enabled = false;
   }
 }
 

@@ -132,10 +132,16 @@ impl Default for CycleOptions {
 /// ambiguous. Left-unmanaged records have no current declaration and remain untouched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordAction {
+  /// No record exists at the provider; a creation is proposed, not applied.
   Create,
+  /// The record differs from the requested fields; an update is proposed, not applied.
   Update,
+  /// The record matches every requested field.
   Unchanged,
+  /// The evidence is missing, stale, ambiguous or invalid; nothing is proposed.
+  /// [`RecordReport::reason`] says why.
   Blocked,
+  /// No current declaration names the record; the application leaves it as it is.
   LeftUnmanaged,
 }
 
@@ -203,14 +209,17 @@ pub struct FieldDifference {
 }
 
 impl FieldDifference {
+  /// The field name: `address`, `ttl` or a provider setting key.
   pub fn field(&self) -> &str {
     &self.field
   }
 
+  /// The value the provider reports now.
   pub fn observed(&self) -> &FieldValue {
     &self.observed
   }
 
+  /// The value the declarations request.
   pub fn requested(&self) -> &FieldValue {
     &self.requested
   }
@@ -266,34 +275,45 @@ impl RecordReport {
     self.change.as_ref()
   }
 
+  /// The normalized name and IP version this report is about.
   pub fn key(&self) -> &RecordKey {
     &self.key
   }
 
+  /// The classification of this record.
   pub fn action(&self) -> RecordAction {
     self.action
   }
 
+  /// The merged requested state; `None` for a record left unmanaged.
   pub fn desired(&self) -> Option<&DesiredRecord> {
     self.desired.as_ref()
   }
 
+  /// The provider records found for the key, with the read error when the
+  /// observation is stale or unknown.
   pub fn observed(&self) -> &Observation<Vec<ProviderRecord>> {
     &self.observed
   }
 
+  /// The requested fields that differ from the observation; empty unless the
+  /// action is [`RecordAction::Update`].
   pub fn differences(&self) -> &[FieldDifference] {
     &self.differences
   }
 
+  /// The provider defaults a proposed creation would receive; only for
+  /// [`RecordAction::Create`].
   pub fn create_defaults(&self) -> Option<&CreateDefaults> {
     self.create_defaults.as_ref()
   }
 
+  /// Why the record is blocked, or why it is left unmanaged.
   pub fn reason(&self) -> Option<&str> {
     self.reason.as_deref()
   }
 
+  /// Every declaration that contributed to the desired state, from all sources.
   pub fn declarations(&self) -> &[Declaration] {
     &self.declarations
   }
@@ -349,10 +369,13 @@ impl CycleReport {
     &self.errors
   }
 
+  /// One report per record key, sorted by key.
   pub fn records(&self) -> &[RecordReport] {
     &self.records
   }
 
+  /// Conditions worth printing that are not user errors, for example a stale
+  /// router read or a merged overlap.
   pub fn warnings(&self) -> &[String] {
     &self.warnings
   }
@@ -1467,8 +1490,12 @@ fn differences(observed: &ProviderRecord, change: &RecordChange) -> Vec<FieldDif
 /// separately so it cannot be mistaken for stale network evidence.
 #[derive(Debug, Error)]
 pub enum DDNSControllerError {
+  /// Loading or saving state failed; the cycle's snapshot was not accepted.
   #[error("Storage error: {0}")]
   Storage(#[from] db::Error),
+  /// The whole cycle or construction is refused: a router reader that breaks
+  /// its contract, an invalid address read, or periodic reads over the request
+  /// budget. Errors confined to records are in [`CycleReport::errors`] instead.
   #[error("Invalid declarations: {0}")]
   Validation(String),
 }
