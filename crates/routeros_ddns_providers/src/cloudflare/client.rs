@@ -13,13 +13,15 @@
 use super::api::{CFBatchResult, CFRecordResponse, CFResponse, CFSingleResponse, CFZone};
 use super::auth::CloudflareAuth;
 use super::errors::{DNSClientError, DNSProviderError, Result};
+use super::requests::{RequestGate, retry_after};
 use super::{CLOUDFLARE_BASEURL, CLOUDFLARE_DEFAULT_TTL};
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Method, Url};
 use routeros_ddns::ddns::state::RecordKey;
 use routeros_ddns::provider::{
   Change, ChangeOutcome, NewRecord, Provider, ProviderError, ProviderRecord, ReadResult,
-  RecordChange, RecordId, SettingChange, SettingKind, SettingSpec, SettingValue,
+  RecordChange, RecordId, RequestLimit, RequestLimits, RequestPlan, SettingChange, SettingKind,
+  SettingSpec, SettingValue,
 };
 use routeros_ddns::transport::{TransportError, TransportPolicy};
 use routeros_ddns::validators;
@@ -38,7 +40,13 @@ pub struct CloudFlareClient {
   /// Zone names by zone identifier, learned from zone lookups; chooses the token
   /// for updates and deletes, which know only the zone identifier.
   zone_names: Mutex<BTreeMap<String, String>>,
+  /// Request limits, `Retry-After` blocks and retries for every request.
+  gate: RequestGate,
 }
+
+/// Each request's timeout. The 429 check also counts requests admitted this long
+/// before a window, because they can still reach Cloudflare inside it.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl CloudFlareClient {
   /// Build the client locally, without network discovery.
@@ -61,8 +69,9 @@ impl CloudFlareClient {
   ///
   /// </div>
   ///
-  /// Redirects are disabled and each request has a 30-second timeout. There is no
-  /// retry, backoff or rate limiter yet (RD-67); polling owns the next attempt.
+  /// Redirects are disabled and each request has a 30-second timeout. Requests
+  /// respect Cloudflare's documented limits, `Retry-After` and a bounded retry
+  /// policy; see [`Self::with_request_limits`] to change the limits.
   pub fn new(
     auth: CloudflareAuth,
     endpoint: Option<&str>,
@@ -97,7 +106,7 @@ impl CloudFlareClient {
     routeros_ddns::transport::install_crypto_provider();
     let builder = Client::builder()
       .redirect(reqwest::redirect::Policy::none())
-      .timeout(Duration::from_secs(30));
+      .timeout(REQUEST_TIMEOUT);
     let inner = apply_transport(builder, &transport)
       .map_err(|error| Self::build_error(&error.to_string()))?
       .build()
@@ -110,7 +119,34 @@ impl CloudFlareClient {
       auth,
       zones_url,
       zone_names: Mutex::new(BTreeMap::new()),
+      gate: RequestGate::new(&RequestLimits::Declared, REQUEST_TIMEOUT)
+        .map_err(|error| Self::build_error(&error))?,
     })
+  }
+
+  /// Replace the request limits, which default to Cloudflare's documented ones:
+  /// 1,200 requests per 5 minutes per user or token and 200 per second per IP.
+  ///
+  /// Every request waits until it fits every limit in any sliding window, exactly;
+  /// a limit only delays requests, it never fails them. [`RequestLimits::Off`]
+  /// sends requests as fast as the cycle asks.
+  ///
+  /// <div class="warning">
+  ///
+  /// Whatever the choice, the client always honours HTTP 429 and `Retry-After`,
+  /// and retries a temporary failure at most 3 times in total. Cloudflare counts
+  /// the requests of every client of the same account, and this client sees only
+  /// its own: when other tools use the account, choose a lower limit. An HTTP 429
+  /// that our own count cannot explain is logged as a warning that says so.
+  ///
+  /// </div>
+  pub fn with_request_limits(
+    mut self,
+    limits: RequestLimits,
+  ) -> std::result::Result<Self, DNSProviderError> {
+    self.gate =
+      RequestGate::new(&limits, REQUEST_TIMEOUT).map_err(|error| Self::build_error(&error))?;
+    Ok(self)
   }
 
   /// Keep configuration diagnostics static so malformed secret-bearing input is
@@ -135,21 +171,21 @@ impl CloudFlareClient {
     let mut results = Vec::new();
     loop {
       // There is intentionally no general-purpose request method or mutation body.
+      // A GET can always be repeated, so the gate may retry it.
       let response = self
-        .inner
-        .get(url.clone())
-        .headers(headers.clone())
-        .query(&[("page", page), ("per_page", 50)])
-        .send()
-        .await
-        .map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
-      if !response.status().is_success() {
-        return Err(DNSClientError::BadStatusCode {
-          method: Method::GET,
-          url: url.to_string(),
-          status_code: response.status(),
-        });
-      }
+        .gate
+        .run(true, || async {
+          let response = self
+            .inner
+            .get(url.clone())
+            .headers(headers.clone())
+            .query(&[("page", page), ("per_page", 50)])
+            .send()
+            .await
+            .map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
+          checked(Method::GET, &url, response)
+        })
+        .await?;
       let response = response.json::<CFResponse<R>>().await.map_err(|_| {
         DNSClientError::UnexpectedResponse("Invalid Cloudflare response JSON".into())
       })?;
@@ -360,14 +396,32 @@ impl CloudFlareClient {
   }
 }
 
+/// Turn an unsuccessful status into [`DNSClientError::BadStatusCode`], with any
+/// `Retry-After` value.
+fn checked(method: Method, url: &Url, response: reqwest::Response) -> Result<reqwest::Response> {
+  if response.status().is_success() {
+    return Ok(response);
+  }
+  Err(DNSClientError::BadStatusCode {
+    method,
+    url: url.to_string(),
+    status_code: response.status(),
+    retry_after: retry_after(response.headers()),
+  })
+}
+
 /// Classify a Cloudflare failure by who can fix it (see [`ProviderError`]).
 ///
 /// The detail never contains a credential: request URLs carry zone IDs and names,
 /// credentials travel only in sensitive headers, and response bodies are not quoted.
-fn classify(error: DNSClientError, zone: Option<&str>) -> ProviderError {
+pub(super) fn classify(error: DNSClientError, zone: Option<&str>) -> ProviderError {
   let detail = error.to_string();
   match &error {
-    DNSClientError::BadStatusCode { status_code, .. } => match status_code.as_u16() {
+    DNSClientError::BadStatusCode {
+      status_code,
+      retry_after,
+      ..
+    } => match status_code.as_u16() {
       401 => ProviderError::CredentialsRejected { detail },
       403 => ProviderError::AccessDenied {
         zone: zone.map(str::to_string),
@@ -375,7 +429,7 @@ fn classify(error: DNSClientError, zone: Option<&str>) -> ProviderError {
       },
       429 | 500..=599 => ProviderError::Temporary {
         detail,
-        retry_after: None,
+        retry_after: *retry_after,
       },
       400 | 422 => ProviderError::InvalidRequest { detail },
       _ => ProviderError::Other(detail.into()),
@@ -564,24 +618,26 @@ impl CloudFlareClient {
     headers: &HeaderMap,
     body: Option<&Value>,
   ) -> Result<R> {
-    let mut request = self
-      .inner
-      .request(method.clone(), url.clone())
-      .headers(headers.clone());
-    if let Some(body) = body {
-      request = request.json(body);
-    }
-    let response = request
-      .send()
-      .await
-      .map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
-    if !response.status().is_success() {
-      return Err(DNSClientError::BadStatusCode {
-        method,
-        url: url.to_string(),
-        status_code: response.status(),
-      });
-    }
+    // A POST (create, batch) may have been applied before a timeout or a 5xx, so
+    // only PATCH and DELETE are repeated after one; every write is retried on 429.
+    let repeatable = method != Method::POST;
+    let response = self
+      .gate
+      .run(repeatable, || async {
+        let mut request = self
+          .inner
+          .request(method.clone(), url.clone())
+          .headers(headers.clone());
+        if let Some(body) = body {
+          request = request.json(body);
+        }
+        let response = request
+          .send()
+          .await
+          .map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
+        checked(method.clone(), &url, response)
+      })
+      .await?;
     let response = response
       .json::<CFSingleResponse<R>>()
       .await
@@ -932,5 +988,73 @@ impl Provider for CloudFlareClient {
 
   fn default_ttl(&self) -> Option<u32> {
     Some(CLOUDFLARE_DEFAULT_TTL)
+  }
+
+  /// Cloudflare's documented limits, or the ones set with
+  /// [`CloudFlareClient::with_request_limits`]; empty when the limiter is off.
+  fn request_budget(&self) -> Vec<RequestLimit> {
+    self.gate.limits()
+  }
+
+  /// An upper bound of the requests `plan` sends, retries not included.
+  ///
+  /// - Each read costs one records request, plus one zone lookup per candidate zone
+  ///   not looked up yet in the same plan: the configured zone of a token, or every
+  ///   parent name for a global API key (the real read stops at the first match).
+  /// - Writes cost one batch request per zone when [`Provider::apply`] can batch
+  ///   them (no record identifier twice), otherwise one request per change; a new
+  ///   record's zone lookups count like a read's, and a new record whose zone is
+  ///   not known yet counts as a zone of its own.
+  fn estimate_requests(&self, plan: &RequestPlan<'_>) -> u32 {
+    let mut lookups = BTreeSet::new();
+    let mut count: usize = 0;
+    let mut look_up = |name: &str, count: &mut usize| -> Option<String> {
+      let candidates: Vec<String> = match self.auth.for_name(name) {
+        Ok((Some(zone), _)) => vec![zone.to_string()],
+        Ok((None, _)) => {
+          let labels: Vec<&str> = name.split('.').collect();
+          (0..labels.len().saturating_sub(1))
+            .map(|start| labels[start..].join("."))
+            .collect()
+        }
+        Err(_) => Vec::new(),
+      };
+      for candidate in &candidates {
+        if lookups.insert(candidate.clone()) {
+          *count += 1;
+        }
+      }
+      // Only a token names the zone for sure.
+      (candidates.len() == 1).then(|| candidates[0].clone())
+    };
+    for key in plan.reads {
+      look_up(key.name(), &mut count);
+      count += 1;
+    }
+    let mut ids = BTreeSet::new();
+    let mut batchable = true;
+    let mut zones = BTreeSet::new();
+    for (index, change) in plan.writes.iter().enumerate() {
+      match change {
+        Change::Create(record) => {
+          let zone = look_up(record.key.name(), &mut count);
+          zones.insert(zone.map_or_else(|| format!("new:{index}"), |zone| format!("name:{zone}")));
+        }
+        Change::Update(id, _) | Change::Delete(id) => {
+          batchable &= ids.insert(id.clone());
+          let zone = split_id(id)
+            .map(|(zone, _)| zone.to_string())
+            .unwrap_or_default();
+          let name = self.zone_names.lock().unwrap().get(&zone).cloned();
+          zones.insert(name.map_or_else(|| format!("id:{zone}"), |name| format!("name:{name}")));
+        }
+      }
+    }
+    count += if batchable {
+      zones.len()
+    } else {
+      plan.writes.len()
+    };
+    u32::try_from(count).unwrap_or(u32::MAX)
   }
 }

@@ -385,7 +385,7 @@ A read failure is not an empty snapshot. Similarly, an address read failure reta
 
 A live validation error is different: the entire invalid cycle is refused and the previously accepted snapshot is not partially replaced. Loop mode retries after the normal sleep and prints recovery. Storage failures are fatal rather than another recoverable read warning. Restart is not a continuation of a previous process's annotation baseline, even though durable observations remain available for context.
 
-Current HTTP calls have no dedicated rate limiter, bounded retry/backoff policy, or special handling of HTTP 429/`Retry-After`. A failed provider read is recorded as failure; a later polling refresh makes another attempt. This ordinary poll recovery is not an implemented provider retry subsystem, and frequent read-only polling can still consume API limits. See link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`], link:generated/routeros_ddns/ddns/state/struct.Observation.html[`Observation`], and xref:architecture.adoc#observation-lifecycle[the lifecycle contract].
+A provider read that still fails after the client's own bounded retries (<<provider-request-limits>>) is recorded as a failure; a later polling refresh makes another attempt. Frequent read-only polling consumes API requests: each cycle reads every declared name. See link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`], link:generated/routeros_ddns/ddns/state/struct.Observation.html[`Observation`], and xref:architecture.adoc#observation-lifecycle[the lifecycle contract].
 
 [#dump-config]
 == Inspecting configuration with `dump-config`
@@ -469,7 +469,29 @@ Every other combination stops startup with a non-zero exit status in both strict
 
 An `http://` provider endpoint sends the provider credentials without encryption, so it requires `--allow-provider-http`/`ALLOW_PROVIDER_HTTP`. Without that permission, startup stops with a non-zero exit status before any provider request, in both strict and non-strict mode. The error names the `http://` scheme and the option; it does not repeat the endpoint or any credential. With the permission, the application prints one warning to stderr at startup, including when the log level is `off`; polling does not repeat it. The check runs after CLI/environment merging: a bare flag means true, and `--allow-provider-http=false` overrides `ALLOW_PROVIDER_HTTP=true`. With an HTTPS endpoint the permission is an error.
 
-Both HTTP clients have a 30-second request timeout. This is not a 30-second whole-cycle deadline: multiple record/page requests and storage operations can extend a cycle. There is no timeout CLI option and no custom HTTP retry/backoff. External DB transport is separately selected with `ws://`/`wss://`. Read-only provider behavior limits mutations, not credential disclosure or query-volume risks. See link:generated/routeros_ddns/transport/enum.TransportPolicy.html[`TransportPolicy`], link:generated/routeros_ddns/routeros/client/struct.ROSClient.html#method.new[`ROSClient::new`], and <<limitations>>.
+Both HTTP clients have a 30-second request timeout. This is not a 30-second whole-cycle deadline: multiple record/page requests and storage operations can extend a cycle. There is no timeout CLI option. The DNS provider client retries temporary failures and honours HTTP 429 (<<provider-request-limits>>); the RouterOS client does not retry. External DB transport is separately selected with `ws://`/`wss://`. Read-only provider behavior limits mutations, not credential disclosure or query-volume risks. See link:generated/routeros_ddns/transport/enum.TransportPolicy.html[`TransportPolicy`], link:generated/routeros_ddns/routeros/client/struct.ROSClient.html#method.new[`ROSClient::new`], and <<limitations>>.
+
+[#provider-request-limits]
+=== Provider request limits, HTTP 429 and retries
+
+Cloudflare limits its API to 1,200 requests per 5 minutes per user account or token, and to 200 requests per second per client IP address (https://developers.cloudflare.com/fundamentals/api/reference/limits/[Cloudflare API limits]). The Cloudflare client enforces both limits on its own requests before it sends them:
+
+* Every request waits until it fits *every* limit in *any* sliding window. The count is exact: at most 1,200 of our requests fall in any 5-minute interval and at most 200 in any second, never the "about twice the limit" that a token bucket allows. A limit only *delays* requests; it never fails them, so a burst such as a WAN address change that touches every record takes longer and completes.
+* An HTTP 429 (too many requests) is always honoured. A `Retry-After: N` response holds back *every* request of the client for `N` seconds; this also holds when the limiter is off.
+* A temporary failure is retried at most 3 times in total, waiting 1 second and then 2 seconds when Cloudflare gives no `Retry-After`. HTTP 429 is always retried, because Cloudflare did not process the request. A timeout, a connection failure or a 5xx is retried only for a request that is safe to repeat (reads, `PATCH`, `DELETE`); a create or a batch (`POST`) may already have been applied, so it is not repeated. After the last attempt the read or write fails as a temporary error, and the next poll tries again.
+
+[WARNING]
+====
+*Our count covers only the requests of this application.* Cloudflare counts every request made with the same account, from every tool. If other tools (another DDNS client, Terraform, scripts) use the same account or token, this application can stay within the limit and still receive HTTP 429. When that happens and our own count cannot explain it, the application logs:
+
+----
+Cloudflare returned HTTP 429 (too many requests), but this application sent only 812 of the 1200 requests allowed in the last 5 minutes. Cloudflare counts every request made by the same user account. Another client may be using the Cloudflare API with this account, or Cloudflare may have lowered its limit. Lower the limit with `--provider-rate-limit`, for example `600/5m`.
+----
+
+The numbers are real. Our count includes requests sent up to one request timeout (30 seconds) before the window, because they can still reach Cloudflare inside it. When you run other tools against the same account, give this application a lower share of the limit. The `--provider-rate-limit` option that sets it is not available yet in this version; until then, reduce the number of declared records or the polling frequency.
+====
+
+See link:generated/routeros_ddns_providers/cloudflare/struct.CloudFlareClient.html#method.with_request_limits[`CloudFlareClient::with_request_limits`] and link:generated/routeros_ddns/provider/trait.Provider.html#method.request_budget[`Provider::request_budget`].
 
 [#environment-reference]
 == Environment reference
@@ -554,7 +576,6 @@ This phase implements real reads, declaration/desired/observed separation, curre
 
 * DNS-provider create, update or delete requests, deletion evaluation, pending-deletion queues or scheduling. NoDelete is retained policy data, not active deletion logic.
 * Change-history retention, audit logs, history housekeeping or machine-readable reconciliation output. The configuration JSON dump is not a report API.
-* Provider-owned rate limiting, bounded retries/backoff or special 429 handling. Polling recovery is the current mechanism.
 * Database reset or repair, downgrades to an older schema version, alternate storage backends, or concurrent writers to one application database. Migrations to a newer schema version run only with consent (<<database-migrations>>).
 * IPv6, multiple addresses per interface, interface failover, or additional DNS providers.
 * Automatic certificate provisioning or renewal, provider-specific transport permission flags, or any general production-readiness claim.

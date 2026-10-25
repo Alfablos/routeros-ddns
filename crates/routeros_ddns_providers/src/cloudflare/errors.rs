@@ -67,6 +67,8 @@ pub enum DNSClientError {
     method: reqwest::Method,
     url: String,
     status_code: StatusCode,
+    /// Seconds from a `Retry-After` header, when the response had one.
+    retry_after: Option<std::time::Duration>,
   },
 }
 

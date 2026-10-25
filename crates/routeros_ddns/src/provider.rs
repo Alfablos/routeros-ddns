@@ -231,6 +231,39 @@ pub enum Change {
 /// Outcome of one [`Change`]: the resulting record, or `None` for a delete.
 pub type ChangeOutcome = Result<Option<ProviderRecord>, ProviderError>;
 
+/// One request limit: at most `requests` requests in any window of length `per`.
+///
+/// This is [`sliding_log_limiter::Limit`]; a provider can pass it straight to a
+/// [`sliding_log_limiter::RateLimiter`].
+pub use sliding_log_limiter::Limit as RequestLimit;
+
+/// The requests one cycle would send, for [`Provider::estimate_requests`].
+#[derive(Clone, Copy, Debug)]
+pub struct RequestPlan<'a> {
+  /// Names to read.
+  pub reads: &'a [RecordKey],
+  /// Writes to apply, as [`Provider::apply`] would receive them.
+  pub writes: &'a [Change],
+}
+
+/// Which request limits a provider enforces, chosen by the user.
+///
+/// Built-in providers take it at construction; [`Provider::request_budget`] then
+/// returns the effective limits, so a startup check and the limiter use the same
+/// numbers. With any choice the provider still honours HTTP 429 and `Retry-After`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RequestLimits {
+  /// The limits the provider documents, for example Cloudflare's 1,200 per 5
+  /// minutes and 200 per second.
+  #[default]
+  Declared,
+  /// The user's own limits, for example a lower one when other tools use the
+  /// same account, or a higher one after the provider raised its limit.
+  Custom(Vec<RequestLimit>),
+  /// No limiter: requests are sent as fast as the cycle asks.
+  Off,
+}
+
 /// Provider failure, classified by who can fix it.
 ///
 /// The category is a promise from the provider to the library, which decides
@@ -420,6 +453,28 @@ pub trait Provider: Send + Sync {
   /// reports as a provider default. Default: none.
   fn default_ttl(&self) -> Option<u32> {
     None
+  }
+
+  /// The request limits this provider instance enforces, after the user's
+  /// [`RequestLimits`] choice. Default: none (for example a home DNS server).
+  ///
+  /// <div class="warning">
+  ///
+  /// A provider that declares limits must enforce them itself, before every
+  /// request, and must always honour HTTP 429 and `Retry-After`, also when the
+  /// user turned its limiter off. The limiter delays requests; it never fails
+  /// them. The provider can count only its own requests: other clients of the
+  /// same account share the limit at the provider.
+  ///
+  /// </div>
+  fn request_budget(&self) -> Vec<RequestLimit> {
+    Vec::new()
+  }
+
+  /// How many API requests `plan` costs, counting the provider's own batching
+  /// and lookups. Default: one request per name read and one per write.
+  fn estimate_requests(&self, plan: &RequestPlan<'_>) -> u32 {
+    u32::try_from(plan.reads.len() + plan.writes.len()).unwrap_or(u32::MAX)
   }
 
   /// Check before any read whether the current credentials cover these names.

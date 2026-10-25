@@ -6,7 +6,7 @@ description = "Built-in DNS providers for routeros_ddns, one Cargo feature per p
 
 [features]
 default = []
-cloudflare = ["dep:reqwest", "dep:serde_json"]
+cloudflare = ["dep:reqwest", "dep:serde_json", "dep:sliding_log_limiter", "dep:tokio", "dep:log"]
 
 [dependencies]
 routeros_ddns = { path = "../routeros_ddns" }
@@ -14,3 +14,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "http2", "rustls"], optional = true }
 serde_json = { version = "1", default-features = false, optional = true }
+sliding_log_limiter = { path = "../sliding_log_limiter", optional = true }
+tokio = { version = "1", default-features = false, features = ["time"], optional = true }
+log = { version = "0.4.34", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["time", "test-util", "macros", "rt"] }

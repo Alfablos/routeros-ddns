@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "http2", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+sliding_log_limiter = { path = "../sliding_log_limiter" }
 url = { version = "2.5", default-features = false }
 serde_json = { version = "1", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "macros"] }

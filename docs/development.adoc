@@ -60,7 +60,7 @@ Keep the individual layers' responsibilities visible:
 |The certificates or network configuration of a deployed router.
 
 |`crates/rosddns/tests/http.rs`
-|Global-key/token authentication, real RouterOS and Cloudflare reads, drift, failure/recovery, missing records and declaration removal. `crates/rosddns/tests/cloudflare_writes.rs` runs the conformance suite against Cloudflare and the stateful fake Cloudflare API in `tests/support/` and checks the method, path and body of each write. Reports and stored snapshots exclude credentials; recorded requests must be GET-only.
+|Global-key/token authentication, real RouterOS and Cloudflare reads, drift, failure/recovery, missing records and declaration removal. The request policy (exact limit waits, `Retry-After`, bounded retries, the unexplained-429 warning) is checked with paused Tokio time in `crates/routeros_ddns_providers/src/cloudflare/requests/tests.rs`; `cloudflare_writes.rs` also checks a real HTTP 429 with `Retry-After` and the request estimates. `crates/rosddns/tests/cloudflare_writes.rs` runs the conformance suite against Cloudflare and the stateful fake Cloudflare API in `tests/support/` and checks the method, path and body of each write. Reports and stored snapshots exclude credentials; recorded requests must be GET-only.
 |Process exit/logging behavior, Cloudflare permissions, every pagination/error payload, or an external server's authentication setup.
 
 |Startup tests in `crates/rosddns/src/main.rs`

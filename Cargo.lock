@@ -3559,6 +3559,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sliding_log_limiter",
  "surrealdb",
  "thiserror",
  "tokio",
@@ -3569,11 +3570,14 @@ dependencies = [
 name = "routeros_ddns_providers"
 version = "0.1.0"
 dependencies = [
+ "log",
  "reqwest 0.13.5",
  "routeros_ddns",
  "serde",
  "serde_json",
+ "sliding_log_limiter",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

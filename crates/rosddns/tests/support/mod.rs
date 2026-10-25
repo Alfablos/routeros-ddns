@@ -114,6 +114,11 @@ impl TestServer {
     })
   }
 
+  /// Like [`Self::http`], with a handler that builds the whole response (headers too).
+  pub fn http_response(handler: impl Fn(Request) -> Response + Send + Sync + 'static) -> Self {
+    Self::start(None, handler)
+  }
+
   pub fn https(
     certificate: Certificate,
     handler: impl Fn(Request) -> (u16, Value) + Send + Sync + 'static,

@@ -344,3 +344,109 @@ fn cloudflare_declares_proxied_and_a_clearable_comment_and_refuses_other_keys() 
     "{error}"
   );
 }
+
+#[tokio::test]
+async fn a_429_with_retry_after_is_waited_out_and_retried_also_with_the_limiter_off() {
+  use axum::http::{StatusCode, header};
+  use axum::response::IntoResponse;
+  use routeros_ddns::provider::RequestLimits;
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::time::{Duration, Instant};
+  for limits in [RequestLimits::Declared, RequestLimits::Off] {
+    let fake = FakeCloudflare::new(&[("zone-test", "test.example")]);
+    let handler = fake.handler();
+    let refused = AtomicBool::new(false);
+    let server = TestServer::http_response(move |request| {
+      // The first request is refused with HTTP 429 and `Retry-After: 1`.
+      if !refused.swap(true, Ordering::SeqCst) {
+        return (
+          StatusCode::TOO_MANY_REQUESTS,
+          [(header::RETRY_AFTER, "1")],
+          axum::Json(json!({"success": false, "errors": [{"code": 10000}]})),
+        )
+          .into_response();
+      }
+      let (status, body) = handler(request);
+      (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
+    });
+    let cloudflare = token_client(&server).with_request_limits(limits).unwrap();
+    let started = Instant::now();
+    let result = cloudflare
+      .read(&[RecordKey::new("home.test.example", 4)])
+      .await
+      .unwrap();
+    assert!(result.failures.is_empty(), "{:?}", result.failures);
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    // The refused zone lookup was sent again; nothing else was repeated.
+    let lookups = server
+      .requests()
+      .iter()
+      .filter(|request| request.url().path().ends_with("/zones"))
+      .count();
+    assert_eq!(lookups, 2);
+  }
+}
+
+#[test]
+fn cloudflare_declares_its_limits_and_estimates_lookups_and_batches() {
+  use routeros_ddns::provider::{RequestLimit, RequestLimits, RequestPlan};
+  use std::num::NonZeroU32;
+  use std::time::Duration;
+  let (_fake, server) = fake();
+  let limit = |requests, seconds| RequestLimit {
+    requests: NonZeroU32::new(requests).unwrap(),
+    per: Duration::from_secs(seconds),
+  };
+  let tokens = token_client(&server);
+  assert_eq!(tokens.request_budget(), [limit(1200, 300), limit(200, 1)]);
+  let reads = [
+    RecordKey::new("a.test.example", 4),
+    RecordKey::new("b.test.example", 4),
+    RecordKey::new("c.other.example", 4),
+  ];
+  // Tokens name the zone: two lookups (one per zone) plus one request per name.
+  let plan = RequestPlan {
+    reads: &reads,
+    writes: &[],
+  };
+  assert_eq!(tokens.estimate_requests(&plan), 2 + 3);
+  // A global key tries every parent name: a.test.example, test.example,
+  // b.test.example, c.other.example, other.example.
+  let global = client(&server, &format!("global:ops@example.com:{GLOBAL_KEY}"));
+  assert_eq!(global.estimate_requests(&plan), 5 + 3);
+  // Writes: one batch per zone; a repeated record identifier forbids the batch.
+  let update = |id: &str| {
+    Change::Update(
+      RecordId::new(id),
+      RecordChange {
+        address: Some("192.0.2.30".parse().unwrap()),
+        ..RecordChange::default()
+      },
+    )
+  };
+  let writes = [
+    update("zone-test/r1"),
+    update("zone-test/r2"),
+    update("zone-other/r3"),
+  ];
+  let plan = RequestPlan {
+    reads: &[],
+    writes: &writes,
+  };
+  assert_eq!(tokens.estimate_requests(&plan), 2);
+  let repeated = [update("zone-test/r1"), update("zone-test/r1")];
+  let plan = RequestPlan {
+    reads: &[],
+    writes: &repeated,
+  };
+  assert_eq!(tokens.estimate_requests(&plan), 2);
+  // Custom limits replace the declared ones; Off removes them.
+  let custom = token_client(&server)
+    .with_request_limits(RequestLimits::Custom(vec![limit(600, 300)]))
+    .unwrap();
+  assert_eq!(custom.request_budget(), [limit(600, 300)]);
+  let off = token_client(&server)
+    .with_request_limits(RequestLimits::Off)
+    .unwrap();
+  assert!(off.request_budget().is_empty());
+}

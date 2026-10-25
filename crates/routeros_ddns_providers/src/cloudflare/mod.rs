@@ -10,6 +10,7 @@ mod api;
 mod auth;
 mod client;
 mod errors;
+mod requests;
 pub use auth::CloudflareAuth;
 pub use client::CloudFlareClient;
 pub use errors::{AuthError, DNSClientError, DNSProviderError};
