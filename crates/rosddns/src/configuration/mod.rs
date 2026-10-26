@@ -1,7 +1,8 @@
 //! Network-free configuration parsing and database-option consistency.
 //!
 //! There are two different merges. Ordinary options (endpoints, credentials,
-//! loop mode and so on) use defaults, then environment values, then explicitly
+//! loop mode and so on) use defaults, then the optional configuration file
+//! ([`mod@file`]), then environment values, then explicitly
 //! supplied CLI values. Record declarations are kept separate by [`Source`]:
 //! an environment declaration does not disappear just because the CLI declares
 //! the same record. The controller later validates overlap and chooses each
@@ -28,8 +29,9 @@
 //!
 //! # Authentication has two owners
 //!
-//! Provider credentials arrive as one opaque value, `DNS_PROVIDER_CREDENTIALS`,
-//! read only from the environment (stored as `dns.credentials`). `rosddns` does
+//! Provider credentials arrive as one opaque value, `DNS_PROVIDER_CREDENTIALS`
+//! or the configuration file, never the command line (stored as
+//! `dns.credentials`); the environment replaces the file value as a whole. `rosddns` does
 //! not interpret it: the selected provider parses it, and decides on every call
 //! whether those credentials grant access. The
 //! storage provider check compares only the provider name with the one stored
@@ -73,6 +75,7 @@ use url::Url;
 
 /// Clap definitions of the command-line options.
 pub mod cli;
+pub mod file;
 
 #[cfg(test)]
 mod tests;
@@ -87,8 +90,9 @@ type SourceMappings = HashMap<Source, HashMap<Interface, Vec<Subdomain>>>;
 
 /// Assemble ordinary configuration and retain each startup declaration source.
 ///
-/// CLI values override environment values only when supplied. Provider
-/// credentials and passwords come only from the environment. Unsupported
+/// CLI values override environment values, and environment values override the
+/// configuration file, only when supplied. Provider
+/// credentials and passwords never come from the command line. Unsupported
 /// providers, malformed credentials and invalid source mappings return errors.
 /// [`check_config`] checks required tables, the effective RouterOS transport and
 /// the provider plain-HTTP permission.
@@ -107,30 +111,49 @@ pub async fn parse(
   parse_with_env(cli, &|key| std::env::var(key))
 }
 
-// Both ordinary settings and provider credentials use this lookup. Tests supply
-// local values; production reads the process environment without copying it.
-fn parse_with_env(
+/// [`parse`] with `env` in place of the process environment.
+///
+/// Every environment read (ordinary settings, `ROSDDNS_CONFIG` and the provider
+/// credentials) goes through `env`, so tests supply local values; production
+/// reads the process environment without copying it. The configuration file,
+/// when one is named, is read from disk.
+pub fn parse_with_env(
   cli: &CLIConfig,
   env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
 ) -> Result<(Config, SourceMappings)> {
+  let file = match file::path(cli.config.as_deref(), env)? {
+    Some(path) => Some(file::load(&path)?),
+    None => None,
+  };
   let (env_config, env_mapping) = from_env_with(env)?;
   let (cli_config, cli_mapping) = from_cli(cli)?;
-  // Ordinary configuration is resolved environment first, then explicit CLI values.
-  // Declarations stay separate: the runtime resolves their fields, not whole rows.
-  let config = defaults()
-    .set_default("loop", !matches!(cli.command, Some(cli::Cmd::Preview)))?
+  // Ordinary configuration is resolved file first, then the environment, then
+  // explicit CLI values. Declarations stay separate: the runtime resolves their
+  // fields, not whole rows, and the file holds none.
+  let mut builder =
+    defaults().set_default("loop", !matches!(cli.command, Some(cli::Cmd::Preview)))?;
+  let mut file_credentials = None;
+  if let Some(file) = file {
+    builder = builder.add_source(file.config);
+    file_credentials = file.credentials;
+  }
+  let config = builder
     .add_source(env_config)
     .add_source(cli_config)
     .build()?;
-  // Secrets come only from the environment: a process command line is readable
-  // by every local user. The value is opaque here; the selected provider parses it.
+  // Secrets never come from the command line: a process command line is readable
+  // by every local user. The value is opaque here; the selected provider parses
+  // it. The environment replaces the file's value as a whole.
   let credentials = match env("DNS_PROVIDER_CREDENTIALS") {
     Ok(value) => value,
-    Err(std::env::VarError::NotPresent) => {
-      return Err(ConfigError::Message(
-        "DNS_PROVIDER_CREDENTIALS is required; it holds the provider credentials".into(),
-      ));
-    }
+    Err(std::env::VarError::NotPresent) => match file_credentials {
+      Some(value) => value,
+      None => {
+        return Err(ConfigError::Message(
+          "DNS_PROVIDER_CREDENTIALS is required; it holds the provider credentials (the configuration file can hold them as provider.credentials or provider.credentials_file)".into(),
+        ));
+      }
+    },
     Err(_) => {
       return Err(ConfigError::Message(
         "DNS_PROVIDER_CREDENTIALS is not valid Unicode".into(),

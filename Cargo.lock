@@ -3539,6 +3539,7 @@ dependencies = [
  "simple_logger",
  "surrealdb",
  "tokio",
+ "toml",
  "url",
 ]
 

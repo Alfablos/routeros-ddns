@@ -35,6 +35,7 @@ fn cli() -> CLIConfig {
       skip_db_tls_verify: None,
       migrate_db: None,
     },
+    config: None,
     r#loop: None,
     command: None,
   }
@@ -1403,5 +1404,298 @@ fn provider_rate_limits_come_from_the_cli_or_the_environment() {
       ),
       &["provider_rate_limit", "requests/duration"],
     );
+  }
+}
+
+/// A directory for configuration-file tests, removed when dropped.
+struct FileDir(PathBuf);
+
+impl FileDir {
+  fn new() -> Self {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+      "rosddns-config-{}-{}",
+      std::process::id(),
+      NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    Self(path)
+  }
+
+  fn write(&self, name: &str, text: &str) -> String {
+    let path = self.0.join(name);
+    std::fs::write(&path, text).unwrap();
+    path.to_string_lossy().into_owned()
+  }
+}
+
+impl Drop for FileDir {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+
+/// An environment with exactly these variables, without the defaults of
+/// [`environment`], so that file-only values stay visible.
+fn bare_environment<'a>(
+  values: &'a [(&str, &str)],
+) -> impl Fn(&str) -> std::result::Result<String, VarError> + 'a {
+  move |key| {
+    values
+      .iter()
+      .find(|(name, _)| *name == key)
+      .map(|(_, value)| (*value).to_owned())
+      .ok_or(VarError::NotPresent)
+  }
+}
+
+fn with_file(path: &str) -> CLIConfig {
+  let mut cli = cli();
+  cli.config = Some(path.into());
+  cli
+}
+
+const FULL_FILE: &str = r#"
+log_level = "warn"
+strict = false
+priority_fallback = false
+
+[routeros]
+endpoint = "https://router.file.example"
+user = "file-user"
+password = "router-file-secret"
+ca_cert = "router-ca.pem"
+ignore_annotations = true
+
+[provider]
+name = "cloudflare"
+endpoint = "https://dns.file.example/client/v4"
+credentials = "global:file@example.com:file-provider-secret"
+rate_limit = ["600/5m", "200/1s"]
+
+[database]
+endpoint = "wss://db.file.example:8000"
+user = "db-file-user"
+password = "database-file-secret"
+namespace = "home"
+name = "dns"
+ca_cert = "/etc/ddns/db-ca.pem"
+migrate = 2
+"#;
+
+#[test]
+fn file_values_apply_below_the_environment_and_the_command_line() {
+  let dir = FileDir::new();
+  let path = dir.write("rosddns.toml", FULL_FILE);
+  let ca = dir.0.join("router-ca.pem").to_string_lossy().into_owned();
+
+  // File only: every value reaches its configuration key.
+  let (config, mappings) = parse_with_env(&with_file(&path), &bare_environment(&[])).unwrap();
+  let get = |key: &str| config.get_string(key).unwrap();
+  assert_eq!(get("log_level"), "warn");
+  assert!(!config.get_bool("strict").unwrap());
+  assert!(!config.get_bool("priority_fallback").unwrap());
+  assert!(!config.get_bool("annotations_support").unwrap());
+  assert_eq!(
+    get("routeros_authentication.routeros_endpoint"),
+    "https://router.file.example"
+  );
+  assert_eq!(get("routeros_authentication.routeros_user"), "file-user");
+  assert_eq!(
+    get("routeros_authentication.routeros_password"),
+    "router-file-secret"
+  );
+  // A relative path in the file is resolved against the file's directory.
+  assert_eq!(get("routeros_transport.ca_cert"), ca);
+  assert_eq!(get("dns.provider"), "cloudflare");
+  assert_eq!(get("provider_rate_limit"), "600/5m,200/1s");
+  assert_eq!(
+    get("dns.credentials"),
+    "global:file@example.com:file-provider-secret"
+  );
+  assert_eq!(get("migrate_db"), "2");
+  assert_eq!(
+    migration_policy(&config).unwrap(),
+    MigrationPolicy::MigrateTo(2)
+  );
+  let database =
+    parse_db_config(&config.get::<HashMap<String, String>>("database").unwrap()).unwrap();
+  assert_eq!(database["type"], "external");
+  assert_eq!(database["auth_type"], "database");
+  assert_eq!(database["password"], "database-file-secret");
+  assert_eq!(
+    transport_of(&database_options(&database).unwrap()),
+    &TransportPolicy::Verified {
+      ca_cert: Some("/etc/ddns/db-ca.pem".into())
+    }
+  );
+  // The file holds no declarations.
+  assert!(mappings.values().all(HashMap::is_empty));
+
+  // The environment overrides the file, and the command line overrides both.
+  let env = [
+    ("ROUTEROS_USER", "env-user"),
+    ("LOG_LEVEL", "error"),
+    ("DATABASE_PASSWORD", "database-env-secret"),
+  ];
+  let mut cli = with_file(&path);
+  cli.log_level = Some(log::LevelFilter::Debug);
+  let (config, _) = parse_with_env(&cli, &bare_environment(&env)).unwrap();
+  assert_eq!(
+    config
+      .get_string("routeros_authentication.routeros_user")
+      .unwrap(),
+    "env-user"
+  );
+  assert_eq!(config.get_string("log_level").unwrap(), "DEBUG");
+  assert_eq!(
+    config.get_string("database.password").unwrap(),
+    "database-env-secret"
+  );
+  // Values the environment does not set still come from the file.
+  assert_eq!(
+    config
+      .get_string("routeros_authentication.routeros_endpoint")
+      .unwrap(),
+    "https://router.file.example"
+  );
+}
+
+#[test]
+fn provider_credentials_from_the_environment_replace_the_file_value_as_a_whole() {
+  let dir = FileDir::new();
+  let path = dir.write(
+    "rosddns.toml",
+    r#"
+[routeros]
+endpoint = "https://router.example"
+[provider]
+name = "cloudflare"
+credentials = "token:a.example:file-token-a,token:b.example:file-token-b"
+"#,
+  );
+  let env = [("DNS_PROVIDER_CREDENTIALS", "token:c.example:env-token-c")];
+  let (config, _) = parse_with_env(&with_file(&path), &bare_environment(&env)).unwrap();
+  assert_eq!(
+    config.get_string("dns.credentials").unwrap(),
+    "token:c.example:env-token-c"
+  );
+}
+
+#[test]
+fn secrets_are_read_from_referenced_files_without_the_trailing_newline() {
+  let dir = FileDir::new();
+  dir.write("routeros-password", "router-secret-from-file\n");
+  dir.write(
+    "cloudflare",
+    "global:secret@example.com:provider-secret-from-file\r\n",
+  );
+  let db_secret = dir.write("database-password", "database-secret-from-file");
+  let path = dir.write(
+    "rosddns.toml",
+    &format!(
+      r#"
+[routeros]
+endpoint = "https://router.example"
+password_file = "routeros-password"
+[provider]
+name = "cloudflare"
+credentials_file = "cloudflare"
+[database]
+endpoint = "ws://127.0.0.1:8000"
+user = "root"
+password_file = "{db_secret}"
+"#
+    ),
+  );
+  let (config, _) = parse_with_env(&with_file(&path), &bare_environment(&[])).unwrap();
+  assert_eq!(
+    config
+      .get_string("routeros_authentication.routeros_password")
+      .unwrap(),
+    "router-secret-from-file"
+  );
+  assert_eq!(
+    config.get_string("dns.credentials").unwrap(),
+    "global:secret@example.com:provider-secret-from-file"
+  );
+  assert_eq!(
+    config.get_string("database.password").unwrap(),
+    "database-secret-from-file"
+  );
+}
+
+#[test]
+fn the_command_line_names_the_file_before_the_environment_and_nothing_is_read_without_one() {
+  let dir = FileDir::new();
+  let from_cli = dir.write(
+    "cli.toml",
+    "[routeros]\nendpoint = \"https://cli-file.example\"\n[provider]\nname = \"cloudflare\"\ncredentials = \"global:a@example.com:k\"\n",
+  );
+  let from_env = dir.write("env.toml", "this is not TOML");
+  let env = [("ROSDDNS_CONFIG", from_env.as_str())];
+  let (config, _) = parse_with_env(&with_file(&from_cli), &bare_environment(&env)).unwrap();
+  assert_eq!(
+    config
+      .get_string("routeros_authentication.routeros_endpoint")
+      .unwrap(),
+    "https://cli-file.example"
+  );
+  // The environment variable alone selects its file.
+  assert_message(
+    parse_with_env(&cli(), &bare_environment(&env)),
+    &["configuration file", "env.toml"],
+  );
+  assert_eq!(file::path(None, &bare_environment(&[])).unwrap(), None);
+}
+
+#[test]
+fn configuration_file_problems_are_startup_errors_that_never_show_secrets() {
+  let dir = FileDir::new();
+  let missing = dir.0.join("missing.toml").to_string_lossy().into_owned();
+  assert_message(
+    parse_with_env(&with_file(&missing), &bare_environment(&[])),
+    &["cannot read the configuration file", "missing.toml"],
+  );
+  assert_message(
+    parse_with_env(&with_file(" "), &bare_environment(&[])),
+    &["--config", "must not be empty"],
+  );
+  let cases = [
+    (
+      "interface_mapping = \"wan:home.example.com\"\n",
+      &["unknown field", "interface_mapping"][..],
+    ),
+    (
+      "[routeros]\npasword = \"typo-secret\"\n",
+      &["unknown field", "pasword"][..],
+    ),
+    (
+      "[routeros]\npassword = \"inline-secret\"\npassword_file = \"secret\"\n",
+      &["routeros.password", "conflict"][..],
+    ),
+    (
+      "[database]\npassword_file = \"absent-secret-file\"\n",
+      &["database.password_file", "absent-secret-file"][..],
+    ),
+    (
+      "[provider]\nca_cert = \"\"\n",
+      &["provider.ca_cert", "must not be empty"][..],
+    ),
+    (
+      "[routeros]\nuser = \"admin\"\npassword = \"unterminated-secret\n",
+      &["line 3"][..],
+    ),
+  ];
+  for (index, (text, subjects)) in cases.into_iter().enumerate() {
+    let path = dir.write(&format!("case-{index}.toml"), text);
+    let result = parse_with_env(&with_file(&path), &bare_environment(&[]));
+    if let Err(ConfigError::Message(message)) = &result {
+      for secret in ["typo-secret", "inline-secret", "unterminated-secret"] {
+        assert!(!message.contains(secret), "{message}");
+      }
+    }
+    assert_message(result, subjects);
   }
 }

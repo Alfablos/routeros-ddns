@@ -325,6 +325,58 @@ mod tests {
   }
 
   #[test]
+  fn configuration_dump_hides_secrets_from_the_configuration_file_and_its_secret_files() {
+    let dir = std::env::temp_dir().join(format!("rosddns-dump-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("router-password"), "router-file-secret\n").unwrap();
+    std::fs::write(
+      dir.join("credentials"),
+      "global:dump@example.com:provider-file-secret\n",
+    )
+    .unwrap();
+    let path = dir.join("rosddns.toml");
+    std::fs::write(
+      &path,
+      r#"
+[routeros]
+endpoint = "https://router.example"
+user = "operator"
+password_file = "router-password"
+[provider]
+name = "cloudflare"
+credentials_file = "credentials"
+[database]
+endpoint = "ws://127.0.0.1:8000"
+user = "root"
+password = "database-inline-secret"
+"#,
+    )
+    .unwrap();
+    let cli = CLIConfig::parse_from(["rosddns", "--config", path.to_str().unwrap(), "dump-config"]);
+    let (config, _) =
+      configuration::parse_with_env(&cli, &|_| Err(std::env::VarError::NotPresent)).unwrap();
+    let output = dump_config(config).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    for secret in [
+      "router-file-secret",
+      "provider-file-secret",
+      "dump@example.com",
+      "database-inline-secret",
+    ] {
+      assert!(
+        !output.contains(secret),
+        "configuration dump exposed {secret}"
+      );
+    }
+    let redacted: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+      redacted["routeros_authentication"]["routeros_user"],
+      "operator"
+    );
+    assert_eq!(redacted["dns"]["credentials"], "[REDACTED]");
+  }
+
+  #[test]
   fn configuration_dump_removes_credentials_without_erasing_ordinary_settings() {
     for (method, credentials) in [
       (

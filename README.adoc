@@ -22,7 +22,7 @@ RouterOS verifies HTTPS certificates by default. Plain HTTP requires `--allow-ro
 
 [source,shell]
 ----
-# Secrets are read only from the environment, never from command-line flags.
+# Secrets come from the environment or a configuration file (--config), never from command-line flags.
 export ROUTEROS_PASSWORD='secret'
 export DNS_PROVIDER_CREDENTIALS='global:you@example.com:your-api-key'
 cargo run --package rosddns --bin rosddns -- \

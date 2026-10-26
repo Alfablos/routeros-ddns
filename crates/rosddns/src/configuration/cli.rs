@@ -50,6 +50,9 @@ pub struct CLIConfig {
   /// Database selection and login options.
   #[command(flatten)]
   pub db_config: DBConfig,
+  /// TOML configuration file (or ROSDDNS_CONFIG); the environment and the command line override its values.
+  #[arg(long, value_name = "PATH", global = true)]
+  pub config: Option<String>,
   /// Keep polling. Defaults to false for preview, true without a subcommand.
   #[arg(long, value_name = "BOOLEAN", global = true)]
   pub r#loop: Option<bool>,
