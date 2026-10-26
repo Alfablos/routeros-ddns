@@ -111,7 +111,9 @@ fn assert_refused_before_any_request(server: &TestServer, mut child: Child) {
   }
   let output = child.wait_with_output().unwrap();
   let stderr = String::from_utf8_lossy(&output.stderr);
-  assert!(!output.status.success());
+  // A startup error exits with status 1 and prints its message, not its Debug form.
+  assert_eq!(output.status.code(), Some(1));
+  assert!(stderr.starts_with("Error: "), "unexpected stderr: {stderr}");
   assert!(
     stderr.contains("http://") && stderr.contains("--allow-provider-http"),
     "unexpected stderr: {stderr}"

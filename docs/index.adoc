@@ -94,7 +94,7 @@ New gaps should identify the specific unanswered question, its decision source, 
 === Decisions that remain future work
 
 Provider writes, deletion authorization/retries, history/housekeeping, multiple writers/providers, IPv6 are outside this phase; the Cloudflare client limits, retries and honours HTTP 429 itself. Their current limits are explained in xref:operator-guide.adoc#limitations[the operator guide] and xref:architecture.adoc#current-scope[the architecture scope].
-RouterOS HTTPS verification and explicit HTTP/TLS exceptions are implemented by https://antoniogalanti.atlassian.net/browse/RD-18[RD-18]. See xref:operator-guide.adoc#routeros-transport-matrix[the exact compatibility matrix]; provider transport controls remain separate work.
+RouterOS HTTPS verification and explicit HTTP/TLS exceptions are implemented by https://antoniogalanti.atlassian.net/browse/RD-18[RD-18]. See xref:operator-guide.adoc#routeros-transport-matrix[the exact compatibility matrix]. The provider and database connections follow the same policy (https://antoniogalanti.atlassian.net/browse/RD-62[RD-62], https://antoniogalanti.atlassian.net/browse/RD-72[RD-72]); see xref:operator-guide.adoc#provider-connections[provider connections] and xref:operator-guide.adoc#database-transport[the database connection].
 The xref:development.adoc#testing-strategy[testing guide] explicitly lists what the current fixtures do not prove.
 
 Decision provenance and superseded historical descriptions are explained in xref:architecture.adoc#decisions[the decision map]. The parent epic https://antoniogalanti.atlassian.net/browse/RD-9[RD-9] remains the boundary for this read-only increment.

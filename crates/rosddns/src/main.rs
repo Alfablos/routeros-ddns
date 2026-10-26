@@ -32,6 +32,7 @@ use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use simple_logger::SimpleLogger;
 use std::collections::HashMap;
 use std::io::Write;
+use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::time::{Duration, Instant};
@@ -58,7 +59,38 @@ const PROVIDER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Debug prints complete reports every successful cycle; normal output is semantic
 /// change-only after the first report. There is no configurable interval here.
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
+  match run().await {
+    Ok(()) => ExitCode::SUCCESS,
+    Err(error) => {
+      eprintln!("{}", error_report(error.as_ref()));
+      ExitCode::FAILURE
+    }
+  }
+}
+
+/// A fatal error for the operator: `Error: <message>`, then one
+/// `caused by: <message>` line for each error in its `source()` chain.
+///
+/// A cause whose text the previous line already contains is skipped, because
+/// many errors repeat their source in their own message.
+fn error_report(error: &(dyn std::error::Error + 'static)) -> String {
+  let mut report = format!("Error: {error}");
+  let mut shown = error.to_string();
+  let mut source = error.source();
+  while let Some(cause) = source {
+    let text = cause.to_string();
+    if !shown.contains(&text) {
+      report.push_str(&format!("\ncaused by: {text}"));
+    }
+    shown = text;
+    source = cause.source();
+  }
+  report
+}
+
+/// The application: startup, then the polling loop (see [`main`]).
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
   let (config, source_mapping) = configuration::parse(&cli).await?;
   if let Some(configuration::cli::Cmd::DumpConfig { path }) = &cli.command {
@@ -293,6 +325,46 @@ mod tests {
   use routeros_ddns::routeros::ROSAuth;
   use routeros_ddns::routeros::TransportPolicy;
   use serde_json::{Value, json};
+
+  /// An error with a message and an optional cause, for `error_report`.
+  #[derive(Debug)]
+  struct Layer(&'static str, Option<Box<Layer>>);
+
+  impl std::fmt::Display for Layer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str(self.0)
+    }
+  }
+
+  impl std::error::Error for Layer {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      self.1.as_deref().map(|cause| cause as _)
+    }
+  }
+
+  #[test]
+  fn a_startup_error_prints_its_message_and_each_cause_once() {
+    let error = Layer(
+      "cannot open the database",
+      Some(Box::new(Layer(
+        "WebSocket error: connection refused",
+        Some(Box::new(Layer("connection refused", None))),
+      ))),
+    );
+    assert_eq!(
+      error_report(&error),
+      "Error: cannot open the database\ncaused by: WebSocket error: connection refused"
+    );
+    // The innermost cause is skipped: the line above already says it.
+    let plain = Layer("--db-endpoint must be a ws:// or wss:// URL", None);
+    assert_eq!(
+      error_report(&plain),
+      "Error: --db-endpoint must be a ws:// or wss:// URL"
+    );
+    // Debug formatting, which hid the message before, is not used.
+    let debug = db::Error::Transport(routeros_ddns::transport::TransportError::CaInvalid);
+    assert!(!error_report(&debug).contains("Transport("));
+  }
 
   #[test]
   fn a_refused_older_database_names_both_versions_and_the_option_that_migrates_it() {

@@ -14,13 +14,19 @@ Run these Cargo commands from the repository root; `<options>` means the configu
 [source,shell]
 ----
 # Continuous read-only polling (default)
-cargo run --package routeros_ddns --bin rosddns -- <options>
+cargo run --package rosddns --bin rosddns -- <options>
 
 # One reconciliation cycle, then exit
-cargo run --package routeros_ddns --bin rosddns -- --loop=false <options>
+cargo run --package rosddns --bin rosddns -- --loop=false <options>
 
 # Configuration inspection, not a reconciliation cycle
-cargo run --package routeros_ddns --bin rosddns -- <options> dump-config
+cargo run --package rosddns --bin rosddns -- <options> dump-config
+----
+
+A startup failure prints `Error:` and the message on stderr, then one `caused by:` line for each underlying cause that the message does not already state, and exits with status 1. For example:
+
+----
+Error: Database error: WebSocket error: IO error: Connection refused (os error 111)
 ----
 
 The binary is `rosddns`. Resolve Cargo's build directory with `cargo metadata --format-version 1 --no-deps | jq -r '.target_directory'`; the binary is then under `debug/rosddns` or `release/rosddns`. Examples use documentation-only names, addresses and credential placeholders. Replace placeholders locally; do not paste actual secrets into shared tickets, shell transcripts or reports.
@@ -33,13 +39,13 @@ Use `preview` to see what the current configuration and observations would produ
 [source,shell]
 ----
 # Preview once, even if the environment contains LOOP=true
-cargo run --package routeros_ddns --bin rosddns -- <options> preview --loop=false
+cargo run --package rosddns --bin rosddns -- <options> preview --loop=false
 
 # Keep previewing until interrupted
-cargo run --package routeros_ddns --bin rosddns -- <options> preview --loop=true
+cargo run --package rosddns --bin rosddns -- <options> preview --loop=true
 
 # After reviewing the preview, start the normal command
-cargo run --package routeros_ddns --bin rosddns -- <same-options>
+cargo run --package rosddns --bin rosddns -- <same-options>
 ----
 
 Preview runs once by default. An explicit `LOOP=true` or `--loop=true` enables polling; the CLI value wins over the environment. Put application options before the subcommand. `--loop` is the exception: it works before or after it.
@@ -469,8 +475,8 @@ A provider read that still fails after the client's own bounded retries (<<provi
 
 [source,shell]
 ----
-cargo run --package routeros_ddns --bin rosddns -- <options> dump-config
-cargo run --package routeros_ddns --bin rosddns -- <options> dump-config --path config.json
+cargo run --package rosddns --bin rosddns -- <options> dump-config
+cargo run --package rosddns --bin rosddns -- <options> dump-config --path config.json
 # -o is the short form of --path
 ----
 

@@ -232,7 +232,7 @@ just docs
 
 For a noninteractive build, use `nix develop -c just docs`.
 
-The existing justfile evaluates its development environment exports for every recipe. `ROUTEROS_ENDPOINT`, `ROUTEROS_USER`, `ROUTEROS_PASSWORD`, `CLOUDFLARE_GLOBAL_API_KEY_MAPPING`, `CLOUDFLARE_API_TOKEN_MAPPING` and `DATABASE_ENDPOINT` must therefore be set. Empty values suffice for a documentation-only build; no router, provider or database credentials are used by `docs`. Do not use those empty values for application run recipes.
+Recipes that build, test or render documentation need no router, provider or database variables. A recipe that runs the application declares the variables it needs, for example `ROUTEROS_ENDPOINT`, `CLOUDFLARE_API_TOKEN_MAPPING` or `CLOUDFLARE_GLOBAL_API_KEY_MAPPING` and `DATABASE_ENDPOINT`, and stops before running with `error: this recipe needs these variables, set in the environment: ...` when one is empty or unset.
 
 The recipe builds Rustdoc including private items and the `conformance` feature (so the provider guide can link to the conformance suite), copies Cargo's documentation output into `docs/generated/`, and renders `README.adoc` and the guides beside their sources.
 Open `README.html` or `docs/index.html` in a browser. The linked tree is:
@@ -285,6 +285,6 @@ The executable has its own link:generated/rosddns/index.html[Rustdoc page] for s
 * Describe implemented behavior separately from a long-term decision or deferred feature. A Jira task's existence does not mean its fix shipped.
 * Keep user-facing Clap help separate from internal API prose. Derive macros interpret doc comments as help metadata; flattened argument groups must not replace the parent command description. Smoke-run `rosddns --help` after changing those docs.
 
-When changing the sequence diagram, edit `docs/basic_flow.md` first and regenerate `docs/flow.svg` with Mermaid CLI, then inspect the rendered image. It summarizes the flow; the xref:architecture.adoc#cycle[cycle explanation] owns the detailed error and publication rules.
+When changing the sequence diagram, edit the Mermaid block in `docs/basic_flow.md`, run `just diagrams` to regenerate `docs/flow.svg` with the Mermaid CLI pinned by `flake.lock`, then inspect the rendered image. A second run without a source change produces the same file, so a diff of `flow.svg` shows only what the source changed. It summarizes the flow; the xref:architecture.adoc#cycle[cycle explanation] owns the detailed error and publication rules.
 
 Generated HTML and Cargo output are build artifacts, not another set of documentation to edit or commit. A normal source change belongs in AsciiDoc, Mermaid or Rustdoc; rebuild the linked view afterward.

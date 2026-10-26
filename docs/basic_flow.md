@@ -21,7 +21,7 @@ sequenceDiagram
 
     %% config
     rect rgb(191, 223, 255)
-    note right of main: Config (CLI + environment, credentials kept as secrets, never stored)
+    note right of main: Config (file + environment + CLI, secrets never from the CLI and never stored)
     main->>config: configuration::parse(cli)
     config->>main: config + current CLI/environment declarations
     end
@@ -33,9 +33,12 @@ sequenceDiagram
     alt fresh database
         store->>store: initialize schema
         store->>main: opened
+    else older schema, with --migrate-db consent
+        store->>store: migrate in one transaction
+        store->>main: opened at the current version
     else compatible database
         store->>main: reopened unmodified
-    else incompatible or unrecognized
+    else incompatible, newer, or older without consent
         store->>main: rejected before any schema or data modification
     end
     end
