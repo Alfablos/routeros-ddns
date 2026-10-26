@@ -14,13 +14,19 @@ Run these Cargo commands from the repository root; `<options>` means the configu
 [source,shell]
 ----
 # Continuous read-only polling (default)
-cargo run --package routeros_ddns --bin rosddns -- <options>
+cargo run --package rosddns --bin rosddns -- <options>
 
 # One reconciliation cycle, then exit
-cargo run --package routeros_ddns --bin rosddns -- --loop=false <options>
+cargo run --package rosddns --bin rosddns -- --loop=false <options>
 
 # Configuration inspection, not a reconciliation cycle
-cargo run --package routeros_ddns --bin rosddns -- <options> dump-config
+cargo run --package rosddns --bin rosddns -- <options> dump-config
+----
+
+A startup failure prints `Error:` and the message on stderr, then one `caused by:` line for each underlying cause that the message does not already state, and exits with status 1. For example:
+
+----
+Error: Database error: WebSocket error: IO error: Connection refused (os error 111)
 ----
 
 The binary is `rosddns`. Resolve Cargo's build directory with `cargo metadata --format-version 1 --no-deps | jq -r '.target_directory'`; the binary is then under `debug/rosddns` or `release/rosddns`. Examples use documentation-only names, addresses and credential placeholders. Replace placeholders locally; do not paste actual secrets into shared tickets, shell transcripts or reports.
@@ -33,31 +39,75 @@ Use `preview` to see what the current configuration and observations would produ
 [source,shell]
 ----
 # Preview once, even if the environment contains LOOP=true
-cargo run --package routeros_ddns --bin rosddns -- <options> preview --loop=false
+cargo run --package rosddns --bin rosddns -- <options> preview --loop=false
 
 # Keep previewing until interrupted
-cargo run --package routeros_ddns --bin rosddns -- <options> preview --loop=true
+cargo run --package rosddns --bin rosddns -- <options> preview --loop=true
 
 # After reviewing the preview, start the normal command
-cargo run --package routeros_ddns --bin rosddns -- <same-options>
+cargo run --package rosddns --bin rosddns -- <same-options>
 ----
 
 Preview runs once by default. An explicit `LOOP=true` or `--loop=true` enables polling; the CLI value wins over the environment. Put application options before the subcommand. `--loop` is the exception: it works before or after it.
 
-Preview never changes DNS or the configured persistent database. With external storage, it reads the saved state and credential fingerprints into a separate in-memory database. Polls update only that copy, which disappears when the process exits. Preview does not create a missing namespace/database, initialize an empty source, or repair an incompatible schema. Connection, login and schema errors still fail startup.
+Preview never changes DNS or the configured persistent database. With external storage, it reads the saved state and provider metadata into a separate in-memory database. Polls update only that copy, which disappears when the process exits. Preview does not create a missing namespace/database, initialize an empty source, or repair an incompatible schema. It migrates its copy of an older database without consent, so you can see the result before you migrate (<<database-migrations>>). Connection, login and schema errors still fail startup.
 
-The usual credential check still applies. `--force-credentials` can accept replacement credentials for the preview's copy, but it does not change the original fingerprints. A later normal run must still confirm the replacement.
+The provider check applies to the copy: a provider change is refused in preview too. Credential changes need no confirmation, and they do not change the original credentials row.
 
 The report describes what was observed during that preview. It is not a saved plan, and another run may see different inputs or DNS records. Preview never switches itself into a writing mode. The normal command currently also leaves DNS unchanged, but saves accepted snapshots to its configured database; there is no DNS-writing command in this release.
 
 [#configuration-sources]
 == Configuration sources
 
-Ordinary configuration is assembled from built-in defaults, then environment variables, then explicitly supplied CLI values. For example, `ROUTEROS_USER=reader` replaces the default `admin`, and `--routeros-user another-reader` replaces the environment value. An omitted CLI option does not erase the environment value. Defaults include an empty RouterOS password, annotations enabled, INFO logging, looping enabled except for preview, strict mode enabled, priority fallback enabled, and implicit internal storage. There is no default RouterOS endpoint or DNS-provider selection: supply the endpoint and select `cloudflare`, as well as provider authentication.
+Ordinary configuration is assembled from built-in defaults, then the optional configuration file (<<configuration-file>>), then environment variables, then explicitly supplied CLI values. For example, `user = "reader"` in the file replaces the default `admin`, `ROUTEROS_USER=reader2` replaces the file value, and `--routeros-user another-reader` replaces the environment value. An omitted CLI option does not erase the environment value. Defaults include an empty RouterOS password, annotations enabled, INFO logging, looping enabled except for preview, strict mode enabled, priority fallback enabled, and implicit internal storage. There is no default RouterOS endpoint or DNS-provider selection: supply the endpoint and select `cloudflare`, as well as provider authentication.
 
 Record declarations are deliberately different. `INTERFACE_MAPPING` and repeatable `--interface-mapping` values are parsed into separate environment and CLI declarations, not a single overwritten mapping. RouterOS annotations are a third declaration source read during polling. Keeping each declaration means the application can explain which source supplied each requested field and can reveal a lower-priority field later if a higher-priority declaration stops supplying it. An annotation cannot change general settings such as the database endpoint, credentials or logging level.
 
-CLI/environment declarations are read at process startup. Editing the environment of a running service does not reload it; restart to change these inputs. RouterOS annotations and addresses are read during each cycle. The configuration reader's API contract is link:generated/routeros_ddns/configuration/fn.parse.html[`configuration::parse`]; the relationship between declarations and observations is described in xref:architecture.adoc#state-model[the state model]. Cloudflare authentication has its own source rules in <<cloudflare-authentication>>.
+CLI/environment declarations are read at process startup. Editing the environment of a running service does not reload it; restart to change these inputs. RouterOS annotations and addresses are read during each cycle. The configuration reader's API contract is link:generated/rosddns_config/configuration/fn.parse.html[`configuration::parse`]; the relationship between declarations and observations is described in xref:architecture.adoc#state-model[the state model]. Cloudflare authentication has its own source rules in <<cloudflare-authentication>>.
+
+[#configuration-file]
+=== Configuration file
+
+A TOML file can hold the whole ordinary configuration, secrets included, so that one protected file replaces many environment variables. Name it with `--config PATH` or `ROSDDNS_CONFIG=PATH`; the command line wins. Without either, the application reads no file.
+
+[source,toml]
+----
+log_level = "info"       # also: loop, strict, priority_fallback
+
+[routeros]
+endpoint = "https://router.lan"
+user = "ddns"
+password_file = "/run/secrets/routeros"   # or: password = "..."
+ca_cert = "router-ca.pem"                 # also: allow_http, skip_tls_verify
+ignore_annotations = false
+
+[provider]
+name = "cloudflare"
+credentials_file = "/run/secrets/cloudflare"   # or: credentials = "token:example.com:..."
+rate_limit = ["600/5m", "200/1s"]               # or "off"
+# also: endpoint, allow_http, skip_tls_verify, ca_cert
+
+[database]
+endpoint = "wss://db.lan:8000"
+user = "ddns"
+password_file = "/run/secrets/surrealdb"
+# also: type, namespace, name, auth_type, ca_cert, skip_tls_verify, migrate = 2
+----
+
+Each key has the meaning and the rules of the environment variable with the same role in <<environment-reference>>; for example `[database] skip_tls_verify` is `DATABASE_SKIP_TLS_VERIFY`, and `migrate` is `MIGRATE_DB`.
+
+* *Precedence:* defaults < file < environment < command line. An environment variable replaces the file value for that key only; the other file values stay. The provider credentials are replaced as a whole: with `DNS_PROVIDER_CREDENTIALS` set, the file's `credentials` are ignored, not merged entry by entry.
+* *Secrets:* write a password or the provider credentials in place, or name a file that holds only the secret with `password_file` or `credentials_file`. This is how Docker and Kubernetes provide secrets. A trailing newline in a secret file is removed. Giving both `password` and `password_file` is an error.
+* *Paths:* a relative path in the file (`ca_cert`, `*_file`) is resolved against the directory of the configuration file, not the working directory.
+* *No record declarations:* interface mappings stay in `--interface-mapping`, `INTERFACE_MAPPING` and RouterOS annotations. A `interface_mapping` key, like any unknown key or misspelling, is an error that names the key and the line.
+* *Errors stop startup:* a named file that is missing or unreadable, invalid TOML, an unknown key, an empty path, and a secret file that cannot be read. Messages name the file and, for a TOML problem, the line; they do not quote the line, so a secret on it is not shown.
+
+[TIP]
+====
+The application does not check the file's permissions, because some platforms, RouterOS containers among them, cannot change them. Where the platform allows it, make the file and the secret files readable only by the user that runs `rosddns`, for example with `chmod 600`.
+====
+
+`dump-config` shows the merged result with every password and the credentials redacted (<<dump-config>>). See link:generated/rosddns_config/configuration/file/index.html[`configuration::file`].
 
 [#declarations]
 == Declaring records
@@ -81,16 +131,29 @@ A repeated normalized domain within a source is an error, even if both declarati
 
 === Settings and explicit values
 
-Separate settings with `;`. Keys are case-sensitive; the accepted spelling is `NoDelete`, not `no_delete` or `nodelete`.
+Separate settings with `;`. Keys are case-sensitive; the accepted spelling is `NoDelete`, not `no_delete` or `nodelete`. The application owns `ttl` and `NoDelete`. Every other key is a setting of the selected DNS provider: the provider declares which keys exist and the kind of each value (true/false, integer or text), and the same rules apply to every provider.
 
 [cols="1,2,4",options="header"]
 |===
 |Setting |Accepted form |Meaning
-|`ttl` |Unsigned integer, e.g. `ttl=300` |Requested TTL. Omission preserves an existing provider TTL; a proposed create instead displays the provider create default. Parsing an integer is not a promise that Cloudflare would accept every integer in a future write.
-|`proxied` |`proxied=true` or `proxied=false` |Requested Cloudflare proxying. Explicit `false` is a request, not omission.
-|`comment` |`comment=text`, `comment=`, or bare `comment` |Text is retained as supplied after the `=`; empty or bare comment requests clearing it. Omission preserves an existing comment.
+|`ttl` |Unsigned integer, e.g. `ttl=300` |Requested TTL. Omission preserves an existing provider TTL; a proposed create instead displays the provider create default. The provider checks the value: Cloudflare accepts `1` (automatic) or 30 to 86400 seconds (30 to 59 need an Enterprise plan), and any other value is a configuration error.
+|`proxied` (Cloudflare) |`proxied=true`, `proxied=false`, or bare `proxied` |Requested Cloudflare proxying. Bare means `true`. Explicit `false` is a request, not omission. A new record without it is created unproxied (provider default `false`).
+|`comment` (Cloudflare) |`comment=text`, `comment=`, or bare `comment` |Text is retained as supplied after the `=`; empty or bare comment *removes* the existing comment. Omission preserves an existing comment.
 |`NoDelete` |`NoDelete=true`, `NoDelete=false`, or bare `NoDelete` |Application policy, not a Cloudflare record field. Bare means true; omission receives a true default only after merging. Deletion evaluation is not implemented, including when false.
 |===
+
+The generic rules for provider settings:
+
+[cols="2,2,2,2",options="header"]
+|===
+|Written |true/false setting |Integer setting |Text setting
+|omitted |no change |no change |no change
+|`key=value` |`true` or `false` |a signed integer |the text
+|bare `key` |`true` |error |clears it, if the provider allows clearing; otherwise error
+|`key=` |error |error |clears it, if the provider allows clearing; otherwise error
+|===
+
+WARNING: `comment=` (or a bare `comment`) *removes* the existing comment from the DNS record. It never creates an empty comment, and no provider ever receives an empty value. The same holds for every text setting a provider declares as clearable. To keep an existing comment, leave the key out.
 
 An empty settings block (`home.example.com<>`) supplies no fields. Unknown or repeated keys and malformed numeric/boolean values are errors. Commas inside a settings block are comment content rather than record separators; semicolons delimit fields, and there is no escaping syntax for a semicolon in comment text. Nested or unbalanced angle brackets are invalid. Do not rely on parenthesis escaping inside an annotation: its closing `)` ends that annotation.
 
@@ -105,11 +168,12 @@ Examples that are rejected:
 |`wan:home.example.com<ttl=300;ttl=600>` |Repeated field, not last-value-wins.
 |`wan:home.example.com<proxied=no>` |Booleans must be `true` or `false`.
 |`wan:home.example.com<ttl=-1>` |TTL is unsigned.
-|`wan:home.example.com<nodelete=true>` |Unknown setting; use `NoDelete`.
+|`wan:home.example.com<nodelete=true>` |Unknown setting for the provider (the message names it); use `NoDelete`.
+|`wan:home.example.com<proxied=>` |`proxied` is true/false and cannot be cleared; use `proxied=false`.
 |`wan:home.example.com<ttl=300` |Unclosed settings block.
 |===
 
-Capability validation also rejects an explicitly supplied field that a provider does not support; an explicit false or empty value is still supplied and cannot bypass this rule. For current Cloudflare records, TTL, proxying and comment are supported; NoDelete remains separate application policy. See link:generated/routeros_ddns/ddns/state/struct.Declaration.html[`Declaration`], link:generated/routeros_ddns/ddns/state/struct.RecordKey.html[`RecordKey`], and xref:architecture.adoc#validation[validation boundaries].
+A key the selected provider does not declare is a configuration error that names the provider; an explicit false or empty value is still supplied and cannot bypass this rule. The check runs when the declaration meets the provider: at startup for CLI and environment mappings, and in each cycle for annotations. For current Cloudflare records, TTL, `proxied` and `comment` are supported; NoDelete remains separate application policy. See link:generated/routeros_ddns/ddns/state/struct.Declaration.html[`Declaration`], link:generated/routeros_ddns/ddns/state/struct.RecordKey.html[`RecordKey`], and xref:architecture.adoc#validation[validation boundaries].
 
 === RouterOS annotations
 
@@ -149,11 +213,11 @@ The desired record is:
 |Address |`198.51.100.7` |Numerical value comes from the current RouterOS address observation. Address provenance identifies Annotation as the declaration selecting the interface; it does not mean the annotation contained the IP.
 |TTL |`600` |CLI; annotation omitted TTL, so it cannot hide the CLI value.
 |Proxied |`false` |Annotation; explicit false overrides environment true.
-|Comment |Empty string |Annotation; explicitly empty overrides CLI text.
+|Comment |Cleared (`comment=`) |Annotation; an explicit clear overrides CLI text. An existing comment would be removed; no empty comment is created.
 |NoDelete |`false` |Environment; both higher-priority declarations omitted it.
 |===
 
-Now change the annotation to `@ddns(home.example.com<comment=>)`. Its proxy field is omitted, so retained environment `proxied=true` becomes effective; the CLI supplied no proxy setting. The annotation still supplies the empty comment and selects the interface. If the annotation disappears altogether in a successful read, CLI selects the interface and supplies `comment=CLI`, CLI TTL stays 600, and environment still supplies proxying and NoDelete. If a restarted process also removes the CLI declaration, the environment declaration supplies all its fields. Finally, if no source declares that name, it becomes left unmanaged rather than deleted.
+Now change the annotation to `@ddns(home.example.com<comment=>)`. Its proxy field is omitted, so retained environment `proxied=true` becomes effective; the CLI supplied no proxy setting. The annotation still supplies the cleared comment and selects the interface. If the annotation disappears altogether in a successful read, CLI selects the interface and supplies `comment=CLI`, CLI TTL stays 600, and environment still supplies proxying and NoDelete. If a restarted process also removes the CLI declaration, the environment declaration supplies all its fields. Finally, if no source declares that name, it becomes left unmanaged rather than deleted.
 
 Removing a field and setting it to false/empty are therefore different operations. A removed high-priority field permits lower-priority fallback; an explicit false or empty field blocks that fallback. If all sources omit TTL/proxy/comment, those desired fields remain unspecified. If all omit NoDelete, its effective value becomes true *after* merging, with no supplying-source entry for that implicit default. Filling NoDelete=true into each declaration before merging would incorrectly hide an explicit lower-priority false.
 
@@ -169,55 +233,83 @@ The complete overlap decision is:
 |Strict |Priority fallback |Same record in multiple sources
 |`true` |`true` (default combination) |Reject the overlap.
 |`true` |`false` |Reject the overlap.
-|`false` |`false` |Reject: priority fallback is disabled.
+|`false` |`false` |Reject the overlap.
 |`false` |`true` |Warn and merge explicit fields by source priority.
 |===
 
-Identical cross-source declarations still overlap. Strict mode and disabling fallback have the same acceptance outcome for overlaps, although the diagnostic reason differs. Neither option relaxes duplicate-within-source checks, competing-interface checks, malformed settings or provider capability validation. `--strict=false` is sufficient to opt into merging because priority fallback defaults to true.
+Identical cross-source declarations still overlap. `rosddns` maps the two options to one overlap policy of the library (`OverlapPolicy::MergeByPriority` only in the last row, `OverlapPolicy::Reject` otherwise), so strict mode and disabling fallback give the same outcome and the same diagnostic: "the overlap policy rejects cross-source overlaps". Neither option relaxes duplicate-within-source checks, competing-interface checks, malformed settings or provider capability validation. `--strict=false` is sufficient to opt into merging because priority fallback defaults to true.
 
 A missing interface, a disabled interface/address, or an interface with no usable IPv4 address is a *blocked mapping in every combination*, including the default strict mode. It does not become a fatal configuration error merely because strict is true. Loop mode retains the declaration and keeps polling; a usable address can recover it. One-shot mode can successfully finish a cycle containing blocked records, so successful exit is not proof that every mapping is ready.
 
 There are different error boundaries:
 
-[cols="2,4",options="header"]
+[cols="2,2,2",options="header"]
 |===
-|Condition |Operational outcome
-|Startup parsing or controller-construction validation error |Startup stops. Fix CLI/environment syntax, provider selection, overlapping initial declarations, or other invalid configuration before restarting.
-|Live validation error, e.g. malformed annotation or a new forbidden overlap |The whole cycle is rejected: no partial desired snapshot is accepted. Loop mode reports the error and tries another cycle; one-shot mode exits with an error.
-|Unavailable address or recoverable RouterOS/provider read failure |A cycle can complete with warnings/blocked records and stale observations. No false create/removal is inferred from a failed read.
-|Storage failure or client/database setup failure |Fatal error, not a blocked record. The process exits rather than claiming a persisted successful cycle.
+|Condition |Strict (`--strict=true`, default) |Non-strict
+|At startup: a problem you can fix — an invalid declaration in the CLI, environment or an interface comment (unknown setting, bad value, duplicate, forbidden overlap, competing interfaces), a name no configured credential covers, credentials the provider rejects, or access it denies |The first complete cycle runs, then the application lists *every* such problem and exits with a non-zero status. |The affected records are blocked and reported; every other record is reconciled.
+|During a run: the same kinds of problem, for example a comment edited by someone else or a token revoked |Confined: only the affected records (or, for a revoked token, the names of its zone) are blocked; the error is printed every cycle with the notice "In strict mode, this error will prevent the next start."; polling continues. |Confined in the same way, without the notice.
+|Temporary failures (timeouts, 5xx, HTTP 429), provider bugs or unexpected responses, unavailable addresses |Never an exit. The affected records are blocked; observations stay stale until a read succeeds. |Same.
+|Periodic reads over the request budget (<<provider-request-limits>>) |Startup stops; during a run the cycle is refused. |Same.
+|Storage failure, an invalid RouterOS address read, or client/database setup failure |Fatal error, not a blocked record. |Same.
 |===
 
-Correcting a rejected live cycle causes a visible recovery report even if its result matches the last valid cycle. Strictness controls declaration overlaps, not all failure severity. See link:generated/routeros_ddns/ddns/enum.DDNSControllerError.html[`DDNSControllerError`], link:generated/routeros_ddns/ddns/struct.CycleOptions.html[`CycleOptions`], and xref:architecture.adoc#cycle[cycle acceptance].
+An unreadable interface comment is treated like a failed annotation read: the last accepted annotations stay active as stale, their records are blocked, and the error says why. A name with a configuration or credential problem is not read from the provider, so it costs no request. When the problem is fixed (the comment corrected, the token accepted again) the next cycle reads and reconciles the record without a restart.
+
+[IMPORTANT]
+.A runtime error comes back at the next start
+====
+Strict mode is a startup check; a running instance keeps updating every zone that still works. The accepted limit: an error tolerated at runtime prevents the next start in strict mode. Example: on Tuesday someone mistypes an interface comment (`@ddns(home.example.com<proxid=true>)`). The running instance blocks that record, keeps updating the others, and prints the error with the notice every cycle. On Saturday a power cut reboots the router and the host; the application restarts, the first cycle finds the typo, and strict mode refuses to start, so no record is updated until the comment is fixed. Watch for the notice in the output, or run with `--strict=false` if you prefer the instance to start with the broken record blocked.
+====
+
+Strictness also controls declaration overlaps (the table above). See link:generated/routeros_ddns/ddns/struct.CycleReport.html#method.errors[`CycleReport::errors`], link:generated/routeros_ddns/ddns/enum.DDNSControllerError.html[`DDNSControllerError`], and link:generated/routeros_ddns/provider/trait.Provider.html#method.check_credentials[`Provider::check_credentials`].
 
 [#cloudflare-authentication]
 == Cloudflare authentication and provider reads
 
-Choose exactly one authentication form, including across environment and CLI:
+Provider credentials are one value, in the `DNS_PROVIDER_CREDENTIALS` environment variable or in the configuration file (`credentials` or `credentials_file` in `[provider]`, <<configuration-file>>); the environment replaces the file value as a whole. `rosddns` does not interpret it: the selected provider parses it. There is no command-line option for it, because every local user can read a process's command line (`/proc/<pid>/cmdline`), while the environment is readable only by the same user and root. The same rule applies to the RouterOS and database passwords.
+
+For Cloudflare the value is a comma-separated list of `METHOD:IDENTITY:SECRET` entries. Choose exactly one method:
 
 [source,shell]
 ----
-# Global key: one credential used for zone discovery and record reads
---global-api-key-credentials 'reader@example.com:REPLACE_WITH_API_KEY'
-# Environment equivalent:
-export DNS_PROVIDER_GLOBAL_API_KEY_MAPPING='reader@example.com:REPLACE_WITH_API_KEY'
+# Global key: one credential used for zone lookups and record reads
+export DNS_PROVIDER_CREDENTIALS='global:reader@example.com:REPLACE_WITH_API_KEY'
 
-# Per-zone tokens: repeat the CLI option for different zones
---api-token-credentials 'example.com:REPLACE_WITH_ZONE_TOKEN' \
---api-token-credentials 'example.net:REPLACE_WITH_OTHER_TOKEN'
-# Environment equivalent is comma-separated:
-export DNS_PROVIDER_API_TOKEN_MAPPING='example.com:REPLACE_WITH_ZONE_TOKEN,example.net:REPLACE_WITH_OTHER_TOKEN'
+# Per-zone tokens: one entry per zone
+export DNS_PROVIDER_CREDENTIALS='token:example.com:REPLACE_WITH_ZONE_TOKEN,token:example.net:REPLACE_WITH_OTHER_TOKEN'
 ----
 
-Tokens need Zone Read and DNS Read access for the corresponding actual Cloudflare zone. The zone name in the mapping is not an arbitrary subdomain label. Supply coverage for every declared domain, including names later encountered through annotations. Global key and token inputs cannot coexist: a CLI global key does not silently disable environment token mappings, nor vice versa. Clear obsolete environment authentication when switching methods.
+Tokens need Zone Read and DNS Read access for the corresponding actual Cloudflare zone. The zone name in the mapping is not an arbitrary subdomain label. Supply coverage for every declared domain, including names later encountered through annotations. Global key and token entries cannot be combined in one value, a global key may appear once, and each normalized zone may appear once. The value is replaced as a whole when it changes; entries from different sources are never merged. Zone normalization follows DNS-name normalization. Credential values must be nonempty, without leading/trailing whitespace or extra colon components; global email is also validated. Keep placeholders out of a real run: a syntactically valid placeholder is not a working credential.
 
-For global authentication, CLI replaces the environment global credential. For tokens, CLI replaces the environment token for a matching normalized zone while retaining other environment zones. Duplicate normalized zones within either source are rejected. Zone normalization follows DNS-name normalization. Credential values must be nonempty, without leading/trailing whitespace or extra colon components; global email is also validated. Keep placeholders out of a real run: a syntactically valid placeholder is not a working credential.
+For token authentication, each record uses the most specific configured enclosing zone (a DNS-label boundary match, not an arbitrary string suffix). A more-specific configured token is selected rather than trying all credentials until one works. If no token covers the name, the provider observation fails and that record is blocked; the other records are still read. A token that Cloudflare rejects blocks only the records of its own zone. Global-key discovery chooses the most specific accessible enclosing zone by looking up each parent name (for example `home.example.com`, then `example.com`) with `GET /zones?name=`; it never lists the zones of the account, so the application does not see zones you did not declare. Token discovery is restricted to the selected configured zone. A token that covers `example.com` must actually expose that zone; a token for some unrelated zone cannot stand in for it.
 
-For token authentication, each record uses the most specific configured enclosing zone (a DNS-label boundary match, not an arbitrary string suffix). A more-specific configured token is selected rather than trying all credentials until one works. If no token covers the name, the provider observation fails and that record is blocked. Global-key discovery chooses the most specific accessible enclosing zone. Token discovery is restricted to the selected configured zone. A token that covers `example.com` must actually expose that zone; a token for some unrelated zone cannot stand in for it.
+Zone discovery is performed during reads, not client construction, allowing later polls to recover from a temporarily unavailable zone. Cloudflare zones and exact-name A records are fetched with GET, paginated in pages of 50. The reader checks HTTP success, JSON structure, `success`, API error entries, result lists, and consistent page/total-page metadata. Invalid zone names, empty IDs and invalid A-record addresses are failures, not empty successful results. It filters record type/name again rather than blindly trusting server-side filters. Ambiguous duplicate zones fail the read for the names in that zone; several matching A records produce a blocked report because exactly one IPv4 record is supported.
 
-Zone discovery is performed during reads, not client construction, allowing later polls to recover from a temporarily unavailable zone. Cloudflare zones and exact-name A records are fetched with GET, paginated in pages of 50. The reader checks HTTP success, JSON structure, `success`, API error entries, result lists, and consistent page/total-page metadata. Invalid zone names, empty IDs and invalid A-record addresses are failures, not empty successful results. It filters record type/name again rather than blindly trusting server-side filters. Ambiguous duplicate zones fail the read; several matching A records produce a blocked report because exactly one IPv4 record is supported.
+Troubleshoot a blocked provider read by checking token coverage, actual zone accessibility and permissions, response/status failures, then duplicate matching records. A 403 or malformed response is not evidence that the DNS record is absent. Unrelated records fetched by the API are not adopted into managed state. See link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`], xref:architecture.adoc#provider-reads[the provider-read process], and <<reports>> for classification.
 
-Troubleshoot a blocked provider read by checking token coverage, actual zone accessibility and permissions, response/status failures, then duplicate matching records. A 403 or malformed response is not evidence that the DNS record is absent. Unrelated records fetched by the API are not adopted into managed state. See link:generated/routeros_ddns/dns/trait.DNSClient.html[`DNSClient`], xref:architecture.adoc#provider-reads[the provider-read process], and <<reports>> for classification.
+[#privacy]
+== Privacy: what the application reads
+
+The application handles no more DNS data than it needs. At the DNS provider it reads only:
+
+* the A records of the names declared now (command line, environment and RouterOS annotations), and
+* the A records of names it managed before that are no longer declared, so that the report can say they are left unmanaged.
+
+It never lists the zones of your account or the records of a zone, even when the credentials allow it. Cloudflare looks a zone up by name (`GET /zones?name=`; with a global key it tries each parent name, for example `home.example.com` and then `example.com`) and reads records with an exact-name filter. The application therefore cannot see the other records in your zones, and the database stores nothing about them. Every provider must keep this rule; see xref:provider-guide.adoc#privacy-rule[the provider guide].
+
+At RouterOS the application reads the interfaces, their comments and their IPv4 addresses, because a `@ddns(...)` annotation can be on any interface.
+
+*The cost of this choice.* Cloudflare cannot read several exact names in one request, so each cycle costs one request per name, plus the zone lookups of that cycle. Reading whole zones would cost about one request per zone, but it would hand the application every record in them. The project accepts the higher request count; do not expect a later version to list zones to save requests.
+The cost limits how many names one instance can read. The provider is read every 5 seconds, which is 60 cycles in 5 minutes. With Cloudflare's 1,200 requests per 5 minutes, one cycle can use at most 20 requests: for example 18 names in 2 zones with per-zone tokens. A larger configuration fails the startup check of <<provider-request-limits>>, and the message states the interval at which the reads would fit.
+
+[#zones-and-instances]
+== Delegated subdomains and several instances
+
+*Delegated subdomains.* Declare each name with the provider that hosts the zone containing it. Example: Cloudflare hosts `example.com`, and `sub.example.com` is delegated to another DNS service by NS records. A record for `host.sub.example.com` created in the Cloudflare zone lies below the delegation point, so resolvers never see it (RFC 1034, RFC 2181). The application does not check for delegation; a record in the wrong zone simply has no effect.
+
+*Records at two providers* need two instances, one per provider, each with its own database. Give each instance only its own names. Every instance reads the same RouterOS comments, and an instance treats a name its credentials do not cover as a configuration error: strict mode refuses to start, and non-strict mode blocks the name in every cycle. So declare the names of at least one instance with `--interface-mapping` or `INTERFACE_MAPPING`, and run that instance with `--ignore-annotations=true`.
+
+*Two instances on the same zones are not supported*, not even with separate databases. Each database records only what its own instance manages, so neither instance can see the other's records, and both would act on the same names. Both instances would also share the provider's account limit while each counts only its own requests (<<provider-request-limits>>). Run one instance per set of zones.
 
 [#database-authentication]
 == Database selection, authentication and reuse
@@ -226,7 +318,7 @@ With no DB options, the application uses an isolated in-memory SurrealDB. No ext
 
 Any supplied endpoint, username, password, namespace, database name *or auth type* changes the implicit internal default to external. This is based on presence, not whether the combination is complete. Consequently `--db-auth-type root` alone selects the external path and is rejected for missing credentials; it is not ignored in memory mode. Explicit `--db-type internal --db-auth-type root` conflicts, just like explicit internal plus an endpoint or namespace.
 
-External storage requires an endpoint and username/password; there is no inferred server endpoint. The external client supports SurrealDB 2.x over `ws://` or `wss://`. Supply a complete connection configuration rather than expecting a scoped name or auth type to manufacture credentials. Authentication scope is inferred from *explicitly supplied* names before the data-selection defaults are applied:
+External storage requires an endpoint and username/password; there is no inferred server endpoint. The external client needs a SurrealDB server 3.3 or later, over `ws://` or `wss://`. `wss://` verifies the server against the Mozilla roots built into the binary, so it needs no system trust store and works in a minimal container; for a private CA or a self-signed certificate use the database transport options (<<database-transport>>). `ws://` sends the database password unencrypted and prints a warning at startup. Startup refuses an older server with `the database server runs SurrealDB 3.0.0; this application needs SurrealDB 3.3 or later`: a 3.0 server cannot save a snapshot twice, because inside one transaction it refuses to recreate a record that was just deleted. A database kept by a SurrealDB 2 server needs SurrealDB's own upgrade path or a fresh database. Supply a complete connection configuration rather than expecting a scoped name or auth type to manufacture credentials. Authentication scope is inferred from *explicitly supplied* names before the data-selection defaults are applied:
 
 [cols="2,2,3",options="header"]
 |===
@@ -243,61 +335,93 @@ Login scope and selected data location are separate. A root user can sign in at 
 
 === Connection examples
 
-The following are DB option fragments to add to an otherwise configured `rosddns` command; all passwords are placeholders. They describe scope selection, not a claim that a server user already exists.
+The following are DB option fragments to add to an otherwise configured `rosddns` command. The password comes from the environment in every case (`export DATABASE_PASSWORD=REPLACE_WITH_DB_PASSWORD`). They describe scope selection, not a claim that a server user already exists.
 
 [source,shell]
 ----
 # Inferred root login; selected location ddns/ddns
 --db-endpoint wss://surreal.example.invalid:8000 \
---db-user root-reader --db-password REPLACE_WITH_DB_PASSWORD
+--db-user root-reader
 
 # Inferred namespace login; selected location operations/ddns
 --db-endpoint wss://surreal.example.invalid:8000 \
---db-user namespace-reader --db-password REPLACE_WITH_DB_PASSWORD \
+--db-user namespace-reader \
 --db-namespace operations
 
 # Inferred database login; selected location operations/account-a
 --db-endpoint wss://surreal.example.invalid:8000 \
---db-user database-reader --db-password REPLACE_WITH_DB_PASSWORD \
+--db-user database-reader \
 --db-namespace operations --database account-a
 
 # Explicit root login while selecting operations/account-a
 --db-type external --db-auth-type root \
 --db-endpoint wss://surreal.example.invalid:8000 \
---db-user root-reader --db-password REPLACE_WITH_DB_PASSWORD \
+--db-user root-reader \
 --db-namespace operations --database account-a
 ----
 
 Rejected examples include `--db-type internal --db-namespace operations`, `--db-type internal --db-auth-type root`, auth type alone without connection credentials, `--db-auth-type namespace` without an explicit namespace, and `--db-auth-type database --db-namespace operations` without an explicit database name. Supplying credentials but omitting the endpoint still cannot establish an external connection. Environment DB settings participate in the same rules after ordinary CLI overrides, so inspect inherited service environment when an explicit-internal command unexpectedly conflicts.
 
-The exact contracts are link:generated/routeros_ddns/configuration/fn.parse_db_config.html[`configuration::parse_db_config`], link:generated/routeros_ddns/db/enum.DBAuthType.html#method.from_raw[`DBAuthType::from_raw`], and link:generated/routeros_ddns/db/fn.from_config.html[`db::from_config`].
+The exact contracts are link:generated/rosddns_config/configuration/fn.parse_db_config.html[`configuration::parse_db_config`], link:generated/rosddns_config/configuration/fn.database_options.html[`configuration::database_options`], which builds the typed link:generated/routeros_ddns/db/enum.DatabaseOptions.html[`DatabaseOptions`], and link:generated/routeros_ddns/db/fn.open.html[`db::open`].
 
 === Schema ownership and durable state
 
-A fresh application database is initialized with the schema. A recognized compatible database is reopened and reused without rebuilding it. An incompatible schema, or an unrecognized populated database, is refused before schema/data modification: there is no automatic migration, reset or overwrite. Authentication success alone does not authorize treating arbitrary existing tables as this application's database.
+A fresh application database is initialized with the schema. A recognized compatible database is reopened and reused without rebuilding it. An incompatible schema, or an unrecognized populated database, is refused before schema/data modification: there is no automatic repair, reset or overwrite. A database at an older schema version is migrated only with your consent; see <<database-migrations>>. Authentication success alone does not authorize treating arbitrary existing tables as this application's database.
 
-Use a dedicated database for one provider/account combination and one running writer. Concurrent writers are unsupported; atomic snapshot persistence does not provide multi-process ownership or conflict resolution. Provider metadata and credential continuity further guard against accidentally reusing one account's state with another account's credentials, but they do not infer account identity from a token. Choose separate data locations for genuinely separate accounts. See link:generated/routeros_ddns/db/index.html[the existing detailed storage documentation] and xref:architecture.adoc#storage[storage startup and snapshot persistence].
+Use a dedicated database for one provider/account combination and one running writer. Concurrent writers are unsupported; atomic snapshot persistence does not provide multi-process ownership or conflict resolution. The provider check refuses a database that belongs to another provider, but it does not infer account identity from a token. Choose separate data locations for genuinely separate accounts. See link:generated/routeros_ddns/db/index.html[the existing detailed storage documentation] and xref:architecture.adoc#storage[storage startup and snapshot persistence].
 
-[#credential-continuity]
-== Credential continuity and `--force-credentials`
+[#database-migrations]
+=== Database schema migrations
 
-Before provider observations, startup checks stored provider name, authentication method and SHA-256 credential fingerprints. Raw secrets are not stored in credential metadata. The effective credentials after environment/CLI merging are fingerprinted; ordering and normalized zone spelling do not make a new credential. Memory storage loses this metadata on restart; external storage retains it.
+The database stores the version of its schema, the layout of its tables. Each release of the application reads and writes one schema version. When you keep an external database across an upgrade, the new release can find a database at an older version. The application then needs a *migration*: a set of steps that rewrites the tables and rows into the new layout.
 
-[cols="2,4",options="header"]
+A migration runs only when you ask for it, and only towards the version you name. Give consent with `--migrate-db=<version>` or `MIGRATE_DB=<version>`, for example `MIGRATE_DB=2`. The CLI option takes priority over the environment variable. The value must be the application's schema version, a plain number.
+
+==== Why consent names a version
+
+Consent is not a `true`/`false` switch, because a switch stays valid for every later upgrade. Two examples:
+
+* A container restarts with the same environment. With a switch such as `MIGRATE_DB=true`, a later image would migrate the database again at the next restart, and nobody would have decided it.
+* A continuous deployment ships a newer image. With a switch left in the deployment, the new image would migrate the database as soon as it starts.
+
+A value that names one version authorizes exactly one migration target. `MIGRATE_DB=2` left in a container's configuration authorizes the migration to version 2 and nothing else: a later release with version 3 refuses to start until you change the value to `3`.
+
+==== What happens at startup
+
+[cols="2,2,4",options="header"]
 |===
-|Credential change |Outcome
-|Same provider, method and known fingerprints |Accept and reuse current stored state.
-|New token zone |Accept without force; record its fingerprint.
-|Removed token zone |Accept without force; retain its known fingerprint, and never delete provider records because of credential removal.
-|Different token for a known zone; different global key/email; changed authentication method |Refuse until `--force-credentials` confirms continuity with this database.
-|Different provider |Refuse even with force; use another application database.
+|Database version |Consent |Result
+|None (empty database) |Any |The application creates its schema.
+|Same as the application |Any, or none |The database opens normally. Consent that is still set has no effect, so a container that restarts with `MIGRATE_DB=2` after the migration starts normally.
+|Older |None |Startup fails and the database is not modified. The message names both versions and the option, for example: `the database uses schema version 1 and this application uses version 2; the database was not modified. To migrate, back up an external database, then restart with --migrate-db=2 or MIGRATE_DB=2. Run `rosddns preview` first to see the migrated state without changing the database.`
+|Older |Another version, for example `MIGRATE_DB=3` |Startup fails in the same way, and the message adds `the migration consent names version 3, not 2`. The database is not modified.
+|Older |The application's version |The application runs every step from the stored version to its own in one transaction, sets the new version in the same transaction, checks the result, then starts normally. The log shows `Migrated the database from schema version 1 to 2.`
+|Newer |Any, or none |Startup fails and the database is not modified. Downgrades are not supported; use a release that supports the stored version.
 |===
 
-For example: zone `example.com` initially uses token A, is removed from configuration, then is re-added with token B. Its earlier fingerprint was retained, so re-addition with B still requires confirmation. Removing the zone is not a way to erase the credential gate. Adding a new zone without force also does not prove that it belongs to the same account: that remains the operator's responsibility.
+A database that matches no known version exactly, for example one with an edited field or an extra table, is refused as before, with or without consent. It is never repaired or reset.
 
-Use `--force-credentials` only after checking that replacement credentials belong with the stored provider/account state. Force updates credential metadata while keeping declarations, desired state and observations; it is not a reset, a provider-write permission, a schema bypass or a guarantee that new credentials have adequate access. It cannot fix missing credentials, invalid client configuration or an incompatible database. See link:generated/routeros_ddns/ddns/state/struct.CredentialMetadata.html[`CredentialMetadata`], link:generated/routeros_ddns/db/struct.SurrealStore.html#method.check_credentials[`SurrealStore::check_credentials`], and xref:architecture.adoc#startup[startup ordering].
+==== Preview a migration first
 
-In <<preview>>, force changes only the temporary copy. The configured persistent database remains unchanged.
+<<preview>> reads an older database into its separate in-memory copy and migrates that copy without consent. The output states it, for example `Preview: the copy of the database was migrated from schema version 1 to 2; the persistent database is unchanged.` The reports that follow show the migrated state. The configured database is not modified.
+
+[source,bash]
+----
+rosddns preview
+----
+
+==== Failures and backups
+
+The steps and the new version run in one transaction. Before it commits, the application reads the migrated definitions inside the same transaction and checks them with the same full definition check as a new database. If any step fails, for example because a stored row cannot be converted, or the definitions do not match, the transaction is cancelled and the database stays at its old version, unchanged. Startup then fails with `migrating the database from schema version 1 to 2 failed and was cancelled; the database is unchanged at version 1`, followed by the cause.
+
+Downgrades are not possible: an older release refuses a migrated database. *Back up an external database before you migrate it*, for example with `surreal export`, so that you can return to the old release.
+
+[#credential-changes]
+== Credential changes and provider changes
+
+Credential changes need no confirmation and keep the stored state. This includes token rotation, another person's token, added or removed zones and a changed authentication method. The provider decides access on every call, so a credential without access makes the provider read fail and blocks the affected records. The application stores no secret and no hash of a secret: the database keeps only the provider name. Hashes written by older runs disappear with the migration to schema version 2 (<<database-migrations>>).
+
+The database records the provider name on first use and refuses a different provider. A provider change needs a new database, because stored provider settings have meaning only for the provider that wrote them. The refusal happens before any provider request. In <<preview>>, the same provider check applies to the temporary copy. Running two instances with separate databases on the same zones is not supported. See link:generated/routeros_ddns/ddns/state/struct.ProviderMetadata.html[`ProviderMetadata`], link:generated/routeros_ddns/db/struct.SurrealStore.html#method.check_provider[`SurrealStore::check_provider`], and xref:architecture.adoc#startup[startup ordering].
 
 [#reports]
 == Reading reconciliation reports
@@ -307,8 +431,8 @@ The first accepted cycle prints a full report. At debug or trace logging, every 
 [cols="2,4",options="header"]
 |===
 |Result |Meaning
-|`create (proposed, unapplied)` |A successful current provider read returned no matching A record, and a usable desired address exists. The report shows requested settings and separate provider create defaults.
-|`update (proposed, unapplied)` |Exactly one observed A record differs from requested fields. Observed and requested values are shown per changed field. An unapplied update remains an update on later cycles.
+|`create (proposed, unapplied)` |A successful current provider read returned no matching A record, and a usable desired address exists. The `Proposed change` line shows the record that would be created: requested settings, and values taken from the provider labelled `(provider default)`. A cleared setting is left out of a new record.
+|`update (proposed, unapplied)` |Exactly one observed A record differs from requested fields. The `Proposed change` line names the provider record and shows only the changed fields, for example `update zone-1/record-7: address "192.0.2.1" -> "192.0.2.10", comment removed`. A cleared setting is shown as `removed`. An unapplied update remains an update on later cycles.
 |`unchanged (matches requested state)` |Exactly one observed record matches the address and every explicitly requested provider field. It need not match unspecified fields.
 |`blocked` |The desired record cannot safely be compared now: unavailable address, stale dependent annotations, failed/no successful provider observation, or ambiguous matching A records. Last successful observations may be retained but are marked stale and are not treated as current proof.
 |`left unmanaged` |No current declaration requires a previously managed name. The provider record is left untouched; deletion evaluation and execution do not occur.
@@ -316,7 +440,9 @@ The first accepted cycle prints a full report. At debug or trace logging, every 
 
 The address is always compared when a usable desired address exists. TTL, proxied and comment are compared only when supplied by some declaration after merging. Omitted fields on an existing record preserve the observed provider value conceptually; they do not request resetting it to a default. An absent/null provider comment and an empty provider comment both satisfy an explicitly empty requested comment. NoDelete is displayed as application policy and is not a provider-field difference.
 
-For a proposed create, Cloudflare's displayed TTL default is `1` (automatic), proxying defaults to false, and there is no comment default. These are reported as *provider create defaults, not requested settings*: they are not inserted into the declarations or desired record. Since no request is sent, the report is not evidence that Cloudflare accepted the proposed TTL or created the record.
+The `Proposed change` line is printed from the exact write that a later version will send to the provider (`Change::Create` or `Change::Update`, see link:generated/routeros_ddns/ddns/struct.RecordReport.html#method.change[`RecordReport::change`]). This version only prints it; nothing is sent, and deletions are not evaluated.
+
+For a proposed create, the report lists every value the new record would take from the provider instead of from a declaration, each labelled `(provider default)`, for example `ttl: 1 (provider default)` and `proxied: false (provider default)` for Cloudflare. Cloudflare has no comment default, so none is shown. These defaults are not requested settings: they are not inserted into the declarations or desired record. Since no request is sent, the report is not evidence that Cloudflare accepted the proposed TTL or created the record.
 
 Change selection compares semantic record reports, not just the action label: declarations, desired values/provenance, observations and stale/error state, differences, defaults and reasons can all change output. Changed warnings are printed even without changed records; warning clearance is reported explicitly. Stable repeated validation errors are suppressed outside debug, but recovery from an invalid cycle forces a full accepted report even if the last valid record results were identical. Reports describe current state, not retained audit history.
 
@@ -340,23 +466,23 @@ Consider an external database containing yesterday's annotation `@ddns(old.examp
 
 A read failure is not an empty snapshot. Similarly, an address read failure retains its last successful observation for explanation but blocks current desired addresses; stale numerical addresses are not fallback targets. A provider failure retains its previous observed records as stale and blocks comparison until a successful read. A successfully read disabled/missing interface retains its declaration and blocks the mapping without terminating polling. These distinctions keep temporary outages from becoming destructive configuration edits or misleading creates.
 
-A live validation error is different: the entire invalid cycle is refused and the previously accepted snapshot is not partially replaced. Loop mode retries after the normal sleep and prints recovery. Storage failures are fatal rather than another recoverable read warning. Restart is not a continuation of a previous process's annotation baseline, even though durable observations remain available for context.
+An invalid declaration or a credential problem blocks only its records and is reported every cycle (<<strict-mode>>). Only a few conditions refuse a whole cycle (an invalid address read, a request budget exceeded); then the previously accepted snapshot is not partially replaced, and loop mode retries after the normal sleep and prints recovery. Storage failures are fatal rather than another recoverable read warning. Restart is not a continuation of a previous process's annotation baseline, even though durable observations remain available for context.
 
-Current HTTP calls have no dedicated rate limiter, bounded retry/backoff policy, or special handling of HTTP 429/`Retry-After`. A failed provider read is recorded as failure; a later polling refresh makes another attempt. This ordinary poll recovery is not an implemented provider retry subsystem, and frequent read-only polling can still consume API limits. See link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`], link:generated/routeros_ddns/ddns/state/struct.Observation.html[`Observation`], and xref:architecture.adoc#observation-lifecycle[the lifecycle contract].
+A provider read that still fails after the client's own bounded retries (<<provider-request-limits>>) is recorded as a failure; a later polling refresh makes another attempt. Frequent read-only polling consumes API requests: each cycle reads every declared name. See link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`], link:generated/routeros_ddns/ddns/state/struct.Observation.html[`Observation`], and xref:architecture.adoc#observation-lifecycle[the lifecycle contract].
 
 [#dump-config]
 == Inspecting configuration with `dump-config`
 
 [source,shell]
 ----
-cargo run --package routeros_ddns --bin rosddns -- <options> dump-config
-cargo run --package routeros_ddns --bin rosddns -- <options> dump-config --path config.json
+cargo run --package rosddns --bin rosddns -- <options> dump-config
+cargo run --package rosddns --bin rosddns -- <options> dump-config --path config.json
 # -o is the short form of --path
 ----
 
-The command emits pretty JSON to stdout or the selected file. It runs ordinary configuration/declaration parsing, provider credential parsing and the RouterOS transport compatibility check, so those errors can still stop it. It then exits *before* loading a RouterOS CA file, database inference/validation and connection, client construction, the credential-continuity gate, controller construction, or RouterOS annotation/address and provider reads. Consequently it is not a dry-run reconciliation, does not show merged annotation desired state, and is not proof that normal startup will succeed. An implicit database type may still appear as `internal-default`, and a conflicting explicit-internal/external-option combination can be dumped even though normal startup rejects it.
+The command emits pretty JSON to stdout or the selected file. It runs ordinary configuration/declaration parsing, provider credential parsing, the RouterOS transport compatibility check and the provider plain-HTTP check, so those errors can still stop it. It then exits *before* loading a RouterOS CA file, database inference/validation and connection, client construction, the provider check, controller construction, or RouterOS annotation/address and provider reads. Consequently it is not a dry-run reconciliation, does not show merged annotation desired state, and is not proof that normal startup will succeed. An implicit database type may still appear as `internal-default`, and a conflicting explicit-internal/external-option combination can be dumped even though normal startup rejects it.
 
-Redaction replaces password/token/secret/key fields and the provider `zones` credential map with `[REDACTED]`. Parsed endpoint URLs have userinfo, query and fragment removed. This protects the recognized configuration representation, not arbitrary prose, shell history, malformed endpoint strings that cannot be parsed as URLs, or secrets embedded in other non-secret fields such as paths/usernames. Review a dump before sharing it. A written dump is an inspection artifact, not a supported configuration-file input. See link:generated/routeros_ddns/configuration/cli/enum.Cmd.html[`Cmd::DumpConfig`] and xref:architecture.adoc#startup[the early-exit startup boundary].
+Redaction replaces password/token/secret/key fields and the provider `zones` credential map with `[REDACTED]`. Parsed endpoint URLs have userinfo, query and fragment removed. This protects the recognized configuration representation, not arbitrary prose, shell history, malformed endpoint strings that cannot be parsed as URLs, or secrets embedded in other non-secret fields such as paths/usernames. Review a dump before sharing it. A written dump is an inspection artifact, not a supported configuration-file input. See link:generated/rosddns_config/configuration/cli/enum.Cmd.html[`Cmd::DumpConfig`] and xref:architecture.adoc#startup[the early-exit startup boundary].
 
 [#transport-security]
 == Transport security, endpoints and timeouts
@@ -387,6 +513,8 @@ An empty or whitespace-only `ROUTEROS_CA_CERT` is invalid even if a CLI path wou
 
 Warnings go to stderr once per process startup, including when the log level is `off`. Skipping verification lets an attacker impersonate the router. Plain HTTP also lets a network observer read the username, password and responses. These options affect RouterOS only, never Cloudflare or the external database.
 
+The provider has its own plain-HTTP control, `--allow-provider-http`; see <<provider-connections>>. The two controls are independent. `--allow-ros-http` never permits HTTP to the provider, and `--allow-provider-http` never permits HTTP to RouterOS. If both endpoints use `http://`, supply both options.
+
 === Trusting a private CA
 
 Obtain the CA certificate through a trusted channel and save it as a PEM file. Supply the *public certificate*, not the CA's private key. For example:
@@ -404,11 +532,107 @@ When replacing the router's certificate, retain the correct hostname/IP names an
 
 If TLS fails, check the endpoint name, certificate names, validity dates, system clock and issuing CA. Do not solve a hostname mismatch by adding an unrelated CA. `--skip-ros-tls-verify` is an explicit insecure exception, not automatic recovery. Read-time TLS failures use the normal polling failure path: cached observations remain stale, old addresses are not reused as current targets, and a later poll can recover. This differs from an invalid flag combination or CA file, which stops startup.
 
+[#provider-connections]
 === Provider and database connections
 
-Cloudflare defaults to `https://api.cloudflare.com/client/v4/`. `--dns-endpoint`/`DNS_ENDPOINT` overrides that HTTP(S) base URL, chiefly for controlled fixtures. It must have a host and no embedded username/password, query or fragment; a base path is allowed. The client appends a slash and resolves `zones` under that base. It disables redirects and uses normal certificate verification. An HTTP override is still accepted and forfeits encryption for provider credentials; never point an override at an untrusted service. Provider-specific transport permission flags are separate planned work and are not implemented by RD-18.
+Cloudflare defaults to `https://api.cloudflare.com/client/v4/`. `--dns-endpoint`/`DNS_ENDPOINT` overrides that HTTP(S) base URL, chiefly for controlled fixtures. It must have a host and no embedded username/password, query or fragment; a base path is allowed. The client appends a slash and resolves `zones` under that base. It disables redirects. Never point an override at an untrusted service.
 
-Both HTTP clients have a 30-second request timeout. This is not a 30-second whole-cycle deadline: multiple record/page requests and storage operations can extend a cycle. There is no timeout CLI option and no custom HTTP retry/backoff. External DB transport is separately selected with `ws://`/`wss://`. Read-only provider behavior limits mutations, not credential disclosure or query-volume risks. See link:generated/routeros_ddns/routeros/enum.ROSTransport.html[`ROSTransport`], link:generated/routeros_ddns/routeros/client/struct.ROSClient.html#method.new[`ROSClient::new`], and <<limitations>>.
+The provider connection follows the same transport matrix as RouterOS, with its own, independent options:
+
+[cols="1,2,3",options="header"]
+|===
+|Endpoint |Options |Result
+|`https://` (or omitted) |none |Normal certificate and hostname verification.
+|`https://` |`--provider-ca-cert PATH` / `PROVIDER_CA_CERT` |The PEM CA is added to the normal roots; hostname checks stay. For a local provider with a private CA.
+|`https://` |`--skip-provider-tls-verify` / `PROVIDER_SKIP_TLS_VERIFY` |Encrypted, but anyone on the path can impersonate the provider; one warning at startup.
+|`http://` |`--allow-provider-http` / `ALLOW_PROVIDER_HTTP` |No encryption; one warning at startup.
+|===
+
+Every other combination stops startup with a non-zero exit status in both strict and non-strict mode, before any provider request. That includes `--allow-provider-http` with an HTTPS or omitted endpoint, a TLS option with an `http://` endpoint, and the CA option together with skipped verification.
+
+An `http://` provider endpoint sends the provider credentials without encryption, so it requires `--allow-provider-http`/`ALLOW_PROVIDER_HTTP`. Without that permission, startup stops with a non-zero exit status before any provider request, in both strict and non-strict mode. The error names the `http://` scheme and the option; it does not repeat the endpoint or any credential. With the permission, the application prints one warning to stderr at startup, including when the log level is `off`; polling does not repeat it. The check runs after CLI/environment merging: a bare flag means true, and `--allow-provider-http=false` overrides `ALLOW_PROVIDER_HTTP=true`. With an HTTPS endpoint the permission is an error.
+
+Both HTTP clients have a 30-second request timeout. This is not a 30-second whole-cycle deadline: multiple record/page requests and storage operations can extend a cycle. There is no timeout CLI option. The DNS provider client retries temporary failures and honours HTTP 429 (<<provider-request-limits>>); the RouterOS client does not retry. The database connection has its own options (<<database-transport>>). Read-only provider behavior limits mutations, not credential disclosure or query-volume risks. See link:generated/routeros_ddns/transport/enum.TransportPolicy.html[`TransportPolicy`], link:generated/routeros_ddns/routeros/client/struct.ROSClient.html#method.new[`ROSClient::new`], and <<limitations>>.
+
+[#database-transport]
+=== Database connection
+
+An external SurrealDB database follows the same rules with its own options. The endpoint scheme selects the row: `wss://` is the encrypted connection, like `https://`, and `ws://` is the plain one, like `http://`.
+
+[cols="1,2,3",options="header"]
+|===
+|Endpoint |Options |Result
+|`wss://` |none |Certificate and hostname verification against the Mozilla roots built into the binary.
+|`wss://` |`--db-ca-cert PATH` / `DATABASE_CA_CERT` |The PEM CA is added to the built-in roots; hostname checks stay. For a database server with a private CA.
+|`wss://` |`--skip-db-tls-verify` / `DATABASE_SKIP_TLS_VERIFY` |Encrypted, but anyone on the path can impersonate the database and read its password; one warning at startup.
+|`ws://` |none needed |No encryption: the database password and the stored state travel in clear text. One warning at startup.
+|===
+
+Every other combination stops startup before any connection: a CA option or skipped verification with a `ws://` endpoint, the CA option together with skipped verification, an empty CA path, and an endpoint that is not `ws://` or `wss://`. Like the other database options, either TLS option selects external storage when `--db-type` is omitted, and conflicts with an explicit `--db-type internal`. A CA file that cannot be read, or holds no PEM certificate, stops startup before the connection.
+
+[WARNING]
+====
+Unlike RouterOS and the provider, plain `ws://` needs no permission option: existing deployments keep working, and the only notice is this warning on stderr, printed at startup even when the log level is `off`:
+
+----
+WARNING: The database uses plain ws://. The database password and the stored state are sent without TLS encryption; use wss://.
+----
+
+Use `ws://` only to a database on the same host or a trusted network. The owner decided this on 2026-10-23 (RD-72), to be revisited when the application leaves the refactoring phase.
+====
+
+The database trusts the built-in Mozilla roots, while the HTTP clients of RouterOS and the provider use the operating system's roots. A later release applies one rule to every connection: the bundle named by `SSL_CERT_FILE` when set, otherwise the built-in roots. See link:generated/routeros_ddns/db/struct.ExternalDatabase.html[`ExternalDatabase`] and link:generated/routeros_ddns/transport/enum.TransportPolicy.html#method.rustls_config[`TransportPolicy::rustls_config`].
+
+[#provider-request-limits]
+=== Provider request limits, HTTP 429 and retries
+
+Cloudflare limits its API to 1,200 requests per 5 minutes per user account or token, and to 200 requests per second per client IP address (https://developers.cloudflare.com/fundamentals/api/reference/limits/[Cloudflare API limits]). The Cloudflare client enforces both limits on its own requests before it sends them:
+
+* Every request waits until it fits *every* limit in *any* sliding window. The count is exact: at most 1,200 of our requests fall in any 5-minute interval and at most 200 in any second, never the "about twice the limit" that a token bucket allows. A limit only *delays* requests; it never fails them, so a burst such as a WAN address change that touches every record takes longer and completes.
+* An HTTP 429 (too many requests) is always honoured. A `Retry-After: N` response holds back *every* request of the client for `N` seconds; this also holds when the limiter is off.
+* A temporary failure is retried at most 3 times in total, waiting 1 second and then 2 seconds when Cloudflare gives no `Retry-After`. HTTP 429 is always retried, because Cloudflare did not process the request. A timeout, a connection failure or a 5xx is retried only for a request that is safe to repeat (reads, `PATCH`, `DELETE`); a create or a batch (`POST`) may already have been applied, so it is not repeated. After the last attempt the read or write fails as a temporary error, and the next poll tries again.
+
+[WARNING]
+====
+*Our count covers only the requests of this application.* Cloudflare counts every request made with the same account, from every tool. If other tools (another DDNS client, Terraform, scripts) use the same account or token, this application can stay within the limit and still receive HTTP 429. When that happens and our own count cannot explain it, the application logs:
+
+----
+Cloudflare returned HTTP 429 (too many requests), but this application sent only 812 of the 1200 requests allowed in the last 5 minutes. Cloudflare counts every request made by the same user account. Another client may be using the Cloudflare API with this account, or Cloudflare may have lowered its limit. Lower the limit with `--provider-rate-limit`, for example `600/5m`.
+----
+
+The numbers are real. Our count includes requests sent up to one request timeout (30 seconds) before the window, because they can still reach Cloudflare inside it. When you run other tools against the same account, give this application a lower share of the limit with `--provider-rate-limit`, for example `--provider-rate-limit 600/5m --provider-rate-limit 200/1s`.
+====
+
+==== Changing the limits
+
+`--provider-rate-limit REQUESTS/DURATION` replaces *all* the limits the provider declares. Repeat it for several limits; in the environment, separate them with commas. `DURATION` is a positive integer with `ms`, `s`, `m` or `h`. The command-line value wins over the environment.
+
+[source,shell]
+----
+# Leave half of Cloudflare's per-account limit to other tools:
+rosddns --provider-rate-limit 600/5m --provider-rate-limit 200/1s ...
+export PROVIDER_RATE_LIMIT=600/5m,200/1s
+
+# Cloudflare raised its limit before this application was updated:
+export PROVIDER_RATE_LIMIT=2400/5m,200/1s
+
+# No limiter (HTTP 429 and Retry-After are still honoured):
+export PROVIDER_RATE_LIMIT=off
+----
+
+A malformed value, such as `0/5m`, `10/0s`, `10/5x` or `off` combined with a limit, is a configuration error. Use `off` only when something else limits the requests; Cloudflare still answers HTTP 429 when its own limit is reached.
+
+==== Startup check of the periodic reads
+
+Each polling cycle reads every declared name (5-second interval). At startup, and again whenever the declarations change, the application estimates the requests one read costs, with the provider's own accounting (for Cloudflare: one request per name plus the zone lookups), and compares the rate with every limit. If the reads alone would exceed a limit, every window would be throttled and the application would never keep up, so startup fails in strict and non-strict mode. The message states the shortest interval at which the reads fit, for example:
+
+----
+The periodic provider reads exceed the request budget: one read of 120 records from provider cloudflare costs 122 requests; reading every 5s needs about 7320 requests per 5m, above its limit of 1200 per 5m. The reads fit only when they run at most once every 30500ms. Declare fewer records, or raise the provider's request limit if the provider really allows more
+----
+
+There is no option to accept such a configuration: declare fewer records, or set the real limit with `--provider-rate-limit` if the provider allows more. A burst of writes, for example after a WAN address change, is not checked: the limiter only delays it. When an annotation change makes a running cycle exceed the budget, that whole cycle is refused, unlike an invalid declaration, which blocks only its own record; polling continues with the last accepted state.
+
+See link:generated/routeros_ddns_providers/cloudflare/struct.CloudFlareClient.html#method.with_request_limits[`CloudFlareClient::with_request_limits`] and link:generated/routeros_ddns/provider/trait.Provider.html#method.request_budget[`Provider::request_budget`].
 
 [#environment-reference]
 == Environment reference
@@ -418,32 +642,39 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 [cols="2,3,3",options="header"]
 |===
 |Variable |Meaning / format |Default or important rule
+|`ROSDDNS_CONFIG` |Path to the TOML configuration file |Unset: no file is read. `--config` wins. See <<configuration-file>>.
 |`INTERFACE_MAPPING` |Comma-separated mapping specifications |No declarations; separate lowest-priority source.
 |`ROUTEROS_ENDPOINT` |RouterOS server base URL |Required for a normal run; no default.
 |`ROUTEROS_USER` |Basic-auth username |`admin`.
-|`ROUTEROS_PASSWORD` |Basic-auth password |Empty string.
+|`ROUTEROS_PASSWORD` |Basic-auth password |Empty string. Never from the command line; also `password`/`password_file` in the file.
 |`ROUTEROS_ALLOW_HTTP` |Boolean; permit plain HTTP |`false`; only valid with an HTTP endpoint and no TLS options.
 |`ROUTEROS_SKIP_TLS_VERIFY` |Boolean; skip certificate verification |`false`; HTTPS only, incompatible with a CA path.
 |`ROUTEROS_CA_CERT` |Path to additional PEM CA certificates |Unset; HTTPS only, incompatible with either insecure option.
 |`IGNORE_ANNOTATIONS` |Boolean; true disables annotations |`false` (annotations enabled).
 |`DNS_PROVIDER` |Provider name |Supply `cloudflare`; no implicit provider selection.
 |`DNS_ENDPOINT` |Cloudflare HTTP(S) API base URL |Cloudflare v4 URL in <<transport-security>>.
-|`DNS_PROVIDER_GLOBAL_API_KEY_MAPPING` |`EMAIL:API_KEY` |Mutually exclusive with token inputs.
-|`DNS_PROVIDER_API_TOKEN_MAPPING` |Comma-separated `ZONE:TOKEN` |CLI overrides matching zones, not the entire map.
+|`ALLOW_PROVIDER_HTTP` |Boolean; permit plain HTTP to the provider API |`false`; required for, and only valid with, an `http://` provider endpoint. Independent of `ROUTEROS_ALLOW_HTTP`.
+|`PROVIDER_SKIP_TLS_VERIFY` |Boolean; skip provider certificate verification |`false`; HTTPS only; cannot be combined with `PROVIDER_CA_CERT`.
+|`PROVIDER_CA_CERT` |Path to a PEM CA file for the provider |Unset; HTTPS only; added to the normal trust roots.
+|`DNS_PROVIDER_CREDENTIALS` |Provider-defined; Cloudflare: comma-separated `global:EMAIL:KEY` or `token:ZONE:TOKEN` entries |Required here or in the file. Never from the command line; parsed by the selected provider.
 |`LOG_LEVEL` |`off`, `error`, `warn`, `info`, `debug`, `trace` |INFO; debug/trace prints full reports each cycle.
 |`LOOP` |Boolean |`true`; false means one cycle.
-|`STRICT` |Boolean |`true`; controls cross-source overlap.
+|`STRICT` |Boolean |`true`; refuses to start when the first cycle finds a problem you can fix, and rejects cross-source overlap (<<strict-mode>>).
 |`PRIORITY_FALLBACK` |Boolean |`true`; merging still requires strict=false.
 |`DATABASE_TYPE` |`internal` or `external`; compatibility `internal-default` |Implicit internal; external hints change that default. `internal-default` preserves inference, unlike explicit `internal`.
-|`DATABASE_ENDPOINT` |SurrealDB WebSocket URL |Required for external connection; no endpoint default.
+|`DATABASE_ENDPOINT` |SurrealDB WebSocket URL, `wss://` or `ws://` |Required for external connection; no endpoint default. `ws://` prints a warning (<<database-transport>>).
 |`DATABASE_USER` |External login username |Required for external authentication.
-|`DATABASE_PASSWORD` |External login password |Required for external authentication.
+|`DATABASE_PASSWORD` |External login password |Required for external authentication. Never from the command line; also `password`/`password_file` in the file.
 |`DATABASE_NAMESPACE` |Explicit namespace |Login inference uses presence; selection defaults to `ddns`.
 |`DATABASE_NAME` |Explicit database name |Login inference uses presence; selection defaults to `ddns`.
 |`DATABASE_AUTH_TYPE` |`root`, `namespace`, `database` |Infer from explicit names if omitted; supplying it is an external hint.
+|`DATABASE_CA_CERT` |Path to a PEM CA file for the database |Unset; `wss://` only; added to the built-in roots. An external hint (<<database-transport>>).
+|`DATABASE_SKIP_TLS_VERIFY` |Boolean; skip database certificate verification |`false`; `wss://` only; cannot be combined with `DATABASE_CA_CERT`. An external hint.
+|`PROVIDER_RATE_LIMIT` |Comma-separated `REQUESTS/DURATION` limits, or `off` |Unset: the provider's declared limits (Cloudflare `1200/5m,200/1s`). See <<provider-request-limits>>.
+|`MIGRATE_DB` |Schema version number, for example `2` |Unset: an older database is refused. Only the application's version migrates; see <<database-migrations>>.
 |===
 
-There is no `FORCE_CREDENTIALS` environment equivalent: confirmation uses the CLI flag. See link:generated/routeros_ddns/configuration/fn.from_env.html[`configuration::from_env`] for the recognized environment inputs.
+See link:generated/rosddns_config/configuration/fn.from_env.html[`configuration::from_env`] for the recognized environment inputs.
 
 [#cli-reference]
 == Command-line reference and compatibility aliases
@@ -453,47 +684,50 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 [cols="2,3,3",options="header"]
 |===
 |Canonical option |Value / default |Aliases and notes
+|`--config` |Path to the TOML configuration file; unset |Overrides `ROSDDNS_CONFIG`. Works before or after the subcommand. See <<configuration-file>>.
 |`--routeros-endpoint` |Server base URL; no default |`--ros-endpoint`.
 |`--routeros-user` |String; `admin` |`--routeros-username`, `--ros-user`, `--ros-username`.
-|`--routeros-password` |String; empty |`--routeros-pass`, `--ros-pass`, `--ros-password`.
 |`--allow-ros-http` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. HTTP only; see <<routeros-transport-matrix>>.
 |`--skip-ros-tls-verify` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. HTTPS only, no custom CA.
 |`--ros-ca-cert` |PEM certificate path |Adds RouterOS trust roots without disabling hostname checks; HTTPS only.
 |`--ignore-annotations` |Boolean; false |`--no-annotations`; supply an explicit value, e.g. `--ignore-annotations=true`.
 |`--provider` |`cloudflare`; supply explicitly |`-p`, `--dns-provider`.
 |`--dns-endpoint` |HTTP(S) base URL |No compatibility alias.
-|`--global-api-key-credentials` |`EMAIL:API_KEY` |`--global-api-credentials`, `--global-credentials`, `--api-key`.
-|`--api-token-credentials` |Repeatable `ZONE:TOKEN` |`--token-map`; environment map merges by zone.
+|`--allow-provider-http` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. Required for an `http://` provider endpoint; see <<provider-connections>>.
+|`--skip-provider-tls-verify` |Optional boolean; false |Bare flag means true. HTTPS only; see <<provider-connections>>.
+|`--provider-ca-cert` |Path |PEM CA added to the provider trust roots. HTTPS only.
+|`--provider-rate-limit` |Repeatable `REQUESTS/DURATION`, or `off`; unset |Replaces the provider's declared limits. See <<provider-request-limits>>.
 |`--interface-mapping` |Repeatable mapping value |`-m`, `--iface-mapping`, `--mapping`, `--map`.
 |`--strict` |Boolean; true |Optional value; bare flag means true. Use `--strict=false` to disable.
 |`--priority-fallback` |Boolean; true |Optional value; bare flag means true.
-|`--force-credentials` |Presence flag; false |No value and no environment equivalent; confirms continuity, not provider mutation.
 |`--loop` |Boolean; false for preview, true otherwise |Value required; `--loop=false` runs one cycle. Works before or after the subcommand.
 |`--log-level` |Log level; INFO |`-v`, `--verbosity`; `-v debug`, not a repeatable verbosity counter.
-|`--db-type` |`internal`, `external`; compatibility `internal-default` |`--database-type`; `internal-default` keeps implicit-default external inference rather than asserting internal storage.
+|`--db-type` |`internal`, `external`; compatibility `internal-default` |`--database-type`; `internal-default` keeps implicit-default external inference rather than asserting internal storage; it is accepted but not listed in `--help`.
 |`--db-endpoint` |`ws://` or `wss://` URL |`--database-endpoint`.
 |`--db-user` |String |`--database-user`, `--db-username`, `--database-username`.
-|`--db-password` |String |`--database-passord`, `--db-pass`, `--database-password`.
 |`--db-namespace` |String |`--database-namespace`, `--ns`.
 |`--database` |String |`--db`, `--db-name`, `--database-name`, `--dbname`.
 |`--db-auth-type` |`root`, `namespace`, `database` |`--database-auth-type`, `--database-authentication-type`.
+|`--db-ca-cert` |Path |`--database-ca-cert`. PEM CA added to the built-in roots. `wss://` only.
+|`--skip-db-tls-verify` |Boolean; false |`--skip-database-tls-verify`. Optional value with `=`; bare flag means true. `wss://` only.
+|`--migrate-db` |Schema version number; unset |Use `--migrate-db=2`. Consent to migrate an older database; see <<database-migrations>>.
 |`--help` |Presence flag |`-h`; shows command usage.
 |===
 
-The `dump-config` subcommand accepts `--path PATH` or `-o PATH`; without it JSON goes to stdout. It has no `--output` alias. Put application options before the subcommand, as in <<dump-config>>. See link:generated/routeros_ddns/configuration/cli/struct.CLIConfig.html[`CLIConfig`], link:generated/routeros_ddns/routeros/struct.RouterOSCliConfig.html[`RouterOSCliConfig`], and link:generated/routeros_ddns/db/struct.DBConfig.html[`DBConfig`].
+The `dump-config` subcommand accepts `--path PATH` or `-o PATH`; without it JSON goes to stdout. It has no `--output` alias. Put application options before the subcommand, as in <<dump-config>>. See link:generated/rosddns_config/configuration/cli/struct.CLIConfig.html[`CLIConfig`], link:generated/rosddns_config/configuration/cli/struct.RouterOSCliConfig.html[`RouterOSCliConfig`], and link:generated/rosddns_config/configuration/cli/struct.DBConfig.html[`DBConfig`].
 
 The `preview` subcommand has aliases `dry-run` and `diff`. They have identical behavior and accept `--loop`. See <<preview>> for examples and the database-isolation rules.
 
 [#limitations]
 == Deliberate current limits and deferred work
 
-This phase implements real reads, declaration/desired/observed separation, current-state persistence, credential continuity, and unapplied reporting. It does not implement:
+This phase implements real reads, declaration/desired/observed separation, current-state persistence, the provider check, and unapplied reporting. It does not implement:
 
 * DNS-provider create, update or delete requests, deletion evaluation, pending-deletion queues or scheduling. NoDelete is retained policy data, not active deletion logic.
 * Change-history retention, audit logs, history housekeeping or machine-readable reconciliation output. The configuration JSON dump is not a report API.
-* Provider-owned rate limiting, bounded retries/backoff or special 429 handling. Polling recovery is the current mechanism.
-* Database migration/reset, alternate storage backends, or concurrent writers to one application database.
-* IPv6, multiple addresses per interface, interface failover, or additional DNS providers.
+* Database reset or repair, downgrades to an older schema version, alternate storage backends, or concurrent writers to one application database. Migrations to a newer schema version run only with consent (<<database-migrations>>).
+* IPv6, multiple addresses per interface, interface failover, or built-in DNS providers other than Cloudflare. You can write your own provider with the library: see xref:provider-guide.adoc[the provider guide].
+* Several instances on the same zones (<<zones-and-instances>>).
 * Automatic certificate provisioning or renewal, provider-specific transport permission flags, or any general production-readiness claim.
 
 These are explicit boundaries, not features implied by a stored field, a proposed action, or a ticket's existence. See xref:architecture.adoc#current-scope[current scope] and xref:architecture.adoc#decisions[decision rationale] for how the first-phase implementation fits the longer-term direction.

@@ -63,12 +63,28 @@
               name: type:
               let
                 baseName = baseNameOf name;
-                isInSrc = (builtins.match ".*/src($|/.*)" (toString name)) != null;
+                # tests/ is needed too: the check phase compiles src/main.rs, which
+                # includes tests/support/mod.rs, and the tests read tests/assets/.
+                # examples/ too: routeros_ddns declares its example in Cargo.toml.
+                isInSrc = (builtins.match ".*/(src|tests|examples)($|/.*)" (toString name)) != null;
+                # Keep crates/ and each crates/<package>/ so the filter can reach their files.
+                isPackageDir =
+                  type == "directory" && (builtins.match ".*/crates(/[^/]+)?" (toString name)) != null;
               in
-              (isInSrc || baseName == "Cargo.toml" || baseName == "Cargo.lock");
+              (isInSrc || isPackageDir || baseName == "Cargo.toml" || baseName == "Cargo.lock");
           };
+          # The root manifest is a virtual workspace without a [package] table,
+          # so the name and version come from the application package.
           releaseBuildArgs = {
             inherit src;
+            inherit (craneLib.crateNameFromCargoToml { cargoToml = ./crates/rosddns/Cargo.toml; })
+              pname
+              version
+              ;
+            cargoExtraArgs = "--locked --package rosddns";
+            # The build sandbox has no system trust store; reqwest's rustls client
+            # fails to build without one, so the check phase gets the nixpkgs bundle.
+            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
           };
           releaseCargoArtifacts = craneLib.buildDepsOnly releaseBuildArgs;
           releasePackage = craneLib.buildPackage (releaseBuildArgs // { inherit releaseCargoArtifacts; });
@@ -111,7 +127,10 @@
                 bacon
                 just
                 pre-commit
-                surrealdb
+                # No `surrealdb` here: nixpkgs ships server 3.0.0, which the
+                # application refuses (it needs 3.3 or later, see
+                # routeros_ddns::db::MINIMUM_SERVER_VERSION). Tests use the embedded
+                # engine; a server comes from the docker-compose.yml fixture.
                 mermaid-cli
                 asciidoctor
 
@@ -123,6 +142,7 @@
                 cargo-criterion
                 cargo-sort
                 cargo-deny
+                cargo-hack
 
                 nodejs # IDEs and Agents
                 python313 # IDEs and Agents

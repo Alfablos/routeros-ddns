@@ -1,0 +1,234 @@
+//! RouterOS REST reads adapted to declarations and IPv4 availability snapshots.
+//!
+//! An annotation syntax error is invalid input and a failed read is a read
+//! failure; in both cases the controller keeps the last accepted annotations as
+//! stale and blocks only their records.
+//! A successful snapshot can still mark individual interfaces unavailable.
+//! See [polling recovery](../../../../operator-guide.html#polling-recovery) and
+//! [transport security](../../../../operator-guide.html#transport-security).
+
+use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH};
+use crate::ddns::state::RouterSnapshot;
+use crate::ddns::{Interface, RouterReadError, RouterReader, Subdomain};
+use crate::routeros::Error;
+use crate::routeros::address::ROSIpAddress;
+use crate::routeros::auth::ROSAuth;
+use crate::routeros::interface::ROSInterface;
+use crate::transport::{TransportError, TransportPolicy};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::{Client as HttpClient, Method};
+use serde::de::DeserializeOwned;
+use std::collections::{BTreeMap, HashMap};
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
+/// A read-only RouterOS REST client; all requests use GET.
+///
+/// HTTPS verifies server identity by default. The caller must explicitly select
+/// unverified TLS or plain HTTP; neither is an automatic fallback.
+#[derive(Debug)]
+pub struct ROSClient {
+  endpoint: String,
+  client: HttpClient,
+}
+
+impl ROSClient {
+  /// Builds Basic authentication with a sensitive header and a 30-second timeout.
+  ///
+  /// Validates the endpoint/transport pair and loads any additional PEM CA roots
+  /// before requests. Additional roots preserve normal trust and hostname checks.
+  /// Invalid settings or unreadable/malformed CA files are construction errors.
+  /// HTTPS-only remains enforced on redirects, including in unverified mode.
+  /// Runtime TLS failures follow the normal recoverable read-error path.
+  /// Construction does not connect or verify server reachability.
+  pub fn new(ros_auth: ROSAuth, transport: TransportPolicy) -> Result<Self, Error> {
+    let invalid = |error: TransportError| Error::TransportConfig(format!("RouterOS {error}"));
+    let url =
+      url::Url::parse(ros_auth.endpoint()).map_err(|_| invalid(TransportError::InvalidEndpoint))?;
+    transport.validate_endpoint(&url).map_err(invalid)?;
+    let endpoint = ros_auth.endpoint().trim_end_matches('/').to_owned();
+    let credentials =
+      BASE64_STANDARD.encode(format!("{}:{}", ros_auth.username(), ros_auth.password()));
+    let mut auth_header = HeaderValue::from_str(&format!("Basic {credentials}"))
+      .map_err(|error| Error::HTTPClientBuildError(error.to_string()))?;
+    auth_header.set_sensitive(true);
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, auth_header);
+    crate::transport::install_crypto_provider();
+    let builder = HttpClient::builder()
+      .default_headers(headers)
+      .timeout(Duration::from_secs(30));
+    let client = apply_transport(builder, &transport)
+      .map_err(invalid)?
+      .build()
+      .map_err(|error| Error::HTTPClientBuildError(error.to_string()))?;
+    Ok(Self { endpoint, client })
+  }
+
+  /// Reads address rows without selecting a usable address or interpreting availability.
+  pub async fn get_addresses(&self) -> Result<Vec<ROSIpAddress>, Error> {
+    self.get(ROS_API_ADDRESS_PATH).await
+  }
+
+  /// Index by name only after rejecting duplicates, avoiding arbitrary overwrite.
+  async fn get_interfaces(&self) -> Result<HashMap<String, ROSInterface>, Error> {
+    let interfaces: Vec<ROSInterface> = self.get(ROS_API_INTERFACE_PATH).await?;
+    let mut by_name = HashMap::with_capacity(interfaces.len());
+    for interface in interfaces {
+      let name = interface.name().to_owned();
+      if by_name.insert(name.clone(), interface).is_some() {
+        return Err(Error::DuplicateInterfaceNameDetectedError(name));
+      }
+    }
+    Ok(by_name)
+  }
+
+  /// Parses complete interface comments into annotation-source declarations.
+  ///
+  /// Text outside `@ddns(...)` tags is ignored; malformed recognized annotations
+  /// fail rather than silently dropping requested records. This read does not merge
+  /// with CLI/environment declarations or validate provider field capabilities.
+  pub async fn get_annotated_interface_mapping(
+    &self,
+  ) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
+    let mut mapping = HashMap::new();
+    for interface in self.get_interfaces().await?.into_values() {
+      if let Some(declarations) = interface.parse_domains().map_err(Error::ParseError)? {
+        mapping.extend(declarations);
+      }
+    }
+    Ok(mapping)
+  }
+
+  /// Keep the network operation GET-only; status and JSON failures remain errors
+  /// rather than being misrepresented as successful empty snapshots.
+  async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+    let url = format!("{}{path}", self.endpoint);
+    self
+      .client
+      .get(&url)
+      .send()
+      .await
+      .and_then(reqwest::Response::error_for_status)
+      .map_err(|source| Error::HTTPClientError {
+        source,
+        url,
+        method: Method::GET,
+      })?
+      .json()
+      .await
+      .map_err(|source| Error::ROSApiError {
+        source,
+        path: path.to_owned(),
+        method: Method::GET,
+      })
+  }
+}
+
+impl RouterReader for ROSClient {
+  /// Annotation parse errors and duplicate interface names are invalid input;
+  /// transport/status/deserialization errors are recoverable read failures.
+  async fn annotations(&self) -> Result<Vec<Subdomain>, RouterReadError> {
+    self
+      .get_annotated_interface_mapping()
+      .await
+      .map(|mapping| mapping.into_values().flatten().collect())
+      .map_err(|error| match error {
+        Error::ParseError(_) | Error::DuplicateInterfaceNameDetectedError(_) => {
+          RouterReadError::Invalid(error.to_string())
+        }
+        _ => RouterReadError::Read(error.to_string()),
+      })
+  }
+
+  /// Reads interfaces then address rows and constructs a successful availability map.
+  ///
+  /// Missing/disabled interfaces or addresses, invalid IPv4 values and multiple rows
+  /// on one interface are unavailable, not whole-read failures. Multiple rows remain
+  /// ambiguous even if one is disabled; no arbitrary first-address selection occurs.
+  /// Address rows referring to unknown interfaces are ignored. Failure of either
+  /// REST read (including duplicate interface discovery) fails the complete snapshot.
+  async fn addresses(&self) -> Result<RouterSnapshot, RouterReadError> {
+    let interfaces = self
+      .get_interfaces()
+      .await
+      .map_err(|error| RouterReadError::Read(error.to_string()))?;
+    let addresses = self
+      .get_addresses()
+      .await
+      .map_err(|error| RouterReadError::Read(error.to_string()))?;
+    let mut snapshot = RouterSnapshot::default();
+    for (name, interface) in &interfaces {
+      let reason = if interface.enabled() {
+        format!("Interface {name} has no IPv4 address")
+      } else {
+        format!("Interface {name} is disabled")
+      };
+      snapshot.unavailable.insert(name.clone(), reason);
+    }
+    let mut counts = BTreeMap::new();
+    for address in addresses {
+      let name = address.interface();
+      let Some(interface) = interfaces.get(name) else {
+        continue;
+      };
+      let count = counts.entry(name.to_owned()).or_insert(0);
+      *count += 1;
+      if *count > 1 {
+        snapshot.addresses.remove(name);
+        snapshot.unavailable.insert(
+          name.to_owned(),
+          format!("Interface {name} has multiple IPv4 addresses; only one is supported"),
+        );
+      } else if !interface.enabled() {
+        continue;
+      } else if !address.enabled() {
+        snapshot.unavailable.insert(
+          name.to_owned(),
+          format!("The IPv4 address on interface {name} is disabled"),
+        );
+      } else {
+        match address.address().parse::<Ipv4Addr>() {
+          Ok(ip) => {
+            snapshot.addresses.insert(name.to_owned(), ip.to_string());
+            snapshot.unavailable.remove(name);
+          }
+          Err(_) => {
+            snapshot.unavailable.insert(
+              name.to_owned(),
+              format!("Interface {name} has an invalid IPv4 address"),
+            );
+          }
+        }
+      }
+    }
+    Ok(snapshot)
+  }
+}
+
+/// Apply a transport policy to a `reqwest` client builder.
+///
+/// HTTPS-only stays enforced (also on redirects) unless the policy is
+/// [`TransportPolicy::Http`]. An extra CA file is merged into the normal roots, so
+/// hostname checks stay. Kept private on purpose: a public `reqwest` helper would
+/// tie the library's API to `reqwest` versions (RD-43); providers keep their own copy.
+fn apply_transport(
+  builder: reqwest::ClientBuilder,
+  transport: &TransportPolicy,
+) -> Result<reqwest::ClientBuilder, TransportError> {
+  let mut builder = builder.https_only(!matches!(transport, TransportPolicy::Http));
+  if let Some(pem) = transport.ca_pem()? {
+    let certificates =
+      reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| TransportError::CaInvalid)?;
+    if certificates.is_empty() {
+      return Err(TransportError::CaInvalid);
+    }
+    builder = builder.tls_certs_merge(certificates);
+  }
+  if matches!(transport, TransportPolicy::Unverified) {
+    builder = builder.tls_danger_accept_invalid_certs(true);
+  }
+  Ok(builder)
+}

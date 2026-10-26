@@ -1,0 +1,15 @@
+[package]
+name = "sliding_log_limiter"
+version = "0.1.0"
+edition = "2024"
+description = "An exact sliding-window rate limiter with several limits charged atomically"
+publish = false
+
+[dependencies]
+tokio = { version = "1.53", default-features = false, features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1.53", default-features = false, features = ["time", "test-util", "macros", "rt"] }
+
+[lints]
+workspace = true

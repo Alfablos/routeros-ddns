@@ -7,7 +7,7 @@ A read-only DDNS reconciler for RouterOS-managed interfaces and Cloudflare DNS r
 image::{doc-guides}/flow.svg[Read-only reconciliation flow]
 
 [WARNING]
-This is an in-progress refactoring checkpoint, not a production-ready sync tool. It deliberately does **not** write to DNS providers, evaluate or execute deletions, keep change history, migrate old databases, or support IPv6.
+This is an in-progress refactoring checkpoint, not a production-ready sync tool. It deliberately does **not** write to DNS providers, evaluate or execute deletions, keep change history, or support IPv6. Old databases are migrated only with the operator's consent.
 
 RouterOS verifies HTTPS certificates by default. Plain HTTP requires `--allow-ros-http`; HTTPS without certificate verification requires `--skip-ros-tls-verify`. For a private CA, use `--ros-ca-cert PATH` instead of disabling verification. See xref:{doc-guides}/operator-guide.adoc#routeros-transport-matrix[the transport compatibility matrix].
 
@@ -15,30 +15,33 @@ RouterOS verifies HTTPS certificates by default. Plain HTTP requires `--allow-ro
 
 * Declarations come from RouterOS annotations (comments), `--mapping` flags, and environment variables, merged per field by priority (annotation > CLI > environment) with strict-mode and fallback rules.
 * Polling reads RouterOS interfaces/addresses and periodically refreshes Cloudflare observations over HTTP GET, compares them with desired state, and persists accepted snapshots.
-* Results are reported as `create (proposed, unapplied)`, `update (proposed, unapplied)`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates.
-* State is kept in an isolated in-memory database by default, or in an external SurrealDB 2.x database that survives restarts. Fresh databases are initialized; compatible databases are reopened; incompatible ones are rejected without modification.
+* Results are reported as `create (proposed, unapplied)`, `update (proposed, unapplied)`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates and the exact proposed write (`Change`) printed for creates and updates.
+* State is kept in an isolated in-memory database by default, or in an external SurrealDB database (server 3.3 or later) that survives restarts. Fresh databases are initialized; compatible databases are reopened; older schema versions are migrated only with explicit consent (`--migrate-db=<version>`); incompatible ones are rejected without modification.
 
 == Quick start
 
 [source,shell]
 ----
-cargo run --package routeros_ddns --bin rosddns -- \
+# Secrets come from the environment or a configuration file (--config), never from command-line flags.
+export ROUTEROS_PASSWORD='secret'
+export DNS_PROVIDER_CREDENTIALS='global:you@example.com:your-api-key'
+cargo run --package rosddns --bin rosddns -- \
   --routeros-endpoint https://router.example.com \
-  --routeros-user admin --routeros-password secret \
+  --routeros-user admin \
   --provider cloudflare \
-  --global-credentials "you@example.com:your-api-key" \
   --mapping "ether1:home.example.com<ttl=300;comment=home>"
 ----
 
-Append `preview` to run one read-only comparison without changing the configured persistent database. `dry-run` and `diff` are aliases. Preview uses a temporary copy of saved state and credential fingerprints; it never applies DNS changes. Use `preview --loop=false` to force one cycle if `LOOP=true` is set, or `preview --loop=true` to keep watching. See xref:{doc-guides}/operator-guide.adoc#preview[preview usage and guarantees].
+Append `preview` to run one read-only comparison without changing the configured persistent database. `dry-run` and `diff` are aliases. Preview uses a temporary copy of saved state and provider metadata; it never applies DNS changes. Use `preview --loop=false` to force one cycle if `LOOP=true` is set, or `preview --loop=true` to keep watching. See xref:{doc-guides}/operator-guide.adoc#preview[preview usage and guarantees].
 
 == Documentation
 
 Generate the documentation with `just docs` inside `nix develop` (or run `nix develop -c just docs`), then open `README.html`.
 
 Start with xref:{doc-guides}/index.adoc[the documentation index].
-The xref:{doc-guides}/operator-guide.adoc[operator guide] explains configuration, source merging, database authentication, credential continuity, reports and recovery with examples.
+The xref:{doc-guides}/operator-guide.adoc[operator guide] explains configuration, source merging, database authentication, credential and provider changes, reports and recovery with examples.
 The xref:{doc-guides}/architecture.adoc[architecture guide] follows startup and a complete cycle, including decisions, failure boundaries and storage ownership.
+The xref:{doc-guides}/provider-guide.adoc[provider guide] explains how to write your own DNS provider: the rules of the provider contract, a worked example that compiles, and the conformance suite.
 The xref:{doc-guides}/development.adoc[contributor guide] explains the testing strategy and builds the guides and Rustdoc as one linked documentation set.
 The guides introduce the process and then link to the exact API contracts; Rustdoc repeats useful context and links back.
 

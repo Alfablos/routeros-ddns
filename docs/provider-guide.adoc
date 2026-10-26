@@ -1,0 +1,278 @@
+= Provider Guide
+:toc:
+:source-language: rust
+:example: ../crates/routeros_ddns/examples/custom_provider.rs
+
+This guide explains how to write a DNS provider for the `routeros_ddns` library: a type that connects the library to one DNS service, such as a home DNS server with a REST API.
+Read it before you implement the `Provider` trait. The compiler checks only the method signatures; this guide states the rules that the compiler cannot check and that the library relies on.
+
+The exact contracts are in Rustdoc: link:generated/routeros_ddns/provider/index.html[the `provider` module], link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`] and link:generated/routeros_ddns/provider/enum.ProviderError.html[`ProviderError`].
+The xref:operator-guide.adoc[operator guide] explains what the application does with your provider from the operator's side.
+
+[#overview]
+== What a provider does
+
+The library decides what the DNS records should look like. The provider reads the records that exist at the DNS service and, in a later version, writes the changes.
+
+* *Static dispatch.* The library is generic over `P: Provider`; there are no trait objects. The trait methods return `Send` futures, so you can write `async fn` in your `impl` block.
+* *Construction is yours.* The trait contains only what the library calls during a cycle. Your provider has its own constructor, which parses its own credentials and checks its endpoint. Read secrets from the environment, never from command-line arguments: every local user can read a process's command line.
+* *Writes are defined, not executed.* `create`, `update`, `delete` and `apply` define the write contract. The application does not call them in this version. It builds the exact `Change` values that it would pass to `apply` and prints them as proposals, so the write types are already in use.
+* *Running your provider.* The `rosddns` executable selects only built-in providers with `--provider`. To run your own provider, write a program that builds a link:generated/routeros_ddns/ddns/struct.DDNSController.html[`DDNSController`] with it.
+
+[#methods]
+== The methods and when the library calls them
+
+Five methods are required. The others have defaults, so a provider without settings implements `name`, `read`, `create`, `update` and `delete`.
+
+[cols="2,1,2,4",options="header"]
+|===
+|Method |Required |Default |When the library calls it
+|`name` |yes |— |At startup. The library stores the name in the database and refuses a database that another provider wrote. Messages use it too, so keep it stable and lowercase.
+|`read` |yes |— |In every cycle, for the names to observe (<<privacy-rule>>).
+|`create`, `update`, `delete` |yes |— |Not in this version. The write epic calls them.
+|`apply` |no |One `create`, `update` or `delete` call per change, in order. |Not in this version. Override it when your service accepts several changes in one request.
+|`settings` |no |No settings. |When a declaration is checked: at startup for command-line and environment mappings, and in each cycle for RouterOS annotations.
+|`parse_setting` |no |Parse by kind (<<settings>>). |For each `key=value` with a declared key and a non-empty value.
+|`validate_ttl` |no |Accept every TTL. |For each declared `ttl`.
+|`default_ttl` |no |None. |When a report shows a proposed creation without a TTL; the value is labelled as the provider default.
+|`request_budget` |no |No limits. |At startup and in every cycle, for the request-budget check (<<request-limits>>).
+|`estimate_requests` |no |One request per name read and one per write. |With `request_budget`.
+|`check_credentials` |no |An empty map: every name is covered. |In the first cycle, and again whenever the set of declared names changes.
+|===
+
+[#worked-example]
+== Worked example: HomeDns
+
+A user runs a DNS server with a REST API at `https://dns.home.lan`, protected by a token. Records accept one optional free-text `note`.
+
+The code in this section comes from `crates/routeros_ddns/examples/custom_provider.rs`. The example keeps its records in memory, so it runs without a server, and it uses only the public API of the library. `cargo test` runs the conformance suite against it (<<conformance>>), and `cargo run -p routeros_ddns --example custom_provider` runs the steps below as assertions.
+
+=== Step 1: construction
+
+The user's own `main` calls the constructor and then passes the provider to the library. The constructor checks the endpoint against the transport policy before any request (<<transport>>):
+
+[source]
+----
+include::{example}[tag=construction]
+----
+
+=== Step 2: startup
+
+The library reads `name()`, which returns `"homedns"`, and stores it in a new database. HomeDns keeps the default `check_credentials`, so the credential check succeeds without a request; problems surface at the first read instead. `request_budget()` returns no limits, so no budget check runs.
+
+=== Step 3: declarations
+
+HomeDns declares its setting:
+
+[source]
+----
+include::{example}[tag=settings]
+----
+
+The router interface `pppoe1` has this comment:
+
+[source,text]
+----
+Uplink @ddns(home.example.com<ttl=300;note=router>,lab.example.com<proxied>)
+----
+
+`ttl` belongs to the library, and the default `validate_ttl` accepts `300`. `note` is declared, so the default `parse_setting` turns `router` into `SettingValue::Text("router")`. `proxied` is not declared, so the declaration of `lab.example.com` is a configuration error whose message names the provider `homedns`. Only `lab.example.com` is blocked; `home.example.com` goes on.
+
+=== Step 4: the first read
+
+The library calls `read` with the name `home.example.com` (IPv4):
+
+[source]
+----
+include::{example}[tag=read]
+----
+
+The result has no record and no failure: the read succeeded and the record does not exist. The report proposes a creation with `ttl: 300`, `note: "router"` and the current address of `pppoe1`, labelled as unapplied.
+
+=== Step 5: later, with writes enabled
+
+This step describes the write epic; the application does not write in this version.
+The library calls `create`, and HomeDns returns the record with the identifier `r-1`. The library stores `r-1` as a record it manages. When the address of `pppoe1` changes, the library calls `update` with only the new address:
+
+[source]
+----
+include::{example}[tag=update]
+----
+
+If someone deleted `r-1` by hand, the HTTP version of HomeDns gets a 404, and `update` returns `ProviderError::NotFound`. The library stops treating `r-1` as managed and reads the name again in the next cycle. When the user later writes `note=` (empty) to clear the note, `update` receives `SettingChange::Remove`, never an empty string.
+
+[#guarantees]
+== Guarantees on both sides
+
+=== What your provider promises
+
+* `read` changes nothing at the DNS service.
+* [[privacy-rule]]`read` returns records *only for the requested names*, even when the credentials could read more. Never list a zone to find records. The owner's rule is that the application must not handle more data than it needs. Look zones up by name, and read records with an exact-name filter. The library asks for the names declared now, plus the names it managed before that are no longer declared, so that the report can say they are left unmanaged.
+* A `RecordId` stays the same between reads and contains no secret. The database stores it and reports print it.
++
+WARNING: The format of `RecordId` is part of your stability promise. A new format in a later version of your provider orphans every row stored with the old format.
+* No error `detail` and no `RecordId` contains a secret.
+* Errors are classified by who can fix them (<<classifying-errors>>).
+* `update` and `delete` of an identifier that names no record return `ProviderError::NotFound`.
+* `apply` returns one outcome per change, in the order of the changes.
+* `create` and `update` return the record as the service stored it.
+* A provider that declares request limits enforces them itself and honours HTTP 429 and `Retry-After` (<<request-limits>>).
+
+=== What the library promises
+
+* It calls `read` only for the names it needs and never asks your provider to list anything. A name blocked by a configuration or credential error is not read, so it costs no request.
+* It calls `parse_setting` only for a key listed in `settings()` and only with non-empty text. It handles a bare `key` and an empty `key=` itself.
+* It never passes an empty string as a setting value. A cleared setting is absent from `NewRecord` and arrives as `SettingChange::Remove` in `RecordChange`.
+* `RecordChange` contains only what changes. Every field it leaves out must stay as it is.
+* It never sends `NoDelete` to a provider: that is the application's own deletion policy.
+* After a failed or ambiguous write, it re-reads every name that the change touched before it writes again. It never assumes that a change was or was not applied. (This applies when the write epic enables writes.)
+
+[#failure-levels]
+== Two levels of failure
+
+`read` and `check_credentials` report failures at two levels, and so does `apply`:
+
+* An *outer* `Err` means that the call failed for every name, for example because the network is down or the only credential is rejected.
+* `Ok` with a per-name map (`ReadResult::failures`, or per-change outcomes for `apply`) means that some names worked. The library uses the names that worked and reports each failed name with its own category.
+
+The scope of a failure is your decision, because only your provider knows how its credentials map to zones. Example: with one token for `zone1.example` and one for `zone2.example`, a revoked first token makes `read` return `Ok`, with `CredentialsRejected` only for the names in `zone1.example`. The records in `zone2.example` are still reconciled.
+
+IMPORTANT: Never turn a failure into an empty result. A name absent from both `records` and `failures` means "read successfully, no record", and the report then proposes to create it. A zone lookup failure, an HTTP error or a malformed response is a failure for that name.
+
+[#classifying-errors]
+== Classifying errors by who can fix them
+
+The category is a promise from your provider to the library. Strict mode and the report depend on it. Choose it by *who can fix the error*, not by the HTTP status:
+
+[cols="2,2,4",options="header"]
+|===
+|Category |Who can fix it |Examples
+|`CredentialsRejected` |the user |401; a token revoked or expired
+|`AccessDenied { zone }` |the user |403; no credential, or no access, for this zone
+|`InvalidSetting { key }` |the user |a refused setting value; a TTL refused by `validate_ttl`; a provider 400 about a value the user wrote
+|`Temporary` |nobody; it passes |a timeout, a 5xx, a 429
+|`InvalidRequest` |the developer |a 400 or 422 that no user value caused: a bug or an API change
+|`Other` |unknown |an unexpected or ambiguous response
+|`NotFound { id }` |nobody; the library handles it |`update` or `delete` of an identifier that no longer exists
+|===
+
+WARNING: A provider 400 caused by a value the user wrote in a setting is `InvalidSetting`, not `InvalidRequest`. With the wrong category, strict mode lets a configuration error pass, and the operator reads "invalid request" instead of the name of the setting to fix.
+
+HomeDns tells the two cases apart by the field that the server blames in a 400 answer:
+
+[source]
+----
+include::{example}[tag=classify]
+----
+
+`NotFound` is a signal to the library, not an error for the user. A read never returns it, because a declared name without a record is simply absent from the result. After writes are enabled, a `delete` that returns `NotFound` counts as success, and an `update` that returns it makes the library read the name again.
+
+[#strict-mode]
+== What your categories cause in strict and non-strict mode
+
+Strict mode is a startup check. At runtime, in both modes, every error stays confined to the records or zones that it affects. The library treats `CredentialsRejected`, `AccessDenied` and `InvalidSetting` as problems the user can fix:
+
+[cols="2,3,3,3",options="header"]
+|===
+|Category |Strict, first cycle |Non-strict, first cycle |Later cycles, both modes
+|`CredentialsRejected`, `AccessDenied`, `InvalidSetting` |The application lists every such problem and exits with a non-zero status. |The affected names are blocked and reported; the rest is reconciled. |The affected names are blocked; the error is printed in every cycle. Strict mode adds "In strict mode, this error will prevent the next start."
+|`Temporary`, `InvalidRequest`, `Other` |The affected names are blocked; polling continues. |Same. |Same.
+|===
+
+The operator guide explains the operator's side, including why an error tolerated at runtime prevents the next start: xref:operator-guide.adoc#strict-mode[strict mode].
+
+[#settings]
+== Settings and clearing
+
+The library owns the record name, the address, `ttl` and `NoDelete`. Everything else is a setting that your provider declares in `settings()` with a `SettingSpec`: a key, a kind and an optional creation default.
+
+The generic rules apply to every provider, so users learn them once:
+
+[cols="2,2,2,2,2",options="header"]
+|===
+|Written |`Bool` |`Int` |`Text { clearable: true }` |`Text { clearable: false }`
+|omitted |no change |no change |no change |no change
+|`key=value` |`parse_setting` |`parse_setting` |`parse_setting` |`parse_setting`
+|bare `key` |`true` |error |cleared |error
+|`key=` |error |error |cleared |error
+|===
+
+* *The default `parse_setting`* accepts `true` or `false` for `Bool`, a signed integer for `Int`, and the text unchanged for `Text`. Override it to normalize a value or to name the accepted values in the error. Return `ProviderError::InvalidSetting` for a refused value.
+* *Clearing* removes the current value at the service. Declare `clearable: true` only when your service can remove the value. The library never creates an empty value.
+* *`create_default`* is the value your service uses when a record is created without the setting. Reports show it as the provider default, so the operator sees what a creation would produce.
+* *`validate_ttl` and `default_ttl`* do the same for the TTL. Return `InvalidSetting` with key `ttl` for a refused TTL.
+* *Keys are part of your stability promise.* Users write them in RouterOS comments and mappings. A renamed key makes every existing declaration that uses the old name a configuration error.
+
+`SettingKind` and `SettingValue` are `#[non_exhaustive]`: a later version of the library may add a kind, for example a list. Write a wildcard arm when you match them.
+
+[#request-limits]
+== Request limits, HTTP 429 and retries
+
+Your provider owns its request policy; the library and storage do not send requests to your service.
+
+* *Declare the effective limits.* `request_budget()` returns the limits that your instance enforces, after the user's choice. Take a link:generated/routeros_ddns/provider/enum.RequestLimits.html[`RequestLimits`] in your constructor: `Declared` (the limits your service documents), `Custom(limits)` (the user's own, for example a lower share when other tools use the same account) or `Off`. A service without limits, such as a home server, keeps the default.
+* *Enforce them before every request.* Use the exact sliding-window limiter of the `sliding_log_limiter` crate: build a `RateLimiter` with the limits and call `acquire().await` before each request. `RequestLimit` is that crate's `Limit`. A limiter *delays* requests; it never fails them, so a large burst takes longer and completes.
+* *Always honour HTTP 429 and `Retry-After`*, also when the user turned the limiter off. That answer is the service's real limit, and it stays correct when the service lowers its limit before you update the declared value. `RateLimiter::block_until` holds back every later request.
+* *Retry a bounded number of times.* Retry a 429 always, because the service did not process the request. Retry a timeout, a connection failure or a 5xx only for a request that is safe to repeat; a creation may already have been applied.
+* *Explain a 429 that your own count cannot explain.* Your count covers only the requests of this application; the service counts every client of the account. `RateLimiter::admitted_within` gives your own count for the last window. The Cloudflare client logs the numbers and names the option that lowers the limit.
+* *Count exactly in `estimate_requests`.* Include your own lookups and batching. Cloudflare counts one request per name plus each zone lookup, and a batch of writes per zone as one request.
+
+The library uses `request_budget` and `estimate_requests` to check, at startup and in every cycle, that the periodic reads fit every limit. If they do not, startup fails in both modes, and the message states the shortest interval at which the reads fit. A burst of writes is not checked, because the limiter only delays it.
+The `rosddns` option `--provider-rate-limit` passes the operator's choice to built-in providers; your own program passes it to your constructor. See xref:operator-guide.adoc#provider-request-limits[provider request limits] for the operator's side.
+
+[#transport]
+== Transport policy helpers
+
+The library offers link:generated/routeros_ddns/transport/enum.TransportPolicy.html[`TransportPolicy`] for every HTTP connection: verified HTTPS (optionally with an extra CA file), unverified HTTPS, or plain HTTP. The library cannot see your provider's connections, so it cannot enforce the policy for you. Apply it in your constructor, before any request:
+
+[cols="2,4",options="header"]
+|===
+|Helper |Use
+|`TransportPolicy::validate_endpoint(&url)` |Refuse an `http://` endpoint without `TransportPolicy::Http`, and `Http` with an `https://` endpoint.
+|`TransportPolicy::ca_pem()` |Read the extra CA file, if any, and add its certificates to the normal trust roots. Keep hostname checks.
+|`TransportPolicy::warning("HomeDns")` |The startup warning for unverified HTTPS or plain HTTP. The library never prints; print it once.
+|`transport::install_crypto_provider()` |Call it before you build a rustls client. The workspace links two rustls cryptography providers, and rustls panics if none is chosen.
+|===
+
+Disable redirects, or keep HTTPS through them, so that a redirect cannot downgrade the connection. Never fall back to an insecure mode after a TLS failure: report the read as failed.
+
+[#conformance]
+== Running the conformance suite
+
+The link:generated/routeros_ddns/conformance/index.html[conformance suite] runs your provider and checks the promises that the types cannot express. It is available with the Cargo feature `conformance`:
+
+[source,toml]
+----
+[dev-dependencies]
+routeros_ddns = { version = "=0.1.0", features = ["conformance"] }
+----
+
+Call `check` from an integration test. HomeDns runs it like this:
+
+[source]
+----
+include::{example}[tag=conformance]
+----
+
+[WARNING]
+====
+The suite *writes* to your service: it creates, reads, updates and deletes records on the three names you give it, then deletes what it created, also after a failure. Use names in a zone dedicated to tests, never records that matter.
+
+The suite is unstable until version 1.0: its checks and `ConformanceConfig` may change in any release. Pin the exact library version in the tests that use it.
+====
+
+Set `ConformanceConfig::forbidden_strings` to your test credentials: the suite then fails if a secret appears in an error message or an identifier. With a clearable text setting, the suite sets it and removes it again.
+
+The suite checks that absent names read as empty, that `read` returns only the requested names, that identifiers stay stable, that `update` changes only the requested fields, that `SettingChange::Remove` clears a setting, that `apply` returns one outcome per change, that a deleted identifier gives `NotFound`, and that no output contains a forbidden string.
+It cannot check what it cannot observe: whether your provider lists a zone behind the scenes, whether your categories match who can fix each error, and whether you enforce your limits. Review those three by reading your own code against this guide.
+
+[#checklist]
+== Checklist before you use a provider
+
+* `read` returns only the requested names and never lists a zone.
+* Every failure becomes an error for the affected names, never an empty result.
+* Each error category matches who can fix it; a 400 about a user value is `InvalidSetting`.
+* `RecordId`, setting keys and `name()` are stable, and no output contains a secret.
+* The constructor applies `TransportPolicy` before any request.
+* Declared limits are enforced, and HTTP 429 and `Retry-After` are honoured also with the limiter off.
+* The conformance suite passes against a test zone.

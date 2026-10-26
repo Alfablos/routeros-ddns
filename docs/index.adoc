@@ -9,6 +9,7 @@ These guides and Rustdoc describe the same application at different depths. A sh
 * xref:../README.adoc[Project overview and quick start]
 * xref:operator-guide.adoc[Operator guide] — inputs, complete source-merging examples, validation, authentication, reports, polling and troubleshooting.
 * xref:architecture.adoc[Architecture and reconciliation decisions] — why the state is separated, startup and cycle order, failure handling, persistence and provider-read responsibilities.
+* xref:provider-guide.adoc[Provider guide] — write your own DNS provider: the contract, a worked example, error categories, settings, request limits, transport and the conformance suite.
 * xref:development.adoc[Contributor guide] — direct Rust tests, separate deployment checks and the combined documentation build.
 * link:flow.svg[Sequence diagram] — a compact view of the runtime flow; link:basic_flow.md[Mermaid source].
 * link:generated/routeros_ddns/index.html[Generated library documentation] and link:generated/rosddns/index.html[generated executable documentation].
@@ -27,7 +28,7 @@ Each row now has a process explanation and a more detailed implementation contra
 
 |How do ordinary options differ from record declarations?
 |xref:operator-guide.adoc#configuration-sources[Configuration sources] and xref:architecture.adoc#startup[startup]
-|link:generated/routeros_ddns/configuration/index.html[`configuration`] and link:generated/routeros_ddns/configuration/fn.parse.html[`parse`]
+|link:generated/rosddns_config/configuration/index.html[`configuration`] and link:generated/rosddns_config/configuration/fn.parse.html[`parse`]
 
 |How are fields merged, retained and restored after annotation changes?
 |xref:operator-guide.adoc#source-merging[Three-source merge and fallback]
@@ -39,11 +40,11 @@ Each row now has a process explanation and a more detailed implementation contra
 
 |How are database type and login scope selected?
 |xref:operator-guide.adoc#database-authentication[Inference, overrides and complete commands]
-|link:generated/routeros_ddns/configuration/fn.parse_db_config.html[`parse_db_config`], link:generated/routeros_ddns/db/enum.DBAuthType.html[`DBAuthType`] and link:generated/routeros_ddns/db/fn.from_config.html[`from_config`]
+|link:generated/rosddns_config/configuration/fn.parse_db_config.html[`parse_db_config`], link:generated/rosddns_config/configuration/fn.database_options.html[`database_options`] and link:generated/routeros_ddns/db/fn.open.html[`db::open`]
 
-|What does credential replacement mean for retained state?
-|xref:operator-guide.adoc#credential-continuity[Credential continuity] and xref:architecture.adoc#storage[storage ownership]
-|link:generated/routeros_ddns/db/trait.Store.html#tymethod.check_credentials[`Store::check_credentials`] and link:generated/routeros_ddns/ddns/state/struct.CredentialMetadata.html[`CredentialMetadata`]
+|What happens to retained state when credentials or the provider change?
+|xref:operator-guide.adoc#credential-changes[Credential changes and provider changes] and xref:architecture.adoc#storage[storage ownership]
+|link:generated/routeros_ddns/db/trait.Store.html#tymethod.check_provider[`Store::check_provider`] and link:generated/routeros_ddns/ddns/state/struct.ProviderMetadata.html[`ProviderMetadata`]
 
 |How do restart, removal and failed observations differ?
 |xref:architecture.adoc#observation-lifecycle[Annotation baselines and retirement] and xref:operator-guide.adoc#polling-recovery[recovery examples]
@@ -59,7 +60,11 @@ Each row now has a process explanation and a more detailed implementation contra
 
 |How are provider zones, pages, records and errors handled?
 |xref:architecture.adoc#provider-reads[Read-client responsibilities] and xref:operator-guide.adoc#transport-security[transport limits]
-|link:generated/routeros_ddns/dns/trait.DNSClient.html[`DNSClient`], link:generated/routeros_ddns/dns/providers/cloudflare/client/struct.CloudFlareClient.html[`CloudFlareClient`] and link:generated/routeros_ddns/routeros/client/struct.ROSClient.html[`ROSClient`]
+|link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`], link:generated/routeros_ddns_providers/cloudflare/struct.CloudFlareClient.html[`CloudFlareClient`] and link:generated/routeros_ddns/routeros/client/struct.ROSClient.html[`ROSClient`]
+
+|How do I write my own provider, and what must it promise?
+|xref:provider-guide.adoc[Provider guide] with the HomeDns worked example, and xref:operator-guide.adoc#privacy[what the application reads]
+|link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`], link:generated/routeros_ddns/provider/enum.ProviderError.html[`ProviderError`] and link:generated/routeros_ddns/conformance/index.html[`conformance`]
 
 |What does a configuration dump prove?
 |xref:operator-guide.adoc#dump-config[Dump contents, redaction and validation limits]
@@ -88,8 +93,8 @@ New gaps should identify the specific unanswered question, its decision source, 
 
 === Decisions that remain future work
 
-Provider writes, deletion authorization/retries, history/housekeeping, migration, multiple writers/providers, IPv6 and a full rate-limit/backoff subsystem are outside this phase. Their current limits are explained in xref:operator-guide.adoc#limitations[the operator guide] and xref:architecture.adoc#current-scope[the architecture scope].
-RouterOS HTTPS verification and explicit HTTP/TLS exceptions are implemented by https://antoniogalanti.atlassian.net/browse/RD-18[RD-18]. See xref:operator-guide.adoc#routeros-transport-matrix[the exact compatibility matrix]; provider transport controls remain separate work.
+Provider writes, deletion authorization/retries, history/housekeeping, multiple writers/providers, IPv6 are outside this phase; the Cloudflare client limits, retries and honours HTTP 429 itself. Their current limits are explained in xref:operator-guide.adoc#limitations[the operator guide] and xref:architecture.adoc#current-scope[the architecture scope].
+RouterOS HTTPS verification and explicit HTTP/TLS exceptions are implemented by https://antoniogalanti.atlassian.net/browse/RD-18[RD-18]. See xref:operator-guide.adoc#routeros-transport-matrix[the exact compatibility matrix]. The provider and database connections follow the same policy (https://antoniogalanti.atlassian.net/browse/RD-62[RD-62], https://antoniogalanti.atlassian.net/browse/RD-72[RD-72]); see xref:operator-guide.adoc#provider-connections[provider connections] and xref:operator-guide.adoc#database-transport[the database connection].
 The xref:development.adoc#testing-strategy[testing guide] explicitly lists what the current fixtures do not prove.
 
 Decision provenance and superseded historical descriptions are explained in xref:architecture.adoc#decisions[the decision map]. The parent epic https://antoniogalanti.atlassian.net/browse/RD-9[RD-9] remains the boundary for this read-only increment.

@@ -1,0 +1,57 @@
+[package]
+name = "rosddns"
+version = "0.1.0"
+edition = "2024"
+description = "Command-line DDNS updater from RouterOS to DNS providers"
+
+[features]
+default = ["cloudflare"]
+cloudflare = ["routeros_ddns_providers/cloudflare"]
+all-providers = ["cloudflare"]
+# Builds tests/cloudflare_live.rs, which writes to a real Cloudflare zone.
+live-cloudflare = ["cloudflare"]
+
+# The library target exists so that integration tests can reach the
+# configuration code; the executable is the product.
+[lib]
+name = "rosddns_config"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rosddns"
+path = "src/main.rs"
+
+# Writes to a real Cloudflare zone: built and run only with --features live-cloudflare.
+[[test]]
+name = "cloudflare_live"
+required-features = ["live-cloudflare"]
+
+[dependencies]
+routeros_ddns = { path = "../routeros_ddns" }
+routeros_ddns_providers = { path = "../routeros_ddns_providers" }
+clap = { version = "4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "suggestions"] }
+config = { version = "0.15", default-features = false, features = ["convert-case", "preserve_order", "json"] }
+indexmap = { version = "2.14", default-features = false }
+simple_logger = { version = "5", default-features = false, features = ["colors", "timestamps"] }
+log = "0.4.34"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1", default-features = false }
+url = { version = "2.5", default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
+anyhow = { version = "1", default-features = false, features = ["std"] }
+secrecy = "0.10"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+surrealdb = { version = "3.3.4", default-features = false, features = ["kv-mem", "protocol-ws", "rustls"] }
+
+[dev-dependencies]
+# Run the provider conformance suite against Cloudflare and the fake API.
+routeros_ddns = { path = "../routeros_ddns", features = ["conformance"] }
+parking_lot = { version = "0.12", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum-server = { version = "0.8", default-features = false, features = ["tls-rustls"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "time"] }
+# Raw requests of the live Cloudflare cost measurement (tests/cloudflare_live.rs).
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+
+[lints]
+workspace = true

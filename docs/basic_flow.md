@@ -21,7 +21,7 @@ sequenceDiagram
 
     %% config
     rect rgb(191, 223, 255)
-    note right of main: Config (CLI + environment, credentials kept as secrets, only fingerprints stored)
+    note right of main: Config (file + environment + CLI, secrets never from the CLI and never stored)
     main->>config: configuration::parse(cli)
     config->>main: config + current CLI/environment declarations
     end
@@ -29,13 +29,16 @@ sequenceDiagram
     %% storage
     rect rgb(115, 199, 136)
     note right of main: Storage (in-memory by default, or external SurrealDB)
-    main->>store: db::from_config()
+    main->>store: db::open(DatabaseOptions)
     alt fresh database
         store->>store: initialize schema
         store->>main: opened
+    else older schema, with --migrate-db consent
+        store->>store: migrate in one transaction
+        store->>main: opened at the current version
     else compatible database
         store->>main: reopened unmodified
-    else incompatible or unrecognized
+    else incompatible, newer, or older without consent
         store->>main: rejected before any schema or data modification
     end
     end
@@ -43,10 +46,10 @@ sequenceDiagram
     %% read-only clients
     rect rgb(171, 102, 209)
     main->>router: ROSClient::new(auth)
-    main->>provider: provider_from_config()
+    main->>provider: configuration::provider_from_config()
     end
-    main->>store: check_credentials(fingerprints, --force-credentials)
-    note over store: provider mismatch is refused even when forced
+    main->>store: check_provider(provider name)
+    note over store: a different provider is refused
     store->>main: stored state reusable
 
     %% reconciliation cycle

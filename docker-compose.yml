@@ -1,7 +1,7 @@
 # Local test service only: all users have publicly known credentials.
 services:
   surrealdb:
-    image: surrealdb/surrealdb:v2.7.0
+    image: surrealdb/surrealdb:v3.3.4
     # A fresh named volume is root-owned.
     user: root
     command:
