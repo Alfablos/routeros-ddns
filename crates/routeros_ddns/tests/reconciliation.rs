@@ -9,7 +9,8 @@ use std::sync::Arc;
 use routeros_ddns::db::{self, DatabaseOptions, Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{
-  CurrentState, Declaration, DesiredRecord, ProviderMetadata, RecordKey, RouterSnapshot,
+  CurrentState, Declaration, DesiredRecord, HistoryEntry, ProviderMetadata, RecordKey,
+  RouterSnapshot,
 };
 use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, DDNSControllerError, FieldValue, OverlapPolicy,
@@ -270,6 +271,18 @@ impl Store for SaveFailureStore {
 
   async fn check_provider(&self, provider: &ProviderMetadata) -> db::Result<()> {
     self.inner.check_provider(provider).await
+  }
+
+  async fn append_history(&self, entries: &[HistoryEntry]) -> db::Result<()> {
+    self.inner.append_history(entries).await
+  }
+
+  async fn history(&self) -> db::Result<Vec<HistoryEntry>> {
+    self.inner.history().await
+  }
+
+  async fn prune_history(&self, before: u64) -> db::Result<()> {
+    self.inner.prune_history(before).await
   }
 }
 

@@ -20,7 +20,7 @@ fn leak(text: String) -> &'static str {
 fn version_2() -> Version {
   Version {
     number: 2,
-    tables: &TABLES,
+    tables: &TABLES_V2,
     schema: leak(format!("{SCHEMA_V1}{NOTE_FIELD}")),
     step: NOTE_STEP,
   }
@@ -62,7 +62,7 @@ async fn snapshot(db: &Surreal<Any>) -> Vec<String> {
   let mut parts = Vec::new();
   let mut response = db.query("INFO FOR DB;").await.unwrap();
   parts.push(response.take::<Value>(0).unwrap().to_sql());
-  for table in TABLES {
+  for table in TABLES_V2 {
     let mut response = db
       .query(format!("INFO FOR TABLE {table}; SELECT * FROM {table};"))
       .await
@@ -173,7 +173,7 @@ async fn a_step_that_fails_part_way_leaves_the_database_at_its_old_version() {
   // Rehearsal passes because it has no rows; the real rows fail the type check.
   versions.push(Version {
     number: 3,
-    tables: &TABLES,
+    tables: &TABLES_V2,
     schema: versions[1].schema,
     step: "UPDATE declarations SET ttl = 'not a number';",
   });
@@ -323,7 +323,7 @@ async fn version_1_application_database() -> Arc<Surreal<Any>> {
 }
 
 #[tokio::test]
-async fn a_version_1_database_is_refused_without_consent_for_version_2() {
+async fn a_version_1_database_is_refused_without_consent_for_the_application_version() {
   let db = version_1_application_database().await;
   let before = snapshot(&db).await;
   let error = SurrealStore::open(Arc::clone(&db)).await.err().unwrap();
@@ -332,7 +332,7 @@ async fn a_version_1_database_is_refused_without_consent_for_version_2() {
       error,
       Error::MigrationRequired {
         database: 1,
-        application: 2,
+        application: SCHEMA_VERSION,
         consent: None
       }
     ),
@@ -346,11 +346,18 @@ async fn the_version_1_to_2_step_moves_proxied_and_comment_into_settings() {
   use crate::db::Store;
   use crate::provider::SettingValue;
   let db = version_1_application_database().await;
-  let store = SurrealStore::open_with(Arc::clone(&db), MigrationPolicy::MigrateTo(2))
+  // Consent names the application's version; steps 1 to 2 and 2 to 3 both run.
+  let store = SurrealStore::open_with(Arc::clone(&db), MigrationPolicy::MigrateTo(SCHEMA_VERSION))
     .await
     .unwrap();
-  assert_eq!(store.migration(), Some(SchemaMigration { from: 1, to: 2 }));
-  assert_eq!(marker(&db).await, Some(2));
+  assert_eq!(
+    store.migration(),
+    Some(SchemaMigration {
+      from: 1,
+      to: SCHEMA_VERSION
+    })
+  );
+  assert_eq!(marker(&db).await, Some(SCHEMA_VERSION));
 
   let state = store.load().await.unwrap();
   let text = |value: &str| SettingValue::Text(value.into());
@@ -447,4 +454,137 @@ async fn the_version_1_to_2_step_moves_proxied_and_comment_into_settings() {
   store.save(&state).await.unwrap();
   let reopened = SurrealStore::open(Arc::clone(&db)).await.unwrap();
   assert_eq!(reopened.load().await.unwrap(), state);
+}
+
+/// A version 2 database with the rows a version 2 application wrote.
+async fn version_2_application_database() -> Arc<Surreal<Any>> {
+  let db = Arc::new(memory().await.unwrap());
+  initialize(&db, &VERSIONS[1]).await.unwrap();
+  db.query(
+    "CREATE credentials:current CONTENT { provider: 'cloudflare' };
+     CREATE declarations:cli CONTENT { position: 0, key: { name: 'home.example.com', ip_version: 4 }, \
+       interface: 'ether1', source: 'CLI', ttl: 120, settings: { proxied: false, comment: '' } };
+     CREATE desired:home CONTENT { position: 0, key: { name: 'home.example.com', ip_version: 4 }, \
+       interface: 'ether1', address: '192.0.2.2', ttl: 120, no_delete: true, \
+       settings: { proxied: false }, sources: { ttl: 'CLI', proxied: 'CLI' } };
+     CREATE provider_observations:home CONTENT { key: { name: 'home.example.com', ip_version: 4 }, \
+       value: [ { key: { name: 'home.example.com', ip_version: 4 }, provider_id: 'zone/one', \
+         address: '192.0.2.1', ttl: 300, settings: { proxied: true } } ] };",
+  )
+  .await
+  .unwrap()
+  .check()
+  .unwrap();
+  db
+}
+
+/// Rows of the version 2 tables except the version marker, as text.
+async fn version_2_rows(db: &Surreal<Any>) -> Vec<String> {
+  let mut rows = Vec::new();
+  for table in TABLES_V2.iter().filter(|table| **table != "ddns_schema") {
+    let mut response = db.query(format!("SELECT * FROM {table};")).await.unwrap();
+    rows.push(response.take::<Value>(0).unwrap().to_sql());
+  }
+  rows
+}
+
+#[tokio::test]
+async fn a_version_2_database_is_refused_without_consent_for_version_3() {
+  let db = version_2_application_database().await;
+  let before = snapshot(&db).await;
+  for (policy, consent) in [
+    (MigrationPolicy::Refuse, None),
+    (MigrationPolicy::MigrateTo(2), Some(2)),
+  ] {
+    let error = SurrealStore::open_with(Arc::clone(&db), policy)
+      .await
+      .err()
+      .unwrap();
+    assert!(
+      matches!(
+        error,
+        Error::MigrationRequired { database: 2, application: 3, consent: found } if found == consent
+      ),
+      "{policy:?}: {error}"
+    );
+    assert_eq!(snapshot(&db).await, before);
+    assert_eq!(marker(&db).await, Some(2));
+  }
+}
+
+#[tokio::test]
+async fn the_version_2_to_3_step_adds_empty_tables_and_keeps_every_row() {
+  use crate::db::Store;
+  let db = version_2_application_database().await;
+  let rows = version_2_rows(&db).await;
+  let store = SurrealStore::open_with(Arc::clone(&db), MigrationPolicy::MigrateTo(3))
+    .await
+    .unwrap();
+  assert_eq!(store.migration(), Some(SchemaMigration { from: 2, to: 3 }));
+  assert_eq!(marker(&db).await, Some(3));
+  assert_eq!(version_2_rows(&db).await, rows);
+  let state = store.load().await.unwrap();
+  assert_eq!(state.declarations().len(), 1);
+  assert_eq!(state.desired().len(), 1);
+  assert_eq!(state.provider().len(), 1);
+  assert!(state.managed().is_empty() && state.pending_deletions().is_empty());
+  assert!(store.history().await.unwrap().is_empty());
+  // The migrated database is a normal version 3 database.
+  store.save(&state).await.unwrap();
+  let reopened = SurrealStore::open(Arc::clone(&db)).await.unwrap();
+  assert_eq!(reopened.migration(), None);
+}
+
+#[tokio::test]
+async fn a_failed_version_3_step_leaves_the_database_at_version_2() {
+  let db = version_2_application_database().await;
+  let before = snapshot(&db).await;
+  let broken = [
+    Version {
+      number: VERSIONS[0].number,
+      tables: VERSIONS[0].tables,
+      schema: VERSIONS[0].schema,
+      step: VERSIONS[0].step,
+    },
+    Version {
+      number: VERSIONS[1].number,
+      tables: VERSIONS[1].tables,
+      schema: VERSIONS[1].schema,
+      step: VERSIONS[1].step,
+    },
+    Version {
+      number: 3,
+      tables: VERSIONS[2].tables,
+      schema: VERSIONS[2].schema,
+      // The new tables are defined, then a row update fails the type check.
+      step: leak(format!(
+        "{}UPDATE desired SET no_delete = 'not a bool';",
+        VERSIONS[2].step
+      )),
+    },
+  ];
+  let error = SurrealStore::open_in(Arc::clone(&db), MigrationPolicy::MigrateTo(3), &broken)
+    .await
+    .err()
+    .unwrap();
+  assert!(
+    matches!(error, Error::MigrationFailed { from: 2, to: 3, .. }),
+    "{error}"
+  );
+  assert_eq!(snapshot(&db).await, before);
+  assert_eq!(marker(&db).await, Some(2));
+}
+
+#[tokio::test]
+async fn a_preview_of_a_version_2_database_migrates_only_its_copy() {
+  let db = version_2_application_database().await;
+  let before = snapshot(&db).await;
+  let preview = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
+  assert_eq!(
+    preview.migration(),
+    Some(SchemaMigration { from: 2, to: 3 })
+  );
+  assert_eq!(marker(&preview.db).await, Some(3));
+  assert_eq!(snapshot(&db).await, before);
+  assert_eq!(marker(&db).await, Some(2));
 }

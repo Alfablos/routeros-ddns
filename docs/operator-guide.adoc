@@ -375,7 +375,7 @@ Use a dedicated database for one provider/account combination and one running wr
 
 The database stores the version of its schema, the layout of its tables. Each release of the application reads and writes one schema version. When you keep an external database across an upgrade, the new release can find a database at an older version. The application then needs a *migration*: a set of steps that rewrites the tables and rows into the new layout.
 
-A migration runs only when you ask for it, and only towards the version you name. Give consent with `--migrate-db=<version>` or `MIGRATE_DB=<version>`, for example `MIGRATE_DB=2`. The CLI option takes priority over the environment variable. The value must be the application's schema version, a plain number.
+A migration runs only when you ask for it, and only towards the version you name. Give consent with `--migrate-db=<version>` or `MIGRATE_DB=<version>`, for example `MIGRATE_DB=3`. The CLI option takes priority over the environment variable. The value must be the application's schema version, a plain number.
 
 ==== Why consent names a version
 
@@ -384,7 +384,7 @@ Consent is not a `true`/`false` switch, because a switch stays valid for every l
 * A container restarts with the same environment. With a switch such as `MIGRATE_DB=true`, a later image would migrate the database again at the next restart, and nobody would have decided it.
 * A continuous deployment ships a newer image. With a switch left in the deployment, the new image would migrate the database as soon as it starts.
 
-A value that names one version authorizes exactly one migration target. `MIGRATE_DB=2` left in a container's configuration authorizes the migration to version 2 and nothing else: a later release with version 3 refuses to start until you change the value to `3`.
+A value that names one version authorizes exactly one migration target. `MIGRATE_DB=3` left in a container's configuration authorizes the migration to version 3 and nothing else: a later release with version 4 refuses to start until you change the value to `4`.
 
 ==== What happens at startup
 
@@ -392,14 +392,24 @@ A value that names one version authorizes exactly one migration target. `MIGRATE
 |===
 |Database version |Consent |Result
 |None (empty database) |Any |The application creates its schema.
-|Same as the application |Any, or none |The database opens normally. Consent that is still set has no effect, so a container that restarts with `MIGRATE_DB=2` after the migration starts normally.
-|Older |None |Startup fails and the database is not modified. The message names both versions and the option, for example: `the database uses schema version 1 and this application uses version 2; the database was not modified. To migrate, back up an external database, then restart with --migrate-db=2 or MIGRATE_DB=2. Run `rosddns preview` first to see the migrated state without changing the database.`
-|Older |Another version, for example `MIGRATE_DB=3` |Startup fails in the same way, and the message adds `the migration consent names version 3, not 2`. The database is not modified.
-|Older |The application's version |The application runs every step from the stored version to its own in one transaction, sets the new version in the same transaction, checks the result, then starts normally. The log shows `Migrated the database from schema version 1 to 2.`
+|Same as the application |Any, or none |The database opens normally. Consent that is still set has no effect, so a container that restarts with `MIGRATE_DB=3` after the migration starts normally.
+|Older |None |Startup fails and the database is not modified. The message names both versions and the option, for example: `the database uses schema version 2 and this application uses version 3; the database was not modified. To migrate, back up an external database, then restart with --migrate-db=3 or MIGRATE_DB=3. Run `rosddns preview` first to see the migrated state without changing the database.`
+|Older |Another version, for example `MIGRATE_DB=2` |Startup fails in the same way, and the message adds `the migration consent names version 2, not 3`. The database is not modified.
+|Older |The application's version |The application runs every step from the stored version to its own in one transaction, sets the new version in the same transaction, checks the result, then starts normally. The log shows `Migrated the database from schema version 2 to 3.`
 |Newer |Any, or none |Startup fails and the database is not modified. Downgrades are not supported; use a release that supports the stored version.
 |===
 
 A database that matches no known version exactly, for example one with an edited field or an extra table, is refused as before, with or without consent. It is never repaired or reset.
+
+==== Schema versions
+
+[cols="1,4",options="header"]
+|===
+|Version |What changed
+|1 |First stored schema.
+|2 |Provider settings are stored in one generic `settings` map; credential hashes are removed.
+|3 |Three new tables for provider writes: `managed` (the records the application owns), `pending_deletion` (deletions authorized in the current run) and `history` (applied and attempted writes). The step only adds the empty tables; existing rows do not change.
+|===
 
 ==== Preview a migration first
 
@@ -710,7 +720,7 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--db-auth-type` |`root`, `namespace`, `database` |`--database-auth-type`, `--database-authentication-type`.
 |`--db-ca-cert` |Path |`--database-ca-cert`. PEM CA added to the built-in roots. `wss://` only.
 |`--skip-db-tls-verify` |Boolean; false |`--skip-database-tls-verify`. Optional value with `=`; bare flag means true. `wss://` only.
-|`--migrate-db` |Schema version number; unset |Use `--migrate-db=2`. Consent to migrate an older database; see <<database-migrations>>.
+|`--migrate-db` |Schema version number; unset |Use `--migrate-db=3`. Consent to migrate an older database; see <<database-migrations>>.
 |`--help` |Presence flag |`-h`; shows command usage.
 |===
 

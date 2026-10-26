@@ -158,9 +158,12 @@ The `Store` interface accepts application values: load a snapshot, save a snapsh
 |`router_observation` |Last address/availability value and read error.
 |`provider_observations` |Observed records per key, including successful empty and failed/stale reads.
 |`unmanaged` |Previously managed keys no longer requested, for reporting without deletion.
+|`managed` |Records the application owns (created or adopted), by record key, with the provider identifier; one provider record can be owned only once (schema version 3).
+|`pending_deletion` |Deletions authorized in the current run and not done yet; a restart cancels them (schema version 3).
+|`history` |Applied and attempted writes, appended outside the snapshot and pruned by age (schema version 3).
 |===
 
-`save` atomically replaces the five snapshot tables, excluding schema and credentials. This makes omissions unambiguous: rows absent from the accepted snapshot are not accidentally left active by an incomplete set of individual upserts. `load` reads a consistent snapshot. The tradeoff is rewriting the complete tracked state rather than only changed rows.
+`save` atomically replaces the seven snapshot tables, excluding schema, credentials and history. This makes omissions unambiguous: rows absent from the accepted snapshot are not accidentally left active by an incomplete set of individual upserts. `load` reads a consistent snapshot. The tradeoff is rewriting the complete tracked state rather than only changed rows.
 
 Opening storage distinguishes a fresh database from a recognized compatible one. A version marker alone is insufficient: the implementation checks actual table/field/index/event definitions. An old event that silently cascades deletes could change behavior even if a marker claimed the right version. The conservative check can also refuse an unexpected server/schema representation; the answer is not to erase or silently repair it. There is no automatic repair or reset. A database at an older schema version is migrated only when the operator names the target version (`--migrate-db=<version>`); the steps and the new version marker run in one transaction, and the result must pass the same full definition check. See xref:operator-guide.adoc#database-migrations[database schema migrations] and the link:generated/routeros_ddns/db/index.html#schema-versions-and-migrations[`db` module].
 

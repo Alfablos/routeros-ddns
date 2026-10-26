@@ -959,12 +959,16 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         observations.insert(key.clone(), observation);
       }
     }
+    // Ownership and pending deletions change only through writes, which this
+    // cycle does not make yet; carry them over unchanged.
     let state = CurrentState {
       declarations,
       desired,
       router,
       provider: observations,
       unmanaged,
+      managed: self.state.managed.clone(),
+      pending_deletions: self.state.pending_deletions.clone(),
     };
     let mut records = Vec::with_capacity(keys.len());
     for key in keys {
