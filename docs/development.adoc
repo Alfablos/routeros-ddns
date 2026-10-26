@@ -61,6 +61,10 @@ Keep the individual layers' responsibilities visible:
 |Real RouterOS client requests over local TLS: private-CA trust, hostname/IP matching, expired/self-signed/unrelated certificates, explicit exceptions, no HTTP downgrade, and stale observation/recovery across certificate changes.
 |The certificates or network configuration of a deployed router.
 
+|`crates/rosddns/tests/cloudflare_live.rs` (only with `--features live-cloudflare`)
+|Against a real Cloudflare zone dedicated to tests: the conformance suite, the all-or-nothing batch (one invalid change leaves no record), and a print-out of the `Ratelimit` headers of reads and batches. It writes only to `rd-live-*` names, refuses to start when one of them already has a record, and needs `RD_LIVE_ZONE` and `RD_LIVE_CREDENTIALS` (a token limited to the zone with Zone Read and DNS Edit). Run it on purpose with `cargo nextest run -p rosddns --features live-cloudflare --test cloudflare_live --no-capture`. Results of 2026-10-26: the conformance suite and the atomic batch passed; the `Ratelimit` remaining value of the `default` policy stayed at 1199 for seven requests, so the cost of a batch could not be measured.
+|Whether one batch request costs one request or one per change against the 1,200 per 5 minutes limit.
+
 |`crates/rosddns/tests/database_transport.rs`
 |The external database connection over local TLS through `db::open`: built-in roots refuse the test CA, an extra CA is trusted for DNS and IP names, a hostname mismatch is refused even with the CA, skipped verification accepts a self-signed certificate, `ws://` connects with the plain policy, and mismatched schemes or unreadable/invalid CA files fail before connecting. The fixture is an HTTPS server, not SurrealDB: a verified connection reaches it as a WebSocket upgrade request, a refused one never does. Option parsing, priorities, conflicts and the warnings are in `crates/rosddns/src/configuration/tests.rs`.
 |Sign-in and queries over TLS against a real SurrealDB server; checked manually on 2026-10-25 against SurrealDB 3.3.4 started with `--web-crt`/`--web-key` and the test certificates.

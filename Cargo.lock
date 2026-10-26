@@ -3531,6 +3531,7 @@ dependencies = [
  "indexmap",
  "log",
  "parking_lot",
+ "reqwest 0.13.5",
  "routeros_ddns",
  "routeros_ddns_providers",
  "secrecy",

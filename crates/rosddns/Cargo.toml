@@ -8,6 +8,8 @@ description = "Command-line DDNS updater from RouterOS to DNS providers"
 default = ["cloudflare"]
 cloudflare = ["routeros_ddns_providers/cloudflare"]
 all-providers = ["cloudflare"]
+# Builds tests/cloudflare_live.rs, which writes to a real Cloudflare zone.
+live-cloudflare = ["cloudflare"]
 
 # The library target exists so that integration tests can reach the
 # configuration code; the executable is the product.
@@ -18,6 +20,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "rosddns"
 path = "src/main.rs"
+
+# Writes to a real Cloudflare zone: built and run only with --features live-cloudflare.
+[[test]]
+name = "cloudflare_live"
+required-features = ["live-cloudflare"]
 
 [dependencies]
 routeros_ddns = { path = "../routeros_ddns" }
@@ -43,6 +50,8 @@ parking_lot = { version = "0.12", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 axum-server = { version = "0.8", default-features = false, features = ["tls-rustls"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "time"] }
+# Raw requests of the live Cloudflare cost measurement (tests/cloudflare_live.rs).
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 [lints]
 workspace = true
