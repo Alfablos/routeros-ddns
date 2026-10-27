@@ -289,6 +289,18 @@ struct FakeState {
   zones: Vec<(String, String)>,
   records: BTreeMap<(String, String), Value>,
   next_id: u64,
+  /// A comment Cloudflare refuses with 400, in a single request or in a batch.
+  refused_comment: Option<String>,
+  /// A status every batch request receives, for example 503.
+  batch_status: Option<u16>,
+}
+
+/// Cloudflare's error body for a value it refuses.
+fn value_refused() -> (u16, Value) {
+  (
+    400,
+    serde_json::json!({"success": false, "errors": [{"code": 9005, "message": "Content for comment is invalid."}], "result": null}),
+  )
 }
 
 /// Cloudflare's error body for a record that does not exist.
@@ -322,8 +334,20 @@ impl FakeCloudflare {
           .collect(),
         records: BTreeMap::new(),
         next_id: 0,
+        refused_comment: None,
+        batch_status: None,
       })),
     }
+  }
+
+  /// Refuse every create or update that sets this comment, with Cloudflare's 400.
+  pub fn refuse_comment(&self, comment: &str) {
+    self.state.lock().refused_comment = Some(comment.into());
+  }
+
+  /// Answer every batch request with this status, without applying it.
+  pub fn fail_batches(&self, status: u16) {
+    self.state.lock().batch_status = Some(status);
   }
 
   /// Every stored record, as Cloudflare returns it.
@@ -339,6 +363,14 @@ impl FakeCloudflare {
 }
 
 impl FakeState {
+  /// Whether a create or patch body sets the refused comment.
+  fn refuses(&self, body: &Value) -> bool {
+    self
+      .refused_comment
+      .as_deref()
+      .is_some_and(|refused| body["comment"] == refused)
+  }
+
   fn create(&mut self, zone: &str, body: &Value) -> Value {
     self.next_id += 1;
     let id = format!("rec-{}", self.next_id);
@@ -408,6 +440,11 @@ impl FakeState {
           .map(|(_, record)| record.clone())
           .collect(),
       )),
+      ("POST" | "PATCH", ["zones", _, "dns_records", ..]) if self.refuses(body) => value_refused(),
+      ("POST", ["zones", _, "dns_records", "batch"]) if self.batch_status.is_some() => (
+        self.batch_status.unwrap_or(500),
+        serde_json::json!({"success": false, "errors": [{"code": 1000, "message": "controlled batch failure"}], "result": null}),
+      ),
       ("POST", ["zones", zone, "dns_records"]) => {
         let record = self.create(zone, body);
         envelope(record)
@@ -436,6 +473,9 @@ impl FakeState {
             .unwrap_or_default()
         };
         let (deletes, patches, posts) = (list("deletes"), list("patches"), list("posts"));
+        if patches.iter().chain(&posts).any(|item| self.refuses(item)) {
+          return value_refused();
+        }
         // All-or-nothing: every referenced record must exist before anything changes.
         let mut pending = self.records.clone();
         for item in &deletes {

@@ -114,6 +114,8 @@ WARNING: The format of `RecordId` is part of your stability promise. A new forma
 * Errors are classified by who can fix them (<<classifying-errors>>).
 * `update` and `delete` of an identifier that names no record return `ProviderError::NotFound`.
 * `apply` returns one outcome per change, in the order of the changes.
+* If `apply` sends several changes in one request and the service applies such a request all or nothing, a value refused for one change must not fail the others: send the changes again one per request when the service refuses the batch for a value. The Cloudflare client does this for a batch refused with HTTP 400 or 422.
+* Refuse at declaration time, in `parse_setting`, every value your service is known to refuse, so that the user sees the error before the first request. Example: the Cloudflare client refuses a comment over 100 characters (the Free-plan limit) or with a line break.
 * `create` and `update` return the record as the service stored it.
 * A provider that declares request limits enforces them itself and honours HTTP 429 and `Retry-After` (<<request-limits>>).
 

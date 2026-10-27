@@ -138,7 +138,7 @@ Separate settings with `;`. Keys are case-sensitive; the accepted spelling is `N
 |Setting |Accepted form |Meaning
 |`ttl` |Unsigned integer, e.g. `ttl=300` |Requested TTL. Omission preserves an existing provider TTL; a proposed create instead displays the provider create default. The provider checks the value: Cloudflare accepts `1` (automatic) or 30 to 86400 seconds (30 to 59 need an Enterprise plan), and any other value is a configuration error.
 |`proxied` (Cloudflare) |`proxied=true`, `proxied=false`, or bare `proxied` |Requested Cloudflare proxying. Bare means `true`. Explicit `false` is a request, not omission. A new record without it is created unproxied (provider default `false`).
-|`comment` (Cloudflare) |`comment=text`, `comment=`, or bare `comment` |Text is retained as supplied after the `=`; empty or bare comment *removes* the existing comment. Omission preserves an existing comment.
+|`comment` (Cloudflare) |`comment=text`, `comment=`, or bare `comment` |Text is retained as supplied after the `=`; empty or bare comment *removes* the existing comment. Omission preserves an existing comment. At most 100 characters and no line break: a longer comment is a configuration error when the declaration is read (see the caution below).
 |`NoDelete` |`NoDelete=true`, `NoDelete=false`, or bare `NoDelete` |Application policy, not a Cloudflare record field. Bare means true; omission receives a true default only after merging. Deletion evaluation is not implemented, including when false.
 |===
 
@@ -154,6 +154,8 @@ The generic rules for provider settings:
 |===
 
 WARNING: `comment=` (or a bare `comment`) *removes* the existing comment from the DNS record. It never creates an empty comment, and no provider ever receives an empty value. The same holds for every text setting a provider declares as clearable. To keep an existing comment, leave the key out.
+
+CAUTION: Cloudflare limits a comment to 100 characters on the Free plan and to 500 on paid plans. The application cannot see your plan, so it refuses every comment over 100 characters, on every plan, before it sends anything. If your plan allows longer comments and you want them, do not declare `comment`: the application never changes a setting you do not declare, so you can manage the comment in Cloudflare yourself.
 
 An empty settings block (`home.example.com<>`) supplies no fields. Unknown or repeated keys and malformed numeric/boolean values are errors. Commas inside a settings block are comment content rather than record separators; semicolons delimit fields, and there is no escaping syntax for a semicolon in comment text. Nested or unbalanced angle brackets are invalid. Do not rely on parenthesis escaping inside an annotation: its closing `)` ends that annotation.
 
@@ -460,7 +462,7 @@ You usually start with records you created by hand. When a declared name has *ex
 * `preview` adopts nothing and prints `Would adopt existing record ...`.
 * Adoption does not authorize deletion: an adopted record follows the same deletion rules as a created one.
 
-All the changes of one cycle go to the provider in one call. Cloudflare sends one batch request per zone (`POST /zones/<zone>/dns_records/batch`); Cloudflare applies a batch completely or not at all.
+All the changes of one cycle go to the provider in one call. Cloudflare sends one batch request per zone (`POST /zones/<zone>/dns_records/batch`) and applies a batch completely or not at all: when one change fails, none is applied. So that one refused value does not stop the updates of every other record in the zone, a batch that Cloudflare refuses (HTTP 400 or 422) is sent again *one change per request*. The refusal then stays with the record that caused it, and the other records are written in the same cycle. These extra requests count against the request limits like any other. A batch that fails for another reason (rejected credentials, denied access, HTTP 429, a 5xx or a network error) is not sent again: every change of that zone fails for the cycle.
 
 After an applied change, the application stores the record that the provider returned as the new observation, so the next cycle compares against what the provider really stored. A create also records that the application now manages the record (the `managed` table, <<schema-versions>>).
 
@@ -470,7 +472,7 @@ When a change fails, the application does not retry it in the same cycle. The re
 |===
 |Failure |Result
 |The provider refuses a value you declared, rejects the credentials or denies access |A user error, printed every cycle with the strict-mode notice (<<strict-mode>>). The other records are written as usual.
-|Temporary failure (timeout, 5xx, HTTP 429), provider bug or unexpected response |A warning. The record's line says `create failed` or `update failed` with the error.
+|Temporary failure (timeout, 5xx, HTTP 429), provider bug or unexpected response |A warning. The record's line says `create failed` or `update failed` with the error. For Cloudflare, a value refused only when written (HTTP 400 for a reason the declaration check does not know) is reported this way too, because the client cannot tell a user value from a request error.
 |An update finds no record (someone deleted it after the read) |A warning. The application stops managing the record; the next read finds no record and the next cycle creates it again.
 |===
 

@@ -259,6 +259,10 @@ fn apply_transport(
   Ok(builder)
 }
 
+/// The longest record comment Cloudflare accepts on every plan: the Free-plan
+/// limit, in characters (paid plans allow 500).
+const COMMENT_LIMIT: usize = 100;
+
 /// Settings Cloudflare accepts besides name, address and TTL.
 const SETTINGS: &[SettingSpec] = &[
   SettingSpec {
@@ -832,10 +836,13 @@ impl Provider for CloudFlareClient {
   /// whatever the order of `changes`. A batch is used only when that order cannot
   /// change the result, that is when no record identifier appears twice and every
   /// new record's zone is known; otherwise the changes run one by one, in order.
-  /// Whether a failed batch is rolled back, and how a batch counts against the
-  /// rate limit, is not yet verified against the real API (RD-25, live test of
-  /// RD-42). A failed batch reports the same error for each of its changes, and
-  /// the library re-reads the affected names before writing again.
+  /// Cloudflare applies a batch all or nothing: when one change fails, none is
+  /// applied, and the batch returns the first error. So that one refused value
+  /// does not fail every record of the zone, a batch refused with 400 or 422 is
+  /// sent again one change per request; each change then gets its own outcome,
+  /// and the extra requests go through the limiter. Any other failed batch
+  /// (401, 403, 429, 5xx, network) reports its error for each of its changes,
+  /// and the library re-reads the affected names before writing again.
   ///
   /// </div>
   async fn apply(
@@ -953,6 +960,20 @@ impl Provider for CloudFlareClient {
             )));
           }
         }
+        // A refused request (400/422) is usually one bad value. Cloudflare applied
+        // nothing, so the changes go again one by one: the refusal stays with the
+        // change that caused it and the others are applied.
+        Err(DNSClientError::BadStatusCode { status_code, .. })
+          if matches!(status_code.as_u16(), 400 | 422) =>
+        {
+          for &index in &indices {
+            outcomes[index] = Some(match &changes[index] {
+              Change::Create(record) => self.create(record).await.map(Some),
+              Change::Update(id, change) => self.update(id, change).await.map(Some),
+              Change::Delete(id) => self.delete(id).await.map(|()| None),
+            });
+          }
+        }
         Err(error) => {
           let error = classify(error, Some(&zone.name));
           for &index in &indices {
@@ -971,6 +992,46 @@ impl Provider for CloudFlareClient {
 
   fn settings(&self) -> &[SettingSpec] {
     SETTINGS
+  }
+
+  /// Parse `proxied` as `true`/`false`, and check a `comment` against the
+  /// limits every Cloudflare plan accepts.
+  ///
+  /// <div class="warning">
+  ///
+  /// A comment may have at most 100 characters, the Free-plan
+  /// limit (paid plans allow 500), and no line break. The client cannot see the
+  /// account's plan, so it applies the lowest limit to every account. To keep a
+  /// longer comment on a paid plan, do not declare `comment`: undeclared settings
+  /// are never changed.
+  ///
+  /// </div>
+  fn parse_setting(
+    &self,
+    key: &str,
+    raw: &str,
+  ) -> std::result::Result<SettingValue, ProviderError> {
+    let invalid = |detail: String| ProviderError::InvalidSetting {
+      key: key.to_string(),
+      detail,
+    };
+    match key {
+      "proxied" => raw
+        .parse()
+        .map(SettingValue::Bool)
+        .map_err(|_| invalid(format!("expected true or false, got {raw:?}"))),
+      "comment" if raw.chars().count() > COMMENT_LIMIT => Err(invalid(format!(
+        "at most {COMMENT_LIMIT} characters, the limit of Cloudflare's Free plan (paid plans allow 500), got {}; to keep a longer comment, do not declare it here and manage it in Cloudflare",
+        raw.chars().count()
+      ))),
+      "comment" if raw.contains(['\n', '\r']) => Err(invalid(
+        "Cloudflare does not accept a line break in a comment".into(),
+      )),
+      "comment" => Ok(SettingValue::Text(raw.to_string())),
+      _ => Err(invalid(format!(
+        "not a setting of provider cloudflare, got {raw:?}"
+      ))),
+    }
   }
 
   /// Cloudflare accepts 1 ("automatic") or 30 to 86400 seconds; 30 to 59 seconds
