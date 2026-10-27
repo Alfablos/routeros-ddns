@@ -306,8 +306,19 @@ impl ProviderTrait for Provider {
     Ok(record.to_provider_record())
   }
 
-  async fn delete(&self, _id: &RecordId) -> Result<(), ProviderError> {
-    unreachable!("deletion is not evaluated yet")
+  async fn delete(&self, id: &RecordId) -> Result<(), ProviderError> {
+    self.writes.lock().push(Change::Delete(id.clone()));
+    if let Some(error) = self.refusal(id.as_str()) {
+      return Err(error);
+    }
+    let mut response = self.response.lock();
+    let records = response.as_mut().unwrap();
+    let before = records.len();
+    records.retain(|record| record.name != id.as_str());
+    if records.len() == before {
+      return Err(ProviderError::NotFound { id: id.clone() });
+    }
+    Ok(())
   }
 
   async fn check_writes(&self, names: &[RecordKey]) -> Result<WriteCheck, ProviderError> {
@@ -1475,14 +1486,13 @@ async fn live_removal_restores_lower_fields_then_leaves_the_last_record_unmanage
       .provider()
       .contains_key(&RecordKey::new("unrelated.example.com", 4))
   );
-  // The operator sees the retirement, why the provider record stays, and that
-  // deletion was not considered.
+  // The operator sees the retirement and why the provider record stays: a
+  // CLI declaration with the default NoDelete never deletes.
   let output = removed.render(Some(&initial), false).to_lowercase();
   assert!(output.contains(OTHER));
   assert!(output.contains(&RecordAction::LeftUnmanaged.to_string()));
-  assert!(output.contains("untouched"));
-  assert!(output.contains("deletion"));
-  assert!(output.contains("not implemented"));
+  assert!(output.contains("left as it is"));
+  assert!(output.contains("nodelete=false deletes"));
   let (repeated, _) = fixture.cycle(&mut controller).await;
   assert_eq!(repeated, removed);
   assert!(repeated.render(Some(&removed), false).is_empty());
@@ -2846,4 +2856,278 @@ async fn no_external_change_is_reported_in_the_first_cycle_or_after_a_failed_rea
   )]);
   let report = controller.sync().await.unwrap();
   assert!(report.external_changes().is_empty());
+}
+
+/// An annotation for `name` on `wan` with the given `NoDelete`.
+fn annotation(name: &str, no_delete: Option<bool>) -> Declaration {
+  declaration(name, "wan", Source::Annotation, None, None, None, no_delete)
+}
+
+/// A controller that applies changes, declares HOME by annotation with
+/// `no_delete`, and has created the record in a first cycle.
+async fn created_by_annotation(
+  fixture: &Fixture,
+  no_delete: Option<bool>,
+) -> DDNSController<SurrealStore, Router, Provider> {
+  fixture.annotations(vec![annotation(HOME, no_delete)]);
+  let mut controller = fixture.controller(applying(), Vec::new()).await.unwrap();
+  let (report, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(
+    result(&report, HOME).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  controller
+}
+
+fn deletes(fixture: &Fixture) -> usize {
+  fixture
+    .writes()
+    .iter()
+    .filter(|change| matches!(change, Change::Delete(_)))
+    .count()
+}
+
+#[tokio::test]
+async fn an_annotation_removed_with_no_delete_false_deletes_the_record() {
+  let fixture = Fixture::new().await;
+  let mut controller = created_by_annotation(&fixture, Some(false)).await;
+  fixture.annotations(Vec::new());
+  let (report, state) = fixture.cycle(&mut controller).await;
+  let home = result(&report, HOME);
+  assert_eq!(home.action(), RecordAction::Delete);
+  assert_eq!(home.write_status(), Some(&WriteStatus::Applied));
+  assert_eq!(home.change(), Some(&Change::Delete(RecordId::new(HOME))));
+  assert!(
+    fixture
+      .provider
+      .response
+      .lock()
+      .as_ref()
+      .unwrap()
+      .is_empty()
+  );
+  let key = RecordKey::new(HOME, 4);
+  assert!(!state.managed().contains_key(&key));
+  assert!(state.pending_deletions().is_empty());
+  assert!(
+    report
+      .render(None, false)
+      .contains(&format!("{HOME} IPv4: deleted\n"))
+  );
+}
+
+#[tokio::test]
+async fn an_annotation_removed_with_the_default_no_delete_only_ends_management() {
+  for no_delete in [None, Some(true)] {
+    let fixture = Fixture::new().await;
+    let mut controller = created_by_annotation(&fixture, no_delete).await;
+    fixture.annotations(Vec::new());
+    let (report, state) = fixture.cycle(&mut controller).await;
+    assert_eq!(result(&report, HOME).action(), RecordAction::LeftUnmanaged);
+    assert_eq!(deletes(&fixture), 0);
+    assert_eq!(fixture.provider.response.lock().as_ref().unwrap().len(), 1);
+    assert!(state.managed().is_empty());
+  }
+}
+
+#[tokio::test]
+async fn a_record_still_required_by_another_declaration_is_not_deleted() {
+  let fixture = Fixture::new().await;
+  fixture.annotations(vec![annotation(HOME, Some(false))]);
+  let mut options = fallback();
+  options.apply_changes = true;
+  let mut controller = fixture
+    .controller(options, vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  fixture.cycle(&mut controller).await;
+  fixture.annotations(Vec::new());
+  let (report, state) = fixture.cycle(&mut controller).await;
+  assert_ne!(result(&report, HOME).action(), RecordAction::Delete);
+  assert_eq!(deletes(&fixture), 0);
+  assert!(state.managed().contains_key(&RecordKey::new(HOME, 4)));
+}
+
+#[tokio::test]
+async fn a_removal_seen_after_a_failed_router_read_deletes_nothing() {
+  for failure in ["annotations", "addresses"] {
+    let fixture = Fixture::new().await;
+    let mut controller = created_by_annotation(&fixture, Some(false)).await;
+    match failure {
+      "annotations" => *fixture.router.annotations.lock() = Reply::Read("router offline"),
+      _ => *fixture.router.addresses.lock() = Reply::Read("router offline"),
+    }
+    controller.sync().await.unwrap();
+    assert_eq!(deletes(&fixture), 0, "{failure}");
+    // The router recovers without the annotation: a fresh baseline.
+    fixture.address(ADDRESS);
+    fixture.annotations(Vec::new());
+    let (report, state) = fixture.cycle(&mut controller).await;
+    assert_eq!(deletes(&fixture), 0, "{failure}");
+    assert!(
+      report.warnings().contains(&format!(
+        "The annotation for {HOME} disappeared while RouterOS could not be observed. Its DNS record will not be deleted to avoid service disruption."
+      )),
+      "{failure}: {:?}",
+      report.warnings()
+    );
+    assert!(state.managed().is_empty());
+    assert_eq!(fixture.provider.response.lock().as_ref().unwrap().len(), 1);
+  }
+}
+
+#[tokio::test]
+async fn a_failed_deletion_stays_pending_and_is_retried_unless_required_again() {
+  for declared_again in [false, true] {
+    let fixture = Fixture::new().await;
+    let mut controller = created_by_annotation(&fixture, Some(false)).await;
+    fixture.refuse(HOME, Refusal::Temporary);
+    fixture.annotations(Vec::new());
+    let (failed, state) = fixture.cycle(&mut controller).await;
+    assert!(matches!(
+      result(&failed, HOME).write_status(),
+      Some(WriteStatus::Failed(_))
+    ));
+    let pending = &state.pending_deletions()[&RecordKey::new(HOME, 4)];
+    assert_eq!(pending.failed_attempts(), 1);
+    assert!(pending.last_error().unwrap().contains("controlled outage"));
+    fixture.accept(HOME);
+    if declared_again {
+      fixture.annotations(vec![annotation(HOME, Some(false))]);
+    }
+    let (next, state) = fixture.cycle(&mut controller).await;
+    assert!(state.pending_deletions().is_empty());
+    if declared_again {
+      assert_eq!(deletes(&fixture), 1, "only the failed attempt");
+      assert_ne!(result(&next, HOME).action(), RecordAction::Delete);
+    } else {
+      assert_eq!(deletes(&fixture), 2);
+      assert_eq!(
+        result(&next, HOME).write_status(),
+        Some(&WriteStatus::Applied)
+      );
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_record_already_gone_counts_as_deleted() {
+  let fixture = Fixture::new().await;
+  let mut controller = created_by_annotation(&fixture, Some(false)).await;
+  fixture.refuse(HOME, Refusal::Vanished);
+  fixture.annotations(Vec::new());
+  let (report, state) = fixture.cycle(&mut controller).await;
+  assert_eq!(
+    result(&report, HOME).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  assert!(state.managed().is_empty());
+  assert!(state.pending_deletions().is_empty());
+}
+
+#[tokio::test]
+async fn a_restart_cancels_pending_deletions() {
+  // present: the record still exists; absent: someone deleted it; unread: the
+  // first read after the restart fails.
+  for case in ["present", "absent", "unread"] {
+    let fixture = Fixture::new().await;
+    let mut controller = created_by_annotation(&fixture, Some(false)).await;
+    fixture.refuse(HOME, Refusal::Temporary);
+    fixture.annotations(Vec::new());
+    fixture.cycle(&mut controller).await;
+    fixture.accept(HOME);
+    drop(controller);
+    match case {
+      "absent" => fixture.records(Vec::new()),
+      "unread" => *fixture.provider.response.lock() = Err("controlled outage"),
+      _ => {}
+    }
+    let deletes_before = deletes(&fixture);
+    let mut restarted = fixture.controller(applying(), Vec::new()).await.unwrap();
+    let report = restarted.sync().await.unwrap();
+    let state = fixture.store.load().await.unwrap();
+    assert_eq!(deletes(&fixture), deletes_before, "{case}: nothing deleted");
+    assert!(state.pending_deletions().is_empty(), "{case}");
+    let warning = format!(
+      "Previous deletion of {HOME} did not complete before shutdown. The record still exists. Automatic deletion has been cancelled to avoid service disruption; no current declaration requests this record, so it will be left unmanaged."
+    );
+    assert_eq!(
+      report.warnings().contains(&warning),
+      case == "present",
+      "{case}: {:?}",
+      report.warnings()
+    );
+    if case == "unread" {
+      // Once a read succeeds, the record is found and reported.
+      fixture.records(vec![DNSRecord::new(
+        HOME,
+        ADDRESS,
+        Some(1),
+        Some(false),
+        None,
+      )]);
+      let report = restarted.sync().await.unwrap();
+      assert!(report.warnings().contains(&warning));
+      assert_eq!(deletes(&fixture), deletes_before);
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_declaration_omitted_at_restart_never_deletes() {
+  let fixture = Fixture::new().await;
+  let cli = declaration(HOME, "wan", Source::CLI, None, None, None, Some(false));
+  let mut controller = fixture.controller(applying(), vec![cli]).await.unwrap();
+  fixture.cycle(&mut controller).await;
+  drop(controller);
+  let mut restarted = fixture.controller(applying(), Vec::new()).await.unwrap();
+  let (report, _) = fixture.cycle(&mut restarted).await;
+  assert_eq!(result(&report, HOME).action(), RecordAction::LeftUnmanaged);
+  assert_eq!(deletes(&fixture), 0);
+}
+
+#[tokio::test]
+async fn without_apply_changes_a_deletion_is_only_reported() {
+  let fixture = Fixture::new().await;
+  drop(created_by_annotation(&fixture, Some(false)).await);
+  // Same state, but a controller that applies nothing (like preview).
+  let mut preview = fixture
+    .controller(CycleOptions::default(), Vec::new())
+    .await
+    .unwrap();
+  fixture.cycle(&mut preview).await;
+  fixture.annotations(Vec::new());
+  let (report, state) = fixture.cycle(&mut preview).await;
+  let home = result(&report, HOME);
+  assert_eq!(home.action(), RecordAction::Delete);
+  assert_eq!(home.write_status(), Some(&WriteStatus::Proposed));
+  assert!(state.pending_deletions().is_empty());
+  assert_eq!(deletes(&fixture), 0);
+  assert!(
+    report
+      .render(None, false)
+      .contains(&format!("{HOME} IPv4: delete (proposed, unapplied)\n"))
+  );
+}
+
+#[tokio::test]
+async fn a_removal_seen_while_the_addresses_cannot_be_read_deletes_nothing() {
+  let fixture = Fixture::new().await;
+  let mut controller = created_by_annotation(&fixture, Some(false)).await;
+  // The annotation read works and shows the removal, but the address read fails.
+  fixture.annotations(Vec::new());
+  *fixture.router.addresses.lock() = Reply::Read("router offline");
+  let report = controller.sync().await.unwrap();
+  assert_eq!(deletes(&fixture), 0);
+  assert!(
+    report
+      .warnings()
+      .iter()
+      .any(|warning| warning.contains("disappeared while RouterOS could not be observed")),
+    "{:?}",
+    report.warnings()
+  );
+  fixture.address(ADDRESS);
+  fixture.cycle(&mut controller).await;
+  assert_eq!(deletes(&fixture), 0);
 }

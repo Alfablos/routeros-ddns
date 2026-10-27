@@ -55,7 +55,9 @@
 //!   [`ProviderError::CredentialsRejected`], [`ProviderError::AccessDenied`]) is a
 //!   user error in every cycle; other failures are warnings. The library does not
 //!   retry inside a cycle: the record is read again before the next attempt.
-//! - Deletion is not evaluated yet; `delete` has no production caller.
+//! - A deletion goes through `apply` like the other writes, only when the
+//!   library's deletion rules allow it. `delete` of a record that no longer
+//!   exists returns [`ProviderError::NotFound`], which counts as deleted.
 //!
 //! To write a provider, follow the [provider guide](../../../provider-guide.html):
 //! it walks through a complete example (`examples/custom_provider.rs`), explains

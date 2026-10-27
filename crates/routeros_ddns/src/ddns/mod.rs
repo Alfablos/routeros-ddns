@@ -4,7 +4,8 @@
 //! stored observations are evidence, never replacement configuration. Each accepted
 //! cycle builds a complete snapshot, applies its creates and updates when
 //! [`CycleOptions::apply_changes`] is set, saves the snapshot, then publishes it in
-//! memory and returns a report. The controller never deletes DNS records yet.
+//! memory and returns a report. A record is deleted only when its annotation is
+//! removed during the run with `NoDelete=false` (see the deletion rules).
 //!
 //! See the [cycle walkthrough](../../../architecture.html#cycle),
 //! [source-merging examples](../../../operator-guide.html#source-merging) and
@@ -28,8 +29,8 @@ pub mod state;
 
 pub use model::{Interface, Subdomain, SubdomainConfig};
 use state::{
-  CurrentState, Declaration, DesiredRecord, ManagedRecord, Observation, Origin, ProviderRecord,
-  RecordKey, RouterSnapshot,
+  CurrentState, Declaration, DesiredRecord, ManagedRecord, Observation, Origin, PendingDeletion,
+  ProviderRecord, RecordKey, RouterSnapshot,
 };
 
 /// The only RouterOS operations used by a reconciliation cycle.
@@ -159,6 +160,10 @@ pub enum RecordAction {
   Blocked,
   /// No current declaration names the record; the application leaves it as it is.
   LeftUnmanaged,
+  /// The record is deleted under the deletion rules: its annotation was removed
+  /// in this run with `NoDelete=false`, and nothing else requires it. See the
+  /// [deletion rules](../../../operator-guide.html#deletion).
+  Delete,
 }
 
 impl Display for RecordAction {
@@ -169,6 +174,7 @@ impl Display for RecordAction {
       Self::Unchanged => "unchanged (matches requested state)",
       Self::Blocked => "blocked",
       Self::LeftUnmanaged => "left unmanaged",
+      Self::Delete => "delete (proposed, unapplied)",
     })
   }
 }
@@ -303,9 +309,9 @@ pub struct RecordReport {
 
 impl RecordReport {
   /// The exact write for [`Provider::apply`]: [`Change::Create`] for a create,
-  /// [`Change::Update`] with only the changed fields for an update, `None`
-  /// otherwise. The report's differences and text are derived from it.
-  /// Deletions are not evaluated yet, so there is no [`Change::Delete`].
+  /// [`Change::Update`] with only the changed fields for an update,
+  /// [`Change::Delete`] for a deletion the rules allow, `None` otherwise. The
+  /// report's differences and text are derived from it.
   pub fn change(&self) -> Option<&Change> {
     self.change.as_ref()
   }
@@ -601,6 +607,7 @@ fn action_text(record: &RecordReport) -> String {
   let verb = match record.action {
     RecordAction::Create => "create",
     RecordAction::Update => "update",
+    RecordAction::Delete => "delete",
     action => return action.to_string(),
   };
   match &record.write {
@@ -682,6 +689,12 @@ pub struct DDNSController<S, R, P> {
   write_errors: Vec<UserError>,
   state: CurrentState,
   initialized: bool,
+  /// A RouterOS read failed since the last successful annotation read, so the
+  /// next successful read is a fresh baseline that authorizes no deletion.
+  router_gap: bool,
+  /// Pending deletions of the previous run, cancelled at construction; each is
+  /// cleared once a successful read shows whether its record still exists.
+  restart_cancelled: BTreeSet<RecordKey>,
 }
 
 impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
@@ -713,7 +726,11 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     }
     sort_declarations(&mut declarations);
     let (desired, _, _) = merge_declarations(&declarations, &[], options, provider.as_ref());
-    let state = store.load().await?;
+    let mut state = store.load().await?;
+    // A pending deletion never stays authorized across a restart: cancel them
+    // all; the first successful reads decide what to report.
+    let restart_cancelled: BTreeSet<RecordKey> = state.pending_deletions.keys().cloned().collect();
+    state.pending_deletions.clear();
     if let Some(interval) = options.provider_reads_every {
       // The first cycle reads the declared names and the formerly managed ones.
       let names: BTreeSet<RecordKey> = desired
@@ -740,6 +757,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       write_errors: Vec::new(),
       state,
       initialized: false,
+      router_gap: false,
+      restart_cancelled,
     })
   }
 
@@ -956,6 +975,11 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         }
       }
     }
+    // The keys of this cycle's annotations, refused ones included, when the
+    // read succeeded: the evidence for an observed annotation removal.
+    let current_annotations: Option<BTreeSet<RecordKey>> = (self.options.annotations
+      && annotation_failure.is_none())
+    .then(|| annotation_keys(annotations.as_deref(), &invalid_annotations));
     let mut declarations = self.inputs.clone();
     if let Some(annotations) = &annotations {
       declarations.extend(annotations.iter().cloned());
@@ -1155,8 +1179,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         observations.insert(key.clone(), observation);
       }
     }
-    // Ownership changes only through the writes below; pending deletions are
-    // not evaluated yet and are carried over unchanged.
+    // Ownership and pending deletions change below: adoption, the deletion
+    // rules and the writes.
     let mut state = CurrentState {
       declarations,
       desired,
@@ -1206,6 +1230,18 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       && !(errors.is_empty() && self.read_errors.is_empty());
     let applying = self.options.apply_changes && !preflight_failed;
     Self::adopt(&mut state, &mut records, applying);
+    let router_failed = annotation_failure.is_some() || state.router.error.is_some();
+    self.plan_deletions(
+      &mut state,
+      &mut records,
+      Deletions {
+        current_annotations: current_annotations.as_ref(),
+        router_failed,
+        applying,
+        fresh: &fresh,
+      },
+      &mut warnings,
+    );
     let mut writable = Vec::new();
     for (index, record) in records.iter_mut().enumerate() {
       if record.change.is_none() {
@@ -1230,6 +1266,11 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     errors.dedup();
     self.store.save(&state).await?;
     self.state = state;
+    if router_failed {
+      self.router_gap = true;
+    } else if current_annotations.is_some() {
+      self.router_gap = false;
+    }
     self.annotations = annotations;
     self.invalid_annotations = invalid_annotations;
     self.initialized = true;
@@ -1298,6 +1339,158 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       changes.push(message);
     }
     changes
+  }
+
+  /// Apply the deletion rules to this cycle's records.
+  ///
+  /// - A pending deletion of the previous run was cancelled at construction.
+  ///   Once a successful read shows its record, the record is kept with a
+  ///   warning (left unmanaged unless a declaration requires it); a successful
+  ///   read without it just clears it; a failed read waits for the next one.
+  /// - An annotation removal observed in this run authorizes a deletion when no
+  ///   RouterOS read failed since the previous successful annotation read, the
+  ///   last effective merged `NoDelete` was `false`, no declaration requires the
+  ///   key now, and the application manages the record. The deletion is stored
+  ///   as pending (only when `applying`) and sent in this cycle.
+  /// - The first successful annotation read after a RouterOS failure is a fresh
+  ///   baseline: a removal it reveals authorizes nothing, and every pending
+  ///   deletion is cancelled, each with a warning.
+  /// - A pending deletion whose key is required again is dropped. Others are
+  ///   sent in every cycle whose RouterOS reads succeeded, until one succeeds.
+  /// - A managed key no declaration requires, and that is not being deleted,
+  ///   leaves management (its `managed` row is removed; the record stays), but
+  ///   only when this cycle's declarations are complete (the annotation read
+  ///   succeeded, or annotations are off).
+  fn plan_deletions(
+    &mut self,
+    state: &mut CurrentState,
+    records: &mut [RecordReport],
+    cycle: Deletions<'_>,
+    warnings: &mut Vec<String>,
+  ) {
+    let desired: BTreeSet<RecordKey> = state
+      .desired
+      .iter()
+      .map(|record| record.key.clone())
+      .collect();
+    for key in self.restart_cancelled.clone() {
+      if !cycle.fresh.contains(&key) {
+        continue;
+      }
+      self.restart_cancelled.remove(&key);
+      let exists = state
+        .provider
+        .get(&key)
+        .and_then(|observation| observation.value.as_ref())
+        .is_some_and(|found| !found.is_empty());
+      if !exists {
+        if !desired.contains(&key) {
+          state.managed.remove(&key);
+        }
+        continue;
+      }
+      if desired.contains(&key) {
+        warnings.push(format!(
+          "Previous deletion of {} did not complete before shutdown. The record still exists. Automatic deletion has been cancelled to avoid service disruption; a current declaration requests this record, so it stays managed.",
+          key.name
+        ));
+      } else {
+        state.managed.remove(&key);
+        warnings.push(format!(
+          "Previous deletion of {} did not complete before shutdown. The record still exists. Automatic deletion has been cancelled to avoid service disruption; no current declaration requests this record, so it will be left unmanaged.",
+          key.name
+        ));
+      }
+    }
+
+    let deletion_allowed = |key: &RecordKey| {
+      self
+        .state
+        .desired
+        .iter()
+        .find(|record| &record.key == key)
+        .is_some_and(|record| !record.no_delete)
+    };
+    let previous = self
+      .annotations
+      .as_deref()
+      .map(|annotations| annotation_keys(Some(annotations), &self.invalid_annotations));
+    // A RouterOS read failed since the last successful annotation read, or in
+    // this cycle (for example the addresses): nothing is authorized or sent.
+    let gap = self.router_gap || cycle.router_failed;
+    let mut would_delete = BTreeSet::new();
+    if let (Some(current), Some(previous)) = (cycle.current_annotations, &previous) {
+      for key in previous.difference(current) {
+        if desired.contains(key) || !state.managed.contains_key(key) || !deletion_allowed(key) {
+          continue;
+        }
+        if gap {
+          warnings.push(format!(
+            "The annotation for {} disappeared while RouterOS could not be observed. Its DNS record will not be deleted to avoid service disruption.",
+            key.name
+          ));
+        } else if cycle.applying {
+          let provider_id = state.managed[key].provider_id().to_string();
+          let now = state::unix_millis(std::time::SystemTime::now());
+          state
+            .pending_deletions
+            .insert(key.clone(), PendingDeletion::new(provider_id, now));
+        } else {
+          would_delete.insert(key.clone());
+        }
+      }
+    }
+    if gap && cycle.current_annotations.is_some() {
+      for key in std::mem::take(&mut state.pending_deletions).into_keys() {
+        warnings.push(format!(
+          "The pending deletion of {} is cancelled: RouterOS could not be observed since it was authorized. Its DNS record will not be deleted to avoid service disruption.",
+          key.name
+        ));
+      }
+    }
+    state
+      .pending_deletions
+      .retain(|key, _| !desired.contains(key));
+    let sendable = !gap;
+    let deleting: BTreeSet<RecordKey> = state
+      .pending_deletions
+      .keys()
+      .chain(&would_delete)
+      .cloned()
+      .collect();
+    for record in records.iter_mut() {
+      if !deleting.contains(&record.key) {
+        continue;
+      }
+      let provider_id = state
+        .pending_deletions
+        .get(&record.key)
+        .map(|pending| pending.provider_id().to_string())
+        .or_else(|| {
+          state
+            .managed
+            .get(&record.key)
+            .map(|managed| managed.provider_id().to_string())
+        });
+      let Some(provider_id) = provider_id else {
+        continue;
+      };
+      record.action = RecordAction::Delete;
+      record.reason = Some(if sendable {
+        "The annotation was removed in this run, its last NoDelete was false, and nothing else requires the record".into()
+      } else {
+        "Deletion waits: RouterOS could not be read in this cycle".into()
+      });
+      if sendable {
+        record.change = Some(Change::Delete(RecordId::new(provider_id)));
+      }
+    }
+    let complete = cycle.current_annotations.is_some() || !self.options.annotations;
+    if complete && cycle.applying {
+      state
+        .managed
+        .retain(|key, _| desired.contains(key) || deleting.contains(key));
+    }
   }
 
   /// Adopt the record of each declared name that has exactly one provider
@@ -1386,6 +1579,31 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     for (&index, outcome) in writable.iter().zip(outcomes) {
       let record = &mut records[index];
       let key = record.key.clone();
+      if matches!(record.change, Some(Change::Delete(_))) {
+        // A deleted record, or one already gone (`NotFound`), ends the deletion.
+        match outcome {
+          Ok(_) => {}
+          Err(failure) if failure.not_found => {}
+          Err(failure) => {
+            if let Some(pending) = state.pending_deletions.remove(&key) {
+              state
+                .pending_deletions
+                .insert(key.clone(), pending.with_failure(failure.text.clone()));
+            }
+            warnings.push(format!(
+              "Cannot delete {} at provider {provider}; the deletion is tried again in the next cycle: {}",
+              key.name, failure.text
+            ));
+            record.write = Some(WriteStatus::Failed(failure.text));
+            continue;
+          }
+        }
+        state.pending_deletions.remove(&key);
+        state.managed.remove(&key);
+        state.provider.remove(&key);
+        record.write = Some(WriteStatus::Applied);
+        continue;
+      }
       let creating = matches!(record.change, Some(Change::Create(_)));
       let verb = if creating { "create" } else { "update" };
       let outcome = outcome.and_then(|written| {
@@ -1533,6 +1751,31 @@ fn worst_case_writes<'a>(
         settings: BTreeMap::new(),
       })
     })
+    .collect()
+}
+
+/// What [`DDNSController::plan_deletions`] needs to know about the cycle.
+struct Deletions<'a> {
+  /// This cycle's annotation keys, when the annotation read succeeded.
+  current_annotations: Option<&'a BTreeSet<RecordKey>>,
+  /// Whether a RouterOS read (annotations or addresses) failed in this cycle.
+  router_failed: bool,
+  /// Whether the cycle writes.
+  applying: bool,
+  /// Keys read successfully from the provider in this cycle.
+  fresh: &'a BTreeSet<RecordKey>,
+}
+
+/// The keys of annotation declarations, accepted and refused.
+fn annotation_keys(
+  annotations: Option<&[Declaration]>,
+  invalid: &[InvalidDeclaration],
+) -> BTreeSet<RecordKey> {
+  annotations
+    .into_iter()
+    .flatten()
+    .map(|declaration| declaration.key.clone())
+    .chain(invalid.iter().map(|declaration| declaration.key.clone()))
     .collect()
 }
 
@@ -1920,7 +2163,7 @@ fn make_report(
   };
   let Some(desired) = &report.desired else {
     report.action = RecordAction::LeftUnmanaged;
-    report.reason = Some("No current declaration requires this record. Provider records are left untouched; deletion evaluation is not implemented in this version.".into());
+    report.reason = Some("No current declaration requires this record. The provider record is left as it is; only an annotation removed in this run with NoDelete=false deletes a record.".into());
     return report;
   };
   if let Some(reason) = &desired.blocked {

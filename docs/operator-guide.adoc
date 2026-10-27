@@ -1,7 +1,7 @@
 = RouterOS DDNS — Operator Guide
 :toc:
 
-This guide describes the current application: a polling reconciler for IPv4 A records on Cloudflare. It reads declarations and live observations, stores current state, and applies the creates and updates the records need. It never deletes a DNS record yet. `preview` shows the same changes without applying them.
+This guide describes the current application: a polling reconciler for IPv4 A records on Cloudflare. It reads declarations and live observations, stores current state, and applies the creates and updates the records need. It deletes a record only when you remove its RouterOS annotation during a run and its `NoDelete` is `false` (<<deletion>>). `preview` shows the same changes without applying them.
 
 See xref:index.adoc[the documentation index] for navigation and xref:development.adoc#documentation[the contributor guide] for the documentation build. Run `just docs` inside `nix develop`: guides are rendered under `docs/`, and generated Rustdoc lives under `docs/generated/`. The links below use that local layout, not a separately hosted service.
 
@@ -140,7 +140,7 @@ Separate settings with `;`. Keys are case-sensitive; the accepted spelling is `N
 |`ttl` |Unsigned integer, e.g. `ttl=300` |Requested TTL. Omission preserves an existing provider TTL; a proposed create instead displays the provider create default. The provider checks the value: Cloudflare accepts `1` (automatic) or 30 to 86400 seconds (30 to 59 need an Enterprise plan), and any other value is a configuration error.
 |`proxied` (Cloudflare) |`proxied=true`, `proxied=false`, or bare `proxied` |Requested Cloudflare proxying. Bare means `true`. Explicit `false` is a request, not omission. A new record without it is created unproxied (provider default `false`).
 |`comment` (Cloudflare) |`comment=text`, `comment=`, or bare `comment` |Text is retained as supplied after the `=`; empty or bare comment *removes* the existing comment. Omission preserves an existing comment. At most 100 characters and no line break: a longer comment is a configuration error when the declaration is read (see the caution below).
-|`NoDelete` |`NoDelete=true`, `NoDelete=false`, or bare `NoDelete` |Application policy, not a Cloudflare record field. Bare means true; omission receives a true default only after merging. Deletion evaluation is not implemented, including when false.
+|`NoDelete` |`NoDelete=true`, `NoDelete=false`, or bare `NoDelete` |Application policy, not a Cloudflare record field. Bare means true; omission receives a true default only after merging. `NoDelete=false` allows deleting the record when its annotation is removed during a run (<<deletion>>).
 |===
 
 The generic rules for provider settings:
@@ -446,7 +446,7 @@ The normal command (without `preview`) applies two kinds of change at the provid
 * *Create*: a declared record with a usable address, for which a successful current read found no A record.
 * *Update*: a record this application manages, when it differs from a requested field. The update changes only the fields that differ, for example the address after a WAN address change.
 
-The application never deletes a DNS record in this version.
+The application deletes a record only under the rules of <<deletion>>.
 
 [#adoption]
 === Adoption of existing records
@@ -480,6 +480,46 @@ When a change fails, the application does not retry it in the same cycle. The re
 When Cloudflare refuses a request, the error repeats Cloudflare's own explanation after the status: up to five `code message` pairs from its response, each message cut at 300 characters, in the form ``Cloudflare refused `POST <url>` (400 Bad Request): <code> <message>``. The messages are shown as Cloudflare sent them; credentials travel only in request headers and are never part of them. A response that is not Cloudflare's JSON shows only the status.
 
 Writes count against the provider's request limits. Each cycle that writes checks its reads together with its writes against the limits before it sends anything; when they do not fit, the cycle is refused (<<provider-request-limits>>).
+
+[#deletion]
+=== Deletion
+
+Deletion is the only write that can take a service offline, so the application deletes a record only when it *watched you remove the record's annotation* during this run. All of these must hold:
+
+. An earlier successful annotation read in this run had the annotation, and the current successful read no longer has it.
+. No RouterOS read (annotations or addresses) failed between those two reads, nor in the cycle that sees the removal.
+. The last effective `NoDelete` of the record, after merging every source, was `false`.
+. No other declaration (command line, environment, another annotation) still requires the record.
+. The application manages the record: it created or adopted it.
+
+Then the deletion is stored as pending and sent in the same cycle, together with the other writes. A deletion that finds the record already gone counts as done. A deletion that fails stays pending: the report says `delete failed` with the error, a warning says it is tried again, and the next cycle retries it after its normal read, with no limit. If a declaration requires the record again before the retry, the pending deletion is dropped.
+
+In every other case the record stays:
+
+* *`NoDelete=true` (the default).* Removing the last declaration only ends management: the application stops updating the record and leaves it as it is.
+* *A declaration omitted at startup.* Command-line and environment declarations are read once; a declaration missing at the next start never deletes, even with `NoDelete=false`. The same holds for an annotation missing when the application starts.
+* *A RouterOS read failure.* After a failed read, the first successful annotation read is a fresh baseline. An annotation missing from it may have disappeared while the router could not be observed, so nothing is deleted:
++
+----
+The annotation for home.example.com disappeared while RouterOS could not be observed. Its DNS record will not be deleted to avoid service disruption.
+----
++
+A deletion still pending at that point is cancelled too:
++
+----
+The pending deletion of home.example.com is cancelled: RouterOS could not be observed since it was authorized. Its DNS record will not be deleted to avoid service disruption.
+----
++
+While a RouterOS read fails, pending deletions wait.
+* *A restart.* A deletion pending when the application stopped is never carried out by the next run. At startup every pending deletion is cancelled; the first successful provider read then decides what to say. If the record still exists:
++
+----
+Previous deletion of home.example.com did not complete before shutdown. The record still exists. Automatic deletion has been cancelled to avoid service disruption; no current declaration requests this record, so it will be left unmanaged.
+----
++
+When a current declaration requests the record, the sentence ends with `a current declaration requests this record, so it stays managed.` If the record is gone, the cancelled deletion is cleared without a message. If the read fails, the application waits for a successful one and deletes nothing.
+
+`preview` reports `delete (proposed, unapplied)` and stores no pending deletion.
 
 [#external-changes]
 === Records changed outside the application
@@ -530,7 +570,8 @@ The first line says which mode produced the report: `DNS reconciliation; creates
 |`update (proposed, unapplied)` |Exactly one observed A record differs from requested fields, and the change is not applied: in `preview`, or in a strict first cycle that found a problem you must fix (the `Reason` line says so). The `Proposed change` line names the provider record and shows only the changed fields, for example `update zone-1/record-7: address "192.0.2.1" -> "192.0.2.10", comment removed`. A cleared setting is shown as `removed`. An unapplied update remains an update on later cycles.
 |`unchanged (matches requested state)` |Exactly one observed record matches the address and every explicitly requested provider field. It need not match unspecified fields.
 |`blocked` |The desired record cannot safely be compared now: unavailable address, stale dependent annotations, failed/no successful provider observation (including a record whose last write failed and that has not been read again), or ambiguous matching A records. Last successful observations may be retained but are marked stale and are not treated as current proof.
-|`left unmanaged` |No current declaration requires a previously managed name. The provider record is left untouched; deletion evaluation and execution do not occur.
+|`left unmanaged` |No current declaration requires a previously managed name, and the deletion rules do not allow deleting it. The application stops managing it; the provider record is left as it is.
+|`deleted`, `delete failed`, `delete (proposed, unapplied)` |The record is deleted under the deletion rules (<<deletion>>). A failed deletion is retried in the next cycle; `preview` only proposes it.
 |===
 
 When the cycle adopts an existing record (<<adoption>>), the record block contains `Adopted existing record <id> for <name> (created outside this application)`; `preview` prints `Would adopt existing record ...` instead.
@@ -835,7 +876,6 @@ The `preview` subcommand has aliases `dry-run` and `diff`. They have identical b
 
 This phase implements real reads, declaration/desired/observed separation, current-state persistence, the provider check, and creates and updates at the provider (<<writes>>). It does not implement:
 
-* DNS-provider delete requests, deletion evaluation, pending-deletion queues or scheduling. NoDelete is retained policy data, not active deletion logic.
 * The warning when a managed record changed outside the application.
 * Change-history retention, audit logs, history housekeeping or machine-readable reconciliation output. The configuration JSON dump is not a report API.
 * Database reset or repair, downgrades to an older schema version, alternate storage backends, or concurrent writers to one application database. Migrations to a newer schema version run only with consent (<<database-migrations>>).

@@ -7,7 +7,7 @@ A DDNS reconciler for RouterOS-managed interfaces and Cloudflare DNS records. It
 image::{doc-guides}/flow.svg[Reconciliation flow]
 
 [WARNING]
-This is an in-progress refactoring checkpoint, not a production-ready sync tool. It *writes DNS records*: it creates declared records, adopts the single existing record of a declared name, and updates the records it manages. It deliberately does **not** evaluate or execute deletions, keep change history, or support IPv6. Run `preview` first to see what it would change. At every start it also creates and deletes one TXT record per zone, `_rosddns-write-check.<zone>`, to prove that it can write (`--skip-write-check` turns this off). Old databases are migrated only with the operator's consent.
+This is an in-progress refactoring checkpoint, not a production-ready sync tool. It *writes DNS records*: it creates declared records, adopts the single existing record of a declared name, and updates the records it manages. It deletes a record only when you remove its RouterOS annotation during a run and its `NoDelete` is `false`. It deliberately does **not** keep change history or support IPv6. Run `preview` first to see what it would change. At every start it also creates and deletes one TXT record per zone, `_rosddns-write-check.<zone>`, to prove that it can write (`--skip-write-check` turns this off). Old databases are migrated only with the operator's consent.
 
 RouterOS verifies HTTPS certificates by default. Plain HTTP requires `--allow-ros-http`; HTTPS without certificate verification requires `--skip-ros-tls-verify`. For a private CA, use `--ros-ca-cert PATH` instead of disabling verification. See xref:{doc-guides}/operator-guide.adoc#routeros-transport-matrix[the transport compatibility matrix].
 

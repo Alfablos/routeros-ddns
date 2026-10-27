@@ -16,7 +16,7 @@ The library decides what the DNS records should look like. The provider reads th
 
 * *Static dispatch.* The library is generic over `P: Provider`; there are no trait objects. The trait methods return `Send` futures, so you can write `async fn` in your `impl` block.
 * *Construction is yours.* The trait contains only what the library calls during a cycle. Your provider has its own constructor, which parses its own credentials and checks its endpoint. Read secrets from the environment, never from command-line arguments: every local user can read a process's command line.
-* *Writes go through `apply`.* With `CycleOptions::apply_changes` set (the normal `rosddns` run), each cycle passes all its creates and updates to *one* `apply` call. The reports print the same `Change` values. `delete` has no caller yet: deletion is not evaluated.
+* *Writes go through `apply`.* With `CycleOptions::apply_changes` set (the normal `rosddns` run), each cycle passes all its creates, updates and deletions to *one* `apply` call. The reports print the same `Change` values. `delete` must treat a record that is already gone as `NotFound`; the library counts that as a successful deletion.
 * *Running your provider.* The `rosddns` executable selects only built-in providers with `--provider`. To run your own provider, write a program that builds a link:generated/routeros_ddns/ddns/struct.DDNSController.html[`DDNSController`] with it.
 
 [#methods]
@@ -29,7 +29,7 @@ Five methods are required. The others have defaults, so a provider without setti
 |Method |Required |Default |When the library calls it
 |`name` |yes |— |At startup. The library stores the name in the database and refuses a database that another provider wrote. Messages use it too, so keep it stable and lowercase.
 |`read` |yes |— |In every cycle, for the names to observe (<<privacy-rule>>).
-|`create`, `update`, `delete` |yes |— |Through the default `apply`. `delete` is not called yet.
+|`create`, `update`, `delete` |yes |— |Through the default `apply`. `delete` only for a deletion the rules allow (see the operator guide, Deletion).
 |`apply` |no |One `create`, `update` or `delete` call per change, in order. |Once per cycle that has changes, when the caller sets `CycleOptions::apply_changes`. Override it when your service accepts several changes in one request.
 |`settings` |no |No settings. |When a declaration is checked: at startup for command-line and environment mappings, and in each cycle for RouterOS annotations.
 |`parse_setting` |no |Parse by kind (<<settings>>). |For each `key=value` with a declared key and a non-empty value.
