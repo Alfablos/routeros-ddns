@@ -768,7 +768,7 @@ impl CurrentState {
     &self.unmanaged
   }
   /// Records the application owns, by key, with the provider identifier that
-  /// links each one to the provider record (ownership by identifier, RD-37).
+  /// links each one to the provider record (ownership by identifier).
   /// Only these records are updated or deleted; other records are never touched.
   pub fn managed(&self) -> &BTreeMap<RecordKey, ManagedRecord> {
     &self.managed
@@ -844,7 +844,7 @@ pub enum Origin {
 
 /// A provider record the application owns.
 ///
-/// Ownership is by provider identifier (RD-37): the application updates or
+/// Ownership is by provider identifier: the application updates or
 /// deletes only records listed here, and only through this identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedRecord {

@@ -785,7 +785,7 @@ The `preview` subcommand has aliases `dry-run` and `diff`. They have identical b
 This phase implements real reads, declaration/desired/observed separation, current-state persistence, the provider check, and creates and updates at the provider (<<writes>>). It does not implement:
 
 * DNS-provider delete requests, deletion evaluation, pending-deletion queues or scheduling. NoDelete is retained policy data, not active deletion logic.
-* The warning when a managed record changed outside the application (https://antoniogalanti.atlassian.net/browse/RD-78[RD-78]).
+* The warning when a managed record changed outside the application.
 * Change-history retention, audit logs, history housekeeping or machine-readable reconciliation output. The configuration JSON dump is not a report API.
 * Database reset or repair, downgrades to an older schema version, alternate storage backends, or concurrent writers to one application database. Migrations to a newer schema version run only with consent (<<database-migrations>>).
 * IPv6, multiple addresses per interface, interface failover, or built-in DNS providers other than Cloudflare. You can write your own provider with the library: see xref:provider-guide.adoc[the provider guide].

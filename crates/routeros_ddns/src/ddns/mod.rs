@@ -1153,7 +1153,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   }
 
   /// Adopt the record of each declared name that has exactly one provider
-  /// record and no ownership yet (RD-77), so that it is updated like a record
+  /// record and no ownership yet, so that it is updated like a record
   /// the application created.
   ///
   /// A record another name already owns is not adopted twice: that name is
@@ -1263,7 +1263,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         }
         Err(failure) => {
           if failure.not_found && !creating {
-            // RD-37: the record is gone, so ownership ends; the next read
+            // The record is gone, so ownership ends; the next read
             // decides whether a create is needed.
             state.managed.remove(&key);
             warnings.push(format!(
