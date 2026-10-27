@@ -19,6 +19,7 @@ fn cli() -> CLIConfig {
     allow_provider_http: None,
     skip_provider_tls_verify: None,
     skip_write_check: None,
+    history_retention: None,
     provider_ca_cert: None,
     provider_rate_limit: Vec::new(),
     provider_read_interval: None,
@@ -1461,6 +1462,7 @@ fn with_file(path: &str) -> CLIConfig {
 const FULL_FILE: &str = r#"
 log_level = "warn"
 strict = false
+history_retention = "14d"
 priority_fallback = false
 
 [routeros]
@@ -1516,6 +1518,10 @@ fn file_values_apply_below_the_environment_and_the_command_line() {
   assert_eq!(
     provider_read_interval(&config).unwrap(),
     Some(std::time::Duration::from_secs(30))
+  );
+  assert_eq!(
+    history_retention(&config).unwrap(),
+    std::time::Duration::from_secs(14 * 86_400)
   );
   assert_eq!(
     get("dns.credentials"),
@@ -1763,4 +1769,43 @@ fn the_write_check_runs_unless_skipped() {
   cli.skip_write_check = Some(false);
   let (config, _) = parse_with_env(&cli, &environment(&[("SKIP_WRITE_CHECK", "true")])).unwrap();
   assert!(cycle_options(&config).unwrap().write_check);
+}
+
+#[test]
+fn the_history_retention_defaults_to_30_days_and_takes_minutes_hours_or_days() {
+  use std::time::Duration;
+  let (config, _) = parse_with_env(&authenticated_cli(), &environment(&[])).unwrap();
+  assert_eq!(
+    history_retention(&config).unwrap(),
+    Duration::from_secs(30 * 86_400)
+  );
+  let (config, _) = parse_with_env(
+    &authenticated_cli(),
+    &environment(&[("HISTORY_RETENTION", "12h")]),
+  )
+  .unwrap();
+  assert_eq!(
+    history_retention(&config).unwrap(),
+    Duration::from_secs(12 * 3600)
+  );
+  // The CLI wins over the environment.
+  let mut cli = authenticated_cli();
+  cli.history_retention = Some("90m".into());
+  let (config, _) = parse_with_env(&cli, &environment(&[("HISTORY_RETENTION", "7d")])).unwrap();
+  assert_eq!(
+    history_retention(&config).unwrap(),
+    Duration::from_secs(90 * 60)
+  );
+  for value in ["0d", "30", "30s", "500ms", "2w", "-1d", "d", ""] {
+    let (config, _) = parse_with_env(
+      &authenticated_cli(),
+      &environment(&[("HISTORY_RETENTION", value)]),
+    )
+    .unwrap();
+    let error = history_retention(&config).unwrap_err().to_string();
+    assert!(
+      error.contains("--history-retention / HISTORY_RETENTION"),
+      "{value:?}: {error}"
+    );
+  }
 }

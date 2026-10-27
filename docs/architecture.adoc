@@ -11,7 +11,7 @@ The application reads real RouterOS and Cloudflare data, writes real application
 
 “Read-only”, for `preview`, applies to the DNS provider, not to the database. Replacing a database snapshot legitimately inserts, updates and deletes application rows. That must not be confused with deleting DNS records. The HTTP tests therefore inspect requests to the provider rather than prohibiting all database writes.
 
-The first phase supports Cloudflare A records and one IPv4 address per interface. Record keys include IP version so a future extension does not have to replace record identity, but that representation does not implement IPv6 discovery. History, housekeeping, downgrades, multiple writers and a full request retry/rate-limit subsystem remain excluded. See xref:operator-guide.adoc#limitations[the operational limitations] before interpreting a broader design note as delivered behavior.
+The first phase supports Cloudflare A records and one IPv4 address per interface. Record keys include IP version so a future extension does not have to replace record identity, but that representation does not implement IPv6 discovery. Downgrades, multiple writers and a full request retry/rate-limit subsystem remain excluded. See xref:operator-guide.adoc#limitations[the operational limitations] before interpreting a broader design note as delivered behavior.
 
 [#state-model]
 == The three facts a cycle must not confuse

@@ -72,7 +72,8 @@ A TOML file can hold the whole ordinary configuration, secrets included, so that
 
 [source,toml]
 ----
-log_level = "info"       # also: loop, strict, priority_fallback, skip_write_check
+log_level = "info"       # also: loop, strict, priority_fallback, skip_write_check,
+                         #       history_retention = "30d"
 
 [routeros]
 endpoint = "https://router.lan"
@@ -521,6 +522,17 @@ When a current declaration requests the record, the sentence ends with `a curren
 
 `preview` reports `delete (proposed, unapplied)` and stores no pending deletion.
 
+[#history]
+=== History
+
+The normal command records every write it attempts in the `history` table of the database: one entry per create, update, adoption and deletion, with the time, the record, the change as the report prints it, the outcome (`applied` or `failed`) and, for a failure, the error. Unchanged and blocked records add nothing: the history records changes, not polls. `preview` records nothing.
+
+Entries older than the retention are removed at startup and then once an hour. The retention is `30d` unless you set `--history-retention`, `HISTORY_RETENTION` or `history_retention` in the configuration file (command line over environment over file), as a positive number of minutes, hours or days: `90m`, `12h`, `30d`.
+
+NOTE: With the default in-memory database, the history lives only as long as the process. Use an external database (<<database-authentication>>) to keep it across restarts.
+
+A history entry that cannot be written is a warning; the changes of the cycle stay applied and the snapshot stays saved.
+
 [#external-changes]
 === Records changed outside the application
 
@@ -810,6 +822,7 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`LOOP` |Boolean |`true`; false means one cycle.
 |`STRICT` |Boolean |`true`; refuses to start when the first cycle finds a problem you can fix, and rejects cross-source overlap (<<strict-mode>>).
 |`SKIP_WRITE_CHECK` |Boolean |`false`; `true` skips the TXT probe at startup (<<write-check>>). The database write check always runs.
+|`HISTORY_RETENTION` |A duration in `m`, `h` or `d`, such as `30d` |`30d`. How long the history of changes is kept (<<history>>).
 |`PRIORITY_FALLBACK` |Boolean |`true`; merging still requires strict=false.
 |`DATABASE_TYPE` |`internal` or `external`; compatibility `internal-default` |Implicit internal; external hints change that default. `internal-default` preserves inference, unlike explicit `internal`.
 |`DATABASE_ENDPOINT` |SurrealDB WebSocket URL, `wss://` or `ws://` |Required for external connection; no endpoint default. `ws://` prints a warning (<<database-transport>>).
@@ -852,6 +865,7 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--interface-mapping` |Repeatable mapping value |`-m`, `--iface-mapping`, `--mapping`, `--map`.
 |`--strict` |Boolean; true |Optional value; bare flag means true. Use `--strict=false` to disable.
 |`--skip-write-check` |Boolean; false |Optional value; bare flag means true. Skips the TXT probe at startup (<<write-check>>).
+|`--history-retention` |A duration in `m`, `h` or `d`; `30d` |How long the history of changes is kept (<<history>>).
 |`--priority-fallback` |Boolean; true |Optional value; bare flag means true.
 |`--loop` |Boolean; false for preview, true otherwise |Value required; `--loop=false` runs one cycle. Works before or after the subcommand.
 |`--log-level` |Log level; INFO |`-v`, `--verbosity`; `-v debug`, not a repeatable verbosity counter.
@@ -877,7 +891,7 @@ The `preview` subcommand has aliases `dry-run` and `diff`. They have identical b
 This phase implements real reads, declaration/desired/observed separation, current-state persistence, the provider check, and creates and updates at the provider (<<writes>>). It does not implement:
 
 * The warning when a managed record changed outside the application.
-* Change-history retention, audit logs, history housekeeping or machine-readable reconciliation output. The configuration JSON dump is not a report API.
+* Audit logs or machine-readable reconciliation output. The history (<<history>>) is stored, not exported. The configuration JSON dump is not a report API.
 * Database reset or repair, downgrades to an older schema version, alternate storage backends, or concurrent writers to one application database. Migrations to a newer schema version run only with consent (<<database-migrations>>).
 * IPv6, multiple addresses per interface, interface failover, or built-in DNS providers other than Cloudflare. You can write your own provider with the library: see xref:provider-guide.adoc[the provider guide].
 * Several instances on the same zones (<<zones-and-instances>>).

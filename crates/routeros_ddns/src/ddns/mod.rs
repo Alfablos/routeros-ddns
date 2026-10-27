@@ -29,8 +29,8 @@ pub mod state;
 
 pub use model::{Interface, Subdomain, SubdomainConfig};
 use state::{
-  CurrentState, Declaration, DesiredRecord, ManagedRecord, Observation, Origin, PendingDeletion,
-  ProviderRecord, RecordKey, RouterSnapshot,
+  CurrentState, Declaration, DesiredRecord, HistoryAction, HistoryEntry, HistoryOutcome,
+  ManagedRecord, Observation, Origin, PendingDeletion, ProviderRecord, RecordKey, RouterSnapshot,
 };
 
 /// The only RouterOS operations used by a reconciliation cycle.
@@ -1265,6 +1265,18 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     errors.sort_by(|a, b| (&a.key, &a.message).cmp(&(&b.key, &b.message)));
     errors.dedup();
     self.store.save(&state).await?;
+    // History records what the cycle changed, after the snapshot is saved; it
+    // is not part of the snapshot, so a failure here only warns.
+    if applying {
+      let entries = history_entries(&records);
+      if !entries.is_empty()
+        && let Err(error) = self.store.append_history(&entries).await
+      {
+        warnings.push(format!(
+          "The changes of this cycle are applied but not recorded in the history: {error}"
+        ));
+      }
+    }
     self.state = state;
     if router_failed {
       self.router_gap = true;
@@ -1752,6 +1764,48 @@ fn worst_case_writes<'a>(
       })
     })
     .collect()
+}
+
+/// One history entry per attempted write of a cycle, in key order: an adoption,
+/// then the create, update or delete with its outcome. Unchanged and blocked
+/// records add nothing: history records changes, not polls.
+fn history_entries(records: &[RecordReport]) -> Vec<HistoryEntry> {
+  let at = state::unix_millis(std::time::SystemTime::now());
+  let mut entries = Vec::new();
+  for record in records {
+    if let Some(id) = &record.adopted {
+      entries.push(HistoryEntry::new(
+        at,
+        record.key.clone(),
+        HistoryAction::Adopt,
+        format!("adopt {id}"),
+        HistoryOutcome::Applied,
+        None,
+      ));
+    }
+    let (Some(change), Some(write)) = (&record.change, &record.write) else {
+      continue;
+    };
+    let (outcome, detail) = match write {
+      WriteStatus::Applied => (HistoryOutcome::Applied, None),
+      WriteStatus::Failed(error) => (HistoryOutcome::Failed, Some(error.clone())),
+      WriteStatus::Proposed => continue,
+    };
+    let action = match change {
+      Change::Create(_) => HistoryAction::Create,
+      Change::Update(..) => HistoryAction::Update,
+      Change::Delete(_) => HistoryAction::Delete,
+    };
+    entries.push(HistoryEntry::new(
+      at,
+      record.key.clone(),
+      action,
+      change_text(record, change),
+      outcome,
+      detail,
+    ));
+  }
+  entries
 }
 
 /// What [`DDNSController::plan_deletions`] needs to know about the cycle.

@@ -414,7 +414,8 @@ pub trait Store: Send + Sync {
   /// History is not part of the snapshot: a failure here leaves the snapshot as
   /// it was, and the caller reports it instead of failing the cycle.
   fn append_history(&self, entries: &[HistoryEntry]) -> impl Future<Output = Result<()>> + Send;
-  /// Every history entry, oldest first.
+  /// Every history entry, oldest first; entries of one cycle share a time and
+  /// follow in name and action order.
   fn history(&self) -> impl Future<Output = Result<Vec<HistoryEntry>>> + Send;
   /// Remove the history entries recorded before `before` (milliseconds since
   /// the Unix epoch, see [`crate::ddns::state::unix_millis`]); newer ones stay.
@@ -1131,11 +1132,11 @@ impl Store for SurrealStore {
     Ok(())
   }
 
-  /// Read the whole history ordered by `at`.
+  /// Read the whole history ordered by `at`, then name and action.
   async fn history(&self) -> Result<Vec<HistoryEntry>> {
     let mut response = self
       .db
-      .query("SELECT * OMIT id FROM history ORDER BY at;")
+      .query("SELECT * OMIT id FROM history ORDER BY at, key.name, action;")
       .await?
       .check()?;
     take(&mut response, 0)

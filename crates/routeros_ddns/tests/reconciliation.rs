@@ -3131,3 +3131,90 @@ async fn a_removal_seen_while_the_addresses_cannot_be_read_deletes_nothing() {
   fixture.cycle(&mut controller).await;
   assert_eq!(deletes(&fixture), 0);
 }
+
+/// The stored history as `(name, action, outcome, has detail)`, oldest first.
+async fn history(fixture: &Fixture) -> Vec<(String, String, String, bool)> {
+  fixture
+    .store
+    .history()
+    .await
+    .unwrap()
+    .iter()
+    .map(|entry| {
+      (
+        entry.key().name().to_string(),
+        format!("{:?}", entry.action()),
+        format!("{:?}", entry.outcome()),
+        entry.detail().is_some(),
+      )
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn every_attempted_write_adds_one_history_entry() {
+  let fixture = Fixture::new().await;
+  // OTHER exists already and is adopted; HOME is created by annotation.
+  fixture.records(vec![DNSRecord::new(
+    OTHER,
+    OLD_ADDRESS,
+    Some(1),
+    Some(false),
+    None,
+  )]);
+  fixture.annotations(vec![annotation(HOME, Some(false))]);
+  let mut controller = fixture
+    .controller(applying(), vec![bare(OTHER, Source::CLI)])
+    .await
+    .unwrap();
+  fixture.cycle(&mut controller).await;
+  let entry = |name: &str, action: &str, outcome: &str, detail: bool| {
+    (
+      name.to_string(),
+      action.to_string(),
+      outcome.to_string(),
+      detail,
+    )
+  };
+  assert_eq!(
+    history(&fixture).await,
+    [
+      entry(HOME, "Create", "Applied", false),
+      entry(OTHER, "Adopt", "Applied", false),
+      entry(OTHER, "Update", "Applied", false),
+    ]
+  );
+  let first = fixture.store.history().await.unwrap();
+  assert!(first[0].change().starts_with("create: address 192.0.2.10"));
+  // An unchanged cycle adds nothing.
+  fixture.cycle(&mut controller).await;
+  assert_eq!(history(&fixture).await.len(), 3);
+  // A failed write adds a failed entry with the error; a deletion is recorded.
+  fixture.refuse(OTHER, Refusal::Temporary);
+  fixture.address(OLD_ADDRESS);
+  fixture.annotations(Vec::new());
+  fixture.cycle(&mut controller).await;
+  let all = history(&fixture).await;
+  assert_eq!(
+    all[3..],
+    [
+      entry(HOME, "Delete", "Applied", false),
+      entry(OTHER, "Update", "Failed", true),
+    ]
+  );
+}
+
+#[tokio::test]
+async fn a_cycle_that_applies_nothing_records_no_history() {
+  let fixture = Fixture::new().await;
+  fixture.records(vec![DNSRecord::new(OTHER, OLD_ADDRESS, None, None, None)]);
+  let mut controller = fixture
+    .controller(
+      CycleOptions::default(),
+      vec![bare(HOME, Source::CLI), bare(OTHER, Source::CLI)],
+    )
+    .await
+    .unwrap();
+  fixture.cycle(&mut controller).await;
+  assert!(history(&fixture).await.is_empty());
+}

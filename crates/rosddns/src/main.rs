@@ -42,6 +42,8 @@ use tokio::time::{Duration, Instant};
 
 /// Delay after each completed loop attempt, not an exact wall-clock sampling period.
 const ROUTER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the history older than the retention is removed.
+const HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Owns startup failures, loop scheduling and report/error suppression.
 ///
@@ -167,6 +169,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     .flat_map(HashMap::into_values)
     .flatten()
     .collect();
+  let history = Arc::clone(&store);
+  let retention = configuration::history_retention(&config)?;
   let mut controller = prepare_controller(&config, store, router, subdomains, !preview).await?;
   if preview {
     println!(
@@ -179,7 +183,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   let debug = log_level >= LevelFilter::Debug;
   let mut previous: Option<CycleReport> = None;
   let mut previous_error: Option<String> = None;
-  let mut provider_reads = ProviderSchedule::new(
+  // The history is pruned at startup and then hourly; preview keeps no history.
+  let mut pruning = Schedule::new(HISTORY_PRUNE_INTERVAL);
+  let mut provider_reads = Schedule::new(
     controller
       .options()
       .provider_reads_every
@@ -188,6 +194,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   loop {
     let now = Instant::now();
     let refresh_provider = provider_reads.due(now);
+    if !preview && pruning.due(now) {
+      prune_history(history.as_ref(), retention).await;
+    }
     match controller.poll(refresh_provider).await {
       Ok(report) => {
         // Printed in every cycle that finds one, whatever the log level: two
@@ -230,18 +239,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   }
 }
 
-/// When the next periodic provider read is due.
+/// Remove the history entries older than `retention`. A failure is logged and
+/// the run goes on: the next pruning tries again.
+async fn prune_history(store: &db::SurrealStore, retention: Duration) {
+  let before = std::time::SystemTime::now()
+    .checked_sub(retention)
+    .map_or(0, routeros_ddns::ddns::state::unix_millis);
+  if let Err(error) = store.prune_history(before).await {
+    log::warn!("Could not remove the history older than the retention: {error}");
+  }
+}
+
+/// When a periodic task is due: the provider read and the history pruning.
 ///
-/// The router is polled every [`ROUTER_POLL_INTERVAL`]; the provider only when
-/// `interval` has passed since the last periodic read. A change of the desired
-/// state (for example a new address) still makes the controller read and write
-/// the provider in that same cycle, so this interval does not delay updates.
-struct ProviderSchedule {
+/// The loop runs every [`ROUTER_POLL_INTERVAL`]; a task runs only when its
+/// `interval` has passed since it last ran. For the provider read, a change of
+/// the desired state (for example a new address) still makes the controller read
+/// and write the provider in that same cycle, so the interval does not delay
+/// updates.
+struct Schedule {
   interval: Duration,
   next: Option<Instant>,
 }
 
-impl ProviderSchedule {
+impl Schedule {
   fn new(interval: Duration) -> Self {
     Self {
       interval,
@@ -373,9 +394,56 @@ mod tests {
   use super::*;
 
   #[tokio::test]
+  async fn the_history_is_pruned_at_startup_and_then_hourly() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(HISTORY_PRUNE_INTERVAL);
+    let due: Vec<u64> = (0..=1440)
+      .map(|poll| poll * ROUTER_POLL_INTERVAL.as_secs())
+      .filter(|&seconds| schedule.due(start + Duration::from_secs(seconds)))
+      .collect();
+    assert_eq!(due, [0, 3600, 7200]);
+  }
+
+  #[tokio::test]
+  async fn pruning_removes_only_the_entries_older_than_the_retention() {
+    use routeros_ddns::ddns::state::{
+      HistoryAction, HistoryEntry, HistoryOutcome, RecordKey, unix_millis,
+    };
+    let store = db::SurrealStore::memory().await.unwrap();
+    let day = 86_400_000;
+    let now = unix_millis(std::time::SystemTime::now());
+    let entry = |at: u64, name: &str| {
+      HistoryEntry::new(
+        at,
+        RecordKey::new(name, 4),
+        HistoryAction::Create,
+        "create",
+        HistoryOutcome::Applied,
+        None,
+      )
+    };
+    store
+      .append_history(&[
+        entry(now - 31 * day, "old.example.com"),
+        entry(now - day, "new.example.com"),
+      ])
+      .await
+      .unwrap();
+    prune_history(&store, Duration::from_secs(30 * 86_400)).await;
+    let kept: Vec<String> = store
+      .history()
+      .await
+      .unwrap()
+      .iter()
+      .map(|entry| entry.key().name().to_string())
+      .collect();
+    assert_eq!(kept, ["new.example.com"]);
+  }
+
+  #[tokio::test]
   async fn the_provider_is_read_when_its_interval_has_passed_not_at_every_router_poll() {
     let start = Instant::now();
-    let mut schedule = ProviderSchedule::new(Duration::from_secs(20));
+    let mut schedule = Schedule::new(Duration::from_secs(20));
     let due: Vec<u64> = (0..=8)
       .map(|poll| poll * ROUTER_POLL_INTERVAL.as_secs())
       .filter(|&seconds| schedule.due(start + Duration::from_secs(seconds)))

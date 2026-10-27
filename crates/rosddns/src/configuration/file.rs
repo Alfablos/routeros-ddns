@@ -57,6 +57,7 @@ struct FileRoot {
   r#loop: Option<bool>,
   strict: Option<bool>,
   skip_write_check: Option<bool>,
+  history_retention: Option<String>,
   priority_fallback: Option<bool>,
   #[serde(default)]
   routeros: RouterOsSection,
@@ -211,6 +212,7 @@ pub(crate) fn load(path: &Path) -> Result<FileConfig, ConfigError> {
     .set_override_option("loop", root.r#loop)?
     .set_override_option("strict", root.strict)?
     .set_override_option("skip_write_check", root.skip_write_check)?
+    .set_override_option("history_retention", root.history_retention)?
     .set_override_option("priority_fallback", root.priority_fallback)?
     .set_override_option(
       "routeros_authentication.routeros_endpoint",

@@ -39,6 +39,9 @@ pub struct CLIConfig {
   /// Skip the check that creates and deletes a probe record in each zone at startup (default: false).
   #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
   pub skip_write_check: Option<bool>,
+  /// How long the history of changes is kept, for example 30d or 12h (default: 30d).
+  #[arg(long, value_name = "DURATION")]
+  pub history_retention: Option<String>,
   /// Log verbosity.
   #[arg(long, short = 'v', value_name = "LEVEL", alias = "verbosity")]
   pub log_level: Option<log::LevelFilter>,

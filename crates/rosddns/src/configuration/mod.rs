@@ -246,6 +246,7 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
     .set_override_option("loop", cli.r#loop)?
     .set_override_option("strict", cli.strict)?
     .set_override_option("skip_write_check", cli.skip_write_check)?
+    .set_override_option("history_retention", cli.history_retention.clone())?
     .set_override_option("priority_fallback", cli.priority_fallback)?
     .set_override_option("log_level", cli.log_level.map(|level| level.as_str()))?
     .set_override_option(
@@ -382,6 +383,7 @@ fn from_env_with(
       "skip_write_check",
       parse_boolean_env("SKIP_WRITE_CHECK", env)?,
     )?
+    .set_override_option("history_retention", env("HISTORY_RETENTION").ok())?
     .set_override_option(
       "priority_fallback",
       parse_boolean_env("PRIORITY_FALLBACK", env)?,
@@ -1090,7 +1092,7 @@ pub fn request_limits(config: &Config) -> Result<RequestLimits> {
   Ok(RequestLimits::Custom(limits))
 }
 
-/// A positive integer with the unit `ms`, `s`, `m` or `h`, for example `5m`.
+/// A positive integer with the unit `ms`, `s`, `m`, `h` or `d`, for example `5m`.
 fn positive_duration(text: &str) -> std::result::Result<std::time::Duration, String> {
   let digits = text.trim_end_matches(|character: char| character.is_ascii_alphabetic());
   let amount: u64 = digits
@@ -1101,7 +1103,12 @@ fn positive_duration(text: &str) -> std::result::Result<std::time::Duration, Str
     "s" => std::time::Duration::from_secs(amount),
     "m" => std::time::Duration::from_secs(amount.saturating_mul(60)),
     "h" => std::time::Duration::from_secs(amount.saturating_mul(3600)),
-    unit => return Err(format!("unknown duration unit {unit:?}; use ms, s, m or h")),
+    "d" => std::time::Duration::from_secs(amount.saturating_mul(86_400)),
+    unit => {
+      return Err(format!(
+        "unknown duration unit {unit:?}; use ms, s, m, h or d"
+      ));
+    }
   };
   if duration.is_zero() {
     return Err("the duration must be longer than zero".into());
@@ -1232,4 +1239,28 @@ impl TryFrom<String> for DNSProvider {
       s => Err(DNSProviderError::NoSuchProvider(s.to_string())),
     }
   }
+}
+
+/// How long the history of changes is kept, from `--history-retention` /
+/// `HISTORY_RETENTION` / `history_retention` in the configuration file (CLI over
+/// environment over file). Default 30 days.
+///
+/// The value is a positive integer with the unit `m`, `h` or `d`, for example
+/// `30d` or `12h`; zero, other units and malformed values are errors.
+pub fn history_retention(config: &Config) -> Result<std::time::Duration> {
+  let value = match config.get_string("history_retention") {
+    Ok(value) => value,
+    Err(ConfigError::NotFound(_)) => return Ok(std::time::Duration::from_secs(30 * 86_400)),
+    Err(error) => return Err(error),
+  };
+  let invalid = |reason: &str| {
+    ConfigError::Message(format!(
+      "--history-retention / HISTORY_RETENTION must be a duration in minutes, hours or days, such as 30d or 12h; got {value:?}: {reason}"
+    ))
+  };
+  let text = value.trim();
+  if !(text.ends_with('m') || text.ends_with('h') || text.ends_with('d')) || text.ends_with("ms") {
+    return Err(invalid("use the unit m, h or d"));
+  }
+  positive_duration(text).map_err(|reason| invalid(&reason))
 }
