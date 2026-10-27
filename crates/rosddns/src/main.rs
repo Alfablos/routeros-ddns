@@ -302,7 +302,7 @@ fn database_error(error: db::Error) -> Box<dyn std::error::Error> {
   match error {
     db::Error::MigrationRequired { application, .. } => format!(
       "{error}. To migrate, back up an external database, then restart with \
-       --migrate-db={application} or MIGRATE_DB={application}. Run `rosddns preview` \
+       --migrate-db={application} or ROSDDNS_MIGRATE_DB={application}. Run `rosddns preview` \
        first to see the migrated state without changing the database."
     )
     .into(),
@@ -509,7 +509,7 @@ mod tests {
         message.contains("the database uses schema version 1 and this application uses version 2")
       );
       assert!(
-        message.contains("--migrate-db=2 or MIGRATE_DB=2"),
+        message.contains("--migrate-db=2 or ROSDDNS_MIGRATE_DB=2"),
         "{message}"
       );
       assert!(message.contains("not modified"));

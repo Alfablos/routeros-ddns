@@ -132,7 +132,7 @@ pub struct DBConfig {
   /// Where state is stored: `internal` (memory, the default) or `external`.
   #[arg(long, visible_aliases = ["database-type"])]
   pub db_type: Option<DBLocation>,
-  /// User for an external database; the password comes only from DATABASE_PASSWORD.
+  /// User for an external database; the password comes only from ROSDDNS_DATABASE_PASSWORD.
   #[arg(long, visible_aliases = ["database-user", "db-username", "database-username"])]
   pub db_user: Option<String>,
   /// Authentication scope for an external database.
@@ -165,7 +165,7 @@ pub struct RouterOSCliConfig {
   /// RouterOS REST endpoint; HTTPS unless --allow-ros-http is given.
   #[arg(long, value_name = "PROTOCOL://ADDRESS:PORT", aliases = ["ros-endpoint"])]
   pub routeros_endpoint: Option<String>,
-  /// RouterOS user (default: admin); the password comes only from ROUTEROS_PASSWORD.
+  /// RouterOS user (default: admin); the password comes only from ROSDDNS_ROUTEROS_PASSWORD.
   #[arg(long, value_name = "STRING", aliases = ["routeros-username", "ros-user", "ros-username"])]
   pub routeros_user: Option<String>,
   /// Ignore @ddns(...) annotations in RouterOS interface comments (default: false).

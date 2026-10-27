@@ -23,8 +23,8 @@ RouterOS verifies HTTPS certificates by default. Plain HTTP requires `--allow-ro
 [source,shell]
 ----
 # Secrets come from the environment or a configuration file (--config), never from command-line flags.
-export ROUTEROS_PASSWORD='secret'
-export DNS_PROVIDER_CREDENTIALS='global:you@example.com:your-api-key'
+export ROSDDNS_ROUTEROS_PASSWORD='secret'
+export ROSDDNS_DNS_PROVIDER_CREDENTIALS='global:you@example.com:your-api-key'
 cargo run --package rosddns --bin rosddns -- \
   --routeros-endpoint https://router.example.com \
   --routeros-user admin \
@@ -32,7 +32,7 @@ cargo run --package rosddns --bin rosddns -- \
   --mapping "ether1:home.example.com<ttl=300;comment=home>"
 ----
 
-Append `preview` to run one read-only comparison without changing DNS or the configured persistent database. `dry-run` and `diff` are aliases. Preview uses a temporary copy of saved state and provider metadata and sends only `GET` requests to Cloudflare. Use `preview --loop=false` to force one cycle if `LOOP=true` is set, or `preview --loop=true` to keep watching. See xref:{doc-guides}/operator-guide.adoc#preview[preview usage and guarantees].
+Append `preview` to run one read-only comparison without changing DNS or the configured persistent database. `dry-run` and `diff` are aliases. Preview uses a temporary copy of saved state and provider metadata and sends only `GET` requests to Cloudflare. Use `preview --loop=false` to force one cycle if `ROSDDNS_LOOP=true` is set, or `preview --loop=true` to keep watching. See xref:{doc-guides}/operator-guide.adoc#preview[preview usage and guarantees].
 
 == Documentation
 

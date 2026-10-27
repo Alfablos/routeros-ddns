@@ -29,7 +29,7 @@ pub enum DNSProviderError {
     #[source]
     error: DNSClientError,
   },
-  /// A required value is missing, for example `DNS_PROVIDER_CREDENTIALS`.
+  /// A required value is missing, for example `ROSDDNS_DNS_PROVIDER_CREDENTIALS`.
   #[error("Not enough data to configure a DNS provider: {0}")]
   NotEnoughData(String),
   /// The credentials value cannot be parsed; the message contains no secret.

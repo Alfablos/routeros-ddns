@@ -257,7 +257,7 @@ impl Drop for TestServer {
   }
 }
 
-/// Cloudflare credentials in the `DNS_PROVIDER_CREDENTIALS` syntax, from the old
+/// Cloudflare credentials in the `ROSDDNS_DNS_PROVIDER_CREDENTIALS` syntax, from the old
 /// `method` + `zones` shape used by these fixtures: `global_api_key` with
 /// `{"global": "EMAIL:KEY"}`, or `api_token` with `{"zone": "TOKEN", ...}`.
 pub fn cloudflare_credentials(method: &str, zones: &Value) -> String {

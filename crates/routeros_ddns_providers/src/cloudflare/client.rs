@@ -1180,7 +1180,7 @@ impl Provider for CloudFlareClient {
             ProviderError::AccessDenied {
               zone: None,
               detail: format!(
-                "no Cloudflare credentials are configured for a zone containing {}; add a `token:ZONE:TOKEN` entry for its zone to DNS_PROVIDER_CREDENTIALS",
+                "no Cloudflare credentials are configured for a zone containing {}; add a `token:ZONE:TOKEN` entry for its zone to ROSDDNS_DNS_PROVIDER_CREDENTIALS",
                 key.name()
               ),
             },

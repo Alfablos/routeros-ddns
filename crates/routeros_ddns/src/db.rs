@@ -358,7 +358,7 @@ fn consent_note(consent: Option<u32>, application: u32) -> String {
 ///
 /// See [Schema versions and migrations](self#schema-versions-and-migrations)
 /// for every case. `rosddns` builds this value from `--migrate-db=<version>` or
-/// `MIGRATE_DB=<version>`; the library never reads options itself.
+/// `ROSDDNS_MIGRATE_DB=<version>`; the library never reads options itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MigrationPolicy {
   /// Refuse a database at an older schema version without writing to it.

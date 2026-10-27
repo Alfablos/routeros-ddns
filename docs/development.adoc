@@ -125,13 +125,13 @@ DEFINE USER OVERWRITE editor ON DATABASE PASSWORD 'password' ROLES EDITOR;
 DEFINE USER OVERWRITE viewer ON DATABASE PASSWORD 'password' ROLES VIEWER;
 SQL
 ----
-. Run the normal command once with `db_user` (it also initializes the schema), then the same command with `DATABASE_USER=editor` and with `DATABASE_USER=viewer`. The router and provider endpoints point to closed local ports, so nothing outside the machine is contacted:
+. Run the normal command once with `db_user` (it also initializes the schema), then the same command with `ROSDDNS_DATABASE_USER=editor` and with `ROSDDNS_DATABASE_USER=viewer`. The router and provider endpoints point to closed local ports, so nothing outside the machine is contacted:
 +
 ----
-DATABASE_TYPE=external DATABASE_ENDPOINT=ws://127.0.0.1:8000 \
-DATABASE_NAMESPACE=ddns DATABASE_NAME=ddns DATABASE_AUTH_TYPE=database \
-DATABASE_USER=db_user DATABASE_PASSWORD=password \
-ROUTEROS_PASSWORD=unused DNS_PROVIDER_CREDENTIALS='token:example.com:unused' \
+ROSDDNS_DATABASE_TYPE=external ROSDDNS_DATABASE_ENDPOINT=ws://127.0.0.1:8000 \
+ROSDDNS_DATABASE_NAMESPACE=ddns ROSDDNS_DATABASE_NAME=ddns ROSDDNS_DATABASE_AUTH_TYPE=database \
+ROSDDNS_DATABASE_USER=db_user ROSDDNS_DATABASE_PASSWORD=password \
+ROSDDNS_ROUTEROS_PASSWORD=unused ROSDDNS_DNS_PROVIDER_CREDENTIALS='token:example.com:unused' \
 cargo run --package rosddns --bin rosddns -- --loop=false \
   --routeros-endpoint https://127.0.0.1:3 --provider cloudflare \
   --dns-endpoint https://127.0.0.1:2/ --mapping 'wan:home.example.com'
@@ -236,15 +236,15 @@ The setup script needs `curl` and `jq`. It creates the default namespace `ddns` 
 
 The scoped users have `OWNER` rights within their scope so the application can create its schema. The script creates no application tables or records. It can run again without resetting users, passwords or application state.
 
-Use `DATABASE_NAMESPACE` and `DATABASE_NAME` to test other locations. Names can contain letters, digits, underscores and hyphens:
+Use `ROSDDNS_DATABASE_NAMESPACE` and `ROSDDNS_DATABASE_NAME` to test other locations. Names can contain letters, digits, underscores and hyphens:
 
 [source,shell]
 ----
-DATABASE_NAMESPACE=fixture-ns DATABASE_NAME=fixture-db \
+ROSDDNS_DATABASE_NAMESPACE=fixture-ns ROSDDNS_DATABASE_NAME=fixture-db \
   sh crates/rosddns/tests/assets/setup-surrealdb.sh
 ----
 
-For the application, select `--db-type external --db-endpoint ws://127.0.0.1:8000`, the desired `--db-auth-type`, the matching `--db-user`, and `DATABASE_PASSWORD` in the environment. Supply `--db-namespace` for namespace authentication, and both `--db-namespace` and `--database` for database authentication. Root authentication uses `ddns` / `ddns` when those names are omitted; pass both explicitly to select another location.
+For the application, select `--db-type external --db-endpoint ws://127.0.0.1:8000`, the desired `--db-auth-type`, the matching `--db-user`, and `ROSDDNS_DATABASE_PASSWORD` in the environment. Supply `--db-namespace` for namespace authentication, and both `--db-namespace` and `--database` for database authentication. Root authentication uses `ddns` / `ddns` when those names are omitted; pass both explicitly to select another location.
 
 Set `SURREALDB_PORT` for both Compose and the setup script if port 8000 is occupied. For example, use `SURREALDB_PORT=18080 docker compose up -d --wait` and `SURREALDB_PORT=18080 sh crates/rosddns/tests/assets/setup-surrealdb.sh`; the application endpoint then becomes `ws://127.0.0.1:18080`.
 
@@ -273,7 +273,7 @@ just docs
 
 For a noninteractive build, use `nix develop -c just docs`.
 
-Recipes that build, test or render documentation need no router, provider or database variables. A recipe that runs the application declares the variables it needs, for example `ROUTEROS_ENDPOINT`, `CLOUDFLARE_API_TOKEN_MAPPING` or `CLOUDFLARE_GLOBAL_API_KEY_MAPPING` and `DATABASE_ENDPOINT`, and stops before running with `error: this recipe needs these variables, set in the environment: ...` when one is empty or unset.
+Recipes that build, test or render documentation need no router, provider or database variables. A recipe that runs the application declares the variables it needs, for example `ROSDDNS_ROUTEROS_ENDPOINT`, `CLOUDFLARE_API_TOKEN_MAPPING` or `CLOUDFLARE_GLOBAL_API_KEY_MAPPING` and `ROSDDNS_DATABASE_ENDPOINT`, and stops before running with `error: this recipe needs these variables, set in the environment: ...` when one is empty or unset.
 
 The recipe builds Rustdoc including private items and the `conformance` feature (so the provider guide can link to the conformance suite), copies Cargo's documentation output into `docs/generated/`, and renders `README.adoc` and the guides beside their sources.
 Open `README.html` or `docs/index.html` in a browser. The linked tree is:

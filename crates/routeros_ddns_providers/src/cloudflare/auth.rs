@@ -55,7 +55,7 @@ fn sensitive_header(value: &str) -> Result<HeaderValue, DNSProviderError> {
 /// <div class="warning">
 ///
 /// The value contains secrets. `rosddns` reads it only from the
-/// `DNS_PROVIDER_CREDENTIALS` environment variable, never from a command-line flag,
+/// `ROSDDNS_DNS_PROVIDER_CREDENTIALS` environment variable, never from a command-line flag,
 /// because every local user can read a process's command line. The credentials
 /// are kept in sensitive HTTP headers; `Debug` shows only the method and zones,
 /// and parse errors never repeat the value.
