@@ -1135,15 +1135,25 @@ impl Provider for CloudFlareClient {
     }
   }
 
-  /// Cloudflare accepts 1 ("automatic") or 30 to 86400 seconds; 30 to 59 seconds
-  /// require an Enterprise plan, which this check cannot see.
+  /// Accept 1 ("automatic") or 60 to 86400 seconds.
+  ///
+  /// <div class="warning">
+  ///
+  /// Cloudflare allows 30 to 59 seconds only on Enterprise plans. The client
+  /// cannot see the plan, so it refuses them on every account: a refused TTL is
+  /// then a configuration error before the first request, not a write failure
+  /// in every cycle.
+  ///
+  /// </div>
   fn validate_ttl(&self, ttl: u32) -> std::result::Result<(), ProviderError> {
-    if ttl == 1 || (30..=86400).contains(&ttl) {
+    if ttl == 1 || (60..=86400).contains(&ttl) {
       Ok(())
     } else {
       Err(ProviderError::InvalidSetting {
         key: "ttl".into(),
-        detail: format!("Cloudflare accepts 1 (automatic) or 30 to 86400 seconds, not {ttl}"),
+        detail: format!(
+          "Cloudflare accepts 1 (automatic) or 60 to 86400 seconds, not {ttl}; 30 to 59 need an Enterprise plan, which this application does not support"
+        ),
       })
     }
   }

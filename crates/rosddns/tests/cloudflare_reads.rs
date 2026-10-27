@@ -181,19 +181,22 @@ async fn a_rejected_token_fails_only_the_names_of_its_zone() {
   }
 }
 
-/// Cloudflare accepts TTL 1 (automatic) or 30 to 86400 seconds.
+/// Cloudflare accepts TTL 1 (automatic) or 60 to 86400 seconds; 30 to 59 are
+/// Enterprise-only and refused on every account.
 #[tokio::test]
 async fn cloudflare_ttl_rules_are_checked_by_the_provider() {
   let server = TestServer::http(fixture);
   let provider = provider(&server, "api_token", json!({"one.example": GOOD_TOKEN})).await;
-  for ttl in [1, 30, 300, 86400] {
+  for ttl in [1, 60, 300, 86400] {
     assert!(provider.validate_ttl(ttl).is_ok(), "refused {ttl}");
   }
-  for ttl in [0, 2, 29, 86401] {
-    assert!(matches!(
-      provider.validate_ttl(ttl),
-      Err(ProviderError::InvalidSetting { .. })
-    ));
+  for ttl in [0, 2, 30, 59, 86401] {
+    let error = provider.validate_ttl(ttl).unwrap_err();
+    assert!(
+      matches!(&error, ProviderError::InvalidSetting { key, .. } if key == "ttl"),
+      "{ttl}: {error:?}"
+    );
+    assert!(error.to_string().contains("60 to 86400"), "{error}");
   }
   assert_eq!(provider.default_ttl(), Some(1));
   assert!(server.requests().is_empty());

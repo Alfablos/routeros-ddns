@@ -188,7 +188,7 @@ async fn a_refused_batch_applies_nothing_and_the_client_then_sends_each_change()
   require_absent(&client, &keys).await;
 
   // 1. The raw batch: Cloudflare refuses it as a whole. TTL 2 is refused
-  // (1 means automatic, otherwise 30 to 86400).
+  // (1 means automatic, otherwise 60 to 86400).
   let http = reqwest::Client::new();
   let zone_id = zone_id(&live, &http).await;
   let posts = [
