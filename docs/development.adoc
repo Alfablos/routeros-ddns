@@ -62,7 +62,8 @@ Keep the individual layers' responsibilities visible:
 |The certificates or network configuration of a deployed router.
 
 |`crates/rosddns/tests/cloudflare_live.rs` (only with `--features live-cloudflare`)
-|Against a real Cloudflare zone dedicated to tests: the conformance suite, the all-or-nothing batch (one invalid change leaves no record), and a print-out of the `Ratelimit` headers of reads and batches. It writes only to `rd-live-*` names, refuses to start when one of them already has a record, and needs `RD_LIVE_ZONE` and `RD_LIVE_CREDENTIALS` (a token limited to the zone with Zone Read and DNS Edit). Run it on purpose with `cargo nextest run -p rosddns --features live-cloudflare --test cloudflare_live --no-capture`. Results of 2026-10-26: the conformance suite and the atomic batch passed; the `Ratelimit` remaining value of the `default` policy stayed at 1199 for seven requests, so the cost of a batch could not be measured.
+|Against a real Cloudflare zone dedicated to tests: the conformance suite; a refused batch (TTL 2) that applies nothing, followed by the client's one-change-per-request fallback, which creates the valid record and shows Cloudflare's own error message; the write check (the `_rosddns-write-check.<zone>` TXT probe is created and deleted, and a leftover probe is only deleted); a full write cycle through `DDNSController` with an in-memory store and a scripted RouterOS reader (create, address update, adoption of a record created outside the controller, a change made outside the application that is reported and set back, deletion of the `NoDelete=false` record and release of the adopted one), printing every report and the history; and a print-out of the `Ratelimit` headers of reads and batches. It writes only to `rd-live-*` names and the probe name, refuses to start when one of them already has a record, deletes what it creates also after a failure, and needs `RD_LIVE_ZONE` and `RD_LIVE_CREDENTIALS` (a token limited to the zone with Zone Read and DNS Edit). Run it on purpose with `cargo nextest run -p rosddns --features live-cloudflare --test cloudflare_live --no-capture`. Results of 2026-10-26: the conformance suite and the atomic batch passed; the `Ratelimit` remaining value of the `default` policy stayed at 1199 for seven requests, so the cost of a batch could not be measured. The write-check, fallback and full-cycle tests have not been run yet.
+
 |Whether one batch request costs one request or one per change against the 1,200 per 5 minutes limit.
 
 |`crates/rosddns/tests/database_transport.rs`
@@ -108,6 +109,34 @@ Run preview's direct HTTP and storage regressions with `cargo test -p rosddns --
 Finite-cycle tests pass refresh requests explicitly and do not wait for the five-second polling interval. Each fixture owns its database and loopback server, so tests can run together.
 
 This boundary choice follows https://antoniogalanti.atlassian.net/browse/RD-9[RD-9's accepted testing decisions]. Earlier discussion of fake-store application tests is not the delivered primary cycle boundary. See link:generated/routeros_ddns/db/trait.Store.html[`Store`], link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`] and the xref:architecture.adoc#cycle[cycle walkthrough] for the contracts the tests protect.
+
+[#database-write-check]
+=== Manual check: a database user that cannot write
+
+The startup write check of the database (a committed `UPDATE ddns_schema:current SET version = version`) is tested only against the in-memory engine. Check once against a real SurrealDB server (3.3 or later) that a user with the Viewer role is refused at startup and that an Editor or Owner user is not:
+
+. Start a disposable server: `surreal start --user root --pass root-secret memory`.
+. Create the users of database `ddns` in namespace `ddns`, with `surreal sql --endpoint ws://127.0.0.1:8000 --user root --pass root-secret --ns ddns --db ddns`:
++
+----
+DEFINE USER owner ON DATABASE PASSWORD 'owner-secret' ROLES OWNER;
+DEFINE USER editor ON DATABASE PASSWORD 'editor-secret' ROLES EDITOR;
+DEFINE USER viewer ON DATABASE PASSWORD 'viewer-secret' ROLES VIEWER;
+----
+. Initialize the schema once with the owner, then repeat the same command with `editor` and with `viewer`. The provider and router endpoints point to closed local ports, so nothing outside the machine is contacted:
++
+----
+DATABASE_TYPE=external DATABASE_ENDPOINT=ws://127.0.0.1:8000 \
+DATABASE_NAMESPACE=ddns DATABASE_NAME=ddns DATABASE_AUTH_TYPE=database \
+DATABASE_USER=owner DATABASE_PASSWORD=owner-secret \
+ROUTEROS_PASSWORD=unused DNS_PROVIDER_CREDENTIALS='token:example.com:unused' \
+cargo run --package rosddns --bin rosddns -- --loop=false \
+  --routeros-endpoint https://127.0.0.1:3 --provider cloudflare \
+  --dns-endpoint https://127.0.0.1:2/ --mapping 'wan:home.example.com'
+----
+. Expected: with `owner` and `editor` the start passes the database check (the cycle then reports the unreachable router and provider); with `viewer` the start is refused with `The database refused a test write, so this run could not save its state: … Check that the database user may write.`
+
+Record the date, the SurrealDB version and the three outputs in the issue tracker.
 
 === Boundaries still requiring separate evidence
 

@@ -186,9 +186,7 @@ impl CloudFlareClient {
           checked(Method::GET, &url, response).await
         })
         .await?;
-      let response = response.json::<CFResponse<R>>().await.map_err(|_| {
-        DNSClientError::UnexpectedResponse("Invalid Cloudflare response JSON".into())
-      })?;
+      let response: CFResponse<R> = decode(response).await?;
       if !response.success || !response.errors.is_empty() {
         // Error bodies can echo submitted credentials. Numeric API codes are safe to report.
         let mut errors: Vec<String> = response
@@ -428,6 +426,20 @@ async fn checked(
     status_code,
     retry_after,
     messages,
+  })
+}
+
+/// Decode a successful Cloudflare response. When the JSON does not have the
+/// expected shape, the error says why (for example ``missing field `name` at
+/// line 1 column 312``). Cloudflare responses carry no credentials, so the
+/// reason can be shown as it is.
+async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+  let body = response
+    .bytes()
+    .await
+    .map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
+  serde_json::from_slice(&body).map_err(|error| {
+    DNSClientError::UnexpectedResponse(format!("Invalid Cloudflare response JSON: {error}"))
   })
 }
 
@@ -683,10 +695,7 @@ impl CloudFlareClient {
         checked(method.clone(), &url, response).await
       })
       .await?;
-    let response = response
-      .json::<CFSingleResponse<R>>()
-      .await
-      .map_err(|_| DNSClientError::UnexpectedResponse("Invalid Cloudflare response JSON".into()))?;
+    let response: CFSingleResponse<R> = decode(response).await?;
     if !response.success || !response.errors.is_empty() {
       return Err(DNSClientError::ErrorsInResponse {
         method,

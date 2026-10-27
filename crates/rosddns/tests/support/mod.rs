@@ -277,7 +277,8 @@ pub fn cloudflare_credentials(method: &str, zones: &Value) -> String {
 ///
 /// It stores A records per zone and answers zone lookup by name, exact-name
 /// record reads, create (`POST`), update (`PATCH`), delete (`DELETE`) and the
-/// batch endpoint. Batches follow Cloudflare's documented order (deletes, then
+/// batch endpoint (an unused kind is `null` in the result, as Cloudflare sends it).
+/// Batches follow Cloudflare's documented order (deletes, then
 /// patches, then posts) and are all-or-nothing. A cleared comment is accepted as
 /// JSON `null`; an empty string is stored as given, so tests can detect it.
 #[derive(Clone)]
@@ -531,6 +532,12 @@ impl FakeState {
         for item in &posts {
           let record = self.create(zone, item);
           result["posts"].as_array_mut().unwrap().push(record);
+        }
+        // Like Cloudflare: a kind the batch did not use is `null`, not `[]`.
+        for kind in ["deletes", "patches", "posts", "puts"] {
+          if result[kind].as_array().is_some_and(Vec::is_empty) {
+            result[kind] = Value::Null;
+          }
         }
         envelope(result)
       }

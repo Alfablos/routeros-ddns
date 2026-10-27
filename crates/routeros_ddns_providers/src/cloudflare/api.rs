@@ -74,14 +74,27 @@ pub(super) struct CFSingleResponse<R> {
 }
 
 /// `result` of `POST /zones/{zone_id}/dns_records/batch`, one list per operation kind.
+///
+/// Cloudflare sends `null` for a kind the batch did not use (for example
+/// `"deletes": null` in a batch of creates), so `null` and a missing field both
+/// mean an empty list.
 #[derive(Deserialize)]
 pub(super) struct CFBatchResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "null_as_empty")]
   pub deletes: Vec<CFDeleted>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "null_as_empty")]
   pub patches: Vec<CFRecordResponse>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "null_as_empty")]
   pub posts: Vec<CFRecordResponse>,
+}
+
+/// A list that Cloudflare may send as `null`.
+fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+  T: Deserialize<'de>,
+{
+  Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// A deleted record in a batch result; only the identifier is used.
