@@ -478,7 +478,7 @@ When a change fails, the application does not retry it in the same cycle. The re
 |An update finds no record (someone deleted it after the read) |A warning. The application stops managing the record; the next read finds no record and the next cycle creates it again.
 |===
 
-When Cloudflare refuses a request, the error repeats Cloudflare's own explanation after the status: up to five `code message` pairs from its response, each message cut at 300 characters, in the form ``Cloudflare refused `POST <url>` (400 Bad Request): <code> <message>``. The messages are shown as Cloudflare sent them; credentials travel only in request headers and are never part of them. A response that is not Cloudflare's JSON shows only the status.
+When Cloudflare refuses a request, the error repeats Cloudflare's own explanation after the status: up to five `code message` pairs from its response, each message cut at 300 characters, for example ``Cloudflare refused `POST https://api.cloudflare.com/client/v4/zones/<zone id>/dns_records` (400 Bad Request): 9021 failed to POST record with name host.example.com and type A. The error was: TTL must be between 60 and 86400 seconds, or 1 for Automatic.`` The messages are shown as Cloudflare sent them; credentials travel only in request headers and are never part of them. A response that is not Cloudflare's JSON shows only the status.
 
 Writes count against the provider's request limits. Each cycle that writes checks its reads together with its writes against the limits before it sends anything; when they do not fit, the cycle is refused (<<provider-request-limits>>).
 
