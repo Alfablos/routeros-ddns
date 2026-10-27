@@ -1,7 +1,7 @@
 = Contributor Guide
 :toc:
 
-This guide explains how to verify the read-only reconciler, why the tests use their current boundaries, and how to build the guides and API reference as one linked documentation set.
+This guide explains how to verify the reconciler, why the tests use their current boundaries, and how to build the guides and API reference as one linked documentation set.
 Start with the xref:operator-guide.adoc[operator guide] for configuration and the xref:architecture.adoc[architecture guide] for startup, the finite cycle and storage ownership. The xref:index.adoc[index] maps decisions to detailed explanations.
 Run the commands below from the repository root.
 
@@ -62,7 +62,8 @@ Keep the individual layers' responsibilities visible:
 |The certificates or network configuration of a deployed router.
 
 |`crates/rosddns/tests/cloudflare_live.rs` (only with `--features live-cloudflare`)
-|Against a real Cloudflare zone dedicated to tests: the conformance suite, the all-or-nothing batch (one invalid change leaves no record), and a print-out of the `Ratelimit` headers of reads and batches. It writes only to `rd-live-*` names, refuses to start when one of them already has a record, and needs `RD_LIVE_ZONE` and `RD_LIVE_CREDENTIALS` (a token limited to the zone with Zone Read and DNS Edit). Run it on purpose with `cargo nextest run -p rosddns --features live-cloudflare --test cloudflare_live --no-capture`. Results of 2026-10-26: the conformance suite and the atomic batch passed; the `Ratelimit` remaining value of the `default` policy stayed at 1199 for seven requests, so the cost of a batch could not be measured.
+|Against a real Cloudflare zone dedicated to tests: the conformance suite; a refused batch (TTL 2) that applies nothing, followed by the client's one-change-per-request fallback, which creates the valid record and shows Cloudflare's own error message; the write check (the `_rosddns-write-check.<zone>` TXT probe is created and deleted, and a leftover probe is only deleted); a full write cycle through `DDNSController` with an in-memory store and a scripted RouterOS reader (create, address update, adoption of a record created outside the controller, a change made outside the application that is reported and set back, deletion of the `NoDelete=false` record and release of the adopted one), printing every report and the history; and a print-out of the `Ratelimit` headers of reads and batches. It writes only to `rd-live-*` names and the probe name, refuses to start when one of them already has a record, deletes what it creates also after a failure, and needs `RD_LIVE_ZONE` and `RD_LIVE_CREDENTIALS` (a token limited to the zone with Zone Read and DNS Edit). Run it on purpose with `cargo nextest run -p rosddns --features live-cloudflare --test cloudflare_live --no-capture`. Results of 2026-10-26: the conformance suite and the atomic batch passed; the `Ratelimit` remaining value of the `default` policy stayed at 1199 for seven requests, so the cost of a batch could not be measured. Results of 2026-10-27: all six tests passed. The refused batch applied nothing and Cloudflare answered `9021 failed to POST record with name rd-live-batch-invalid.<zone> and type A. The error was: TTL must be between 60 and 86400 seconds, or 1 for Automatic.`; the fallback then created the valid record. The write check created and deleted its probe and removed a leftover. The full cycle created, updated, adopted, reported and reverted an external change, deleted the `NoDelete=false` record and released the adopted one; the history held the six expected entries. The `Ratelimit` values again did not change for batches, so their cost is still unmeasured.
+
 |Whether one batch request costs one request or one per change against the 1,200 per 5 minutes limit.
 
 |`crates/rosddns/tests/database_transport.rs`
@@ -109,6 +110,38 @@ Finite-cycle tests pass refresh requests explicitly and do not wait for the five
 
 This boundary choice follows https://antoniogalanti.atlassian.net/browse/RD-9[RD-9's accepted testing decisions]. Earlier discussion of fake-store application tests is not the delivered primary cycle boundary. See link:generated/routeros_ddns/db/trait.Store.html[`Store`], link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`] and the xref:architecture.adoc#cycle[cycle walkthrough] for the contracts the tests protect.
 
+[#database-write-check]
+=== Manual check: a database user that cannot write
+
+The startup write check of the database (a committed `UPDATE ddns_schema:current SET version = version`) is tested only against the in-memory engine. Check once against the local SurrealDB 3.3.4 fixture (<<local-surrealdb-fixture>>) that a user with the Viewer role is refused at startup and that an Editor or Owner user is not:
+
+. Start the fixture and create its users: `docker compose up -d --wait`, then `sh crates/rosddns/tests/assets/setup-surrealdb.sh`. `db_user` is the Owner of database `ddns`.
+. Add an Editor and a Viewer to the same database:
++
+----
+docker compose exec -T surrealdb /surreal sql --endpoint http://127.0.0.1:8000 \
+  --user root --pass password --ns ddns --db ddns <<'SQL'
+DEFINE USER OVERWRITE editor ON DATABASE PASSWORD 'password' ROLES EDITOR;
+DEFINE USER OVERWRITE viewer ON DATABASE PASSWORD 'password' ROLES VIEWER;
+SQL
+----
+. Run the normal command once with `db_user` (it also initializes the schema), then the same command with `ROSDDNS_DATABASE_USER=editor` and with `ROSDDNS_DATABASE_USER=viewer`. The router and provider endpoints point to closed local ports, so nothing outside the machine is contacted:
++
+----
+ROSDDNS_DATABASE_TYPE=external ROSDDNS_DATABASE_ENDPOINT=ws://127.0.0.1:8000 \
+ROSDDNS_DATABASE_NAMESPACE=ddns ROSDDNS_DATABASE_NAME=ddns ROSDDNS_DATABASE_AUTH_TYPE=database \
+ROSDDNS_DATABASE_USER=db_user ROSDDNS_DATABASE_PASSWORD=password \
+ROSDDNS_ROUTEROS_PASSWORD=unused ROSDDNS_DNS_PROVIDER_CREDENTIALS='token:example.com:unused' \
+cargo run --package rosddns --bin rosddns -- --loop=false \
+  --routeros-endpoint https://127.0.0.1:3 --provider cloudflare \
+  --dns-endpoint https://127.0.0.1:2/ --mapping 'wan:home.example.com'
+----
+. Expected: with `db_user` and `editor` the start passes the database check (the cycle then reports the unreachable router and provider); with `viewer` the start is refused with `The database refused a test write, so this run could not save its state: a test write changed nothing: the database user cannot write (for example a user with the VIEWER role). Check that the database user may write.`
+
+SurrealDB 3.3.4 returns no error when a user without write permission writes: the statement changes nothing and returns no row. The check therefore requires the updated row back. Result of 2026-10-27 against the 3.3.4 fixture: `db_user` and `editor` passed, `viewer` was refused. Before the check required the row, `viewer` passed and every snapshot save was silently lost.
+
+Record the date and the three outputs in the issue tracker.
+
 === Boundaries still requiring separate evidence
 
 The fixtures do not establish live Cloudflare account permissions, external database user provisioning or the correctness of a deployed router's certificate setup. The existing HTTP cases do not exhaustively cover every multi-page/malformed Cloudflare response or concrete RouterOS multi-address payload. Do not infer those proofs from a green suite.
@@ -122,7 +155,7 @@ Run the targeted checks with `cargo test -p rosddns --test routeros_transport` a
 When changing one of those behaviors, add a case at the highest practical boundary that reproduces the failure: real HTTP decoding for a response-format bug, the storage API for persistence, or a complete cycle for merge/lifecycle behavior. Use a smaller helper-only test only when it exposes an otherwise hard-to-diagnose behavior.
 
 [#smoke-check]
-== Direct read-only checks and manual deployment checks
+== Direct checks and manual deployment checks
 
 Run the replacement checks without Python, a built executable, live credentials or an external database:
 
@@ -165,8 +198,11 @@ The table maps the removed runner's checks to their Rust coverage. Existing test
 |Unrecognized or incompatible database is not reset
 |`populated_unrecognized_database_is_rejected_without_mutation`, `compatible_marker_does_not_hide_structural_drift`, and `newer_version_is_refused_with_and_without_consent_and_keeps_retained_state`.
 
-|Real provider requests are read-only; secrets do not appear in reports or stored state
+|Cycles without `apply_changes` send only reads; secrets do not appear in reports or stored state
 |HTTP and preview tests record actual requests, including missing/different/removed records. Startup, config-dump and storage tests cover their respective error and credential outputs.
+
+|The normal run creates and updates; failed writes; preview sends only reads
+|In `crates/routeros_ddns/tests/reconciliation.rs`: `a_new_declaration_is_created_once_stored_and_owned`, `an_address_change_updates_only_the_address`, `an_update_of_a_vanished_record_ends_ownership_and_the_next_cycle_creates_it`, `a_refused_write_is_a_user_error_every_cycle_and_the_other_records_go_on`, `a_temporary_write_failure_is_a_warning_and_waits_for_a_fresh_read`, `without_apply_changes_nothing_is_written`, `a_strict_first_cycle_with_a_user_error_writes_nothing` and `startup_checks_the_budget_with_every_declared_name_written`. Adoption: `a_single_existing_record_is_adopted_and_updated_in_the_same_cycle`, `a_matching_existing_record_is_adopted_without_a_write`, `several_matching_records_are_never_adopted`, `a_record_owned_by_another_name_is_not_adopted` and `without_apply_changes_an_adoption_is_only_reported`. In `crates/rosddns/tests/preview.rs`, `a_normal_cycle_sends_one_batch_and_preview_only_reads` checks the batch request against the stateful fake Cloudflare API.
 |===
 
 These retained-state tests reopen the same embedded database. They do not prove external WebSocket connectivity, server authentication, operating-system process restarts, log output, or the executable's five-second schedule. Earlier smoke-run reports remain historical evidence; they are not results from this suite.
@@ -177,6 +213,7 @@ For preview, seed state with the normal command, save the application tables and
 
 To check the executable's output and schedule, run `rosddns <options> preview --loop=false`, then `preview --loop=true` and interrupt after repeated cycles. Normal output must suppress identical reports without stopping reads; `--log-level debug` must show each accepted cycle. Exercise `dry-run` and `diff` too. Inspect the fixture request log for GET-only DNS traffic rather than relying on the report's wording.
 
+[#local-surrealdb-fixture]
 === Local SurrealDB 3.3.4 fixture
 
 The repository's `docker-compose.yml` starts SurrealDB 3.3.4 on `127.0.0.1:8000`, with root credentials `root` / `password`. The development shell deliberately has no `surreal` server: nixpkgs ships 3.0.0, which the application refuses. Automated tests use the embedded engine and need no server. A named volume retains state across container restarts and `docker compose down`. This is a local test service with publicly known passwords, not a production configuration.
@@ -199,15 +236,15 @@ The setup script needs `curl` and `jq`. It creates the default namespace `ddns` 
 
 The scoped users have `OWNER` rights within their scope so the application can create its schema. The script creates no application tables or records. It can run again without resetting users, passwords or application state.
 
-Use `DATABASE_NAMESPACE` and `DATABASE_NAME` to test other locations. Names can contain letters, digits, underscores and hyphens:
+Use `ROSDDNS_DATABASE_NAMESPACE` and `ROSDDNS_DATABASE_NAME` to test other locations. Names can contain letters, digits, underscores and hyphens:
 
 [source,shell]
 ----
-DATABASE_NAMESPACE=fixture-ns DATABASE_NAME=fixture-db \
+ROSDDNS_DATABASE_NAMESPACE=fixture-ns ROSDDNS_DATABASE_NAME=fixture-db \
   sh crates/rosddns/tests/assets/setup-surrealdb.sh
 ----
 
-For the application, select `--db-type external --db-endpoint ws://127.0.0.1:8000`, the desired `--db-auth-type`, the matching `--db-user`, and `DATABASE_PASSWORD` in the environment. Supply `--db-namespace` for namespace authentication, and both `--db-namespace` and `--database` for database authentication. Root authentication uses `ddns` / `ddns` when those names are omitted; pass both explicitly to select another location.
+For the application, select `--db-type external --db-endpoint ws://127.0.0.1:8000`, the desired `--db-auth-type`, the matching `--db-user`, and `ROSDDNS_DATABASE_PASSWORD` in the environment. Supply `--db-namespace` for namespace authentication, and both `--db-namespace` and `--database` for database authentication. Root authentication uses `ddns` / `ddns` when those names are omitted; pass both explicitly to select another location.
 
 Set `SURREALDB_PORT` for both Compose and the setup script if port 8000 is occupied. For example, use `SURREALDB_PORT=18080 docker compose up -d --wait` and `SURREALDB_PORT=18080 sh crates/rosddns/tests/assets/setup-surrealdb.sh`; the application endpoint then becomes `ws://127.0.0.1:18080`.
 
@@ -236,7 +273,7 @@ just docs
 
 For a noninteractive build, use `nix develop -c just docs`.
 
-Recipes that build, test or render documentation need no router, provider or database variables. A recipe that runs the application declares the variables it needs, for example `ROUTEROS_ENDPOINT`, `CLOUDFLARE_API_TOKEN_MAPPING` or `CLOUDFLARE_GLOBAL_API_KEY_MAPPING` and `DATABASE_ENDPOINT`, and stops before running with `error: this recipe needs these variables, set in the environment: ...` when one is empty or unset.
+Recipes that build, test or render documentation need no router, provider or database variables. A recipe that runs the application declares the variables it needs, for example `ROSDDNS_ROUTEROS_ENDPOINT`, `CLOUDFLARE_API_TOKEN_MAPPING` or `CLOUDFLARE_GLOBAL_API_KEY_MAPPING` and `ROSDDNS_DATABASE_ENDPOINT`, and stops before running with `error: this recipe needs these variables, set in the environment: ...` when one is empty or unset.
 
 The recipe builds Rustdoc including private items and the `conformance` feature (so the provider guide can link to the conformance suite), copies Cargo's documentation output into `docs/generated/`, and renders `README.adoc` and the guides beside their sources.
 Open `README.html` or `docs/index.html` in a browser. The linked tree is:

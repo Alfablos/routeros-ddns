@@ -1,4 +1,4 @@
-//! Persistence for the read-only reconciliation loop.
+//! Persistence for the reconciliation loop.
 //!
 //! # Responsibilities and boundaries
 //!
@@ -42,7 +42,7 @@
 //!
 //! # What is stored
 //!
-//! The selected database is dedicated to this application. Seven ordinary tables
+//! The selected database is dedicated to this application. Ten ordinary tables
 //! replace the old relation/event-driven model:
 //!
 //! | Table | Purpose and identity | Lifetime |
@@ -54,6 +54,9 @@
 //! | `router_observation` | `current` holds the router address/unavailability snapshot and read error. | Replaced by each accepted snapshot, retaining a stale value when supplied by the controller. |
 //! | `provider_observations` | One lookup result per record key; its value is a list of actual provider records. | Replaced by each accepted snapshot, including retained observations for unmanaged keys. |
 //! | `unmanaged` | Keys previously managed but no longer requested. Enables reporting without treating them as desired. | Replaced by each accepted snapshot; not a deletion queue. |
+//! | `managed` | One row per record the application owns (created or adopted), with the provider identifier that links it to the provider record; a provider identifier can be owned only once. Schema version 3. | Replaced by each accepted snapshot. |
+//! | `pending_deletion` | One row per record key whose deletion was authorized in the current run and is not done yet, with failed attempts and the last error. Schema version 3. | Replaced by each accepted snapshot; a restart cancels the authorization. |
+//! | `history` | One row per applied or attempted write. Schema version 3. | Appended outside the snapshot ([`Store::append_history`]) and pruned by age ([`Store::prune_history`]). |
 //!
 //! A **record key** is normalized DNS name plus IP version, not a provider's
 //! assigned record ID. Provider IDs stay inside observed [`ProviderRecord`] values.
@@ -81,7 +84,8 @@
 //!
 //! # Consistency, tradeoffs, and maintenance
 //!
-//! [`Store::save`] replaces the five snapshot tables in one transaction rather
+//! [`Store::save`] replaces the seven snapshot tables (all but `ddns_schema`,
+//! `credentials` and `history`) in one transaction rather
 //! than maintaining a second incremental reconciliation algorithm in SQL.
 //! This makes omissions remove old snapshot rows and makes a failed write roll
 //! back the replacement, at the cost of rewriting the complete state each cycle.
@@ -145,7 +149,10 @@
 //! Generate the adapter documentation as well as the public API with
 //! `cargo doc --no-deps --document-private-items`.
 //!
-use crate::ddns::state::{CurrentState, Observation, ProviderMetadata, ProviderRecord, RecordKey};
+use crate::ddns::state::{
+  CurrentState, HistoryEntry, ManagedRecord, Observation, PendingDeletion, ProviderMetadata,
+  ProviderRecord, RecordKey,
+};
 use crate::transport::{TransportError, TransportPolicy};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
@@ -266,6 +273,13 @@ pub enum Error {
   /// A SurrealDB connection, sign-in, query or transaction failure.
   #[error("Database error: {0}")]
   Database(#[source] Box<surrealdb::Error>),
+  /// A write changed nothing: the database user has no write permission.
+  /// SurrealDB reports no error in that case, so the application checks the
+  /// result of a test write ([`Store::check_writes`]).
+  #[error(
+    "a test write changed nothing: the database user cannot write (for example a user with the VIEWER role)"
+  )]
+  WriteRefused,
   /// Application state could not be converted to or from stored rows.
   #[error("State serialization error: {0}")]
   Serialization(#[from] serde_json::Error),
@@ -344,7 +358,7 @@ fn consent_note(consent: Option<u32>, application: u32) -> String {
 ///
 /// See [Schema versions and migrations](self#schema-versions-and-migrations)
 /// for every case. `rosddns` builds this value from `--migrate-db=<version>` or
-/// `MIGRATE_DB=<version>`; the library never reads options itself.
+/// `ROSDDNS_MIGRATE_DB=<version>`; the library never reads options itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MigrationPolicy {
   /// Refuse a database at an older schema version without writing to it.
@@ -402,6 +416,28 @@ pub trait Store: Send + Sync {
   /// another token, a method change) need no confirmation; only the provider
   /// name is compared. Refusal leaves the existing metadata and snapshot untouched.
   fn check_provider(&self, provider: &ProviderMetadata) -> impl Future<Output = Result<()>> + Send;
+  /// Append history entries, outside the snapshot transaction.
+  ///
+  /// History is not part of the snapshot: a failure here leaves the snapshot as
+  /// it was, and the caller reports it instead of failing the cycle.
+  fn append_history(&self, entries: &[HistoryEntry]) -> impl Future<Output = Result<()>> + Send;
+  /// Every history entry, oldest first; entries of one cycle share a time and
+  /// follow in name and action order.
+  fn history(&self) -> impl Future<Output = Result<Vec<HistoryEntry>>> + Send;
+  /// Remove the history entries recorded before `before` (milliseconds since
+  /// the Unix epoch, see [`crate::ddns::state::unix_millis`]); newer ones stay.
+  fn prune_history(&self, before: u64) -> impl Future<Output = Result<()>> + Send;
+  /// Prove that this connection can commit a write, with a committed write
+  /// that changes nothing (`UPDATE ddns_schema:current SET version = version`).
+  /// SurrealDB does not report an error for a user without write permission:
+  /// the write just changes nothing. So the check requires the updated row back
+  /// and returns [`Error::WriteRefused`] otherwise.
+  ///
+  /// Call it at startup of a run that writes, before the first cycle, so that
+  /// missing write permission refuses the start instead of the first save.
+  /// Storage problems that appear only later (a full disk) are reported when
+  /// they happen.
+  fn check_writes(&self) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// SurrealDB implementation of [`Store`] using one selected namespace/database.
@@ -417,11 +453,25 @@ pub struct SurrealStore {
 /// Schema version this application reads and writes, checked alongside the
 /// actual definitions. Raising it requires a new migration step; see
 /// [Schema versions and migrations](self#schema-versions-and-migrations).
-pub const SCHEMA_VERSION: u32 = 2;
-/// Exact table set of schema versions 1 and 2. Additional tables are rejected even if empty because
-/// this store owns a dedicated database, not a subset of a shared application's
-/// schema. See the module-level table guide for each table's purpose/lifetime.
-const TABLES: [&str; 7] = [
+pub const SCHEMA_VERSION: u32 = 3;
+/// Exact table set of schema version 3. Additional tables are rejected even if
+/// empty because this store owns a dedicated database, not a subset of a shared
+/// application's schema. See the module-level table guide for each table's
+/// purpose/lifetime.
+const TABLES: [&str; 10] = [
+  "credentials",
+  "ddns_schema",
+  "declarations",
+  "desired",
+  "history",
+  "managed",
+  "pending_deletion",
+  "provider_observations",
+  "router_observation",
+  "unmanaged",
+];
+/// Exact table set of schema versions 1 and 2.
+const TABLES_V2: [&str; 7] = [
   "credentials",
   "ddns_schema",
   "declarations",
@@ -472,7 +522,16 @@ const TABLES: [&str; 7] = [
 /// Domain normalization, IPv4 support, source precedence, and provider capability
 /// validation stay in Rust instead of being duplicated as database events.
 // Only structural constraints live here. Reconciliation and source policy stay in Rust.
-const SCHEMA: &str = r#"
+const SCHEMA: &str = concat!(schema_v2!(), schema_v3_tables!());
+
+/// Schema version 2, kept unchanged because databases with it exist; the
+/// migration to version 3 starts from these exact definitions.
+const SCHEMA_V2: &str = schema_v2!();
+
+/// The definitions of schema version 2, shared by [`SCHEMA_V2`] and [`SCHEMA`].
+macro_rules! schema_v2 {
+  () => {
+    r#"
 DEFINE TABLE ddns_schema TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD version ON ddns_schema TYPE int;
 DEFINE TABLE credentials TYPE NORMAL SCHEMAFULL;
@@ -523,7 +582,60 @@ DEFINE FIELD key ON unmanaged TYPE object;
 DEFINE FIELD key.name ON unmanaged TYPE string;
 DEFINE FIELD key.ip_version ON unmanaged TYPE int;
 DEFINE INDEX unmanaged_key ON unmanaged FIELDS key UNIQUE;
-"#;
+"#
+  };
+}
+use schema_v2;
+
+/// The tables schema version 3 adds; also the whole version 2 to 3 step.
+///
+/// - `managed`: one row per owned record key with the provider identifier
+///   (`provider_id`, unique: one record cannot be owned twice), `origin`
+///   (`created` or `adopted`) and `since` (milliseconds since the Unix epoch).
+/// - `pending_deletion`: one row per record key whose deletion is authorized in
+///   the current run, with `provider_id`, `authorized_at`, `failed_attempts`
+///   and the optional `last_error`.
+/// - `history`: one row per applied or attempted write (`at`, `key`, `action`,
+///   `change`, `outcome`, optional `detail`), indexed by `at` for pruning. It is
+///   not part of the snapshot.
+macro_rules! schema_v3_tables {
+  () => {
+    r#"
+DEFINE TABLE managed TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD key ON managed TYPE object;
+DEFINE FIELD key.name ON managed TYPE string;
+DEFINE FIELD key.ip_version ON managed TYPE int;
+DEFINE FIELD provider_id ON managed TYPE string;
+DEFINE FIELD origin ON managed TYPE string;
+DEFINE FIELD since ON managed TYPE int;
+DEFINE INDEX managed_key ON managed FIELDS key UNIQUE;
+DEFINE INDEX managed_provider_id ON managed FIELDS provider_id UNIQUE;
+DEFINE TABLE pending_deletion TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD key ON pending_deletion TYPE object;
+DEFINE FIELD key.name ON pending_deletion TYPE string;
+DEFINE FIELD key.ip_version ON pending_deletion TYPE int;
+DEFINE FIELD provider_id ON pending_deletion TYPE string;
+DEFINE FIELD authorized_at ON pending_deletion TYPE int;
+DEFINE FIELD failed_attempts ON pending_deletion TYPE int;
+DEFINE FIELD last_error ON pending_deletion TYPE option<string>;
+DEFINE INDEX pending_deletion_key ON pending_deletion FIELDS key UNIQUE;
+DEFINE TABLE history TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD at ON history TYPE int;
+DEFINE FIELD key ON history TYPE object;
+DEFINE FIELD key.name ON history TYPE string;
+DEFINE FIELD key.ip_version ON history TYPE int;
+DEFINE FIELD action ON history TYPE string;
+DEFINE FIELD change ON history TYPE string;
+DEFINE FIELD outcome ON history TYPE string;
+DEFINE FIELD detail ON history TYPE option<string>;
+DEFINE INDEX history_at ON history FIELDS at;
+"#
+  };
+}
+use schema_v3_tables;
+
+/// Version 2 to 3: the three new tables, empty. No existing row changes.
+const STEP_2_TO_3: &str = schema_v3_tables!();
 
 /// Schema version 1, kept unchanged because databases with it exist; the
 /// migration to version 2 starts from these exact definitions.
@@ -849,6 +961,31 @@ fn unmanaged_rows(state: &CurrentState) -> Vec<UnmanagedRow<'_>> {
     .collect()
 }
 
+/// Read-side row of a table keyed by record key (`managed`, `pending_deletion`):
+/// the explicit `key` column beside the value's own fields.
+#[derive(Deserialize)]
+struct KeyedRow<V> {
+  key: RecordKey,
+  #[serde(flatten)]
+  value: V,
+}
+
+/// Write-side counterpart of [`KeyedRow`], borrowing the application map.
+#[derive(Serialize)]
+struct KeyedRowRef<'a, V> {
+  key: &'a RecordKey,
+  #[serde(flatten)]
+  value: &'a V,
+}
+
+/// One bindable row per map entry, in key order.
+fn keyed_rows<V>(map: &BTreeMap<RecordKey, V>) -> Vec<KeyedRowRef<'_, V>> {
+  map
+    .iter()
+    .map(|(key, value)| KeyedRowRef { key, value })
+    .collect()
+}
+
 impl Store for SurrealStore {
   /// Read the five snapshot tables together; metadata is checked separately.
   ///
@@ -867,6 +1004,8 @@ impl Store for SurrealStore {
       SELECT * OMIT id FROM ONLY router_observation:current;
       SELECT * OMIT id FROM provider_observations;
       SELECT * OMIT id FROM unmanaged ORDER BY position;
+      SELECT * OMIT id FROM managed;
+      SELECT * OMIT id FROM pending_deletion;
       COMMIT TRANSACTION;
     "#,
       )
@@ -877,6 +1016,8 @@ impl Store for SurrealStore {
     // last successful value and a later read error.
     let provider: Vec<ProviderObservation> = take(&mut response, 4)?;
     let unmanaged: Vec<UnmanagedRecord> = take(&mut response, 5)?;
+    let managed: Vec<KeyedRow<ManagedRecord>> = take(&mut response, 6)?;
+    let pending: Vec<KeyedRow<PendingDeletion>> = take(&mut response, 7)?;
     Ok(CurrentState {
       declarations: take(&mut response, 1)?,
       desired: take(&mut response, 2)?,
@@ -894,6 +1035,14 @@ impl Store for SurrealStore {
         })
         .collect(),
       unmanaged: unmanaged.into_iter().map(|row| row.key).collect(),
+      managed: managed
+        .into_iter()
+        .map(|row| (row.key, row.value))
+        .collect(),
+      pending_deletions: pending
+        .into_iter()
+        .map(|row| (row.key, row.value))
+        .collect(),
     })
   }
 
@@ -916,6 +1065,8 @@ impl Store for SurrealStore {
       DELETE router_observation;
       DELETE provider_observations;
       DELETE unmanaged;
+      DELETE managed;
+      DELETE pending_deletion;
       FOR $row IN $declarations {
         CREATE type::record('declarations', { key: $row.key, source: $row.source }) CONTENT $row;
       };
@@ -929,6 +1080,12 @@ impl Store for SurrealStore {
       FOR $row IN $unmanaged {
         CREATE type::record('unmanaged', $row.key) CONTENT $row;
       };
+      FOR $row IN $managed {
+        CREATE type::record('managed', $row.key) CONTENT $row;
+      };
+      FOR $row IN $pending {
+        CREATE type::record('pending_deletion', $row.key) CONTENT $row;
+      };
       COMMIT TRANSACTION;
     "#,
       )
@@ -937,6 +1094,8 @@ impl Store for SurrealStore {
       .bind(("router", bindable(&state.router())?))
       .bind(("provider", bindable(&provider_rows(state))?))
       .bind(("unmanaged", bindable(&unmanaged_rows(state))?))
+      .bind(("managed", bindable(&keyed_rows(state.managed()))?))
+      .bind(("pending", bindable(&keyed_rows(state.pending_deletions()))?))
       .await?
       .check()?;
     Ok(())
@@ -967,6 +1126,58 @@ impl Store for SurrealStore {
       .await?
       .check()?;
     Ok(())
+  }
+
+  /// Insert one row per entry in one statement; entries keep their own `at`.
+  async fn append_history(&self, entries: &[HistoryEntry]) -> Result<()> {
+    if entries.is_empty() {
+      return Ok(());
+    }
+    self
+      .db
+      .query("FOR $row IN $entries { CREATE history CONTENT $row; };")
+      .bind(("entries", bindable(&entries)?))
+      .await?
+      .check()?;
+    Ok(())
+  }
+
+  /// Read the whole history ordered by `at`, then name and action.
+  async fn history(&self) -> Result<Vec<HistoryEntry>> {
+    let mut response = self
+      .db
+      .query("SELECT * OMIT id FROM history ORDER BY at, key.name, action;")
+      .await?
+      .check()?;
+    take(&mut response, 0)
+  }
+
+  /// Delete the rows with `at` earlier than `before`.
+  async fn prune_history(&self, before: u64) -> Result<()> {
+    self
+      .db
+      .query("DELETE history WHERE at < $before;")
+      .bind(("before", before))
+      .await?
+      .check()?;
+    Ok(())
+  }
+
+  /// Rewrite the schema marker with its own value and commit.
+  async fn check_writes(&self) -> Result<()> {
+    let mut response = self
+      .db
+      .query("UPDATE ddns_schema:current SET version = version RETURN AFTER;")
+      .await?
+      .check()?;
+    // A user without write permission gets no error from SurrealDB 3.3: the
+    // statement just changes nothing and returns no row.
+    let rows: Vec<serde_json::Value> = take(&mut response, 0)?;
+    if rows.len() == 1 {
+      Ok(())
+    } else {
+      Err(Error::WriteRefused)
+    }
   }
 }
 

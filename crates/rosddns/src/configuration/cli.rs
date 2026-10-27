@@ -8,7 +8,7 @@ use std::fmt::{Display, Formatter};
 /// not given, so an environment value can still apply.
 #[derive(Parser)]
 #[command(
-  about = "Read-only RouterOS-to-Cloudflare DNS reconciliation.",
+  about = "RouterOS-to-Cloudflare DNS reconciliation.",
   long_about = None
 )]
 pub struct CLIConfig {
@@ -18,7 +18,7 @@ pub struct CLIConfig {
   /// DNS provider; `cloudflare` is the only built-in provider.
   #[arg(short, long, value_name = "PROVIDER", aliases = ["dns-provider"])]
   pub provider: Option<String>,
-  /// Override the read-only DNS API base URL (Cloudflare v4 by default).
+  /// Override the DNS API base URL (Cloudflare v4 by default).
   #[arg(long, value_name = "URL")]
   pub dns_endpoint: Option<String>,
   /// Permit plaintext HTTP to the DNS provider API (sends provider credentials unencrypted).
@@ -33,6 +33,15 @@ pub struct CLIConfig {
   /// Repeatable. Replace the provider's request limits: REQUESTS/DURATION (for example 1200/5m), or `off`.
   #[arg(long, value_name = "REQUESTS/DURATION|off")]
   pub provider_rate_limit: Vec<String>,
+  /// How often to read the DNS provider, for example 20s or 1m; the provider's own interval when omitted.
+  #[arg(long, value_name = "DURATION")]
+  pub provider_read_interval: Option<String>,
+  /// Skip the check that creates and deletes a probe record in each zone at startup (default: false).
+  #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+  pub skip_write_check: Option<bool>,
+  /// How long the history of changes is kept, for example 30d or 12h (default: 30d).
+  #[arg(long, value_name = "DURATION")]
+  pub history_retention: Option<String>,
   /// Log verbosity.
   #[arg(long, short = 'v', value_name = "LEVEL", alias = "verbosity")]
   pub log_level: Option<log::LevelFilter>,
@@ -123,7 +132,7 @@ pub struct DBConfig {
   /// Where state is stored: `internal` (memory, the default) or `external`.
   #[arg(long, visible_aliases = ["database-type"])]
   pub db_type: Option<DBLocation>,
-  /// User for an external database; the password comes only from DATABASE_PASSWORD.
+  /// User for an external database; the password comes only from ROSDDNS_DATABASE_PASSWORD.
   #[arg(long, visible_aliases = ["database-user", "db-username", "database-username"])]
   pub db_user: Option<String>,
   /// Authentication scope for an external database.
@@ -156,7 +165,7 @@ pub struct RouterOSCliConfig {
   /// RouterOS REST endpoint; HTTPS unless --allow-ros-http is given.
   #[arg(long, value_name = "PROTOCOL://ADDRESS:PORT", aliases = ["ros-endpoint"])]
   pub routeros_endpoint: Option<String>,
-  /// RouterOS user (default: admin); the password comes only from ROUTEROS_PASSWORD.
+  /// RouterOS user (default: admin); the password comes only from ROSDDNS_ROUTEROS_PASSWORD.
   #[arg(long, value_name = "STRING", aliases = ["routeros-username", "ros-user", "ros-username"])]
   pub routeros_user: Option<String>,
   /// Ignore @ddns(...) annotations in RouterOS interface comments (default: false).

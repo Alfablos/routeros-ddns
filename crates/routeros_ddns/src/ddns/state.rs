@@ -3,8 +3,8 @@
 //! # Why these are separate models
 //!
 //! The user’s declarations, the desired state, and the observed DNS records are separate values.
-//! Keeping them separate lets the application report unapplied changes without
-//! claiming they succeeded, preserve provider settings the user did not request,
+//! Keeping them separate lets the application report proposed and failed changes
+//! without claiming they succeeded, preserve provider settings the user did not request,
 //! and recover from failed reads without confusing failure with record absence.
 //!
 //! | Type | Question it answers | What it must not be treated as |
@@ -697,10 +697,16 @@ pub struct CurrentState {
   /// Whole-snapshot serialization uses a sequence of `[key, observation]` pairs
   /// because JSON object keys cannot encode a compound RecordKey. The store uses
   /// its own row representation; see the private serialization module below.
-  #[serde(with = "provider_observations")]
+  #[serde(with = "keyed_map")]
   pub(crate) provider: BTreeMap<RecordKey, Observation<Vec<ProviderRecord>>>,
   /// Formerly desired keys with no current declaration, retained for reporting only.
   pub(crate) unmanaged: Vec<RecordKey>,
+  /// Records the application owns, by key: created by it or adopted.
+  #[serde(default, with = "keyed_map")]
+  pub(crate) managed: BTreeMap<RecordKey, ManagedRecord>,
+  /// Deletions authorized during the current run and not yet completed.
+  #[serde(default, with = "keyed_map")]
+  pub(crate) pending_deletions: BTreeMap<RecordKey, PendingDeletion>,
 }
 
 impl CurrentState {
@@ -721,7 +727,22 @@ impl CurrentState {
       router,
       provider,
       unmanaged,
+      managed: BTreeMap::new(),
+      pending_deletions: BTreeMap::new(),
     }
+  }
+  /// Replace the managed records; see [`Self::managed`].
+  pub fn with_managed(mut self, managed: BTreeMap<RecordKey, ManagedRecord>) -> Self {
+    self.managed = managed;
+    self
+  }
+  /// Replace the pending deletions; see [`Self::pending_deletions`].
+  pub fn with_pending_deletions(
+    mut self,
+    pending_deletions: BTreeMap<RecordKey, PendingDeletion>,
+  ) -> Self {
+    self.pending_deletions = pending_deletions;
+    self
   }
   /// All retained declarations, not just those supplying an effective field.
   pub fn declarations(&self) -> &[Declaration] {
@@ -746,9 +767,21 @@ impl CurrentState {
   pub fn unmanaged(&self) -> &[RecordKey] {
     &self.unmanaged
   }
+  /// Records the application owns, by key, with the provider identifier that
+  /// links each one to the provider record (ownership by identifier).
+  /// Only these records are updated or deleted; other records are never touched.
+  pub fn managed(&self) -> &BTreeMap<RecordKey, ManagedRecord> {
+    &self.managed
+  }
+  /// Deletions authorized during the current run (see the deletion rules in the
+  /// operator guide). The authorization ends at restart: a stored entry is a
+  /// record of unfinished work, never permission to delete after a restart.
+  pub fn pending_deletions(&self) -> &BTreeMap<RecordKey, PendingDeletion> {
+    &self.pending_deletions
+  }
 }
 
-/// Serde adapter for the compound-keyed provider map in [`CurrentState`].
+/// Serde adapter for the compound-keyed maps in [`CurrentState`].
 ///
 /// JSON object member names must be strings. Turning a [`RecordKey`] into a
 /// handcrafted string would introduce another encoding and escaping rule.
@@ -761,29 +794,221 @@ impl CurrentState {
 /// It is used for serializing a whole `CurrentState`, not for SurrealDB's table
 /// rows, whose conversion is owned by [`crate::db`].
 // JSON object keys cannot represent RecordKey; serialize these entries as pairs.
-mod provider_observations {
-  use super::{Observation, ProviderRecord, RecordKey};
-  use serde::{Deserialize, Deserializer, Serializer};
+mod keyed_map {
+  use super::RecordKey;
+  use serde::{Deserialize, Deserializer, Serialize, Serializer};
   use std::collections::BTreeMap;
-  /// Local shorthand for the application map, with no additional ownership layer.
-  type Observations = BTreeMap<RecordKey, Observation<Vec<ProviderRecord>>>;
 
   /// Stream borrowed map entries as key/value pairs without first cloning a vector.
-  pub fn serialize<S: Serializer>(value: &Observations, serializer: S) -> Result<S::Ok, S::Error> {
+  pub fn serialize<S: Serializer, V: Serialize>(
+    value: &BTreeMap<RecordKey, V>,
+    serializer: S,
+  ) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(value)
   }
   /// Decode a pair sequence, building the map and refusing exact duplicate keys.
-  pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Observations, D::Error> {
-    let entries = Vec::<(RecordKey, Observation<Vec<ProviderRecord>>)>::deserialize(deserializer)?;
-    let mut observations = BTreeMap::new();
+  pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+    deserializer: D,
+  ) -> Result<BTreeMap<RecordKey, V>, D::Error> {
+    let entries = Vec::<(RecordKey, V)>::deserialize(deserializer)?;
+    let mut map = BTreeMap::new();
     for (key, value) in entries {
-      if observations.insert(key, value).is_some() {
-        return Err(serde::de::Error::custom(
-          "duplicate provider observation key",
-        ));
+      if map.insert(key, value).is_some() {
+        return Err(serde::de::Error::custom("duplicate record key"));
       }
     }
-    Ok(observations)
+    Ok(map)
+  }
+}
+
+/// Milliseconds since the Unix epoch, the time unit of stored timestamps.
+///
+/// An integer keeps the stored value exact and comparable in queries (for
+/// example history pruning) without a date library.
+pub fn unix_millis(time: std::time::SystemTime) -> u64 {
+  time
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+    .unwrap_or(0)
+}
+
+/// How the application came to own a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+  /// The application created the record.
+  Created,
+  /// The record existed and the application took it over.
+  Adopted,
+}
+
+/// A provider record the application owns.
+///
+/// Ownership is by provider identifier: the application updates or
+/// deletes only records listed here, and only through this identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedRecord {
+  pub(crate) provider_id: String,
+  pub(crate) origin: Origin,
+  pub(crate) since: u64,
+}
+
+impl ManagedRecord {
+  /// A record owned since `since` (milliseconds since the Unix epoch, see
+  /// [`unix_millis`]).
+  pub fn new(provider_id: impl Into<String>, origin: Origin, since: u64) -> Self {
+    Self {
+      provider_id: provider_id.into(),
+      origin,
+      since,
+    }
+  }
+  /// The provider's identifier of the record ([`crate::provider::RecordId`] text).
+  pub fn provider_id(&self) -> &str {
+    &self.provider_id
+  }
+  /// Whether the application created or adopted the record.
+  pub fn origin(&self) -> Origin {
+    self.origin
+  }
+  /// When ownership started, in milliseconds since the Unix epoch.
+  pub fn since(&self) -> u64 {
+    self.since
+  }
+}
+
+/// A deletion authorized during the current run and not yet completed.
+///
+/// It exists only while the deletion conditions hold; a restart cancels it
+/// (see the deletion rules in the operator guide). The effective `NoDelete` of
+/// a pending deletion is always `false`, so it is not stored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDeletion {
+  pub(crate) provider_id: String,
+  pub(crate) authorized_at: u64,
+  pub(crate) failed_attempts: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(crate) last_error: Option<String>,
+}
+
+impl PendingDeletion {
+  /// A deletion of `provider_id` authorized at `authorized_at` (milliseconds
+  /// since the Unix epoch), with no failed attempt yet.
+  pub fn new(provider_id: impl Into<String>, authorized_at: u64) -> Self {
+    Self {
+      provider_id: provider_id.into(),
+      authorized_at,
+      failed_attempts: 0,
+      last_error: None,
+    }
+  }
+  /// Record one more failed attempt and its error (never a secret).
+  pub fn with_failure(mut self, error: impl Into<String>) -> Self {
+    self.failed_attempts = self.failed_attempts.saturating_add(1);
+    self.last_error = Some(error.into());
+    self
+  }
+  /// The provider's identifier of the record to delete.
+  pub fn provider_id(&self) -> &str {
+    &self.provider_id
+  }
+  /// When the deletion was authorized, in milliseconds since the Unix epoch.
+  pub fn authorized_at(&self) -> u64 {
+    self.authorized_at
+  }
+  /// How many delete attempts failed so far.
+  pub fn failed_attempts(&self) -> u32 {
+    self.failed_attempts
+  }
+  /// The error of the last failed attempt, if any.
+  pub fn last_error(&self) -> Option<&str> {
+    self.last_error.as_deref()
+  }
+}
+
+/// What a history entry records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryAction {
+  /// A record was created.
+  Create,
+  /// A record was updated.
+  Update,
+  /// An existing record was adopted.
+  Adopt,
+  /// A record was deleted.
+  Delete,
+}
+
+/// Whether the recorded action succeeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryOutcome {
+  /// The provider accepted the change.
+  Applied,
+  /// The provider refused the change, or it could not be sent.
+  Failed,
+}
+
+/// One applied or attempted write, kept for the configured retention.
+///
+/// History records changes, not polls: unchanged and blocked records add none.
+/// It lives outside the snapshot ([`crate::db::Store::append_history`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+  pub(crate) at: u64,
+  pub(crate) key: RecordKey,
+  pub(crate) action: HistoryAction,
+  pub(crate) change: String,
+  pub(crate) outcome: HistoryOutcome,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(crate) detail: Option<String>,
+}
+
+impl HistoryEntry {
+  /// An entry at `at` (milliseconds since the Unix epoch); `change` is the
+  /// change as the report prints it, and `detail` an error or note without
+  /// secrets.
+  pub fn new(
+    at: u64,
+    key: RecordKey,
+    action: HistoryAction,
+    change: impl Into<String>,
+    outcome: HistoryOutcome,
+    detail: Option<String>,
+  ) -> Self {
+    Self {
+      at,
+      key,
+      action,
+      change: change.into(),
+      outcome,
+      detail,
+    }
+  }
+  /// When the write was attempted, in milliseconds since the Unix epoch.
+  pub fn at(&self) -> u64 {
+    self.at
+  }
+  /// The record the write concerned.
+  pub fn key(&self) -> &RecordKey {
+    &self.key
+  }
+  /// What was attempted.
+  pub fn action(&self) -> HistoryAction {
+    self.action
+  }
+  /// The change, as the report prints it.
+  pub fn change(&self) -> &str {
+    &self.change
+  }
+  /// Whether the provider accepted it.
+  pub fn outcome(&self) -> HistoryOutcome {
+    self.outcome
+  }
+  /// The error of a failed write, or a note.
+  pub fn detail(&self) -> Option<&str> {
+    self.detail.as_deref()
   }
 }
 

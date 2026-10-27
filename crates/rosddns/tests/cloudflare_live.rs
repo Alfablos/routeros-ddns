@@ -1,5 +1,5 @@
-//! Live checks against a real Cloudflare zone dedicated to tests (RD-25, RD-42
-//! layer 4). Every test writes to the zone, so this file is built only with the
+//! Live checks against a real Cloudflare zone dedicated to tests. Every test
+//! writes to the zone, so this file is built only with the
 //! `live-cloudflare` feature: a normal `cargo test` or `cargo nextest run` skips it.
 //!
 //! Run them on purpose, with a token limited to the test zone (Zone Read and
@@ -11,7 +11,8 @@
 //! cargo nextest run -p rosddns --features live-cloudflare --test cloudflare_live --no-capture
 //! ```
 //!
-//! The tests touch only the names `rd-live-*.<zone>`. They refuse to start when
+//! The tests touch only the names `rd-live-*.<zone>` and the write-check probe
+//! `_rosddns-write-check.<zone>`. They refuse to start when
 //! one of those names already has a record, so they never change a record they
 //! did not create, and they delete what they created, also after a failure.
 
@@ -26,6 +27,7 @@ use std::collections::BTreeMap;
 const API: &str = "https://api.cloudflare.com/client/v4";
 
 /// The test zone and the credentials, from `RD_LIVE_ZONE` and `RD_LIVE_CREDENTIALS`.
+#[derive(Clone)]
 struct Live {
   zone: String,
   credentials: String,
@@ -104,6 +106,54 @@ async fn delete_all(client: &CloudFlareClient, records: &[ProviderRecord]) {
   }
 }
 
+/// Add the authentication headers to a raw request.
+fn with_auth(live: &Live, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+  live
+    .headers()
+    .into_iter()
+    .fold(request, |request, (name, value)| {
+      request.header(name, value)
+    })
+}
+
+/// The identifier of the test zone, with a raw request.
+async fn zone_id(live: &Live, http: &reqwest::Client) -> String {
+  let zone: Value = with_auth(live, http.get(format!("{API}/zones?name={}", live.zone)))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  zone["result"][0]["id"]
+    .as_str()
+    .expect("the token cannot see the test zone")
+    .to_owned()
+}
+
+/// The identifiers of the write-check TXT probes in the test zone.
+async fn probes(live: &Live, http: &reqwest::Client, zone_id: &str) -> Vec<String> {
+  let name = format!("_rosddns-write-check.{}", live.zone);
+  let found: Value = with_auth(
+    live,
+    http.get(format!(
+      "{API}/zones/{zone_id}/dns_records?type=TXT&name.exact={name}"
+    )),
+  )
+  .send()
+  .await
+  .unwrap()
+  .json()
+  .await
+  .unwrap();
+  found["result"]
+    .as_array()
+    .into_iter()
+    .flatten()
+    .filter_map(|record| record["id"].as_str().map(str::to_owned))
+    .collect()
+}
+
 fn new_record(key: &RecordKey, address: &str, ttl: u32) -> NewRecord {
   NewRecord {
     key: key.clone(),
@@ -129,7 +179,7 @@ async fn cloudflare_keeps_the_provider_contract_on_a_real_zone() {
 }
 
 #[tokio::test]
-async fn a_batch_with_one_invalid_change_applies_nothing() {
+async fn a_refused_batch_applies_nothing_and_the_client_then_sends_each_change() {
   let live = Live::from_env();
   let client = live.client();
   let valid = live.key("batch-valid");
@@ -137,7 +187,29 @@ async fn a_batch_with_one_invalid_change_applies_nothing() {
   let keys = [valid.clone(), invalid.clone()];
   require_absent(&client, &keys).await;
 
-  // TTL 2 is refused by Cloudflare (1 means automatic, otherwise 30 to 86400).
+  // 1. The raw batch: Cloudflare refuses it as a whole. TTL 2 is refused
+  // (1 means automatic, otherwise 60 to 86400).
+  let http = reqwest::Client::new();
+  let zone_id = zone_id(&live, &http).await;
+  let posts = [
+    json!({"name": valid.name(), "type": "A", "content": "192.0.2.30", "ttl": 300}),
+    json!({"name": invalid.name(), "type": "A", "content": "192.0.2.31", "ttl": 2}),
+  ];
+  let batch = with_auth(
+    &live,
+    http
+      .post(format!("{API}/zones/{zone_id}/dns_records/batch"))
+      .json(&json!({ "posts": posts })),
+  )
+  .send()
+  .await
+  .unwrap();
+  let status = batch.status();
+  let body: Value = batch.json().await.unwrap_or(Value::Null);
+  let after_batch = client.read(&keys).await.unwrap().records;
+  println!("raw batch: {status}; errors: {}", body["errors"]);
+
+  // 2. The client: the refused batch is sent again one change per request.
   let outcome = client
     .apply(&[
       Change::Create(new_record(&valid, "192.0.2.30", 300)),
@@ -146,22 +218,36 @@ async fn a_batch_with_one_invalid_change_applies_nothing() {
     .await;
   let left = client.read(&keys).await.unwrap().records;
   delete_all(&client, &left).await;
+  delete_all(&client, &after_batch).await;
 
   println!("apply outcome: {outcome:?}");
-  match &outcome {
-    Ok(outcomes) => assert!(
-      outcomes.iter().all(Result::is_err),
-      "a change reported success in a batch that also failed: {outcomes:?}"
-    ),
-    Err(error) => assert!(!error.to_string().contains(&live.secret())),
-  }
   assert!(
-    left.is_empty(),
+    !status.is_success(),
+    "Cloudflare accepted a batch with TTL 2"
+  );
+  assert!(
+    after_batch.is_empty(),
     "the batch is not atomic: these records were created although another change failed: {:?}",
-    left
+    after_batch
       .iter()
       .map(|record| record.key.name())
       .collect::<Vec<_>>()
+  );
+  let outcomes = outcome.expect("apply reports per-change outcomes");
+  assert!(outcomes[0].is_ok(), "the valid change: {:?}", outcomes[0]);
+  let error = outcomes[1].as_ref().expect_err("the change with TTL 2");
+  // Cloudflare's own message follows the status line.
+  assert!(
+    error.to_string().contains("(400 Bad Request): "),
+    "no Cloudflare message in: {error}"
+  );
+  assert!(!error.to_string().contains(&live.secret()));
+  assert_eq!(
+    left
+      .iter()
+      .map(|record| record.key.name())
+      .collect::<Vec<_>>(),
+    [valid.name()]
   );
 }
 
@@ -286,5 +372,380 @@ async fn report_the_rate_limit_headers_of_reads_and_batches() {
         before.saturating_sub(*after)
       );
     }
+  }
+}
+
+#[tokio::test]
+async fn the_write_check_creates_its_probe_and_removes_a_leftover() {
+  use routeros_ddns::provider::WriteCheck;
+  let live = Live::from_env();
+  let client = live.client();
+  let http = reqwest::Client::new();
+  let zone_id = zone_id(&live, &http).await;
+  assert!(
+    probes(&live, &http, &zone_id).await.is_empty(),
+    "a write-check probe already exists; delete _rosddns-write-check.{} by hand first",
+    live.zone
+  );
+  let names = [live.key("write-check")];
+
+  // A clean zone: the probe is created (underscore name, quoted text) and deleted.
+  let result = client.check_writes(&names).await;
+  println!("write check: {result:?}");
+  assert!(matches!(&result, Ok(WriteCheck::Checked(failures)) if failures.is_empty()));
+  assert!(probes(&live, &http, &zone_id).await.is_empty());
+
+  // A leftover of an interrupted run is only deleted.
+  let leftover = with_auth(
+    &live,
+    http
+      .post(format!("{API}/zones/{zone_id}/dns_records"))
+      .json(
+        &json!({"type": "TXT", "name": format!("_rosddns-write-check.{}", live.zone),
+        "content": "\"rosddns write check; safe to delete\""}),
+      ),
+  )
+  .send()
+  .await
+  .unwrap();
+  assert!(
+    leftover.status().is_success(),
+    "cannot create the leftover probe"
+  );
+  assert_eq!(probes(&live, &http, &zone_id).await.len(), 1);
+  let result = client.check_writes(&names).await;
+  println!("write check with a leftover: {result:?}");
+  let left = probes(&live, &http, &zone_id).await;
+  for id in &left {
+    let _ = with_auth(
+      &live,
+      http.delete(format!("{API}/zones/{zone_id}/dns_records/{id}")),
+    )
+    .send()
+    .await;
+  }
+  assert!(matches!(&result, Ok(WriteCheck::Checked(failures)) if failures.is_empty()));
+  assert!(left.is_empty(), "the leftover probe is still there");
+}
+
+/// A RouterOS reader that returns what the test scripts: annotations on `wan`
+/// and its address.
+struct ScriptedRouter {
+  annotations: std::sync::Mutex<Vec<(String, Option<bool>)>>,
+  address: std::sync::Mutex<String>,
+}
+
+impl routeros_ddns::ddns::RouterReader for ScriptedRouter {
+  async fn annotations(
+    &self,
+  ) -> Result<Vec<routeros_ddns::ddns::Subdomain>, routeros_ddns::ddns::RouterReadError> {
+    use routeros_ddns::ddns::state::Source;
+    use routeros_ddns::ddns::{Subdomain, SubdomainConfig};
+    Ok(
+      self
+        .annotations
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(name, no_delete)| {
+          Subdomain::with_config(
+            name.clone(),
+            "wan".into(),
+            SubdomainConfig::new(None, *no_delete),
+            Source::Annotation,
+          )
+        })
+        .collect(),
+    )
+  }
+
+  async fn addresses(
+    &self,
+  ) -> Result<routeros_ddns::ddns::state::RouterSnapshot, routeros_ddns::ddns::RouterReadError> {
+    Ok(routeros_ddns::ddns::state::RouterSnapshot::new(
+      BTreeMap::from([("wan".to_string(), self.address.lock().unwrap().clone())]),
+      BTreeMap::new(),
+    ))
+  }
+}
+
+#[tokio::test]
+async fn a_full_write_cycle_through_the_controller() {
+  let live = Live::from_env();
+  let client = std::sync::Arc::new(live.client());
+  let cycle_key = live.key("cycle");
+  let adopt_key = live.key("adopt");
+  let keys = [cycle_key.clone(), adopt_key.clone()];
+  require_absent(&client, &keys).await;
+
+  // Run the steps in a task, so that the cleanup below runs after a failure too.
+  let steps = tokio::spawn(full_write_cycle(
+    live.clone(),
+    client.clone(),
+    cycle_key,
+    adopt_key,
+  ))
+  .await;
+  let left = client.read(&keys).await.unwrap().records;
+  delete_all(&client, &left).await;
+  if let Err(failure) = steps {
+    std::panic::resume_unwind(failure.into_panic());
+  }
+}
+
+async fn full_write_cycle(
+  live: Live,
+  client: std::sync::Arc<CloudFlareClient>,
+  cycle_key: RecordKey,
+  adopt_key: RecordKey,
+) {
+  use routeros_ddns::db::{Store, SurrealStore};
+  use routeros_ddns::ddns::{CycleOptions, CycleReport, DDNSController, RecordAction, WriteStatus};
+  let address = |key: &RecordKey, records: &[ProviderRecord]| -> Vec<String> {
+    records
+      .iter()
+      .filter(|record| &record.key == key)
+      .map(|record| record.address.to_string())
+      .collect()
+  };
+  let keys = [cycle_key.clone(), adopt_key.clone()];
+  let store = std::sync::Arc::new(SurrealStore::memory().await.unwrap());
+  let router = std::sync::Arc::new(ScriptedRouter {
+    annotations: std::sync::Mutex::new(vec![(cycle_key.name().to_string(), Some(false))]),
+    address: std::sync::Mutex::new("192.0.2.60".into()),
+  });
+  let mut options = CycleOptions::default();
+  options.apply_changes = true;
+  let mut controller = DDNSController::new(
+    store.clone(),
+    router.clone(),
+    client.clone(),
+    options,
+    Vec::new(),
+  )
+  .await
+  .unwrap();
+  let mut previous: Option<CycleReport> = None;
+  let mut cycle = async |label: &str| -> CycleReport {
+    let report = controller.sync().await.unwrap();
+    println!("--- {label}\n{}", report.render(previous.as_ref(), true));
+    for change in report.external_changes() {
+      println!("{change}");
+    }
+    let output = format!("{report:?}");
+    assert!(
+      !output.contains(&live.secret()),
+      "the report shows the secret"
+    );
+    previous = Some(report.clone());
+    report
+  };
+  let find = |report: &CycleReport, key: &RecordKey| {
+    report
+      .records()
+      .iter()
+      .find(|record| record.key() == key)
+      .cloned()
+      .unwrap()
+  };
+
+  // 1. An annotation with NoDelete=false: the write check runs, then the record
+  // is created and managed.
+  let report = cycle("1. create").await;
+  assert!(
+    !report
+      .warnings()
+      .iter()
+      .any(|warning| warning.contains("write check")),
+    "{:?}",
+    report.warnings()
+  );
+  assert_eq!(
+    find(&report, &cycle_key).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  let read = client.read(&keys).await.unwrap().records;
+  assert_eq!(address(&cycle_key, &read), ["192.0.2.60"]);
+  let http = reqwest::Client::new();
+  let zone_id = zone_id(&live, &http).await;
+  assert!(
+    probes(&live, &http, &zone_id).await.is_empty(),
+    "the write-check probe stayed in the zone"
+  );
+
+  // 2. The router address changes: the record is updated.
+  *router.address.lock().unwrap() = "192.0.2.61".into();
+  let report = cycle("2. update").await;
+  assert_eq!(find(&report, &cycle_key).action(), RecordAction::Update);
+  let read = client.read(&keys).await.unwrap().records;
+  assert_eq!(address(&cycle_key, &read), ["192.0.2.61"]);
+
+  // 3. A record created outside the controller is declared: adopted and updated.
+  let outside = client
+    .create(&new_record(&adopt_key, "192.0.2.50", 300))
+    .await
+    .unwrap();
+  router
+    .annotations
+    .lock()
+    .unwrap()
+    .push((adopt_key.name().to_string(), None));
+  let report = cycle("3. adopt").await;
+  let adopted = find(&report, &adopt_key);
+  assert_eq!(adopted.adopted(), Some(outside.id.as_str()));
+  assert_eq!(adopted.write_status(), Some(&WriteStatus::Applied));
+  let read = client.read(&keys).await.unwrap().records;
+  assert_eq!(address(&adopt_key, &read), ["192.0.2.61"]);
+
+  // 4. Someone changes the adopted record: warned, and set back.
+  let changed = routeros_ddns::provider::RecordChange {
+    address: Some("192.0.2.70".parse().unwrap()),
+    ..Default::default()
+  };
+  client.update(&outside.id, &changed).await.unwrap();
+  let report = cycle("4. external change").await;
+  assert!(
+    report
+      .external_changes()
+      .iter()
+      .any(|change| change.contains(adopt_key.name())),
+    "{:?}",
+    report.external_changes()
+  );
+  let read = client.read(&keys).await.unwrap().records;
+  assert_eq!(address(&adopt_key, &read), ["192.0.2.61"]);
+
+  // 5. Both annotations are removed: the NoDelete=false record is deleted, the
+  // adopted one (default NoDelete) is released and stays.
+  router.annotations.lock().unwrap().clear();
+  let report = cycle("5. removal").await;
+  assert_eq!(
+    find(&report, &cycle_key).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  assert_eq!(find(&report, &cycle_key).action(), RecordAction::Delete);
+  assert_eq!(
+    find(&report, &adopt_key).action(),
+    RecordAction::LeftUnmanaged
+  );
+  let read = client.read(&keys).await.unwrap().records;
+  assert!(address(&cycle_key, &read).is_empty());
+  assert_eq!(address(&adopt_key, &read), ["192.0.2.61"]);
+
+  for entry in store.history().await.unwrap() {
+    println!(
+      "history: {} {:?} {:?} {}",
+      entry.key().name(),
+      entry.action(),
+      entry.outcome(),
+      entry.change()
+    );
+  }
+}
+
+/// Save the raw JSON of every kind of response the client decodes, to compare
+/// it with what the client expects. The files are written to
+/// `<target>/tmp/cloudflare-responses/`; the responses carry no credentials.
+#[tokio::test]
+async fn save_the_raw_responses_of_every_request_kind() {
+  let live = Live::from_env();
+  let client = live.client();
+  let key = live.key("raw");
+  require_absent(&client, std::slice::from_ref(&key)).await;
+  let http = reqwest::Client::new();
+  let zone_id = zone_id(&live, &http).await;
+  let directory = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cloudflare-responses");
+  std::fs::create_dir_all(&directory).unwrap();
+  let records = format!("{API}/zones/{zone_id}/dns_records");
+  let mut step = 0;
+  let mut save = async |label: &str, request: reqwest::RequestBuilder| -> Value {
+    step += 1;
+    let response = with_auth(&live, request).send().await.unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert!(
+      !text.contains(&live.secret()),
+      "a response contains the secret"
+    );
+    let path = directory.join(format!("{step:02}-{label}.json"));
+    std::fs::write(&path, &text).unwrap();
+    println!("{status} {label}: {}", path.display());
+    serde_json::from_str(&text).unwrap_or(Value::Null)
+  };
+
+  save(
+    "zone-lookup",
+    http.get(format!("{API}/zones?name={}", live.zone)),
+  )
+  .await;
+  let probe = save(
+    "txt-create",
+    http.post(&records).json(&json!({"type": "TXT",
+      "name": format!("_rosddns-write-check.{}", live.zone),
+      "content": "\"rosddns write check; safe to delete\""})),
+  )
+  .await;
+  if let Some(id) = probe["result"]["id"].as_str() {
+    save("txt-delete", http.delete(format!("{records}/{id}"))).await;
+  }
+  let created = save(
+    "a-create",
+    http
+      .post(&records)
+      .json(&json!({"type": "A", "name": key.name(),
+      "content": "192.0.2.80", "ttl": 300, "proxied": false, "comment": "rd live"})),
+  )
+  .await;
+  save(
+    "a-read",
+    http.get(format!("{records}?type=A&name.exact={}", key.name())),
+  )
+  .await;
+  if let Some(id) = created["result"]["id"].as_str() {
+    save(
+      "a-patch",
+      http
+        .patch(format!("{records}/{id}"))
+        .json(&json!({"content": "192.0.2.81", "comment": null})),
+    )
+    .await;
+    save(
+      "batch-patch",
+      http
+        .post(format!("{records}/batch"))
+        .json(&json!({"patches": [
+        {"id": id, "content": "192.0.2.82"}]})),
+    )
+    .await;
+    save(
+      "batch-delete",
+      http
+        .post(format!("{records}/batch"))
+        .json(&json!({"deletes": [{"id": id}]})),
+    )
+    .await;
+  }
+  let batch = save(
+    "batch-create",
+    http
+      .post(format!("{records}/batch"))
+      .json(&json!({"posts": [
+      {"type": "A", "name": key.name(), "content": "192.0.2.83", "ttl": 300}]})),
+  )
+  .await;
+  if let Some(id) = batch["result"]["posts"][0]["id"].as_str() {
+    save("a-delete", http.delete(format!("{records}/{id}"))).await;
+  }
+  // Whatever happened above, leave nothing behind.
+  let left = client
+    .read(std::slice::from_ref(&key))
+    .await
+    .unwrap()
+    .records;
+  delete_all(&client, &left).await;
+  for id in probes(&live, &http, &zone_id).await {
+    let _ = with_auth(&live, http.delete(format!("{records}/{id}")))
+      .send()
+      .await;
   }
 }

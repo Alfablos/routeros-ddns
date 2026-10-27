@@ -1,6 +1,6 @@
 //! Full cycles over real HTTP against fake RouterOS and Cloudflare servers:
 //! authentication, drift, failure and recovery, and proof that invalid
-//! declarations never reach the provider and that the cycle sends only reads.
+//! declarations never reach the provider and that a cycle without `apply_changes` sends only reads.
 
 mod support;
 

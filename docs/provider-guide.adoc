@@ -16,7 +16,7 @@ The library decides what the DNS records should look like. The provider reads th
 
 * *Static dispatch.* The library is generic over `P: Provider`; there are no trait objects. The trait methods return `Send` futures, so you can write `async fn` in your `impl` block.
 * *Construction is yours.* The trait contains only what the library calls during a cycle. Your provider has its own constructor, which parses its own credentials and checks its endpoint. Read secrets from the environment, never from command-line arguments: every local user can read a process's command line.
-* *Writes are defined, not executed.* `create`, `update`, `delete` and `apply` define the write contract. The application does not call them in this version. It builds the exact `Change` values that it would pass to `apply` and prints them as proposals, so the write types are already in use.
+* *Writes go through `apply`.* With `CycleOptions::apply_changes` set (the normal `rosddns` run), each cycle passes all its creates, updates and deletions to *one* `apply` call. The reports print the same `Change` values. `delete` must treat a record that is already gone as `NotFound`; the library counts that as a successful deletion.
 * *Running your provider.* The `rosddns` executable selects only built-in providers with `--provider`. To run your own provider, write a program that builds a link:generated/routeros_ddns/ddns/struct.DDNSController.html[`DDNSController`] with it.
 
 [#methods]
@@ -29,15 +29,17 @@ Five methods are required. The others have defaults, so a provider without setti
 |Method |Required |Default |When the library calls it
 |`name` |yes |— |At startup. The library stores the name in the database and refuses a database that another provider wrote. Messages use it too, so keep it stable and lowercase.
 |`read` |yes |— |In every cycle, for the names to observe (<<privacy-rule>>).
-|`create`, `update`, `delete` |yes |— |Not in this version. The write epic calls them.
-|`apply` |no |One `create`, `update` or `delete` call per change, in order. |Not in this version. Override it when your service accepts several changes in one request.
+|`create`, `update`, `delete` |yes |— |Through the default `apply`. `delete` only for a deletion the rules allow (see the operator guide, Deletion).
+|`apply` |no |One `create`, `update` or `delete` call per change, in order. |Once per cycle that has changes, when the caller sets `CycleOptions::apply_changes`. Override it when your service accepts several changes in one request.
 |`settings` |no |No settings. |When a declaration is checked: at startup for command-line and environment mappings, and in each cycle for RouterOS annotations.
 |`parse_setting` |no |Parse by kind (<<settings>>). |For each `key=value` with a declared key and a non-empty value.
 |`validate_ttl` |no |Accept every TTL. |For each declared `ttl`.
 |`default_ttl` |no |None. |When a report shows a proposed creation without a TTL; the value is labelled as the provider default.
 |`request_budget` |no |No limits. |At startup and in every cycle, for the request-budget check (<<request-limits>>).
+|`read_interval` |no |60 seconds. |Read by the caller to schedule periodic reads; `rosddns` uses it unless the user sets `--provider-read-interval`. Choose a value at which the reads of all declared names fit `request_budget`; Cloudflare declares 20 seconds. An address change never waits for it: a changed desired state reads and writes in the same cycle.
 |`estimate_requests` |no |One request per name read and one per write. |With `request_budget`.
 |`check_credentials` |no |An empty map: every name is covered. |In the first cycle, and again whenever the set of declared names changes.
+|`check_writes` |no |`WriteCheck::Unsupported`: the library warns that the provider has no write check. |Once, in the first cycle of a run that applies changes, after `check_credentials` and before any write. Prove write access with a probe record of your own per zone, idempotent and removing a leftover of an interrupted run; touch no other record. Return the names whose zone failed, classified like any error; a user-fixable failure refuses a strict start. The Cloudflare client uses the TXT record `_rosddns-write-check.<zone>`.
 |===
 
 [#worked-example]
@@ -87,19 +89,18 @@ The library calls `read` with the name `home.example.com` (IPv4):
 include::{example}[tag=read]
 ----
 
-The result has no record and no failure: the read succeeded and the record does not exist. The report proposes a creation with `ttl: 300`, `note: "router"` and the current address of `pppoe1`, labelled as unapplied.
+The result has no record and no failure: the read succeeded and the record does not exist. The report proposes a creation with `ttl: 300`, `note: "router"` and the current address of `pppoe1`. In `preview` it is labelled as unapplied.
 
-=== Step 5: later, with writes enabled
+=== Step 5: the writes
 
-This step describes the write epic; the application does not write in this version.
-The library calls `create`, and HomeDns returns the record with the identifier `r-1`. The library stores `r-1` as a record it manages. When the address of `pppoe1` changes, the library calls `update` with only the new address:
+In a normal run the library calls `apply`, and the default `apply` calls `create`. HomeDns returns the record with the identifier `r-1`. The library stores that record as the new observation and `r-1` as a record it manages. When the address of `pppoe1` changes, the library calls `update` with only the new address:
 
 [source]
 ----
 include::{example}[tag=update]
 ----
 
-If someone deleted `r-1` by hand, the HTTP version of HomeDns gets a 404, and `update` returns `ProviderError::NotFound`. The library stops treating `r-1` as managed and reads the name again in the next cycle. When the user later writes `note=` (empty) to clear the note, `update` receives `SettingChange::Remove`, never an empty string.
+If someone deleted `r-1` by hand, the HTTP version of HomeDns gets a 404, and `update` returns `ProviderError::NotFound`. The library stops treating `r-1` as managed and reads the name again; the next cycle then creates the record again. When the user later writes `note=` (empty) to clear the note, `update` receives `SettingChange::Remove`, never an empty string.
 
 [#guarantees]
 == Guarantees on both sides
@@ -115,6 +116,8 @@ WARNING: The format of `RecordId` is part of your stability promise. A new forma
 * Errors are classified by who can fix them (<<classifying-errors>>).
 * `update` and `delete` of an identifier that names no record return `ProviderError::NotFound`.
 * `apply` returns one outcome per change, in the order of the changes.
+* If `apply` sends several changes in one request and the service applies such a request all or nothing, a value refused for one change must not fail the others: send the changes again one per request when the service refuses the batch for a value. The Cloudflare client does this for a batch refused with HTTP 400 or 422.
+* Refuse at declaration time, in `parse_setting`, every value your service is known to refuse, so that the user sees the error before the first request. Example: the Cloudflare client refuses a comment over 100 characters (the Free-plan limit) or with a line break.
 * `create` and `update` return the record as the service stored it.
 * A provider that declares request limits enforces them itself and honours HTTP 429 and `Retry-After` (<<request-limits>>).
 
@@ -125,7 +128,9 @@ WARNING: The format of `RecordId` is part of your stability promise. A new forma
 * It never passes an empty string as a setting value. A cleared setting is absent from `NewRecord` and arrives as `SettingChange::Remove` in `RecordChange`.
 * `RecordChange` contains only what changes. Every field it leaves out must stay as it is.
 * It never sends `NoDelete` to a provider: that is the application's own deletion policy.
-* After a failed or ambiguous write, it re-reads every name that the change touched before it writes again. It never assumes that a change was or was not applied. (This applies when the write epic enables writes.)
+* After a failed or ambiguous write, it re-reads every name that the change touched before it writes again: the record's observation is marked stale, which blocks another write until a read succeeds. It never assumes that a change was or was not applied, and it does not retry inside a cycle.
+* It stores the record that `create` or `update` returned as the new observation, so the next cycle compares against what the service stored.
+* It adopts the record of a declared name that has exactly one record and no owner yet, then updates it like a record it created. Two or more records for a name are never adopted.
 
 [#failure-levels]
 == Two levels of failure
@@ -217,7 +222,7 @@ Your provider owns its request policy; the library and storage do not send reque
 * *Explain a 429 that your own count cannot explain.* Your count covers only the requests of this application; the service counts every client of the account. `RateLimiter::admitted_within` gives your own count for the last window. The Cloudflare client logs the numbers and names the option that lowers the limit.
 * *Count exactly in `estimate_requests`.* Include your own lookups and batching. Cloudflare counts one request per name plus each zone lookup, and a batch of writes per zone as one request.
 
-The library uses `request_budget` and `estimate_requests` to check, at startup and in every cycle, that the periodic reads fit every limit. If they do not, startup fails in both modes, and the message states the shortest interval at which the reads fit. A burst of writes is not checked, because the limiter only delays it.
+The library uses `request_budget` and `estimate_requests` to check, at startup and in every cycle, that the periodic reads fit every limit. If they do not, startup fails in both modes, and the message states the shortest interval at which the reads fit. A cycle that writes is checked again before `apply`, with its reads and its writes together (`RequestPlan::writes`): a write your service keeps refusing is attempted again after every read, so it repeats at the read interval. When they do not fit, the cycle is refused before anything is sent.
 The `rosddns` option `--provider-rate-limit` passes the operator's choice to built-in providers; your own program passes it to your constructor. See xref:operator-guide.adoc#provider-request-limits[provider request limits] for the operator's side.
 
 [#transport]

@@ -54,9 +54,9 @@ fn rosddns(router: &TestServer, provider: &str, args: &[&str], env: &[(&str, &st
   }
   // Secrets are accepted only from the environment.
   command
-    .env("ROUTEROS_PASSWORD", ROUTER_SECRET)
+    .env("ROSDDNS_ROUTEROS_PASSWORD", ROUTER_SECRET)
     .env(
-      "DNS_PROVIDER_CREDENTIALS",
+      "ROSDDNS_DNS_PROVIDER_CREDENTIALS",
       format!("global:operator@example.com:{PROVIDER_SECRET}"),
     )
     .envs(env.iter().copied())
@@ -171,7 +171,7 @@ fn explicit_cli_false_overrides_environment_permission() {
     &server,
     &server.base(),
     &["--allow-provider-http=false"],
-    &[("ALLOW_PROVIDER_HTTP", "true")],
+    &[("ROSDDNS_ALLOW_PROVIDER_HTTP", "true")],
   );
   assert_refused_before_any_request(&server, child);
 }
@@ -179,7 +179,13 @@ fn explicit_cli_false_overrides_environment_permission() {
 /// Start with the given permission and require one warning across two polling cycles.
 fn assert_permitted_http_warns_once(args: &[&str], env: &[(&str, &str)]) {
   let server = TestServer::http(fixture);
-  let child = rosddns(&server, &server.base(), args, env);
+  // Read the provider at every 5-second poll, so two cycles mean two reads.
+  let env: Vec<(&str, &str)> = env
+    .iter()
+    .copied()
+    .chain([("ROSDDNS_PROVIDER_READ_INTERVAL", "1s")])
+    .collect();
+  let child = rosddns(&server, &server.base(), args, &env);
   let output = run_cycles(&server, child, 2);
   let stderr = String::from_utf8_lossy(&output.stderr);
   let provider_reads = server
@@ -210,7 +216,7 @@ fn cli_provider_http_permission_warns_once_while_polling_continues() {
 
 #[test]
 fn environment_provider_http_permission_warns_once_while_polling_continues() {
-  assert_permitted_http_warns_once(&[], &[("ALLOW_PROVIDER_HTTP", "true")]);
+  assert_permitted_http_warns_once(&[], &[("ROSDDNS_ALLOW_PROVIDER_HTTP", "true")]);
 }
 
 #[tokio::test]
@@ -285,7 +291,7 @@ fn skipped_provider_tls_verification_warns_once_while_polling_continues() {
     &router,
     &provider.base(),
     &[],
-    &[("PROVIDER_SKIP_TLS_VERIFY", "true")],
+    &[("ROSDDNS_PROVIDER_SKIP_TLS_VERIFY", "true")],
   );
   let output = run_cycles(&router, child, 2);
   let stderr = String::from_utf8_lossy(&output.stderr);

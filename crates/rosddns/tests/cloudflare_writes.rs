@@ -1,9 +1,9 @@
-//! Cloudflare writes against a stateful fake Cloudflare API (RD-64).
+//! Cloudflare writes against a stateful fake Cloudflare API.
 //!
 //! The conformance suite proves the provider contract; request-level tests prove
 //! the exact HTTP method, path and body Cloudflare receives. The fake reflects our
-//! reading of Cloudflare's documentation; only a live test (RD-42 layer 4) can
-//! show that this reading is right.
+//! reading of Cloudflare's documentation; only a live test can show that this
+//! reading is right.
 
 mod support;
 
@@ -449,4 +449,361 @@ fn cloudflare_declares_its_limits_and_estimates_lookups_and_batches() {
     .with_request_limits(RequestLimits::Off)
     .unwrap();
   assert!(off.request_budget().is_empty());
+}
+
+#[tokio::test]
+async fn a_batch_refused_for_one_value_is_sent_again_one_change_at_a_time() {
+  let (fake, server) = fake();
+  let provider = token_client(&server);
+  fake.refuse_comment("refused");
+  let changes = [
+    Change::Create(new_record(
+      "bad.test.example",
+      &[("comment", SettingValue::Text("refused".into()))],
+    )),
+    Change::Create(new_record("good.test.example", &[])),
+  ];
+  let outcomes = provider.apply(&changes).await.unwrap();
+  // The refusal stays with its change; the other record is created.
+  assert!(
+    matches!(outcomes[0], Err(ProviderError::InvalidRequest { .. })),
+    "{:?}",
+    outcomes[0]
+  );
+  assert_eq!(
+    outcomes[1].as_ref().unwrap().as_ref().unwrap().key,
+    RecordKey::new("good.test.example", 4)
+  );
+  let sent: Vec<String> = writes(&server)
+    .iter()
+    .map(|request| format!("{} {}", request.method, request.path))
+    .collect();
+  assert_eq!(
+    sent,
+    [
+      "POST /client/v4/zones/zone-test/dns_records/batch",
+      "POST /client/v4/zones/zone-test/dns_records",
+      "POST /client/v4/zones/zone-test/dns_records",
+    ]
+  );
+  let names: Vec<_> = fake
+    .records()
+    .iter()
+    .map(|record| record["name"].as_str().unwrap().to_string())
+    .collect();
+  assert_eq!(names, ["good.test.example"]);
+}
+
+#[tokio::test]
+async fn a_batch_that_fails_for_another_reason_is_not_sent_again() {
+  let (fake, server) = fake();
+  let provider = token_client(&server);
+  fake.fail_batches(503);
+  let changes = [
+    Change::Create(new_record("a.test.example", &[])),
+    Change::Create(new_record("b.test.example", &[])),
+  ];
+  let outcomes = provider.apply(&changes).await.unwrap();
+  for outcome in &outcomes {
+    assert!(
+      matches!(outcome, Err(ProviderError::Temporary { .. })),
+      "{outcome:?}"
+    );
+  }
+  // A POST may already have been applied after a 5xx, so it is not repeated.
+  assert_eq!(writes(&server).len(), 1);
+  assert!(fake.records().is_empty());
+}
+
+#[test]
+fn a_comment_over_the_free_plan_limit_or_with_a_line_break_is_refused() {
+  let (_fake, server) = fake();
+  let cloudflare = token_client(&server);
+  let at_limit = "c".repeat(100);
+  assert_eq!(
+    cloudflare.parse_setting("comment", &at_limit).unwrap(),
+    SettingValue::Text(at_limit.clone())
+  );
+  // Characters are counted, not bytes: 100 two-byte characters are accepted.
+  assert!(
+    cloudflare
+      .parse_setting("comment", &"é".repeat(100))
+      .is_ok()
+  );
+  let error = cloudflare
+    .parse_setting("comment", &"c".repeat(101))
+    .unwrap_err();
+  assert!(
+    matches!(&error, ProviderError::InvalidSetting { key, .. } if key == "comment"),
+    "{error:?}"
+  );
+  assert!(
+    error.to_string().contains("at most 100 characters"),
+    "{error}"
+  );
+  assert!(error.to_string().contains("do not declare it"), "{error}");
+  assert!(cloudflare.parse_setting("comment", "two\nlines").is_err());
+  assert_eq!(
+    cloudflare.parse_setting("proxied", "true").unwrap(),
+    SettingValue::Bool(true)
+  );
+  assert!(cloudflare.parse_setting("proxied", "yes").is_err());
+}
+
+#[test]
+fn a_20_second_read_interval_fits_what_5_seconds_could_not() {
+  use routeros_ddns::ddns::check_request_budget;
+  use std::time::Duration;
+  let (_fake, server) = fake();
+  let cloudflare = token_client(&server);
+  assert_eq!(cloudflare.read_interval(), Duration::from_secs(20));
+  // 40 names in one zone, all written in the worst case: 1 zone lookup,
+  // 40 reads and 1 batch = 42 requests per cycle.
+  let names: Vec<RecordKey> = (0..40)
+    .map(|index| RecordKey::new(format!("host{index}.test.example"), 4))
+    .collect();
+  let writes: Vec<Change> = names
+    .iter()
+    .map(|key| {
+      Change::Create(NewRecord {
+        key: key.clone(),
+        address: "192.0.2.10".parse().unwrap(),
+        ttl: None,
+        settings: BTreeMap::new(),
+      })
+    })
+    .collect();
+  // Every 5 s: 60 cycles in 5 minutes, 42 * 60 = 2,520 requests, over 1,200.
+  let error =
+    check_request_budget(&cloudflare, &names, &writes, Duration::from_secs(5)).unwrap_err();
+  assert!(error.contains("costs 42 requests"), "{error}");
+  // Every 20 s: 15 cycles in 5 minutes, 42 * 15 = 630 requests.
+  check_request_budget(&cloudflare, &names, &writes, cloudflare.read_interval()).unwrap();
+}
+
+/// `METHOD path` of every write request, in order.
+fn write_lines(server: &TestServer) -> Vec<String> {
+  writes(server)
+    .iter()
+    .map(|request| format!("{} {}", request.method, request.path))
+    .collect()
+}
+
+#[tokio::test]
+async fn the_write_check_creates_and_deletes_one_txt_probe_per_zone() {
+  use routeros_ddns::provider::WriteCheck;
+  let (fake, server) = fake();
+  let provider = token_client(&server);
+  let names = [
+    RecordKey::new("a.test.example", 4),
+    RecordKey::new("b.test.example", 4),
+    RecordKey::new("c.other.example", 4),
+  ];
+  let WriteCheck::Checked(failures) = provider.check_writes(&names).await.unwrap() else {
+    panic!("Cloudflare supports the write check");
+  };
+  assert!(failures.is_empty(), "{failures:?}");
+  assert_eq!(
+    write_lines(&server),
+    [
+      "POST /client/v4/zones/zone-other/dns_records",
+      "DELETE /client/v4/zones/zone-other/dns_records/rec-1",
+      "POST /client/v4/zones/zone-test/dns_records",
+      "DELETE /client/v4/zones/zone-test/dns_records/rec-2",
+    ]
+  );
+  let probe = writes(&server)[0].body.clone().unwrap();
+  assert_eq!(
+    probe,
+    json!({"type": "TXT", "name": "_rosddns-write-check.other.example",
+      "content": "\"rosddns write check; safe to delete\""})
+  );
+  // Each zone's probe name is read with an exact TXT filter, and nothing stays.
+  let reads: Vec<String> = server
+    .requests()
+    .iter()
+    .filter(|request| request.method == "GET" && request.path.ends_with("/dns_records"))
+    .map(|request| request.query.clone().unwrap_or_default())
+    .collect();
+  assert_eq!(reads.len(), 2);
+  assert!(
+    reads
+      .iter()
+      .all(|query| query.contains("name.exact=_rosddns-write-check.") && query.contains("type=TXT")),
+    "{reads:?}"
+  );
+  assert!(fake.records().is_empty());
+}
+
+#[tokio::test]
+async fn a_leftover_probe_is_only_deleted() {
+  use routeros_ddns::provider::WriteCheck;
+  let (fake, server) = fake();
+  fake.add_record(
+    "zone-test",
+    json!({"type": "TXT", "name": "_rosddns-write-check.test.example",
+      "content": "\"rosddns write check; safe to delete\""}),
+  );
+  let provider = token_client(&server);
+  let result = provider
+    .check_writes(&[RecordKey::new("a.test.example", 4)])
+    .await
+    .unwrap();
+  assert!(matches!(result, WriteCheck::Checked(failures) if failures.is_empty()));
+  assert_eq!(
+    write_lines(&server),
+    ["DELETE /client/v4/zones/zone-test/dns_records/rec-1"]
+  );
+  assert!(fake.records().is_empty());
+}
+
+#[tokio::test]
+async fn a_token_that_cannot_write_fails_the_names_of_its_zone() {
+  use routeros_ddns::provider::WriteCheck;
+  let (fake, server) = fake();
+  fake.deny_writes();
+  let provider = token_client(&server);
+  let names = [
+    RecordKey::new("a.test.example", 4),
+    RecordKey::new("b.test.example", 4),
+  ];
+  let WriteCheck::Checked(failures) = provider.check_writes(&names).await.unwrap() else {
+    panic!("Cloudflare supports the write check");
+  };
+  assert_eq!(failures.len(), 2);
+  for name in &names {
+    assert!(
+      matches!(failures[name], ProviderError::AccessDenied { .. }),
+      "{:?}",
+      failures[name]
+    );
+  }
+  // One refused create per zone; no A record was touched.
+  assert_eq!(
+    write_lines(&server),
+    ["POST /client/v4/zones/zone-test/dns_records"]
+  );
+}
+
+/// A Cloudflare API that knows the zone `test.example` and answers every other
+/// request with `status` and `body`.
+fn refusing(status: u16, body: Value) -> TestServer {
+  TestServer::http(move |request| {
+    if request.method == "GET" && request.path == "/client/v4/zones" {
+      return (
+        200,
+        json!({"success": true, "errors": [], "messages": [],
+          "result": [{"id": "zone-test", "name": "test.example"}],
+          "result_info": {"page": 1, "total_pages": 1}}),
+      );
+    }
+    (status, body.clone())
+  })
+}
+
+/// The error of creating `a.test.example` against `server`.
+async fn refused_create(server: &TestServer) -> ProviderError {
+  token_client(server)
+    .create(&new_record("a.test.example", &[]))
+    .await
+    .unwrap_err()
+}
+
+fn errors_body(entries: &[(u64, String)]) -> Value {
+  json!({"success": false, "result": null, "errors": entries
+    .iter()
+    .map(|(code, message)| json!({"code": code, "message": message}))
+    .collect::<Vec<_>>()})
+}
+
+#[tokio::test]
+async fn a_refused_request_shows_cloudflares_codes_and_messages() {
+  let server = refusing(
+    400,
+    errors_body(&[
+      (
+        9005,
+        "Content for A record must be a valid IPv4 address.".into(),
+      ),
+      (1004, "DNS Validation Error".into()),
+    ]),
+  );
+  let error = refused_create(&server).await;
+  assert!(
+    matches!(error, ProviderError::InvalidRequest { .. }),
+    "{error:?}"
+  );
+  let text = error.to_string();
+  assert!(
+    text.contains("Cloudflare refused `POST ")
+      && text.contains("/zones/zone-test/dns_records` (400 Bad Request)"),
+    "{text}"
+  );
+  assert!(
+    text.ends_with(
+      ": 9005 Content for A record must be a valid IPv4 address.; 1004 DNS Validation Error"
+    ),
+    "{text}"
+  );
+  assert!(!text.contains(TOKEN), "{text}");
+}
+
+#[tokio::test]
+async fn long_and_many_messages_are_cut() {
+  let long = "x".repeat(400);
+  let server = refusing(400, errors_body(&[(9005, long)]));
+  let text = refused_create(&server).await.to_string();
+  assert!(
+    text.ends_with(&format!(": 9005 {}", "x".repeat(300))),
+    "{text}"
+  );
+
+  let many: Vec<(u64, String)> = (1..=7).map(|code| (code, format!("m{code}"))).collect();
+  let server = refusing(400, errors_body(&many));
+  let text = refused_create(&server).await.to_string();
+  assert!(text.ends_with(": 1 m1; 2 m2; 3 m3; 4 m4; 5 m5"), "{text}");
+}
+
+#[tokio::test]
+async fn a_body_that_is_not_cloudflares_envelope_shows_only_the_status() {
+  use axum::response::IntoResponse;
+  let server = TestServer::http_response(|request| {
+    if request.method == "GET" && request.path == "/client/v4/zones" {
+      return axum::Json(json!({"success": true, "errors": [], "messages": [],
+        "result": [{"id": "zone-test", "name": "test.example"}],
+        "result_info": {"page": 1, "total_pages": 1}}))
+      .into_response();
+    }
+    (
+      axum::http::StatusCode::BAD_REQUEST,
+      "<html>proxy error</html>",
+    )
+      .into_response()
+  });
+  let text = refused_create(&server).await.to_string();
+  assert!(text.ends_with("(400 Bad Request)"), "{text}");
+  assert!(!text.contains("proxy error"), "{text}");
+}
+
+#[tokio::test]
+async fn the_classification_of_refused_requests_is_unchanged() {
+  let body = errors_body(&[(1000, "message".into())]);
+  for (status, expected) in [
+    (400, "InvalidRequest"),
+    (401, "CredentialsRejected"),
+    (403, "AccessDenied"),
+    (503, "Temporary"),
+  ] {
+    let server = refusing(status, body.clone());
+    let error = refused_create(&server).await;
+    let category = match &error {
+      ProviderError::InvalidRequest { .. } => "InvalidRequest",
+      ProviderError::CredentialsRejected { .. } => "CredentialsRejected",
+      ProviderError::AccessDenied { .. } => "AccessDenied",
+      ProviderError::Temporary { .. } => "Temporary",
+      _ => "other",
+    };
+    assert_eq!(category, expected, "{status}: {error}");
+    assert!(error.to_string().contains(": 1000 message"), "{error}");
+  }
 }

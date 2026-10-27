@@ -1,4 +1,4 @@
-//! Read-only RouterOS-to-DNS reconciliation with persisted current state.
+//! RouterOS-to-DNS reconciliation with persisted current state.
 //!
 //! # Read the process, then the contract
 //!

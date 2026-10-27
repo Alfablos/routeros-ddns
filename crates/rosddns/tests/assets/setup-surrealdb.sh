@@ -1,10 +1,10 @@
 #!/bin/sh
 # Local Docker Compose fixture only. Requires curl and jq.
-# DATABASE_NAMESPACE and DATABASE_NAME default to src/db.rs's ddns/ddns.
+# ROSDDNS_DATABASE_NAMESPACE and ROSDDNS_DATABASE_NAME default to src/db.rs's ddns/ddns.
 set -eu
 
-namespace=${DATABASE_NAMESPACE-ddns}
-database=${DATABASE_NAME-ddns}
+namespace=${ROSDDNS_DATABASE_NAMESPACE-ddns}
+database=${ROSDDNS_DATABASE_NAME-ddns}
 port=${SURREALDB_PORT:-8000}
 
 # Keep interpolated SurrealQL identifiers safe; backticks also allow hyphens.

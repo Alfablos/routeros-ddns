@@ -257,7 +257,7 @@ impl Drop for TestServer {
   }
 }
 
-/// Cloudflare credentials in the `DNS_PROVIDER_CREDENTIALS` syntax, from the old
+/// Cloudflare credentials in the `ROSDDNS_DNS_PROVIDER_CREDENTIALS` syntax, from the old
 /// `method` + `zones` shape used by these fixtures: `global_api_key` with
 /// `{"global": "EMAIL:KEY"}`, or `api_token` with `{"zone": "TOKEN", ...}`.
 pub fn cloudflare_credentials(method: &str, zones: &Value) -> String {
@@ -277,7 +277,8 @@ pub fn cloudflare_credentials(method: &str, zones: &Value) -> String {
 ///
 /// It stores A records per zone and answers zone lookup by name, exact-name
 /// record reads, create (`POST`), update (`PATCH`), delete (`DELETE`) and the
-/// batch endpoint. Batches follow Cloudflare's documented order (deletes, then
+/// batch endpoint (an unused kind is `null` in the result, as Cloudflare sends it).
+/// Batches follow Cloudflare's documented order (deletes, then
 /// patches, then posts) and are all-or-nothing. A cleared comment is accepted as
 /// JSON `null`; an empty string is stored as given, so tests can detect it.
 #[derive(Clone)]
@@ -289,6 +290,20 @@ struct FakeState {
   zones: Vec<(String, String)>,
   records: BTreeMap<(String, String), Value>,
   next_id: u64,
+  /// A comment Cloudflare refuses with 400, in a single request or in a batch.
+  refused_comment: Option<String>,
+  /// A status every batch request receives, for example 503.
+  batch_status: Option<u16>,
+  /// Every write is refused with 403.
+  deny_writes: bool,
+}
+
+/// Cloudflare's error body for a value it refuses.
+fn value_refused() -> (u16, Value) {
+  (
+    400,
+    serde_json::json!({"success": false, "errors": [{"code": 9005, "message": "Content for comment is invalid."}], "result": null}),
+  )
 }
 
 /// Cloudflare's error body for a record that does not exist.
@@ -322,8 +337,31 @@ impl FakeCloudflare {
           .collect(),
         records: BTreeMap::new(),
         next_id: 0,
+        refused_comment: None,
+        batch_status: None,
+        deny_writes: false,
       })),
     }
+  }
+
+  /// Refuse every create or update that sets this comment, with Cloudflare's 400.
+  pub fn refuse_comment(&self, comment: &str) {
+    self.state.lock().refused_comment = Some(comment.into());
+  }
+
+  /// Store a record as if someone had created it, for example a leftover probe.
+  pub fn add_record(&self, zone: &str, body: Value) {
+    self.state.lock().create(zone, &body);
+  }
+
+  /// Refuse every write (`POST`, `PATCH`, `DELETE`) with 403, as a read-only token.
+  pub fn deny_writes(&self) {
+    self.state.lock().deny_writes = true;
+  }
+
+  /// Answer every batch request with this status, without applying it.
+  pub fn fail_batches(&self, status: u16) {
+    self.state.lock().batch_status = Some(status);
   }
 
   /// Every stored record, as Cloudflare returns it.
@@ -339,6 +377,14 @@ impl FakeCloudflare {
 }
 
 impl FakeState {
+  /// Whether a create or patch body sets the refused comment.
+  fn refuses(&self, body: &Value) -> bool {
+    self
+      .refused_comment
+      .as_deref()
+      .is_some_and(|refused| body["comment"] == refused)
+  }
+
   fn create(&mut self, zone: &str, body: &Value) -> Value {
     self.next_id += 1;
     let id = format!("rec-{}", self.next_id);
@@ -408,6 +454,15 @@ impl FakeState {
           .map(|(_, record)| record.clone())
           .collect(),
       )),
+      ("POST" | "PATCH" | "DELETE", ["zones", _, "dns_records", ..]) if self.deny_writes => (
+        403,
+        serde_json::json!({"success": false, "errors": [{"code": 10000, "message": "Authentication error"}], "result": null}),
+      ),
+      ("POST" | "PATCH", ["zones", _, "dns_records", ..]) if self.refuses(body) => value_refused(),
+      ("POST", ["zones", _, "dns_records", "batch"]) if self.batch_status.is_some() => (
+        self.batch_status.unwrap_or(500),
+        serde_json::json!({"success": false, "errors": [{"code": 1000, "message": "controlled batch failure"}], "result": null}),
+      ),
       ("POST", ["zones", zone, "dns_records"]) => {
         let record = self.create(zone, body);
         envelope(record)
@@ -436,6 +491,9 @@ impl FakeState {
             .unwrap_or_default()
         };
         let (deletes, patches, posts) = (list("deletes"), list("patches"), list("posts"));
+        if patches.iter().chain(&posts).any(|item| self.refuses(item)) {
+          return value_refused();
+        }
         // All-or-nothing: every referenced record must exist before anything changes.
         let mut pending = self.records.clone();
         for item in &deletes {
@@ -474,6 +532,12 @@ impl FakeState {
         for item in &posts {
           let record = self.create(zone, item);
           result["posts"].as_array_mut().unwrap().push(record);
+        }
+        // Like Cloudflare: a kind the batch did not use is `null`, not `[]`.
+        for kind in ["deletes", "patches", "posts", "puts"] {
+          if result[kind].as_array().is_some_and(Vec::is_empty) {
+            result[kind] = Value::Null;
+          }
         }
         envelope(result)
       }

@@ -1,23 +1,23 @@
-export LOG_LEVEL := "debug"
-# export DATABASE_TYPE := "internal"
-export DATABASE_USER := "root"
-export DATABASE_PASSWORD := "password"
-export DATABASE_NAME := "mydns"
-# export DATABASE_NAMESPACE := "ddns"   # uses the default
-export DATABASE_AUTH_TYPE := "root"
-export IGNORE_ANNOTATIONS := "false"    # <===
+export ROSDDNS_LOG_LEVEL := "debug"
+# export ROSDDNS_DATABASE_TYPE := "internal"
+export ROSDDNS_DATABASE_USER := "root"
+export ROSDDNS_DATABASE_PASSWORD := "password"
+export ROSDDNS_DATABASE_NAME := "mydns"
+# export ROSDDNS_DATABASE_NAMESPACE := "ddns"   # uses the default
+export ROSDDNS_DATABASE_AUTH_TYPE := "root"
+export ROSDDNS_IGNORE_ANNOTATIONS := "false"    # <===
 export RUST_BACKTRACE := "1"
 
 log_level := "debug"
-routeros_endpoint := env('ROUTEROS_ENDPOINT', '')
-routeros_user := env('ROUTEROS_USER', 'admin')
-routeros_password := env('ROUTEROS_PASSWORD', '')
+routeros_endpoint := env('ROSDDNS_ROUTEROS_ENDPOINT', '')
+routeros_user := env('ROSDDNS_ROUTEROS_USER', 'admin')
+routeros_password := env('ROSDDNS_ROUTEROS_PASSWORD', '')
 cloudflare_global_api_key_mapping := env('CLOUDFLARE_GLOBAL_API_KEY_MAPPING', '')
 cloudflare_api_token_mapping := env('CLOUDFLARE_API_TOKEN_MAPPING', '')
-# Provider credentials in the DNS_PROVIDER_CREDENTIALS syntax (environment only).
+# Provider credentials in the ROSDDNS_DNS_PROVIDER_CREDENTIALS syntax (environment only).
 cloudflare_global_credentials := "global:" + cloudflare_global_api_key_mapping
 cloudflare_token_credentials := "token:" + replace(cloudflare_api_token_mapping, ",", ",token:")
-database_endpoint := env('DATABASE_ENDPOINT', '')
+database_endpoint := env('ROSDDNS_DATABASE_ENDPOINT', '')
 database_user := "root"
 database_password := "password"
 database_name := "mydns"
@@ -69,28 +69,28 @@ build:
   cargo build
 
 # Same as run-cli but dumps config instead
-run-dump: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING" "DATABASE_ENDPOINT")
+run-dump: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING" "ROSDDNS_DATABASE_ENDPOINT")
   #!/usr/bin/env bash
   set -euxo pipefail
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROUTEROS_USER
-  unset ROUTEROS_ENDPOINT
-  unset DATABASE_ENDPOINT
-  unset DATABASE_USER
-  unset DATABASE_NAMESPACE
-  unset DATABASE_NAME
-  unset DATABASE_AUTH_TYPE
-  unset DATABASE_TYPE
-  unset IGNORE_ANNOTATIONS
-  unset LOG_LEVEL
+  unset ROSDDNS_ROUTEROS_USER
+  unset ROSDDNS_ROUTEROS_ENDPOINT
+  unset ROSDDNS_DATABASE_ENDPOINT
+  unset ROSDDNS_DATABASE_USER
+  unset ROSDDNS_DATABASE_NAMESPACE
+  unset ROSDDNS_DATABASE_NAME
+  unset ROSDDNS_DATABASE_AUTH_TYPE
+  unset ROSDDNS_DATABASE_TYPE
+  unset ROSDDNS_IGNORE_ANNOTATIONS
+  unset ROSDDNS_LOG_LEVEL
   unset ROSDDNS_CONFIG
-  # unset INTERFACE_MAPPING # Keep this
+  # unset ROSDDNS_INTERFACE_MAPPING # Keep this
 
   # Secrets come only from the environment.
-  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
-  export ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export DATABASE_PASSWORD="{{ database_password }}"
+  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
+  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
 
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} \
@@ -104,28 +104,28 @@ run-dump: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING" "DATABASE_
     -m ether1:test.otherdomain.com \
     -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>" dump-config
 
-run-dump-global-api-key: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_GLOBAL_API_KEY_MAPPING" "DATABASE_ENDPOINT")
+run-dump-global-api-key: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_GLOBAL_API_KEY_MAPPING" "ROSDDNS_DATABASE_ENDPOINT")
   #!/usr/bin/env bash
   set -euxo pipefail
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROUTEROS_USER
-  unset ROUTEROS_ENDPOINT
-  unset DATABASE_ENDPOINT
-  unset DATABASE_USER
-  unset DATABASE_NAMESPACE
-  unset DATABASE_NAME
-  unset DATABASE_AUTH_TYPE
-  unset DATABASE_TYPE
-  unset IGNORE_ANNOTATIONS
-  unset LOG_LEVEL
+  unset ROSDDNS_ROUTEROS_USER
+  unset ROSDDNS_ROUTEROS_ENDPOINT
+  unset ROSDDNS_DATABASE_ENDPOINT
+  unset ROSDDNS_DATABASE_USER
+  unset ROSDDNS_DATABASE_NAMESPACE
+  unset ROSDDNS_DATABASE_NAME
+  unset ROSDDNS_DATABASE_AUTH_TYPE
+  unset ROSDDNS_DATABASE_TYPE
+  unset ROSDDNS_IGNORE_ANNOTATIONS
+  unset ROSDDNS_LOG_LEVEL
   unset ROSDDNS_CONFIG
-  # unset INTERFACE_MAPPING # Keep this
+  # unset ROSDDNS_INTERFACE_MAPPING # Keep this
 
   # Secrets come only from the environment.
-  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_global_credentials }}"
-  export ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export DATABASE_PASSWORD="{{ database_password }}"
+  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_global_credentials }}"
+  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
 
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} \
@@ -141,28 +141,28 @@ run-dump-global-api-key: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_GLOBAL_API_KEY
     -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>" dump-config
 
 # Run with parameters from CLI
-run-cli: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING" "DATABASE_ENDPOINT")
+run-cli: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING" "ROSDDNS_DATABASE_ENDPOINT")
   #!/usr/bin/env bash
   set -euxo pipefail
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROUTEROS_USER
-  unset ROUTEROS_ENDPOINT
-  unset DATABASE_ENDPOINT
-  unset DATABASE_USER
-  unset DATABASE_NAMESPACE
-  unset DATABASE_NAME
-  unset DATABASE_AUTH_TYPE
-  unset DATABASE_TYPE
-  unset IGNORE_ANNOTATIONS
-  unset LOG_LEVEL
+  unset ROSDDNS_ROUTEROS_USER
+  unset ROSDDNS_ROUTEROS_ENDPOINT
+  unset ROSDDNS_DATABASE_ENDPOINT
+  unset ROSDDNS_DATABASE_USER
+  unset ROSDDNS_DATABASE_NAMESPACE
+  unset ROSDDNS_DATABASE_NAME
+  unset ROSDDNS_DATABASE_AUTH_TYPE
+  unset ROSDDNS_DATABASE_TYPE
+  unset ROSDDNS_IGNORE_ANNOTATIONS
+  unset ROSDDNS_LOG_LEVEL
   unset ROSDDNS_CONFIG
-  # unset INTERFACE_MAPPING # Keep this
+  # unset ROSDDNS_INTERFACE_MAPPING # Keep this
 
   # Secrets come only from the environment.
-  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
-  export ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export DATABASE_PASSWORD="{{ database_password }}"
+  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
+  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
 
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} \
@@ -178,28 +178,28 @@ run-cli: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING" "DATABASE_E
     -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>"
 
 
-run-cli-global-api-key: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_GLOBAL_API_KEY_MAPPING" "DATABASE_ENDPOINT")
+run-cli-global-api-key: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_GLOBAL_API_KEY_MAPPING" "ROSDDNS_DATABASE_ENDPOINT")
   #!/usr/bin/env bash
   set -euxo pipefail
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROUTEROS_USER
-  unset ROUTEROS_ENDPOINT
-  unset DATABASE_ENDPOINT
-  unset DATABASE_USER
-  unset DATABASE_NAMESPACE
-  unset DATABASE_NAME
-  unset DATABASE_AUTH_TYPE
-  unset DATABASE_TYPE
-  unset IGNORE_ANNOTATIONS
-  unset LOG_LEVEL
+  unset ROSDDNS_ROUTEROS_USER
+  unset ROSDDNS_ROUTEROS_ENDPOINT
+  unset ROSDDNS_DATABASE_ENDPOINT
+  unset ROSDDNS_DATABASE_USER
+  unset ROSDDNS_DATABASE_NAMESPACE
+  unset ROSDDNS_DATABASE_NAME
+  unset ROSDDNS_DATABASE_AUTH_TYPE
+  unset ROSDDNS_DATABASE_TYPE
+  unset ROSDDNS_IGNORE_ANNOTATIONS
+  unset ROSDDNS_LOG_LEVEL
   unset ROSDDNS_CONFIG
-  # unset INTERFACE_MAPPING # Keep this
+  # unset ROSDDNS_INTERFACE_MAPPING # Keep this
 
   # Secrets come only from the environment.
-  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_global_credentials }}"
-  export ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export DATABASE_PASSWORD="{{ database_password }}"
+  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_global_credentials }}"
+  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
 
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} \
@@ -214,28 +214,28 @@ run-cli-global-api-key: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_GLOBAL_API_KEY_
     -m ether1:test.otherdomain.com \
     -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>"
 
-run-cli-simple: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING" "DATABASE_ENDPOINT")
+run-cli-simple: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING" "ROSDDNS_DATABASE_ENDPOINT")
   #!/usr/bin/env bash
   set -euxo pipefail
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROUTEROS_USER
-  unset ROUTEROS_ENDPOINT
-  unset DATABASE_ENDPOINT
-  unset DATABASE_USER
-  unset DATABASE_NAMESPACE
-  unset DATABASE_NAME
-  unset DATABASE_AUTH_TYPE
-  unset DATABASE_TYPE
-  unset IGNORE_ANNOTATIONS
-  unset LOG_LEVEL
+  unset ROSDDNS_ROUTEROS_USER
+  unset ROSDDNS_ROUTEROS_ENDPOINT
+  unset ROSDDNS_DATABASE_ENDPOINT
+  unset ROSDDNS_DATABASE_USER
+  unset ROSDDNS_DATABASE_NAMESPACE
+  unset ROSDDNS_DATABASE_NAME
+  unset ROSDDNS_DATABASE_AUTH_TYPE
+  unset ROSDDNS_DATABASE_TYPE
+  unset ROSDDNS_IGNORE_ANNOTATIONS
+  unset ROSDDNS_LOG_LEVEL
   unset ROSDDNS_CONFIG
-  unset INTERFACE_MAPPING
+  unset ROSDDNS_INTERFACE_MAPPING
 
   # Secrets come only from the environment.
-  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
-  export ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export DATABASE_PASSWORD="{{ database_password }}"
+  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
+  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
 
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} \
@@ -247,28 +247,28 @@ run-cli-simple: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING" "DAT
     --database-name {{ database_name }} \
     --log-level debug
 
-run-cli-internal-noloop: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING")
+run-cli-internal-noloop: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING")
   #!/usr/bin/env bash
   set -euxo pipefail
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROUTEROS_USER
-  unset ROUTEROS_ENDPOINT
-  unset DATABASE_ENDPOINT
-  unset DATABASE_USER
-  unset DATABASE_NAMESPACE
-  unset DATABASE_NAME
-  unset DATABASE_AUTH_TYPE
-  unset DATABASE_TYPE
-  unset IGNORE_ANNOTATIONS
-  unset LOG_LEVEL
+  unset ROSDDNS_ROUTEROS_USER
+  unset ROSDDNS_ROUTEROS_ENDPOINT
+  unset ROSDDNS_DATABASE_ENDPOINT
+  unset ROSDDNS_DATABASE_USER
+  unset ROSDDNS_DATABASE_NAMESPACE
+  unset ROSDDNS_DATABASE_NAME
+  unset ROSDDNS_DATABASE_AUTH_TYPE
+  unset ROSDDNS_DATABASE_TYPE
+  unset ROSDDNS_IGNORE_ANNOTATIONS
+  unset ROSDDNS_LOG_LEVEL
   unset ROSDDNS_CONFIG
-  unset INTERFACE_MAPPING
+  unset ROSDDNS_INTERFACE_MAPPING
 
   # Secrets come only from the environment.
-  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
-  export ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export DATABASE_PASSWORD="{{ database_password }}"
+  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
+  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
 
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} \
@@ -276,28 +276,28 @@ run-cli-internal-noloop: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPP
     --log-level debug \
     --loop false
 
-run-cli-internal-preview: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING")
+run-cli-internal-preview: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING")
   #!/usr/bin/env bash
   set -euxo pipefail
   unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
   unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROUTEROS_USER
-  unset ROUTEROS_ENDPOINT
-  unset DATABASE_ENDPOINT
-  unset DATABASE_USER
-  unset DATABASE_NAMESPACE
-  unset DATABASE_NAME
-  unset DATABASE_AUTH_TYPE
-  unset DATABASE_TYPE
-  unset IGNORE_ANNOTATIONS
-  unset LOG_LEVEL
+  unset ROSDDNS_ROUTEROS_USER
+  unset ROSDDNS_ROUTEROS_ENDPOINT
+  unset ROSDDNS_DATABASE_ENDPOINT
+  unset ROSDDNS_DATABASE_USER
+  unset ROSDDNS_DATABASE_NAMESPACE
+  unset ROSDDNS_DATABASE_NAME
+  unset ROSDDNS_DATABASE_AUTH_TYPE
+  unset ROSDDNS_DATABASE_TYPE
+  unset ROSDDNS_IGNORE_ANNOTATIONS
+  unset ROSDDNS_LOG_LEVEL
   unset ROSDDNS_CONFIG
-  unset INTERFACE_MAPPING
+  unset ROSDDNS_INTERFACE_MAPPING
 
   # Secrets come only from the environment.
-  export DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
-  export ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export DATABASE_PASSWORD="{{ database_password }}"
+  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
+  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
+  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
 
   {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
     --ros-user {{ routeros_user }} \
@@ -311,8 +311,8 @@ run-env:
   {{ run }}
 
 
-run-flake: (require "ROUTEROS_ENDPOINT" "CLOUDFLARE_GLOBAL_API_KEY_MAPPING" "DATABASE_ENDPOINT")
-    DNS_PROVIDER_CREDENTIALS="{{ cloudflare_global_credentials }}" nix run -- --ros-endpoint {{ routeros_endpoint }} \
+run-flake: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_GLOBAL_API_KEY_MAPPING" "ROSDDNS_DATABASE_ENDPOINT")
+    ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_global_credentials }}" nix run -- --ros-endpoint {{ routeros_endpoint }} \
       --ros-user {{ routeros_user }} \
       --db-endpoint {{ database_endpoint }} \
       --database-auth-type root \

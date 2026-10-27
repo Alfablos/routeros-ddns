@@ -29,7 +29,7 @@
 //!
 //! # Authentication has two owners
 //!
-//! Provider credentials arrive as one opaque value, `DNS_PROVIDER_CREDENTIALS`
+//! Provider credentials arrive as one opaque value, `ROSDDNS_DNS_PROVIDER_CREDENTIALS`
 //! or the configuration file, never the command line (stored as
 //! `dns.credentials`); the environment replaces the file value as a whole. `rosddns` does
 //! not interpret it: the selected provider parses it, and decides on every call
@@ -144,19 +144,19 @@ pub fn parse_with_env(
   // Secrets never come from the command line: a process command line is readable
   // by every local user. The value is opaque here; the selected provider parses
   // it. The environment replaces the file's value as a whole.
-  let credentials = match env("DNS_PROVIDER_CREDENTIALS") {
+  let credentials = match env("ROSDDNS_DNS_PROVIDER_CREDENTIALS") {
     Ok(value) => value,
     Err(std::env::VarError::NotPresent) => match file_credentials {
       Some(value) => value,
       None => {
         return Err(ConfigError::Message(
-          "DNS_PROVIDER_CREDENTIALS is required; it holds the provider credentials (the configuration file can hold them as provider.credentials or provider.credentials_file)".into(),
+          "ROSDDNS_DNS_PROVIDER_CREDENTIALS is required; it holds the provider credentials (the configuration file can hold them as provider.credentials or provider.credentials_file)".into(),
         ));
       }
     },
     Err(_) => {
       return Err(ConfigError::Message(
-        "DNS_PROVIDER_CREDENTIALS is not valid Unicode".into(),
+        "ROSDDNS_DNS_PROVIDER_CREDENTIALS is not valid Unicode".into(),
       ));
     }
   };
@@ -198,6 +198,8 @@ pub fn defaults() -> Cbuilder<DefaultState> {
     .expect("Bad default value for `loop` setting. This is a bug.")
     .set_default("strict", true)
     .expect("Bad default value for `strict` setting. This is a bug.")
+    .set_default("skip_write_check", false)
+    .expect("Bad default value for `skip_write_check` setting. This is a bug.")
     .set_default("priority_fallback", true)
     .expect("Bad default value for `priority_fallback` setting. This is a bug.")
 }
@@ -236,12 +238,15 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
       "provider_rate_limit",
       (!cli.provider_rate_limit.is_empty()).then(|| cli.provider_rate_limit.join(",")),
     )?
+    .set_override_option("provider_read_interval", cli.provider_read_interval.clone())?
     .set_override_option(
       "annotations_support",
       cli.ros_config.ignore_annotations.map(|v| !v),
     )?
     .set_override_option("loop", cli.r#loop)?
     .set_override_option("strict", cli.strict)?
+    .set_override_option("skip_write_check", cli.skip_write_check)?
+    .set_override_option("history_retention", cli.history_retention.clone())?
     .set_override_option("priority_fallback", cli.priority_fallback)?
     .set_override_option("log_level", cli.log_level.map(|level| level.as_str()))?
     .set_override_option(
@@ -276,112 +281,135 @@ pub fn from_env() -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
 fn from_env_with(
   env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
 ) -> Result<(Config, HashMap<Interface, Vec<Subdomain>>)> {
-  let mapping = match env("INTERFACE_MAPPING") {
+  let mapping = match env("ROSDDNS_INTERFACE_MAPPING") {
     Ok(mapping) => parse_interface_mapping(&[mapping], Source::Env).map_err(|error| {
-      ConfigError::Message(format!("Unable to parse INTERFACE_MAPPING: {error}"))
+      ConfigError::Message(format!(
+        "Unable to parse ROSDDNS_INTERFACE_MAPPING: {error}"
+      ))
     })?,
     Err(std::env::VarError::NotPresent) => HashMap::new(),
     Err(_) => {
       return Err(ConfigError::Message(
-        "INTERFACE_MAPPING is not valid Unicode".into(),
+        "ROSDDNS_INTERFACE_MAPPING is not valid Unicode".into(),
       ));
     }
   };
   let config = Config::builder()
-    .set_override_option("dns.provider", env("DNS_PROVIDER").ok())?
-    .set_override_option("dns.endpoint", env("DNS_ENDPOINT").ok())?
+    .set_override_option("dns.provider", env("ROSDDNS_DNS_PROVIDER").ok())?
+    .set_override_option("dns.endpoint", env("ROSDDNS_DNS_ENDPOINT").ok())?
     .set_override_option(
       "provider_transport.allow_http",
-      parse_boolean_env("ALLOW_PROVIDER_HTTP", env)?,
+      parse_boolean_env("ROSDDNS_ALLOW_PROVIDER_HTTP", env)?,
     )?
     .set_override_option(
       "provider_transport.skip_tls_verify",
-      parse_boolean_env("PROVIDER_SKIP_TLS_VERIFY", env)?,
+      parse_boolean_env("ROSDDNS_PROVIDER_SKIP_TLS_VERIFY", env)?,
     )?
     .set_override_option(
       "provider_transport.ca_cert",
       non_empty_path_env(
-        "PROVIDER_CA_CERT",
-        "--provider-ca-cert / PROVIDER_CA_CERT",
+        "ROSDDNS_PROVIDER_CA_CERT",
+        "--provider-ca-cert / ROSDDNS_PROVIDER_CA_CERT",
         env,
       )?,
     )?
     .set_override_option(
       "provider_rate_limit",
-      match env("PROVIDER_RATE_LIMIT") {
+      match env("ROSDDNS_PROVIDER_RATE_LIMIT") {
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
         Err(_) => {
           return Err(ConfigError::Message(
-            "PROVIDER_RATE_LIMIT is not valid Unicode".into(),
+            "ROSDDNS_PROVIDER_RATE_LIMIT is not valid Unicode".into(),
           ));
         }
       },
     )?
-    .set_override_option("log_level", env("LOG_LEVEL").ok())?
+    .set_override_option(
+      "provider_read_interval",
+      match env("ROSDDNS_PROVIDER_READ_INTERVAL") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => {
+          return Err(ConfigError::Message(
+            "ROSDDNS_PROVIDER_READ_INTERVAL is not valid Unicode".into(),
+          ));
+        }
+      },
+    )?
+    .set_override_option("log_level", env("ROSDDNS_LOG_LEVEL").ok())?
     .set_override_option(
       "routeros_authentication.routeros_endpoint",
-      env("ROUTEROS_ENDPOINT").ok(),
+      env("ROSDDNS_ROUTEROS_ENDPOINT").ok(),
     )?
     .set_override_option(
       "routeros_authentication.routeros_user",
-      env("ROUTEROS_USER").ok(),
+      env("ROSDDNS_ROUTEROS_USER").ok(),
     )?
     .set_override_option(
       "routeros_authentication.routeros_password",
-      env("ROUTEROS_PASSWORD").ok(),
+      env("ROSDDNS_ROUTEROS_PASSWORD").ok(),
     )?
     .set_override_option(
       "routeros_transport.allow_http",
-      parse_boolean_env("ROUTEROS_ALLOW_HTTP", env)?,
+      parse_boolean_env("ROSDDNS_ROUTEROS_ALLOW_HTTP", env)?,
     )?
     .set_override_option(
       "routeros_transport.skip_tls_verify",
-      parse_boolean_env("ROUTEROS_SKIP_TLS_VERIFY", env)?,
+      parse_boolean_env("ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY", env)?,
     )?
     .set_override_option(
       "routeros_transport.ca_cert",
-      match env("ROUTEROS_CA_CERT") {
+      match env("ROSDDNS_ROUTEROS_CA_CERT") {
         Ok(path) if path.trim().is_empty() => {
           return Err(ConfigError::Message(
-            "--ros-ca-cert / ROUTEROS_CA_CERT must not be empty".into(),
+            "--ros-ca-cert / ROSDDNS_ROUTEROS_CA_CERT must not be empty".into(),
           ));
         }
         Ok(path) => Some(path),
         Err(std::env::VarError::NotPresent) => None,
         Err(_) => {
           return Err(ConfigError::Message(
-            "ROUTEROS_CA_CERT is not valid Unicode".into(),
+            "ROSDDNS_ROUTEROS_CA_CERT is not valid Unicode".into(),
           ));
         }
       },
     )?
     .set_override_option(
       "annotations_support",
-      parse_boolean_env("IGNORE_ANNOTATIONS", env)?.map(|v| !v),
+      parse_boolean_env("ROSDDNS_IGNORE_ANNOTATIONS", env)?.map(|v| !v),
     )?
-    .set_override_option("loop", parse_boolean_env("LOOP", env)?)?
-    .set_override_option("strict", parse_boolean_env("STRICT", env)?)?
+    .set_override_option("loop", parse_boolean_env("ROSDDNS_LOOP", env)?)?
+    .set_override_option("strict", parse_boolean_env("ROSDDNS_STRICT", env)?)?
+    .set_override_option(
+      "skip_write_check",
+      parse_boolean_env("ROSDDNS_SKIP_WRITE_CHECK", env)?,
+    )?
+    .set_override_option("history_retention", env("ROSDDNS_HISTORY_RETENTION").ok())?
     .set_override_option(
       "priority_fallback",
-      parse_boolean_env("PRIORITY_FALLBACK", env)?,
+      parse_boolean_env("ROSDDNS_PRIORITY_FALLBACK", env)?,
     )?
-    .set_override_option("database.type", env("DATABASE_TYPE").ok())?
-    .set_override_option("database.user", env("DATABASE_USER").ok())?
-    .set_override_option("database.endpoint", env("DATABASE_ENDPOINT").ok())?
-    .set_override_option("database.password", env("DATABASE_PASSWORD").ok())?
-    .set_override_option("database.namespace", env("DATABASE_NAMESPACE").ok())?
-    .set_override_option("database.name", env("DATABASE_NAME").ok())?
-    .set_override_option("database.auth_type", env("DATABASE_AUTH_TYPE").ok())?
+    .set_override_option("database.type", env("ROSDDNS_DATABASE_TYPE").ok())?
+    .set_override_option("database.user", env("ROSDDNS_DATABASE_USER").ok())?
+    .set_override_option("database.endpoint", env("ROSDDNS_DATABASE_ENDPOINT").ok())?
+    .set_override_option("database.password", env("ROSDDNS_DATABASE_PASSWORD").ok())?
+    .set_override_option("database.namespace", env("ROSDDNS_DATABASE_NAMESPACE").ok())?
+    .set_override_option("database.name", env("ROSDDNS_DATABASE_NAME").ok())?
+    .set_override_option("database.auth_type", env("ROSDDNS_DATABASE_AUTH_TYPE").ok())?
     .set_override_option(
       "database.ca_cert",
-      non_empty_path_env("DATABASE_CA_CERT", "--db-ca-cert / DATABASE_CA_CERT", env)?,
+      non_empty_path_env(
+        "ROSDDNS_DATABASE_CA_CERT",
+        "--db-ca-cert / ROSDDNS_DATABASE_CA_CERT",
+        env,
+      )?,
     )?
     .set_override_option(
       "database.skip_tls_verify",
-      parse_boolean_env("DATABASE_SKIP_TLS_VERIFY", env)?,
+      parse_boolean_env("ROSDDNS_DATABASE_SKIP_TLS_VERIFY", env)?,
     )?
-    .set_override_option("migrate_db", schema_version_env("MIGRATE_DB", env)?)?;
+    .set_override_option("migrate_db", schema_version_env("ROSDDNS_MIGRATE_DB", env)?)?;
   Ok((config.build()?, mapping))
 }
 
@@ -455,7 +483,7 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
     .to_string(); // Configuration defaults retain whether memory was explicitly requested.
   if !["internal", "internal-default", "external"].contains(&db_type.as_str()) {
     return Err(ConfigError::Message(format!(
-      "Bad value `{db_type}` for the --db-type option or the DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]"
+      "Bad value `{db_type}` for the --db-type option or the ROSDDNS_DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]"
     )));
   }
   // We need to clone because I wouldn't be able to use db_config as mutable otherwise
@@ -582,7 +610,7 @@ fn non_empty_path_env(
   }
 }
 
-/// Read an optional schema version number, such as `MIGRATE_DB=2`.
+/// Read an optional schema version number, such as `ROSDDNS_MIGRATE_DB=2`.
 fn schema_version_env(
   key: &str,
   env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
@@ -649,29 +677,29 @@ struct TransportOptions {
 const ROUTEROS_TRANSPORT: TransportOptions = TransportOptions {
   peer: "RouterOS",
   endpoint_key: "routeros_authentication.routeros_endpoint",
-  endpoint_option: "--routeros-endpoint / ROUTEROS_ENDPOINT",
+  endpoint_option: "--routeros-endpoint / ROSDDNS_ROUTEROS_ENDPOINT",
   default_endpoint: None,
   allow_http_key: "routeros_transport.allow_http",
-  allow_http_option: "--allow-ros-http / ROUTEROS_ALLOW_HTTP",
+  allow_http_option: "--allow-ros-http / ROSDDNS_ROUTEROS_ALLOW_HTTP",
   skip_tls_verify_key: "routeros_transport.skip_tls_verify",
-  skip_tls_verify_option: "--skip-ros-tls-verify / ROUTEROS_SKIP_TLS_VERIFY",
+  skip_tls_verify_option: "--skip-ros-tls-verify / ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY",
   ca_cert_key: "routeros_transport.ca_cert",
-  ca_cert_option: "--ros-ca-cert / ROUTEROS_CA_CERT",
-  http_refused: "HTTP RouterOS endpoints require --allow-ros-http / ROUTEROS_ALLOW_HTTP and cannot use --skip-ros-tls-verify / ROUTEROS_SKIP_TLS_VERIFY or --ros-ca-cert / ROUTEROS_CA_CERT",
+  ca_cert_option: "--ros-ca-cert / ROSDDNS_ROUTEROS_CA_CERT",
+  http_refused: "HTTP RouterOS endpoints require --allow-ros-http / ROSDDNS_ROUTEROS_ALLOW_HTTP and cannot use --skip-ros-tls-verify / ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY or --ros-ca-cert / ROSDDNS_ROUTEROS_CA_CERT",
 };
 
 const PROVIDER_TRANSPORT: TransportOptions = TransportOptions {
   peer: "DNS provider",
   endpoint_key: "dns.endpoint",
-  endpoint_option: "--dns-endpoint / DNS_ENDPOINT",
+  endpoint_option: "--dns-endpoint / ROSDDNS_DNS_ENDPOINT",
   default_endpoint: Some("https://provider-default.invalid/"),
   allow_http_key: "provider_transport.allow_http",
-  allow_http_option: "--allow-provider-http / ALLOW_PROVIDER_HTTP",
+  allow_http_option: "--allow-provider-http / ROSDDNS_ALLOW_PROVIDER_HTTP",
   skip_tls_verify_key: "provider_transport.skip_tls_verify",
-  skip_tls_verify_option: "--skip-provider-tls-verify / PROVIDER_SKIP_TLS_VERIFY",
+  skip_tls_verify_option: "--skip-provider-tls-verify / ROSDDNS_PROVIDER_SKIP_TLS_VERIFY",
   ca_cert_key: "provider_transport.ca_cert",
-  ca_cert_option: "--provider-ca-cert / PROVIDER_CA_CERT",
-  http_refused: "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires --allow-provider-http / ALLOW_PROVIDER_HTTP and cannot use --skip-provider-tls-verify / PROVIDER_SKIP_TLS_VERIFY or --provider-ca-cert / PROVIDER_CA_CERT",
+  ca_cert_option: "--provider-ca-cert / ROSDDNS_PROVIDER_CA_CERT",
+  http_refused: "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires --allow-provider-http / ROSDDNS_ALLOW_PROVIDER_HTTP and cannot use --skip-provider-tls-verify / ROSDDNS_PROVIDER_SKIP_TLS_VERIFY or --provider-ca-cert / ROSDDNS_PROVIDER_CA_CERT",
 };
 
 /// Select the RouterOS transport from effective CLI/environment values before requests.
@@ -785,8 +813,8 @@ fn optional_bool(config: &Config, key: &str, option: &str) -> Result<bool> {
   }
 }
 
-/// Cycle options from the `strict`, `priority_fallback` and
-/// `annotations_support` keys; missing or mistyped values are errors.
+/// Cycle options from the `strict`, `priority_fallback`, `annotations_support`
+/// and `skip_write_check` keys; missing or mistyped values are errors.
 ///
 /// `rosddns` keeps both overlap flags and maps them to one [`OverlapPolicy`]:
 /// a cross-source overlap is merged only when `strict` is false and
@@ -805,11 +833,16 @@ pub fn cycle_options(config: &Config) -> Result<CycleOptions> {
   };
   options.annotations = config.get_bool("annotations_support")?;
   options.strict = strict;
+  options.write_check = !optional_bool(
+    config,
+    "skip_write_check",
+    "--skip-write-check / ROSDDNS_SKIP_WRITE_CHECK",
+  )?;
   Ok(options)
 }
 
 /// Migration consent from the `migrate_db` key, set by `--migrate-db=<version>`
-/// or `MIGRATE_DB=<version>` (the CLI takes priority).
+/// or `ROSDDNS_MIGRATE_DB=<version>` (the CLI takes priority).
 ///
 /// A missing key refuses migrations. A version is passed on unchanged: the
 /// library accepts only its own schema version and refuses any other, so a
@@ -820,7 +853,7 @@ pub fn migration_policy(config: &Config) -> Result<MigrationPolicy> {
     Ok(version) => Ok(MigrationPolicy::MigrateTo(version)),
     Err(ConfigError::NotFound(_)) => Ok(MigrationPolicy::Refuse),
     Err(_) => Err(ConfigError::Message(
-      "--migrate-db / MIGRATE_DB must be a schema version number, for example MIGRATE_DB=2".into(),
+      "--migrate-db / ROSDDNS_MIGRATE_DB must be a schema version number, for example ROSDDNS_MIGRATE_DB=2".into(),
     )),
   }
 }
@@ -828,9 +861,9 @@ pub fn migration_policy(config: &Config) -> Result<MigrationPolicy> {
 /// The transport of an external database, from its endpoint scheme and the
 /// `ca_cert` and `skip_tls_verify` keys (see [`database_options`]).
 fn database_transport(endpoint: &str, config: &HashMap<String, String>) -> Result<TransportPolicy> {
-  const ENDPOINT: &str = "--db-endpoint / DATABASE_ENDPOINT";
-  const CA_CERT: &str = "--db-ca-cert / DATABASE_CA_CERT";
-  const SKIP_VERIFY: &str = "--skip-db-tls-verify / DATABASE_SKIP_TLS_VERIFY";
+  const ENDPOINT: &str = "--db-endpoint / ROSDDNS_DATABASE_ENDPOINT";
+  const CA_CERT: &str = "--db-ca-cert / ROSDDNS_DATABASE_CA_CERT";
+  const SKIP_VERIFY: &str = "--skip-db-tls-verify / ROSDDNS_DATABASE_SKIP_TLS_VERIFY";
   let ca_cert = match config.get("ca_cert") {
     Some(path) if path.trim().is_empty() => {
       return Err(ConfigError::Message(format!("{CA_CERT} must not be empty")));
@@ -992,7 +1025,7 @@ fn selected_provider(config: &Config) -> Result<DNSProvider> {
 
 /// Constructs the configured read client without discovering zones or reading DNS.
 ///
-/// The selected provider parses the opaque `DNS_PROVIDER_CREDENTIALS` value
+/// The selected provider parses the opaque `ROSDDNS_DNS_PROVIDER_CREDENTIALS` value
 /// (`dns.credentials`) itself; `rosddns` never interprets it. Only Cloudflare is
 /// supported. Configuration, authentication and HTTP-client setup failures stop
 /// startup; zone visibility and record-read failures occur during polling.
@@ -1007,7 +1040,7 @@ pub async fn provider_from_config(
     DNSProvider::CloudFlare => {
       let auth = config
         .get_string("dns.credentials")
-        .map_err(|_| invalid("DNS_PROVIDER_CREDENTIALS is required".into()))?
+        .map_err(|_| invalid("ROSDDNS_DNS_PROVIDER_CREDENTIALS is required".into()))?
         .parse::<CloudflareAuth>()?;
       let endpoint = match config.get_string("dns.endpoint") {
         Ok(endpoint) => Some(endpoint),
@@ -1021,7 +1054,7 @@ pub async fn provider_from_config(
   }
 }
 
-/// The provider request limits from `--provider-rate-limit` / `PROVIDER_RATE_LIMIT`
+/// The provider request limits from `--provider-rate-limit` / `ROSDDNS_PROVIDER_RATE_LIMIT`
 /// (the CLI wins over the environment).
 ///
 /// No value keeps the limits the provider declares. A value is `off`, or one or
@@ -1038,7 +1071,7 @@ pub fn request_limits(config: &Config) -> Result<RequestLimits> {
   };
   let invalid = |reason: &str| {
     ConfigError::Message(format!(
-      "--provider-rate-limit / PROVIDER_RATE_LIMIT must be REQUESTS/DURATION (for example 1200/5m), repeated for several limits, or off; got {value:?}: {reason}"
+      "--provider-rate-limit / ROSDDNS_PROVIDER_RATE_LIMIT must be REQUESTS/DURATION (for example 1200/5m), repeated for several limits, or off; got {value:?}: {reason}"
     ))
   };
   let parts: Vec<&str> = value.split(',').map(str::trim).collect();
@@ -1059,27 +1092,53 @@ pub fn request_limits(config: &Config) -> Result<RequestLimits> {
         "{requests:?} is not a positive number of requests"
       ))
     })?;
-    let digits = duration.trim_end_matches(|character: char| character.is_ascii_alphabetic());
-    let amount: u64 = digits
-      .parse()
-      .map_err(|_| invalid(&format!("{duration:?} is not a duration such as 5m")))?;
-    let per = match &duration[digits.len()..] {
-      "ms" => std::time::Duration::from_millis(amount),
-      "s" => std::time::Duration::from_secs(amount),
-      "m" => std::time::Duration::from_secs(amount.saturating_mul(60)),
-      "h" => std::time::Duration::from_secs(amount.saturating_mul(3600)),
-      unit => {
-        return Err(invalid(&format!(
-          "unknown duration unit {unit:?}; use ms, s, m or h"
-        )));
-      }
-    };
-    if per.is_zero() {
-      return Err(invalid("the duration must be longer than zero"));
-    }
+    let per = positive_duration(duration).map_err(|reason| invalid(&reason))?;
     limits.push(RequestLimit { requests, per });
   }
   Ok(RequestLimits::Custom(limits))
+}
+
+/// A positive integer with the unit `ms`, `s`, `m`, `h` or `d`, for example `5m`.
+fn positive_duration(text: &str) -> std::result::Result<std::time::Duration, String> {
+  let digits = text.trim_end_matches(|character: char| character.is_ascii_alphabetic());
+  let amount: u64 = digits
+    .parse()
+    .map_err(|_| format!("{text:?} is not a duration such as 5m"))?;
+  let duration = match &text[digits.len()..] {
+    "ms" => std::time::Duration::from_millis(amount),
+    "s" => std::time::Duration::from_secs(amount),
+    "m" => std::time::Duration::from_secs(amount.saturating_mul(60)),
+    "h" => std::time::Duration::from_secs(amount.saturating_mul(3600)),
+    "d" => std::time::Duration::from_secs(amount.saturating_mul(86_400)),
+    unit => {
+      return Err(format!(
+        "unknown duration unit {unit:?}; use ms, s, m, h or d"
+      ));
+    }
+  };
+  if duration.is_zero() {
+    return Err("the duration must be longer than zero".into());
+  }
+  Ok(duration)
+}
+
+/// The provider read interval from `--provider-read-interval` /
+/// `ROSDDNS_PROVIDER_READ_INTERVAL` / `[provider] read_interval` (CLI over environment
+/// over file), in the duration syntax of the request limits (for example `20s`).
+///
+/// `None` keeps the interval the provider declares
+/// (`Provider::read_interval`). Zero and malformed values are errors.
+pub fn provider_read_interval(config: &Config) -> Result<Option<std::time::Duration>> {
+  let value = match config.get_string("provider_read_interval") {
+    Ok(value) => value,
+    Err(ConfigError::NotFound(_)) => return Ok(None),
+    Err(error) => return Err(error),
+  };
+  positive_duration(value.trim()).map(Some).map_err(|reason| {
+    ConfigError::Message(format!(
+      "--provider-read-interval / ROSDDNS_PROVIDER_READ_INTERVAL must be a duration such as 20s or 1m; got {value:?}: {reason}"
+    ))
+  })
 }
 
 /// Check the plain-HTTP permission for the provider API and report whether it is used.
@@ -1156,7 +1215,7 @@ fn scope_from_str(value: &str) -> std::result::Result<DBAuthType, String> {
   }
 }
 
-/// DNS provider selected by `--provider` / `DNS_PROVIDER`.
+/// DNS provider selected by `--provider` / `ROSDDNS_DNS_PROVIDER`.
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[serde(try_from = "String")]
@@ -1186,4 +1245,28 @@ impl TryFrom<String> for DNSProvider {
       s => Err(DNSProviderError::NoSuchProvider(s.to_string())),
     }
   }
+}
+
+/// How long the history of changes is kept, from `--history-retention` /
+/// `ROSDDNS_HISTORY_RETENTION` / `history_retention` in the configuration file (CLI over
+/// environment over file). Default 30 days.
+///
+/// The value is a positive integer with the unit `m`, `h` or `d`, for example
+/// `30d` or `12h`; zero, other units and malformed values are errors.
+pub fn history_retention(config: &Config) -> Result<std::time::Duration> {
+  let value = match config.get_string("history_retention") {
+    Ok(value) => value,
+    Err(ConfigError::NotFound(_)) => return Ok(std::time::Duration::from_secs(30 * 86_400)),
+    Err(error) => return Err(error),
+  };
+  let invalid = |reason: &str| {
+    ConfigError::Message(format!(
+      "--history-retention / ROSDDNS_HISTORY_RETENTION must be a duration in minutes, hours or days, such as 30d or 12h; got {value:?}: {reason}"
+    ))
+  };
+  let text = value.trim();
+  if !(text.ends_with('m') || text.ends_with('h') || text.ends_with('d')) || text.ends_with("ms") {
+    return Err(invalid("use the unit m, h or d"));
+  }
+  positive_duration(text).map_err(|reason| invalid(&reason))
 }

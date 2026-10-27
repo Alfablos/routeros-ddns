@@ -9,8 +9,9 @@ use routeros_ddns::db::{
 };
 use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{
-  CurrentState, Declaration, DesiredRecord, Observation, ProviderMetadata, ProviderRecord,
-  RecordKey, RouterSnapshot,
+  CurrentState, Declaration, DesiredRecord, HistoryAction, HistoryEntry, HistoryOutcome,
+  ManagedRecord, Observation, Origin, PendingDeletion, ProviderMetadata, ProviderRecord, RecordKey,
+  RouterSnapshot,
 };
 use routeros_ddns::provider::SettingValue;
 use serde_json::{Value, json};
@@ -82,6 +83,21 @@ fn state() -> CurrentState {
     ]),
     vec![RecordKey::new("retired.example.com", 4)],
   )
+  .with_managed(BTreeMap::from([
+    (
+      RecordKey::new("home.example.com", 4),
+      ManagedRecord::new("provider-record-id", Origin::Created, 1_700_000_000_000),
+    ),
+    (
+      RecordKey::new("adopted.example.com", 4),
+      ManagedRecord::new("zone/adopted", Origin::Adopted, 1_700_000_000_500),
+    ),
+  ]))
+  .with_pending_deletions(BTreeMap::from([(
+    RecordKey::new("adopted.example.com", 4),
+    PendingDeletion::new("zone/adopted", 1_700_000_001_000)
+      .with_failure("temporary failure: timeout"),
+  )]))
 }
 
 // `ProviderMetadata` holds only the provider name, so tests that vary methods,
@@ -731,4 +747,75 @@ async fn every_setting_kind_an_omission_a_cleared_value_and_per_key_provenance_r
       .check()
       .is_err()
   );
+}
+
+#[tokio::test]
+async fn one_provider_record_cannot_be_owned_twice_and_a_refused_save_changes_nothing() {
+  let store = SurrealStore::memory().await.unwrap();
+  let expected = state();
+  store.save(&expected).await.unwrap();
+  let owned_twice = expected.clone().with_managed(BTreeMap::from([
+    (
+      RecordKey::new("one.example.com", 4),
+      ManagedRecord::new("zone/same", Origin::Created, 1),
+    ),
+    (
+      RecordKey::new("two.example.com", 4),
+      ManagedRecord::new("zone/same", Origin::Adopted, 2),
+    ),
+  ]));
+  assert!(store.save(&owned_twice).await.is_err());
+  assert_eq!(store.load().await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn history_is_appended_outside_the_snapshot_read_in_order_and_pruned_by_age() {
+  let store = SurrealStore::memory().await.unwrap();
+  let key = RecordKey::new("home.example.com", 4);
+  let entry = |at: u64, action: HistoryAction, outcome: HistoryOutcome| {
+    HistoryEntry::new(
+      at,
+      key.clone(),
+      action,
+      format!("change at {at}"),
+      outcome,
+      (outcome == HistoryOutcome::Failed).then(|| "invalid request: refused".to_string()),
+    )
+  };
+  let old = entry(1_000, HistoryAction::Create, HistoryOutcome::Applied);
+  let failed = entry(2_000, HistoryAction::Update, HistoryOutcome::Failed);
+  let recent = entry(3_000, HistoryAction::Delete, HistoryOutcome::Applied);
+  store
+    .append_history(&[recent.clone(), old.clone()])
+    .await
+    .unwrap();
+  store
+    .append_history(std::slice::from_ref(&failed))
+    .await
+    .unwrap();
+  store.append_history(&[]).await.unwrap();
+  assert_eq!(
+    store.history().await.unwrap(),
+    vec![old, failed.clone(), recent.clone()]
+  );
+
+  // History is not part of the snapshot: saving a snapshot keeps it.
+  store.save(&state()).await.unwrap();
+  assert_eq!(store.history().await.unwrap().len(), 3);
+
+  // Entries recorded before the cutoff go; an entry exactly at the cutoff stays.
+  store.prune_history(2_000).await.unwrap();
+  assert_eq!(store.history().await.unwrap(), vec![failed, recent]);
+  store.prune_history(10_000).await.unwrap();
+  assert!(store.history().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_database_write_check_commits_a_write_that_changes_nothing() {
+  let store = SurrealStore::memory().await.unwrap();
+  store.save(&state()).await.unwrap();
+  let before = store.load().await.unwrap();
+  store.check_writes().await.unwrap();
+  store.check_writes().await.unwrap();
+  assert_eq!(store.load().await.unwrap(), before);
 }

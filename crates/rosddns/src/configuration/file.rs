@@ -23,6 +23,7 @@
 //! name = "cloudflare"
 //! credentials_file = "/run/secrets/cloudflare"
 //! rate_limit = ["600/5m", "200/1s"]
+//! read_interval = "30s"
 //!
 //! [database]
 //! endpoint = "wss://db.lan:8000"
@@ -55,6 +56,8 @@ struct FileRoot {
   #[serde(rename = "loop")]
   r#loop: Option<bool>,
   strict: Option<bool>,
+  skip_write_check: Option<bool>,
+  history_retention: Option<String>,
   priority_fallback: Option<bool>,
   #[serde(default)]
   routeros: RouterOsSection,
@@ -88,6 +91,7 @@ struct ProviderSection {
   skip_tls_verify: Option<bool>,
   ca_cert: Option<String>,
   rate_limit: Option<RateLimit>,
+  read_interval: Option<String>,
 }
 
 /// `rate_limit = "off"`, `rate_limit = "600/5m"` or a list of limits.
@@ -207,6 +211,8 @@ pub(crate) fn load(path: &Path) -> Result<FileConfig, ConfigError> {
     .set_override_option("log_level", root.log_level)?
     .set_override_option("loop", root.r#loop)?
     .set_override_option("strict", root.strict)?
+    .set_override_option("skip_write_check", root.skip_write_check)?
+    .set_override_option("history_retention", root.history_retention)?
     .set_override_option("priority_fallback", root.priority_fallback)?
     .set_override_option(
       "routeros_authentication.routeros_endpoint",
@@ -252,6 +258,7 @@ pub(crate) fn load(path: &Path) -> Result<FileConfig, ConfigError> {
         RateLimit::Many(limits) => limits.join(","),
       }),
     )?
+    .set_override_option("provider_read_interval", provider.read_interval)?
     .set_override_option("database.type", database.kind)?
     .set_override_option("database.endpoint", database.endpoint)?
     .set_override_option("database.user", database.user)?

@@ -2,8 +2,8 @@
 //!
 //! [`CloudFlareClient`] implements [`routeros_ddns::provider::Provider`] with
 //! exact-name reads and with create, update, delete and batch writes. The
-//! application does not call the writes yet: the reconciliation cycle stays
-//! read-only until the write epic. Build it with
+//! normal run sends its creates and updates through one batch per zone; preview
+//! only reads. Build it with
 //! [`CloudFlareClient::new`] from a [`CloudflareAuth`] parsed with `str::parse`.
 
 mod api;

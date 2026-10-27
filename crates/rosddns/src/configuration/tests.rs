@@ -18,8 +18,11 @@ fn cli() -> CLIConfig {
     dns_endpoint: None,
     allow_provider_http: None,
     skip_provider_tls_verify: None,
+    skip_write_check: None,
+    history_retention: None,
     provider_ca_cert: None,
     provider_rate_limit: Vec::new(),
+    provider_read_interval: None,
     log_level: None,
     interface_mapping: Vec::new(),
     strict: None,
@@ -55,9 +58,10 @@ fn environment<'a>(
       .iter()
       .find(|(name, _)| *name == key)
       .map(|(_, value)| (*value).to_owned())
-      .or_else(|| (key == "ROUTEROS_ENDPOINT").then(|| "https://router.example.com".into()))
+      .or_else(|| (key == "ROSDDNS_ROUTEROS_ENDPOINT").then(|| "https://router.example.com".into()))
       .or_else(|| {
-        (key == "DNS_PROVIDER_CREDENTIALS").then(|| "global:operator@example.com:env-key".into())
+        (key == "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+          .then(|| "global:operator@example.com:env-key".into())
       })
       .ok_or(VarError::NotPresent)
   }
@@ -86,8 +90,8 @@ fn routeros_http_without_permission_is_rejected_regardless_of_strict_mode() {
       parse_with_env(
         &authenticated_cli(),
         &environment(&[
-          ("ROUTEROS_ENDPOINT", "http://router.example.com"),
-          ("STRICT", strict),
+          ("ROSDDNS_ROUTEROS_ENDPOINT", "http://router.example.com"),
+          ("ROSDDNS_STRICT", strict),
         ]),
       ),
       &["http", "allow-ros-http"],
@@ -103,19 +107,19 @@ fn routeros_transport_matrix_is_validated_after_source_merging() {
           for ca_cert in [false, true] {
             let endpoint = format!("{scheme}://router.example.com");
             let mut values = vec![
-              ("ROUTEROS_ENDPOINT", endpoint.as_str()),
-              ("STRICT", strict),
+              ("ROSDDNS_ROUTEROS_ENDPOINT", endpoint.as_str()),
+              ("ROSDDNS_STRICT", strict),
               (
-                "ROUTEROS_ALLOW_HTTP",
+                "ROSDDNS_ROUTEROS_ALLOW_HTTP",
                 if allow_http { "true" } else { "false" },
               ),
               (
-                "ROUTEROS_SKIP_TLS_VERIFY",
+                "ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY",
                 if skip_tls_verify { "true" } else { "false" },
               ),
             ];
             if ca_cert {
-              values.push(("ROUTEROS_CA_CERT", "router-ca.pem"));
+              values.push(("ROSDDNS_ROUTEROS_CA_CERT", "router-ca.pem"));
             }
             let result = parse_with_env(&authenticated_cli(), &environment(&values));
             let valid = matches!(
@@ -156,26 +160,36 @@ fn routeros_transport_conflicts_across_cli_and_environment_are_fatal() {
     cli.strict = Some(strict);
     cli.ros_config.ros_ca_cert = Some("cli-ca.pem".into());
     assert_message(
-      parse_with_env(&cli, &environment(&[("ROUTEROS_SKIP_TLS_VERIFY", "true")])),
+      parse_with_env(
+        &cli,
+        &environment(&[("ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY", "true")]),
+      ),
       &["skip-ros-tls-verify", "ros-ca-cert"],
     );
     cli.ros_config.ros_ca_cert = None;
     cli.ros_config.skip_ros_tls_verify = Some(true);
     assert_message(
-      parse_with_env(&cli, &environment(&[("ROUTEROS_CA_CERT", "env-ca.pem")])),
+      parse_with_env(
+        &cli,
+        &environment(&[("ROSDDNS_ROUTEROS_CA_CERT", "env-ca.pem")]),
+      ),
       &["skip-ros-tls-verify", "ros-ca-cert"],
     );
     cli.ros_config.skip_ros_tls_verify = None;
     cli.ros_config.allow_ros_http = Some(true);
     for (key, value, option) in [
-      ("ROUTEROS_SKIP_TLS_VERIFY", "true", "skip-ros-tls-verify"),
-      ("ROUTEROS_CA_CERT", "env-ca.pem", "ros-ca-cert"),
+      (
+        "ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY",
+        "true",
+        "skip-ros-tls-verify",
+      ),
+      ("ROSDDNS_ROUTEROS_CA_CERT", "env-ca.pem", "ros-ca-cert"),
     ] {
       assert_message(
         parse_with_env(
           &cli,
           &environment(&[
-            ("ROUTEROS_ENDPOINT", "http://router.example.com"),
+            ("ROSDDNS_ROUTEROS_ENDPOINT", "http://router.example.com"),
             (key, value),
           ]),
         ),
@@ -190,7 +204,7 @@ fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
   use routeros_ddns::routeros::TransportPolicy;
 
   let mut cli = authenticated_cli();
-  let values = [("ROUTEROS_SKIP_TLS_VERIFY", "true")];
+  let values = [("ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY", "true")];
   let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
   assert!(matches!(
     ros_transport(&config).unwrap(),
@@ -204,8 +218,8 @@ fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
   ));
 
   let values = [
-    ("ROUTEROS_ENDPOINT", "http://router.example.com"),
-    ("ROUTEROS_ALLOW_HTTP", "true"),
+    ("ROSDDNS_ROUTEROS_ENDPOINT", "http://router.example.com"),
+    ("ROSDDNS_ROUTEROS_ALLOW_HTTP", "true"),
   ];
   let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
   assert!(matches!(
@@ -220,8 +234,11 @@ fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
 
   cli.ros_config.allow_ros_http = None;
   cli.ros_config.ros_ca_cert = Some("cli-ca.pem".into());
-  let (config, _) =
-    parse_with_env(&cli, &environment(&[("ROUTEROS_CA_CERT", "env-ca.pem")])).unwrap();
+  let (config, _) = parse_with_env(
+    &cli,
+    &environment(&[("ROSDDNS_ROUTEROS_CA_CERT", "env-ca.pem")]),
+  )
+  .unwrap();
   assert!(
     matches!(ros_transport(&config).unwrap(), TransportPolicy::Verified { ca_cert: Some(path) } if path == std::path::Path::new("cli-ca.pem"))
   );
@@ -229,7 +246,10 @@ fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
 
 #[test]
 fn routeros_transport_rejects_invalid_booleans_urls_and_empty_ca_paths() {
-  for key in ["ROUTEROS_ALLOW_HTTP", "ROUTEROS_SKIP_TLS_VERIFY"] {
+  for key in [
+    "ROSDDNS_ROUTEROS_ALLOW_HTTP",
+    "ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY",
+  ] {
     for value in ["yes", "1", "", "TRUE"] {
       let mut cli = authenticated_cli();
       cli.ros_config.allow_ros_http = Some(false);
@@ -252,7 +272,7 @@ fn routeros_transport_rejects_invalid_booleans_urls_and_empty_ca_paths() {
     assert_message(
       parse_with_env(
         &authenticated_cli(),
-        &environment(&[("ROUTEROS_ENDPOINT", endpoint)]),
+        &environment(&[("ROSDDNS_ROUTEROS_ENDPOINT", endpoint)]),
       ),
       &["routeros_endpoint", "http", "host"],
     );
@@ -261,7 +281,7 @@ fn routeros_transport_rejects_invalid_booleans_urls_and_empty_ca_paths() {
     assert_message(
       parse_with_env(
         &authenticated_cli(),
-        &environment(&[("ROUTEROS_CA_CERT", path)]),
+        &environment(&[("ROSDDNS_ROUTEROS_CA_CERT", path)]),
       ),
       &["ros-ca-cert", "empty"],
     );
@@ -281,7 +301,7 @@ fn routeros_invalid_environment_ca_cannot_be_hidden_by_cli() {
       let mut cli = authenticated_cli();
       cli.strict = Some(strict);
       cli.ros_config.ros_ca_cert = Some("valid-cli-ca.pem".into());
-      assert!(parse_with_env(&cli, &environment(&[("ROUTEROS_CA_CERT", path)])).is_err());
+      assert!(parse_with_env(&cli, &environment(&[("ROSDDNS_ROUTEROS_CA_CERT", path)])).is_err());
     }
   }
 }
@@ -385,33 +405,39 @@ fn provider_http_endpoint_requires_explicit_permission_in_either_strict_mode() {
     cli.strict = Some(strict);
     assert_provider_http_refused(parse_with_env(
       &cli,
-      &environment(&[("DNS_ENDPOINT", "HTTP://provider.example.com/client/v4")]),
+      &environment(&[(
+        "ROSDDNS_DNS_ENDPOINT",
+        "HTTP://provider.example.com/client/v4",
+      )]),
     ));
   }
 }
 
 #[test]
 fn provider_http_permission_follows_cli_over_environment_priority() {
-  let endpoint = ("DNS_ENDPOINT", "http://provider.example.com/client/v4");
+  let endpoint = (
+    "ROSDDNS_DNS_ENDPOINT",
+    "http://provider.example.com/client/v4",
+  );
   let plain_http = |cli: &CLIConfig, values: &[(&str, &str)]| {
     parse_with_env(cli, &environment(values)).and_then(|(config, _)| provider_plain_http(&config))
   };
   let mut cli = authenticated_cli();
   cli.allow_provider_http = Some(true);
   assert!(plain_http(&cli, &[endpoint]).unwrap());
-  assert!(plain_http(&cli, &[endpoint, ("ALLOW_PROVIDER_HTTP", "false")]).unwrap());
+  assert!(plain_http(&cli, &[endpoint, ("ROSDDNS_ALLOW_PROVIDER_HTTP", "false")]).unwrap());
 
   cli.allow_provider_http = None;
-  assert!(plain_http(&cli, &[endpoint, ("ALLOW_PROVIDER_HTTP", "true")]).unwrap());
+  assert!(plain_http(&cli, &[endpoint, ("ROSDDNS_ALLOW_PROVIDER_HTTP", "true")]).unwrap());
   assert_provider_http_refused(plain_http(
     &cli,
-    &[endpoint, ("ALLOW_PROVIDER_HTTP", "false")],
+    &[endpoint, ("ROSDDNS_ALLOW_PROVIDER_HTTP", "false")],
   ));
 
   cli.allow_provider_http = Some(false);
   assert_provider_http_refused(plain_http(
     &cli,
-    &[endpoint, ("ALLOW_PROVIDER_HTTP", "true")],
+    &[endpoint, ("ROSDDNS_ALLOW_PROVIDER_HTTP", "true")],
   ));
 }
 
@@ -420,7 +446,10 @@ fn provider_https_and_default_endpoints_need_no_permission() {
   let cli = authenticated_cli();
   for values in [
     &[][..],
-    &[("DNS_ENDPOINT", "https://provider.example.com/client/v4")][..],
+    &[(
+      "ROSDDNS_DNS_ENDPOINT",
+      "https://provider.example.com/client/v4",
+    )][..],
   ] {
     let (config, _) = parse_with_env(&cli, &environment(values)).unwrap();
     assert_eq!(
@@ -433,11 +462,17 @@ fn provider_https_and_default_endpoints_need_no_permission() {
 
 #[test]
 fn provider_transport_matrix_matches_routeros_and_rejects_every_other_combination() {
-  let https = ("DNS_ENDPOINT", "https://provider.example.com/client/v4");
-  let http = ("DNS_ENDPOINT", "http://provider.example.com/client/v4");
-  let ca = ("PROVIDER_CA_CERT", "/etc/ssl/provider-ca.pem");
-  let skip = ("PROVIDER_SKIP_TLS_VERIFY", "true");
-  let allow = ("ALLOW_PROVIDER_HTTP", "true");
+  let https = (
+    "ROSDDNS_DNS_ENDPOINT",
+    "https://provider.example.com/client/v4",
+  );
+  let http = (
+    "ROSDDNS_DNS_ENDPOINT",
+    "http://provider.example.com/client/v4",
+  );
+  let ca = ("ROSDDNS_PROVIDER_CA_CERT", "/etc/ssl/provider-ca.pem");
+  let skip = ("ROSDDNS_PROVIDER_SKIP_TLS_VERIFY", "true");
+  let allow = ("ROSDDNS_ALLOW_PROVIDER_HTTP", "true");
   let cli = authenticated_cli();
   let accepted = |values: &[(&str, &str)]| {
     let (config, _) = parse_with_env(&cli, &environment(values)).unwrap();
@@ -488,8 +523,11 @@ fn provider_and_routeros_transport_options_are_independent() {
   assert_provider_http_refused(parse_with_env(
     &cli,
     &environment(&[
-      ("ROUTEROS_ENDPOINT", "http://router.example.com"),
-      ("DNS_ENDPOINT", "http://provider.example.com/client/v4"),
+      ("ROSDDNS_ROUTEROS_ENDPOINT", "http://router.example.com"),
+      (
+        "ROSDDNS_DNS_ENDPOINT",
+        "http://provider.example.com/client/v4",
+      ),
     ]),
   ));
   let mut cli = authenticated_cli();
@@ -499,8 +537,11 @@ fn provider_and_routeros_transport_options_are_independent() {
     parse_with_env(
       &cli,
       &environment(&[
-        ("ROUTEROS_ENDPOINT", "http://router.example.com"),
-        ("DNS_ENDPOINT", "http://provider.example.com/client/v4"),
+        ("ROSDDNS_ROUTEROS_ENDPOINT", "http://router.example.com"),
+        (
+          "ROSDDNS_DNS_ENDPOINT",
+          "http://provider.example.com/client/v4",
+        ),
       ]),
     ),
     &["allow-ros-http"],
@@ -510,9 +551,13 @@ fn provider_and_routeros_transport_options_are_independent() {
 #[test]
 fn provider_tls_options_reject_empty_paths_and_invalid_booleans() {
   for (key, value, subjects) in [
-    ("PROVIDER_CA_CERT", "  ", &["provider-ca-cert", "empty"][..]),
     (
-      "PROVIDER_SKIP_TLS_VERIFY",
+      "ROSDDNS_PROVIDER_CA_CERT",
+      "  ",
+      &["provider-ca-cert", "empty"][..],
+    ),
+    (
+      "ROSDDNS_PROVIDER_SKIP_TLS_VERIFY",
       "yes",
       &["provider_skip_tls_verify", "bool"][..],
     ),
@@ -540,7 +585,10 @@ fn provider_http_permission_rejects_invalid_booleans() {
     let mut cli = authenticated_cli();
     cli.allow_provider_http = Some(true);
     assert_message(
-      parse_with_env(&cli, &environment(&[("ALLOW_PROVIDER_HTTP", value)])),
+      parse_with_env(
+        &cli,
+        &environment(&[("ROSDDNS_ALLOW_PROVIDER_HTTP", value)]),
+      ),
       &["allow_provider_http", "bool"],
     );
   }
@@ -588,7 +636,7 @@ fn routeros_transport_uses_parsed_scheme_without_exposing_credentials() {
 
   let (config, _) = parse_with_env(
     &authenticated_cli(),
-    &environment(&[("ROUTEROS_ENDPOINT", "HTTPS://router.example.com")]),
+    &environment(&[("ROSDDNS_ROUTEROS_ENDPOINT", "HTTPS://router.example.com")]),
   )
   .unwrap();
   assert!(matches!(
@@ -629,16 +677,19 @@ fn routeros_transport_uses_parsed_scheme_without_exposing_credentials() {
 #[test]
 fn omitted_cli_values_preserve_environment_and_explicit_values_override_it() {
   let values = [
-    ("DNS_PROVIDER", "cloudflare"),
+    ("ROSDDNS_DNS_PROVIDER", "cloudflare"),
     (
-      "DNS_PROVIDER_CREDENTIALS",
+      "ROSDDNS_DNS_PROVIDER_CREDENTIALS",
       "global:operator@example.com:env-key",
     ),
-    ("DNS_ENDPOINT", "https://env.example.com/api"),
-    ("ROUTEROS_ENDPOINT", "https://router.example.com/rest"),
-    ("ROUTEROS_USER", "environment-user"),
-    ("ROUTEROS_PASSWORD", "environment-password"),
-    ("LOG_LEVEL", "DEBUG"),
+    ("ROSDDNS_DNS_ENDPOINT", "https://env.example.com/api"),
+    (
+      "ROSDDNS_ROUTEROS_ENDPOINT",
+      "https://router.example.com/rest",
+    ),
+    ("ROSDDNS_ROUTEROS_USER", "environment-user"),
+    ("ROSDDNS_ROUTEROS_PASSWORD", "environment-password"),
+    ("ROSDDNS_LOG_LEVEL", "DEBUG"),
   ];
   let mut cli = cli();
   let (inherited, _) = parse_with_env(&cli, &environment(&values)).unwrap();
@@ -694,10 +745,10 @@ fn omitted_cli_values_preserve_environment_and_explicit_values_override_it() {
 fn explicit_booleans_override_environment_in_both_directions() {
   for (value, spelling) in [(true, "true"), (false, "false")] {
     let values = [
-      ("LOOP", spelling),
-      ("STRICT", spelling),
-      ("PRIORITY_FALLBACK", spelling),
-      ("IGNORE_ANNOTATIONS", spelling),
+      ("ROSDDNS_LOOP", spelling),
+      ("ROSDDNS_STRICT", spelling),
+      ("ROSDDNS_PRIORITY_FALLBACK", spelling),
+      ("ROSDDNS_IGNORE_ANNOTATIONS", spelling),
     ];
     let mut cli = authenticated_cli();
     let (inherited, _) = parse_with_env(&cli, &environment(&values)).unwrap();
@@ -739,15 +790,15 @@ fn preview_runs_once_unless_looping_is_explicitly_requested() {
   let (config, _) = parse_with_env(&cli, &environment(&[])).unwrap();
   assert!(!config.get_bool("loop").unwrap());
 
-  let (config, _) = parse_with_env(&cli, &environment(&[("LOOP", "true")])).unwrap();
+  let (config, _) = parse_with_env(&cli, &environment(&[("ROSDDNS_LOOP", "true")])).unwrap();
   assert!(config.get_bool("loop").unwrap());
 
   cli.r#loop = Some(false);
-  let (config, _) = parse_with_env(&cli, &environment(&[("LOOP", "true")])).unwrap();
+  let (config, _) = parse_with_env(&cli, &environment(&[("ROSDDNS_LOOP", "true")])).unwrap();
   assert!(!config.get_bool("loop").unwrap());
 
   cli.r#loop = Some(true);
-  let (config, _) = parse_with_env(&cli, &environment(&[("LOOP", "false")])).unwrap();
+  let (config, _) = parse_with_env(&cli, &environment(&[("ROSDDNS_LOOP", "false")])).unwrap();
   assert!(config.get_bool("loop").unwrap());
 }
 
@@ -760,7 +811,7 @@ fn declarations_keep_source_and_omission_until_runtime_merging() {
   let (_, mappings) = parse_with_env(
     &cli,
     &environment(&[(
-      "INTERFACE_MAPPING",
+      "ROSDDNS_INTERFACE_MAPPING",
       "wan:home.example.com<ttl=900;proxied=true;comment=environment;NoDelete>,env.example.com",
     )]),
   )
@@ -836,7 +887,7 @@ fn provider_credentials_come_from_one_environment_value_parsed_by_the_provider()
   ] {
     let (config, _) = parse_with_env(
       &cli,
-      &environment(&[("DNS_PROVIDER_CREDENTIALS", credentials)]),
+      &environment(&[("ROSDDNS_DNS_PROVIDER_CREDENTIALS", credentials)]),
     )
     .unwrap();
     // rosddns keeps the value opaque; only the provider interprets it.
@@ -864,7 +915,7 @@ fn credential_entries_cannot_mix_methods_repeat_zones_or_repeat_global_keys() {
     assert_message(
       parse_with_env(
         &authenticated_cli(),
-        &environment(&[("DNS_PROVIDER_CREDENTIALS", credentials)]),
+        &environment(&[("ROSDDNS_DNS_PROVIDER_CREDENTIALS", credentials)]),
       ),
       subjects,
     );
@@ -874,7 +925,7 @@ fn credential_entries_cannot_mix_methods_repeat_zones_or_repeat_global_keys() {
 #[test]
 fn missing_and_malformed_credentials_return_safe_errors() {
   let missing = parse_with_env(&authenticated_cli(), &|key| match key {
-    "ROUTEROS_ENDPOINT" => Ok("https://router.example.com".into()),
+    "ROSDDNS_ROUTEROS_ENDPOINT" => Ok("https://router.example.com".into()),
     _ => Err(VarError::NotPresent),
   });
   assert_message(missing, &["dns_provider_credentials"]);
@@ -889,7 +940,7 @@ fn missing_and_malformed_credentials_return_safe_errors() {
   ] {
     let error = parse_with_env(
       &authenticated_cli(),
-      &environment(&[("DNS_PROVIDER_CREDENTIALS", value)]),
+      &environment(&[("ROSDDNS_DNS_PROVIDER_CREDENTIALS", value)]),
     )
     .unwrap_err()
     .to_string();
@@ -938,7 +989,10 @@ fn invalid_mappings_fail_in_the_declaring_source() {
     );
     cli.interface_mapping.clear();
     assert_message(
-      parse_with_env(&cli, &environment(&[("INTERFACE_MAPPING", mapping)])),
+      parse_with_env(
+        &cli,
+        &environment(&[("ROSDDNS_INTERFACE_MAPPING", mapping)]),
+      ),
       &["interface_mapping", "home.example.com"],
     );
   }
@@ -949,10 +1003,18 @@ fn unsupported_provider_and_malformed_environment_booleans_fail() {
   let mut cli = authenticated_cli();
   cli.provider = Some("unsupported-provider".into());
   assert_message(
-    parse_with_env(&cli, &environment(&[("DNS_PROVIDER", "cloudflare")])),
+    parse_with_env(
+      &cli,
+      &environment(&[("ROSDDNS_DNS_PROVIDER", "cloudflare")]),
+    ),
     &["unsupported-provider"],
   );
-  for key in ["LOOP", "STRICT", "PRIORITY_FALLBACK", "IGNORE_ANNOTATIONS"] {
+  for key in [
+    "ROSDDNS_LOOP",
+    "ROSDDNS_STRICT",
+    "ROSDDNS_PRIORITY_FALLBACK",
+    "ROSDDNS_IGNORE_ANNOTATIONS",
+  ] {
     for value in ["yes", "1", "", "TRUE"] {
       assert_message(
         parse_with_env(&authenticated_cli(), &environment(&[(key, value)])),
@@ -967,18 +1029,18 @@ fn unsupported_provider_and_malformed_environment_booleans_fail() {
 fn invalid_unicode_is_rejected_for_mappings_booleans_and_credentials() {
   use std::os::unix::ffi::OsStringExt;
   for key in [
-    "INTERFACE_MAPPING",
-    "LOOP",
-    "STRICT",
-    "PRIORITY_FALLBACK",
-    "IGNORE_ANNOTATIONS",
-    "ROUTEROS_ALLOW_HTTP",
-    "ROUTEROS_SKIP_TLS_VERIFY",
-    "ROUTEROS_CA_CERT",
-    "ALLOW_PROVIDER_HTTP",
-    "DNS_PROVIDER_CREDENTIALS",
-    "MIGRATE_DB",
-    "PROVIDER_RATE_LIMIT",
+    "ROSDDNS_INTERFACE_MAPPING",
+    "ROSDDNS_LOOP",
+    "ROSDDNS_STRICT",
+    "ROSDDNS_PRIORITY_FALLBACK",
+    "ROSDDNS_IGNORE_ANNOTATIONS",
+    "ROSDDNS_ROUTEROS_ALLOW_HTTP",
+    "ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY",
+    "ROSDDNS_ROUTEROS_CA_CERT",
+    "ROSDDNS_ALLOW_PROVIDER_HTTP",
+    "ROSDDNS_DNS_PROVIDER_CREDENTIALS",
+    "ROSDDNS_MIGRATE_DB",
+    "ROSDDNS_PROVIDER_RATE_LIMIT",
   ] {
     let result = parse_with_env(&authenticated_cli(), &|name| {
       if name == key {
@@ -996,9 +1058,9 @@ fn invalid_unicode_is_rejected_for_mappings_booleans_and_credentials() {
 #[test]
 fn external_database_scope_is_inferred_after_cli_environment_merging() {
   let values = [
-    ("DATABASE_ENDPOINT", "ws://127.0.0.1:1"),
-    ("DATABASE_USER", "environment-user"),
-    ("DATABASE_PASSWORD", "environment-password"),
+    ("ROSDDNS_DATABASE_ENDPOINT", "ws://127.0.0.1:1"),
+    ("ROSDDNS_DATABASE_USER", "environment-user"),
+    ("ROSDDNS_DATABASE_PASSWORD", "environment-password"),
   ];
   let mut cli = authenticated_cli();
   let root = database(&cli, &values).unwrap();
@@ -1029,7 +1091,7 @@ fn database_scope_alone_never_silently_selects_memory() {
   assert!(matches!(database(&cli, &[]), Err(ConfigError::NotFound(_))));
   cli.db_config.db_auth_type = None;
   assert!(matches!(
-    database(&cli, &[("DATABASE_AUTH_TYPE", "database")]),
+    database(&cli, &[("ROSDDNS_DATABASE_AUTH_TYPE", "database")]),
     Err(ConfigError::NotFound(_))
   ));
   cli.db_config.db_type = Some(DBLocation::Internal);
@@ -1040,33 +1102,33 @@ fn database_scope_alone_never_silently_selects_memory() {
 #[test]
 fn explicit_memory_rejects_each_external_hint_from_either_source() {
   for (key, value) in [
-    ("DATABASE_ENDPOINT", "ws://127.0.0.1:1"),
-    ("DATABASE_USER", "user"),
-    ("DATABASE_PASSWORD", "password"),
-    ("DATABASE_NAME", "records"),
-    ("DATABASE_NAMESPACE", "ddns"),
-    ("DATABASE_AUTH_TYPE", "root"),
-    ("DATABASE_CA_CERT", "/etc/ddns/db-ca.pem"),
-    ("DATABASE_SKIP_TLS_VERIFY", "true"),
+    ("ROSDDNS_DATABASE_ENDPOINT", "ws://127.0.0.1:1"),
+    ("ROSDDNS_DATABASE_USER", "user"),
+    ("ROSDDNS_DATABASE_PASSWORD", "password"),
+    ("ROSDDNS_DATABASE_NAME", "records"),
+    ("ROSDDNS_DATABASE_NAMESPACE", "ddns"),
+    ("ROSDDNS_DATABASE_AUTH_TYPE", "root"),
+    ("ROSDDNS_DATABASE_CA_CERT", "/etc/ddns/db-ca.pem"),
+    ("ROSDDNS_DATABASE_SKIP_TLS_VERIFY", "true"),
   ] {
     let mut cli = authenticated_cli();
     cli.db_config.db_type = Some(DBLocation::Internal);
     assert_message(database(&cli, &[(key, value)]), &["internal", "external"]);
     cli.db_config.db_type = None;
     match key {
-      "DATABASE_ENDPOINT" => cli.db_config.db_endpoint = Some(value.into()),
-      "DATABASE_USER" => cli.db_config.db_user = Some(value.into()),
+      "ROSDDNS_DATABASE_ENDPOINT" => cli.db_config.db_endpoint = Some(value.into()),
+      "ROSDDNS_DATABASE_USER" => cli.db_config.db_user = Some(value.into()),
       // The password has no command-line option: secrets come only from the environment.
-      "DATABASE_PASSWORD" => continue,
-      "DATABASE_NAME" => cli.db_config.database = Some(value.into()),
-      "DATABASE_NAMESPACE" => cli.db_config.db_namespace = Some(value.into()),
-      "DATABASE_AUTH_TYPE" => cli.db_config.db_auth_type = Some(value.into()),
-      "DATABASE_CA_CERT" => cli.db_config.db_ca_cert = Some(value.into()),
-      "DATABASE_SKIP_TLS_VERIFY" => cli.db_config.skip_db_tls_verify = Some(true),
+      "ROSDDNS_DATABASE_PASSWORD" => continue,
+      "ROSDDNS_DATABASE_NAME" => cli.db_config.database = Some(value.into()),
+      "ROSDDNS_DATABASE_NAMESPACE" => cli.db_config.db_namespace = Some(value.into()),
+      "ROSDDNS_DATABASE_AUTH_TYPE" => cli.db_config.db_auth_type = Some(value.into()),
+      "ROSDDNS_DATABASE_CA_CERT" => cli.db_config.db_ca_cert = Some(value.into()),
+      "ROSDDNS_DATABASE_SKIP_TLS_VERIFY" => cli.db_config.skip_db_tls_verify = Some(true),
       _ => unreachable!(),
     }
     assert_message(
-      database(&cli, &[("DATABASE_TYPE", "internal")]),
+      database(&cli, &[("ROSDDNS_DATABASE_TYPE", "internal")]),
       &["internal", "external"],
     );
   }
@@ -1076,21 +1138,24 @@ fn explicit_memory_rejects_each_external_hint_from_either_source() {
 fn invalid_database_modes_credentials_and_requested_scopes_fail() {
   let mut cli = authenticated_cli();
   assert_message(
-    database(&cli, &[("DATABASE_TYPE", "unsupported")]),
+    database(&cli, &[("ROSDDNS_DATABASE_TYPE", "unsupported")]),
     &["unsupported", "database_type"],
   );
   cli.db_config.db_type = Some(DBLocation::External);
   assert_message(database(&cli, &[]), &["external", "auth"]);
   for values in [
-    vec![("DATABASE_USER", "user")],
-    vec![("DATABASE_PASSWORD", "password")],
+    vec![("ROSDDNS_DATABASE_USER", "user")],
+    vec![("ROSDDNS_DATABASE_PASSWORD", "password")],
   ] {
     assert!(matches!(
       database(&cli, &values),
       Err(ConfigError::NotFound(_))
     ));
   }
-  let values = [("DATABASE_USER", "user"), ("DATABASE_PASSWORD", "password")];
+  let values = [
+    ("ROSDDNS_DATABASE_USER", "user"),
+    ("ROSDDNS_DATABASE_PASSWORD", "password"),
+  ];
   for scope in ["namespace", "database", "unsupported"] {
     cli.db_config.db_auth_type = Some(scope.into());
     assert_message(database(&cli, &values), &[scope, "auth"]);
@@ -1142,8 +1207,8 @@ fn db_map(entries: &[(&str, &str)]) -> HashMap<String, String> {
 /// External database options after CLI/environment merging, on top of a login.
 fn external_transport(cli: &CLIConfig, values: &[(&str, &str)]) -> Result<DatabaseOptions> {
   let mut all = vec![
-    ("DATABASE_USER", "db_user"),
-    ("DATABASE_PASSWORD", "secret"),
+    ("ROSDDNS_DATABASE_USER", "db_user"),
+    ("ROSDDNS_DATABASE_PASSWORD", "secret"),
   ];
   all.extend_from_slice(values);
   database_options(&database(cli, &all)?)
@@ -1158,8 +1223,8 @@ fn transport_of(options: &DatabaseOptions) -> &TransportPolicy {
 
 #[test]
 fn database_tls_options_select_the_transport_from_cli_or_environment() {
-  let wss = ("DATABASE_ENDPOINT", "wss://db.example:8000");
-  let ca = ("DATABASE_CA_CERT", "/etc/ddns/env-ca.pem");
+  let wss = ("ROSDDNS_DATABASE_ENDPOINT", "wss://db.example:8000");
+  let ca = ("ROSDDNS_DATABASE_CA_CERT", "/etc/ddns/env-ca.pem");
   let cli = authenticated_cli();
 
   let verified = external_transport(&cli, &[wss]).unwrap();
@@ -1183,7 +1248,7 @@ fn database_tls_options_select_the_transport_from_cli_or_environment() {
     }
   );
 
-  let skip = ("DATABASE_SKIP_TLS_VERIFY", "true");
+  let skip = ("ROSDDNS_DATABASE_SKIP_TLS_VERIFY", "true");
   let unverified = external_transport(&cli, &[wss, skip]).unwrap();
   assert_eq!(transport_of(&unverified), &TransportPolicy::Unverified);
   assert!(
@@ -1199,7 +1264,11 @@ fn database_tls_options_select_the_transport_from_cli_or_environment() {
   );
 
   // Plain ws:// needs no permission (RD-72 decision) but always warns.
-  let plain = external_transport(&cli, &[("DATABASE_ENDPOINT", "ws://127.0.0.1:8000")]).unwrap();
+  let plain = external_transport(
+    &cli,
+    &[("ROSDDNS_DATABASE_ENDPOINT", "ws://127.0.0.1:8000")],
+  )
+  .unwrap();
   assert_eq!(transport_of(&plain), &TransportPolicy::Http);
   let warning = database_warning(&plain).unwrap();
   assert!(warning.contains("ws://") && warning.contains("password"));
@@ -1210,10 +1279,10 @@ fn database_tls_options_select_the_transport_from_cli_or_environment() {
 #[test]
 fn database_tls_options_reject_ws_conflicts_and_bad_values() {
   let cli = authenticated_cli();
-  let ws = ("DATABASE_ENDPOINT", "ws://127.0.0.1:8000");
-  let wss = ("DATABASE_ENDPOINT", "wss://db.example:8000");
-  let ca = ("DATABASE_CA_CERT", "/etc/ddns/db-ca.pem");
-  let skip = ("DATABASE_SKIP_TLS_VERIFY", "true");
+  let ws = ("ROSDDNS_DATABASE_ENDPOINT", "ws://127.0.0.1:8000");
+  let wss = ("ROSDDNS_DATABASE_ENDPOINT", "wss://db.example:8000");
+  let ca = ("ROSDDNS_DATABASE_CA_CERT", "/etc/ddns/db-ca.pem");
+  let skip = ("ROSDDNS_DATABASE_SKIP_TLS_VERIFY", "true");
   assert_message(
     external_transport(&cli, &[ws, ca]),
     &["wss://", "db-ca-cert"],
@@ -1227,18 +1296,18 @@ fn database_tls_options_reject_ws_conflicts_and_bad_values() {
     &["skip-db-tls-verify", "conflicts", "db-ca-cert"],
   );
   assert_message(
-    external_transport(&cli, &[("DATABASE_ENDPOINT", "https://db.example")]),
+    external_transport(&cli, &[("ROSDDNS_DATABASE_ENDPOINT", "https://db.example")]),
     &["ws:// or wss://"],
   );
   assert_message(
-    external_transport(&cli, &[("DATABASE_ENDPOINT", "not a url")]),
+    external_transport(&cli, &[("ROSDDNS_DATABASE_ENDPOINT", "not a url")]),
     &["ws:// or wss://"],
   );
   assert_message(
-    external_transport(&cli, &[wss, ("DATABASE_CA_CERT", " ")]),
+    external_transport(&cli, &[wss, ("ROSDDNS_DATABASE_CA_CERT", " ")]),
     &["db-ca-cert", "empty"],
   );
-  assert!(external_transport(&cli, &[wss, ("DATABASE_SKIP_TLS_VERIFY", "maybe")]).is_err());
+  assert!(external_transport(&cli, &[wss, ("ROSDDNS_DATABASE_SKIP_TLS_VERIFY", "maybe")]).is_err());
 }
 
 #[test]
@@ -1308,8 +1377,11 @@ fn migration_consent_names_a_version_from_the_cli_or_the_environment() {
   let (config, _) = parse_with_env(&authenticated_cli(), &environment(&[])).unwrap();
   assert_eq!(migration_policy(&config).unwrap(), MigrationPolicy::Refuse);
 
-  let (config, _) =
-    parse_with_env(&authenticated_cli(), &environment(&[("MIGRATE_DB", "2")])).unwrap();
+  let (config, _) = parse_with_env(
+    &authenticated_cli(),
+    &environment(&[("ROSDDNS_MIGRATE_DB", "2")]),
+  )
+  .unwrap();
   assert_eq!(
     migration_policy(&config).unwrap(),
     MigrationPolicy::MigrateTo(2)
@@ -1318,7 +1390,7 @@ fn migration_consent_names_a_version_from_the_cli_or_the_environment() {
   // The CLI takes priority over the environment.
   let mut cli = authenticated_cli();
   cli.db_config.migrate_db = Some(3);
-  let (config, _) = parse_with_env(&cli, &environment(&[("MIGRATE_DB", "2")])).unwrap();
+  let (config, _) = parse_with_env(&cli, &environment(&[("ROSDDNS_MIGRATE_DB", "2")])).unwrap();
   assert_eq!(
     migration_policy(&config).unwrap(),
     MigrationPolicy::MigrateTo(3)
@@ -1327,7 +1399,10 @@ fn migration_consent_names_a_version_from_the_cli_or_the_environment() {
   // Consent is a version, not a switch.
   for value in ["true", "v2", "", "-1", "2.0"] {
     assert_message(
-      parse_with_env(&authenticated_cli(), &environment(&[("MIGRATE_DB", value)])),
+      parse_with_env(
+        &authenticated_cli(),
+        &environment(&[("ROSDDNS_MIGRATE_DB", value)]),
+      ),
       &["migrate_db", "schema version number"],
     );
   }
@@ -1359,7 +1434,7 @@ fn provider_rate_limits_come_from_the_cli_or_the_environment() {
 
   let (config, _) = parse_with_env(
     &authenticated_cli(),
-    &environment(&[("PROVIDER_RATE_LIMIT", "1200/5m, 200/1s")]),
+    &environment(&[("ROSDDNS_PROVIDER_RATE_LIMIT", "1200/5m, 200/1s")]),
   )
   .unwrap();
   assert_eq!(
@@ -1373,7 +1448,11 @@ fn provider_rate_limits_come_from_the_cli_or_the_environment() {
   // The CLI wins over the environment; every unit is accepted.
   let mut cli = authenticated_cli();
   cli.provider_rate_limit = vec!["600/5m".into(), "10/1500ms".into(), "5000/1h".into()];
-  let (config, _) = parse_with_env(&cli, &environment(&[("PROVIDER_RATE_LIMIT", "off")])).unwrap();
+  let (config, _) = parse_with_env(
+    &cli,
+    &environment(&[("ROSDDNS_PROVIDER_RATE_LIMIT", "off")]),
+  )
+  .unwrap();
   assert_eq!(
     request_limits(&config).unwrap(),
     RequestLimits::Custom(vec![
@@ -1400,7 +1479,7 @@ fn provider_rate_limits_come_from_the_cli_or_the_environment() {
     assert_message(
       parse_with_env(
         &authenticated_cli(),
-        &environment(&[("PROVIDER_RATE_LIMIT", value)]),
+        &environment(&[("ROSDDNS_PROVIDER_RATE_LIMIT", value)]),
       ),
       &["provider_rate_limit", "requests/duration"],
     );
@@ -1459,6 +1538,7 @@ fn with_file(path: &str) -> CLIConfig {
 const FULL_FILE: &str = r#"
 log_level = "warn"
 strict = false
+history_retention = "14d"
 priority_fallback = false
 
 [routeros]
@@ -1473,6 +1553,7 @@ name = "cloudflare"
 endpoint = "https://dns.file.example/client/v4"
 credentials = "global:file@example.com:file-provider-secret"
 rate_limit = ["600/5m", "200/1s"]
+read_interval = "30s"
 
 [database]
 endpoint = "wss://db.file.example:8000"
@@ -1511,6 +1592,14 @@ fn file_values_apply_below_the_environment_and_the_command_line() {
   assert_eq!(get("dns.provider"), "cloudflare");
   assert_eq!(get("provider_rate_limit"), "600/5m,200/1s");
   assert_eq!(
+    provider_read_interval(&config).unwrap(),
+    Some(std::time::Duration::from_secs(30))
+  );
+  assert_eq!(
+    history_retention(&config).unwrap(),
+    std::time::Duration::from_secs(14 * 86_400)
+  );
+  assert_eq!(
     get("dns.credentials"),
     "global:file@example.com:file-provider-secret"
   );
@@ -1535,9 +1624,9 @@ fn file_values_apply_below_the_environment_and_the_command_line() {
 
   // The environment overrides the file, and the command line overrides both.
   let env = [
-    ("ROUTEROS_USER", "env-user"),
-    ("LOG_LEVEL", "error"),
-    ("DATABASE_PASSWORD", "database-env-secret"),
+    ("ROSDDNS_ROUTEROS_USER", "env-user"),
+    ("ROSDDNS_LOG_LEVEL", "error"),
+    ("ROSDDNS_DATABASE_PASSWORD", "database-env-secret"),
   ];
   let mut cli = with_file(&path);
   cli.log_level = Some(log::LevelFilter::Debug);
@@ -1575,7 +1664,10 @@ name = "cloudflare"
 credentials = "token:a.example:file-token-a,token:b.example:file-token-b"
 "#,
   );
-  let env = [("DNS_PROVIDER_CREDENTIALS", "token:c.example:env-token-c")];
+  let env = [(
+    "ROSDDNS_DNS_PROVIDER_CREDENTIALS",
+    "token:c.example:env-token-c",
+  )];
   let (config, _) = parse_with_env(&with_file(&path), &bare_environment(&env)).unwrap();
   assert_eq!(
     config.get_string("dns.credentials").unwrap(),
@@ -1698,4 +1790,150 @@ fn configuration_file_problems_are_startup_errors_that_never_show_secrets() {
     }
     assert_message(result, subjects);
   }
+}
+
+#[test]
+fn the_provider_read_interval_comes_from_the_cli_the_environment_or_the_provider() {
+  use std::time::Duration;
+  // Missing: the provider's own interval applies.
+  let (config, _) = parse_with_env(&authenticated_cli(), &environment(&[])).unwrap();
+  assert_eq!(provider_read_interval(&config).unwrap(), None);
+
+  let (config, _) = parse_with_env(
+    &authenticated_cli(),
+    &environment(&[("ROSDDNS_PROVIDER_READ_INTERVAL", "1m")]),
+  )
+  .unwrap();
+  assert_eq!(
+    provider_read_interval(&config).unwrap(),
+    Some(Duration::from_secs(60))
+  );
+
+  // The CLI wins over the environment.
+  let mut cli = authenticated_cli();
+  cli.provider_read_interval = Some("20s".into());
+  let (config, _) = parse_with_env(
+    &cli,
+    &environment(&[("ROSDDNS_PROVIDER_READ_INTERVAL", "1m")]),
+  )
+  .unwrap();
+  assert_eq!(
+    provider_read_interval(&config).unwrap(),
+    Some(Duration::from_secs(20))
+  );
+
+  for value in ["0s", "20", "20x", "fast", ""] {
+    let (config, _) = parse_with_env(
+      &authenticated_cli(),
+      &environment(&[("ROSDDNS_PROVIDER_READ_INTERVAL", value)]),
+    )
+    .unwrap();
+    let error = provider_read_interval(&config).unwrap_err().to_string();
+    assert!(
+      error.contains("--provider-read-interval / ROSDDNS_PROVIDER_READ_INTERVAL"),
+      "{error}"
+    );
+  }
+}
+
+#[test]
+fn the_write_check_runs_unless_skipped() {
+  let (config, _) = parse_with_env(&authenticated_cli(), &environment(&[])).unwrap();
+  assert!(cycle_options(&config).unwrap().write_check);
+  let (config, _) = parse_with_env(
+    &authenticated_cli(),
+    &environment(&[("ROSDDNS_SKIP_WRITE_CHECK", "true")]),
+  )
+  .unwrap();
+  assert!(!cycle_options(&config).unwrap().write_check);
+  // The CLI wins over the environment.
+  let mut cli = authenticated_cli();
+  cli.skip_write_check = Some(false);
+  let (config, _) =
+    parse_with_env(&cli, &environment(&[("ROSDDNS_SKIP_WRITE_CHECK", "true")])).unwrap();
+  assert!(cycle_options(&config).unwrap().write_check);
+}
+
+#[test]
+fn the_history_retention_defaults_to_30_days_and_takes_minutes_hours_or_days() {
+  use std::time::Duration;
+  let (config, _) = parse_with_env(&authenticated_cli(), &environment(&[])).unwrap();
+  assert_eq!(
+    history_retention(&config).unwrap(),
+    Duration::from_secs(30 * 86_400)
+  );
+  let (config, _) = parse_with_env(
+    &authenticated_cli(),
+    &environment(&[("ROSDDNS_HISTORY_RETENTION", "12h")]),
+  )
+  .unwrap();
+  assert_eq!(
+    history_retention(&config).unwrap(),
+    Duration::from_secs(12 * 3600)
+  );
+  // The CLI wins over the environment.
+  let mut cli = authenticated_cli();
+  cli.history_retention = Some("90m".into());
+  let (config, _) =
+    parse_with_env(&cli, &environment(&[("ROSDDNS_HISTORY_RETENTION", "7d")])).unwrap();
+  assert_eq!(
+    history_retention(&config).unwrap(),
+    Duration::from_secs(90 * 60)
+  );
+  for value in ["0d", "30", "30s", "500ms", "2w", "-1d", "d", ""] {
+    let (config, _) = parse_with_env(
+      &authenticated_cli(),
+      &environment(&[("ROSDDNS_HISTORY_RETENTION", value)]),
+    )
+    .unwrap();
+    let error = history_retention(&config).unwrap_err().to_string();
+    assert!(
+      error.contains("--history-retention / ROSDDNS_HISTORY_RETENTION"),
+      "{value:?}: {error}"
+    );
+  }
+}
+
+#[test]
+fn environment_variables_without_the_rosddns_prefix_have_no_effect() {
+  let old_names = environment(&[
+    ("LOOP", "false"),
+    ("PROVIDER_READ_INTERVAL", "1m"),
+    ("ROUTEROS_PASSWORD", "old-name-secret"),
+    ("DNS_PROVIDER_CREDENTIALS", "global:old@example.com:old-key"),
+  ]);
+  let (config, _) = parse_with_env(&authenticated_cli(), &old_names).unwrap();
+  assert!(config.get_bool("loop").unwrap(), "the default stays");
+  assert_eq!(provider_read_interval(&config).unwrap(), None);
+  assert_ne!(
+    config
+      .get_string("routeros_authentication.routeros_password")
+      .unwrap_or_default(),
+    "old-name-secret"
+  );
+  assert!(
+    !config
+      .get_string("dns.credentials")
+      .unwrap_or_default()
+      .contains("old-key")
+  );
+
+  // The same values under the new names apply.
+  let new_names = environment(&[
+    ("ROSDDNS_LOOP", "false"),
+    ("ROSDDNS_PROVIDER_READ_INTERVAL", "1m"),
+    ("ROSDDNS_ROUTEROS_PASSWORD", "new-name-secret"),
+  ]);
+  let (config, _) = parse_with_env(&authenticated_cli(), &new_names).unwrap();
+  assert!(!config.get_bool("loop").unwrap());
+  assert_eq!(
+    provider_read_interval(&config).unwrap(),
+    Some(std::time::Duration::from_secs(60))
+  );
+  assert_eq!(
+    config
+      .get_string("routeros_authentication.routeros_password")
+      .unwrap(),
+    "new-name-secret"
+  );
 }

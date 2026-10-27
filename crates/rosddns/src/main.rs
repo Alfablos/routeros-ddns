@@ -1,13 +1,15 @@
-//! Executable lifecycle and presentation ownership for read-only reconciliation.
+//! Executable lifecycle and presentation ownership for reconciliation.
 //!
 //! Startup parses ordinary configuration/current declarations, optionally dumps
-//! redacted configuration, then sets up logging/storage/read clients and checks
+//! redacted configuration, then sets up logging/storage/provider clients and checks
 //! the stored provider name before constructing the controller. Zone and record reads
-//! belong to polling, not client construction. All proposals remain unapplied.
+//! belong to polling, not client construction. The normal run applies creates and
+//! updates at the provider.
 //!
 //! `preview` (`dry-run`/`diff`) uses the same controller with an isolated copy of
-//! stored state and provider metadata. It leaves the persistent source
-//! unchanged and defaults to one cycle; an explicit loop setting still wins.
+//! stored state and provider metadata, and applies nothing: it only reads. It
+//! leaves the persistent source unchanged and defaults to one cycle; an explicit
+//! loop setting still wins.
 //!
 //! RouterOS transport conflicts and a provider `http://` endpoint without
 //! `--allow-provider-http` fail during configuration parsing in either strict
@@ -27,6 +29,7 @@ use routeros_ddns::db;
 use routeros_ddns::db::Store;
 use routeros_ddns::ddns::Subdomain;
 use routeros_ddns::ddns::{CycleReport, DDNSController, DDNSControllerError, declarations_for};
+use routeros_ddns::provider::Provider;
 use routeros_ddns::routeros::ROSClient;
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use simple_logger::SimpleLogger;
@@ -39,8 +42,8 @@ use tokio::time::{Duration, Instant};
 
 /// Delay after each completed loop attempt, not an exact wall-clock sampling period.
 const ROUTER_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Independently requests provider checks; controller input changes can force extra reads.
-const PROVIDER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the history older than the retention is removed.
+const HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Owns startup failures, loop scheduling and report/error suppression.
 ///
@@ -153,12 +156,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
       );
     }
   }
+  // A run that writes proves first that the database accepts a committed write.
+  if !preview {
+    store.check_writes().await.map_err(|error| {
+      format!(
+        "The database refused a test write, so this run could not save its state: {error}. Check that the database user may write."
+      )
+    })?;
+  }
   let subdomains = source_mapping
     .into_values()
     .flat_map(HashMap::into_values)
     .flatten()
     .collect();
-  let mut controller = prepare_controller(&config, store, router, subdomains).await?;
+  let history = Arc::clone(&store);
+  let retention = configuration::history_retention(&config)?;
+  let mut controller = prepare_controller(&config, store, router, subdomains, !preview).await?;
   if preview {
     println!(
       "Preview: no DNS changes are applied; the persistent database is unchanged. Results describe current observations, not a saved execution plan."
@@ -170,15 +183,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   let debug = log_level >= LevelFilter::Debug;
   let mut previous: Option<CycleReport> = None;
   let mut previous_error: Option<String> = None;
-  let mut next_provider_check = Instant::now();
+  // The history is pruned at startup and then hourly; preview keeps no history.
+  let mut pruning = Schedule::new(HISTORY_PRUNE_INTERVAL);
+  let mut provider_reads = Schedule::new(
+    controller
+      .options()
+      .provider_reads_every
+      .expect("prepare_controller sets the provider read interval"),
+  );
   loop {
     let now = Instant::now();
-    let refresh_provider = now >= next_provider_check;
-    if refresh_provider {
-      next_provider_check = now + PROVIDER_CHECK_INTERVAL;
+    let refresh_provider = provider_reads.due(now);
+    if !preview && pruning.due(now) {
+      prune_history(history.as_ref(), retention).await;
     }
     match controller.poll(refresh_provider).await {
       Ok(report) => {
+        // Printed in every cycle that finds one, whatever the log level: two
+        // writers on one record must not go unnoticed.
+        for change in report.external_changes() {
+          eprintln!("{change}");
+        }
         let output = report.render(previous.as_ref(), debug);
         if !output.is_empty() {
           let mut stdout = std::io::stdout().lock();
@@ -198,7 +223,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let message = error.to_string();
         if debug || previous_error.as_ref() != Some(&message) {
           eprintln!(
-            "Read-only reconciliation blocked by invalid configuration: {message}. No partial desired state was accepted; polling continues."
+            "Reconciliation blocked by invalid configuration: {message}. No partial desired state was accepted; polling continues."
           );
         }
         previous_error = Some(message);
@@ -211,6 +236,48 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
       return Ok(());
     }
     tokio::time::sleep(ROUTER_POLL_INTERVAL).await;
+  }
+}
+
+/// Remove the history entries older than `retention`. A failure is logged and
+/// the run goes on: the next pruning tries again.
+async fn prune_history(store: &db::SurrealStore, retention: Duration) {
+  let before = std::time::SystemTime::now()
+    .checked_sub(retention)
+    .map_or(0, routeros_ddns::ddns::state::unix_millis);
+  if let Err(error) = store.prune_history(before).await {
+    log::warn!("Could not remove the history older than the retention: {error}");
+  }
+}
+
+/// When a periodic task is due: the provider read and the history pruning.
+///
+/// The loop runs every [`ROUTER_POLL_INTERVAL`]; a task runs only when its
+/// `interval` has passed since it last ran. For the provider read, a change of
+/// the desired state (for example a new address) still makes the controller read
+/// and write the provider in that same cycle, so the interval does not delay
+/// updates.
+struct Schedule {
+  interval: Duration,
+  next: Option<Instant>,
+}
+
+impl Schedule {
+  fn new(interval: Duration) -> Self {
+    Self {
+      interval,
+      next: None,
+    }
+  }
+
+  /// Whether a periodic read is due at `now`; when it is, the next one is
+  /// scheduled `interval` later. The first call is always due.
+  fn due(&mut self, now: Instant) -> bool {
+    if self.next.is_some_and(|next| now < next) {
+      return false;
+    }
+    self.next = Some(now + self.interval);
+    true
   }
 }
 
@@ -235,7 +302,7 @@ fn database_error(error: db::Error) -> Box<dyn std::error::Error> {
   match error {
     db::Error::MigrationRequired { application, .. } => format!(
       "{error}. To migrate, back up an external database, then restart with \
-       --migrate-db={application} or MIGRATE_DB={application}. Run `rosddns preview` \
+       --migrate-db={application} or ROSDDNS_MIGRATE_DB={application}. Run `rosddns preview` \
        first to see the migrated state without changing the database."
     )
     .into(),
@@ -246,11 +313,13 @@ fn database_error(error: db::Error) -> Box<dyn std::error::Error> {
 /// Build and validate the provider before checking the stored provider name.
 ///
 /// No RouterOS or provider observations are made until the returned controller is polled.
+/// `apply_changes` is true for the normal run and false for `preview`.
 async fn prepare_controller(
   config: &Config,
   store: Arc<db::SurrealStore>,
   router: Arc<ROSClient>,
   subdomains: Vec<Subdomain>,
+  apply_changes: bool,
 ) -> Result<DDNSController<db::SurrealStore, ROSClient, CloudFlareClient>, Box<dyn std::error::Error>>
 {
   let provider = Arc::new(configuration::provider_from_config(config).await?);
@@ -259,7 +328,10 @@ async fn prepare_controller(
   let (declarations, invalid) = declarations_for(&subdomains, provider.as_ref());
   let mut options = configuration::cycle_options(config)?;
   // The periodic provider reads must fit the provider's request limits.
-  options.provider_reads_every = Some(PROVIDER_CHECK_INTERVAL);
+  options.provider_reads_every = Some(
+    configuration::provider_read_interval(config)?.unwrap_or_else(|| provider.read_interval()),
+  );
+  options.apply_changes = apply_changes;
   let metadata = configuration::provider_metadata(config)?;
   store.check_provider(&metadata).await?;
   Ok(
@@ -320,6 +392,64 @@ fn redact_config(value: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn the_history_is_pruned_at_startup_and_then_hourly() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(HISTORY_PRUNE_INTERVAL);
+    let due: Vec<u64> = (0..=1440)
+      .map(|poll| poll * ROUTER_POLL_INTERVAL.as_secs())
+      .filter(|&seconds| schedule.due(start + Duration::from_secs(seconds)))
+      .collect();
+    assert_eq!(due, [0, 3600, 7200]);
+  }
+
+  #[tokio::test]
+  async fn pruning_removes_only_the_entries_older_than_the_retention() {
+    use routeros_ddns::ddns::state::{
+      HistoryAction, HistoryEntry, HistoryOutcome, RecordKey, unix_millis,
+    };
+    let store = db::SurrealStore::memory().await.unwrap();
+    let day = 86_400_000;
+    let now = unix_millis(std::time::SystemTime::now());
+    let entry = |at: u64, name: &str| {
+      HistoryEntry::new(
+        at,
+        RecordKey::new(name, 4),
+        HistoryAction::Create,
+        "create",
+        HistoryOutcome::Applied,
+        None,
+      )
+    };
+    store
+      .append_history(&[
+        entry(now - 31 * day, "old.example.com"),
+        entry(now - day, "new.example.com"),
+      ])
+      .await
+      .unwrap();
+    prune_history(&store, Duration::from_secs(30 * 86_400)).await;
+    let kept: Vec<String> = store
+      .history()
+      .await
+      .unwrap()
+      .iter()
+      .map(|entry| entry.key().name().to_string())
+      .collect();
+    assert_eq!(kept, ["new.example.com"]);
+  }
+
+  #[tokio::test]
+  async fn the_provider_is_read_when_its_interval_has_passed_not_at_every_router_poll() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(Duration::from_secs(20));
+    let due: Vec<u64> = (0..=8)
+      .map(|poll| poll * ROUTER_POLL_INTERVAL.as_secs())
+      .filter(|&seconds| schedule.due(start + Duration::from_secs(seconds)))
+      .collect();
+    assert_eq!(due, [0, 20, 40]);
+  }
   use routeros_ddns::ddns::state::Declaration;
   use routeros_ddns::ddns::state::ProviderMetadata;
   use routeros_ddns::routeros::ROSAuth;
@@ -379,7 +509,7 @@ mod tests {
         message.contains("the database uses schema version 1 and this application uses version 2")
       );
       assert!(
-        message.contains("--migrate-db=2 or MIGRATE_DB=2"),
+        message.contains("--migrate-db=2 or ROSDDNS_MIGRATE_DB=2"),
         "{message}"
       );
       assert!(message.contains("not modified"));
@@ -635,6 +765,7 @@ password = "database-inline-secret"
           "wan".into(),
           Source::CLI,
         )],
+        false,
       )
       .await
       {
@@ -696,6 +827,7 @@ password = "database-inline-secret"
         Arc::clone(&store),
         Arc::clone(&router),
         Vec::new(),
+        false,
       )
       .await
       {
@@ -805,6 +937,7 @@ password = "database-inline-secret"
         "wan".into(),
         Source::CLI,
       )],
+      false,
     )
     .await
     .unwrap();
@@ -830,6 +963,7 @@ password = "database-inline-secret"
         "wan".into(),
         Source::CLI,
       )],
+      false,
     )
     .await
     .unwrap();
@@ -938,6 +1072,7 @@ password = "database-inline-secret"
             "wan".into(),
             Source::CLI,
           )],
+          false,
         )
         .await
         .unwrap(),
@@ -960,6 +1095,7 @@ password = "database-inline-secret"
             "wan".into(),
             Source::CLI,
           )],
+          false,
         )
         .await
         .unwrap(),
@@ -1087,7 +1223,7 @@ password = "database-inline-secret"
         .iter()
         .map(|name| Subdomain::new(name.to_string(), "wan".into(), Source::CLI))
         .collect();
-      prepare_controller(&self.config(strict), store, router, subdomains)
+      prepare_controller(&self.config(strict), store, router, subdomains, false)
         .await
         .unwrap()
     }

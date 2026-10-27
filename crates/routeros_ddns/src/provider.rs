@@ -2,7 +2,7 @@
 //!
 //! A provider connects the library to one DNS service (Cloudflare, a home DNS
 //! server, ...). The library decides *what* the records should look like; the
-//! provider reads records and, in a later epic, writes them. The library is
+//! provider reads and writes records. The library is
 //! generic over [`Provider`] (static dispatch), so a user can pass their own type
 //! without trait objects.
 //!
@@ -32,14 +32,32 @@
 //! `zone1.example` and one for `zone2.example`, a revoked first token fails only
 //! the names in `zone1.example`.
 //!
-//! # Writes are defined, not executed
+//! # How the library writes
 //!
 //! [`Provider::create`], [`Provider::update`], [`Provider::delete`] and
-//! [`Provider::apply`] define the write contract. The application does not call
-//! them in this version. It does build the exact [`Change`] values it would pass
-//! to [`Provider::apply`] and prints them as proposals
-//! ([`crate::ddns::RecordReport::change`]), so the write types already have a
-//! production caller.
+//! [`Provider::apply`] define the write contract. When
+//! [`crate::ddns::CycleOptions::apply_changes`] is set, each cycle passes all its
+//! changes to **one** [`Provider::apply`] call; the reports show the same
+//! [`Change`] values ([`crate::ddns::RecordReport::change`]). The library relies
+//! on these rules:
+//!
+//! - `apply` returns one outcome per change, in order. A different count fails
+//!   every change of the call.
+//! - A create or update returns the record **as the provider stored it**. The
+//!   library stores it as the new observation and compares the next cycle with
+//!   it, so a record that differs from what was requested shows up as a new
+//!   difference instead of being hidden.
+//! - An update of an identifier that no longer exists returns
+//!   [`ProviderError::NotFound`]. The library then stops managing that record and
+//!   reads its name again.
+//! - The error category decides what the user sees: a write refused for a user
+//!   value or for the credentials ([`ProviderError::InvalidSetting`],
+//!   [`ProviderError::CredentialsRejected`], [`ProviderError::AccessDenied`]) is a
+//!   user error in every cycle; other failures are warnings. The library does not
+//!   retry inside a cycle: the record is read again before the next attempt.
+//! - A deletion goes through `apply` like the other writes, only when the
+//!   library's deletion rules allow it. `delete` of a record that no longer
+//!   exists returns [`ProviderError::NotFound`], which counts as deleted.
 //!
 //! To write a provider, follow the [provider guide](../../../provider-guide.html):
 //! it walks through a complete example (`examples/custom_provider.rs`), explains
@@ -234,6 +252,16 @@ pub enum Change {
 
 /// Outcome of one [`Change`]: the resulting record, or `None` for a delete.
 pub type ChangeOutcome = Result<Option<ProviderRecord>, ProviderError>;
+
+/// Result of [`Provider::check_writes`].
+#[derive(Debug)]
+pub enum WriteCheck {
+  /// The provider has no write check; the library warns once.
+  Unsupported,
+  /// The check ran: the names whose writes failed, with the reason. Empty when
+  /// every name can be written.
+  Checked(BTreeMap<RecordKey, ProviderError>),
+}
 
 /// One request limit: at most `requests` requests in any window of length `per`.
 ///
@@ -475,6 +503,19 @@ pub trait Provider: Send + Sync {
     Vec::new()
   }
 
+  /// How often the caller should read this provider to notice changes made by
+  /// others. Default: 60 seconds, a conservative value for a provider that
+  /// declares nothing.
+  ///
+  /// This is not how fast an address change is applied: a change of the desired
+  /// state forces a read and the write in the same cycle, whatever this interval.
+  /// The request-budget check uses this interval, so choose one at which the
+  /// periodic reads fit [`Self::request_budget`]. `rosddns` lets the user
+  /// replace it with `--provider-read-interval`.
+  fn read_interval(&self) -> Duration {
+    Duration::from_secs(60)
+  }
+
   /// How many API requests `plan` costs, counting the provider's own batching
   /// and lookups. Default: one request per name read and one per write.
   fn estimate_requests(&self, plan: &RequestPlan<'_>) -> u32 {
@@ -491,5 +532,32 @@ pub trait Provider: Send + Sync {
     _names: &[RecordKey],
   ) -> impl Future<Output = Result<BTreeMap<RecordKey, ProviderError>, ProviderError>> + Send {
     async { Ok(BTreeMap::new()) }
+  }
+
+  /// Prove, before the first real write, that the credentials can write where
+  /// these names live, for example with a probe record per zone.
+  ///
+  /// The library calls it once, in the first cycle of a run that applies
+  /// changes, after the credential check and before any write. Failures with a
+  /// category the user can fix block the names in that cycle; in strict mode
+  /// they refuse the start before anything is written. Outer `Err`: the check
+  /// could not run; the library warns and goes on.
+  ///
+  /// The default returns [`WriteCheck::Unsupported`], and the library warns that
+  /// this provider does not support the write check.
+  ///
+  /// <div class="warning">
+  ///
+  /// The check writes to the user's zone. Touch only a record name of your own,
+  /// make it idempotent, and remove a probe left by an interrupted run: deleting
+  /// it already proves the write access. Never read or change another record
+  /// (privacy rule).
+  ///
+  /// </div>
+  fn check_writes(
+    &self,
+    _names: &[RecordKey],
+  ) -> impl Future<Output = Result<WriteCheck, ProviderError>> + Send {
+    async { Ok(WriteCheck::Unsupported) }
   }
 }
