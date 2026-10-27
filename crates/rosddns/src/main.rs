@@ -154,6 +154,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
       );
     }
   }
+  // A run that writes proves first that the database accepts a committed write.
+  if !preview {
+    store.check_writes().await.map_err(|error| {
+      format!(
+        "The database refused a test write, so this run could not save its state: {error}. Check that the database user may write."
+      )
+    })?;
+  }
   let subdomains = source_mapping
     .into_values()
     .flat_map(HashMap::into_values)

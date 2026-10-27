@@ -580,3 +580,107 @@ fn a_20_second_read_interval_fits_what_5_seconds_could_not() {
   // Every 20 s: 15 cycles in 5 minutes, 42 * 15 = 630 requests.
   check_request_budget(&cloudflare, &names, &writes, cloudflare.read_interval()).unwrap();
 }
+
+/// `METHOD path` of every write request, in order.
+fn write_lines(server: &TestServer) -> Vec<String> {
+  writes(server)
+    .iter()
+    .map(|request| format!("{} {}", request.method, request.path))
+    .collect()
+}
+
+#[tokio::test]
+async fn the_write_check_creates_and_deletes_one_txt_probe_per_zone() {
+  use routeros_ddns::provider::WriteCheck;
+  let (fake, server) = fake();
+  let provider = token_client(&server);
+  let names = [
+    RecordKey::new("a.test.example", 4),
+    RecordKey::new("b.test.example", 4),
+    RecordKey::new("c.other.example", 4),
+  ];
+  let WriteCheck::Checked(failures) = provider.check_writes(&names).await.unwrap() else {
+    panic!("Cloudflare supports the write check");
+  };
+  assert!(failures.is_empty(), "{failures:?}");
+  assert_eq!(
+    write_lines(&server),
+    [
+      "POST /client/v4/zones/zone-other/dns_records",
+      "DELETE /client/v4/zones/zone-other/dns_records/rec-1",
+      "POST /client/v4/zones/zone-test/dns_records",
+      "DELETE /client/v4/zones/zone-test/dns_records/rec-2",
+    ]
+  );
+  let probe = writes(&server)[0].body.clone().unwrap();
+  assert_eq!(
+    probe,
+    json!({"type": "TXT", "name": "_rosddns-write-check.other.example",
+      "content": "\"rosddns write check; safe to delete\""})
+  );
+  // Each zone's probe name is read with an exact TXT filter, and nothing stays.
+  let reads: Vec<String> = server
+    .requests()
+    .iter()
+    .filter(|request| request.method == "GET" && request.path.ends_with("/dns_records"))
+    .map(|request| request.query.clone().unwrap_or_default())
+    .collect();
+  assert_eq!(reads.len(), 2);
+  assert!(
+    reads
+      .iter()
+      .all(|query| query.contains("name.exact=_rosddns-write-check.") && query.contains("type=TXT")),
+    "{reads:?}"
+  );
+  assert!(fake.records().is_empty());
+}
+
+#[tokio::test]
+async fn a_leftover_probe_is_only_deleted() {
+  use routeros_ddns::provider::WriteCheck;
+  let (fake, server) = fake();
+  fake.add_record(
+    "zone-test",
+    json!({"type": "TXT", "name": "_rosddns-write-check.test.example",
+      "content": "\"rosddns write check; safe to delete\""}),
+  );
+  let provider = token_client(&server);
+  let result = provider
+    .check_writes(&[RecordKey::new("a.test.example", 4)])
+    .await
+    .unwrap();
+  assert!(matches!(result, WriteCheck::Checked(failures) if failures.is_empty()));
+  assert_eq!(
+    write_lines(&server),
+    ["DELETE /client/v4/zones/zone-test/dns_records/rec-1"]
+  );
+  assert!(fake.records().is_empty());
+}
+
+#[tokio::test]
+async fn a_token_that_cannot_write_fails_the_names_of_its_zone() {
+  use routeros_ddns::provider::WriteCheck;
+  let (fake, server) = fake();
+  fake.deny_writes();
+  let provider = token_client(&server);
+  let names = [
+    RecordKey::new("a.test.example", 4),
+    RecordKey::new("b.test.example", 4),
+  ];
+  let WriteCheck::Checked(failures) = provider.check_writes(&names).await.unwrap() else {
+    panic!("Cloudflare supports the write check");
+  };
+  assert_eq!(failures.len(), 2);
+  for name in &names {
+    assert!(
+      matches!(failures[name], ProviderError::AccessDenied { .. }),
+      "{:?}",
+      failures[name]
+    );
+  }
+  // One refused create per zone; no A record was touched.
+  assert_eq!(
+    write_lines(&server),
+    ["POST /client/v4/zones/zone-test/dns_records"]
+  );
+}

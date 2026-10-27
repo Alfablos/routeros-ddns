@@ -36,6 +36,9 @@ pub struct CLIConfig {
   /// How often to read the DNS provider, for example 20s or 1m; the provider's own interval when omitted.
   #[arg(long, value_name = "DURATION")]
   pub provider_read_interval: Option<String>,
+  /// Skip the check that creates and deletes a probe record in each zone at startup (default: false).
+  #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+  pub skip_write_check: Option<bool>,
   /// Log verbosity.
   #[arg(long, short = 'v', value_name = "LEVEL", alias = "verbosity")]
   pub log_level: Option<log::LevelFilter>,

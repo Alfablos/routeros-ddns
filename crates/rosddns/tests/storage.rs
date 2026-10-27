@@ -809,3 +809,13 @@ async fn history_is_appended_outside_the_snapshot_read_in_order_and_pruned_by_ag
   store.prune_history(10_000).await.unwrap();
   assert!(store.history().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn the_database_write_check_commits_a_write_that_changes_nothing() {
+  let store = SurrealStore::memory().await.unwrap();
+  store.save(&state()).await.unwrap();
+  let before = store.load().await.unwrap();
+  store.check_writes().await.unwrap();
+  store.check_writes().await.unwrap();
+  assert_eq!(store.load().await.unwrap(), before);
+}

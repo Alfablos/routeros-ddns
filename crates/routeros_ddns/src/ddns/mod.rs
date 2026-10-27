@@ -14,7 +14,7 @@ use crate::db::{self, Store};
 use crate::ddns::state::Source;
 use crate::provider::{
   Change, NewRecord, Provider, ProviderError, RecordChange, RecordId, RequestPlan, SettingChange,
-  SettingValue,
+  SettingValue, WriteCheck,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,6 +119,10 @@ pub struct CycleOptions {
   /// proposals, so a library user opts in to writes. `rosddns` sets it for the
   /// normal run and leaves it off for `preview`.
   pub apply_changes: bool,
+  /// Whether the first cycle that applies changes asks the provider to prove
+  /// write access first ([`Provider::check_writes`]). Default `true`; `rosddns`
+  /// turns it off with `--skip-write-check`.
+  pub write_check: bool,
 }
 
 impl Default for CycleOptions {
@@ -131,6 +135,7 @@ impl Default for CycleOptions {
       strict: false,
       provider_reads_every: None,
       apply_changes: false,
+      write_check: true,
     }
   }
 }
@@ -806,6 +811,62 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     }
   }
 
+  /// Ask the provider to prove write access for the declared names that are not
+  /// blocked yet ([`Provider::check_writes`]), in the first cycle of a run that
+  /// applies changes.
+  ///
+  /// A failure the user can fix blocks its names in this cycle and becomes a
+  /// [`UserError`], so a strict start is refused before anything is written.
+  /// Other failures, a check that cannot run, and a provider without the check
+  /// are warnings: the first writes then show whether writing works.
+  async fn check_writes(
+    &self,
+    desired: &mut [DesiredRecord],
+    warnings: &mut Vec<String>,
+    errors: &mut Vec<UserError>,
+  ) {
+    let names: Vec<RecordKey> = desired
+      .iter()
+      .filter(|record| record.blocked.is_none())
+      .map(|record| record.key.clone())
+      .collect();
+    if names.is_empty() {
+      return;
+    }
+    let provider = self.provider.name();
+    match self.provider.check_writes(&names).await {
+      Ok(WriteCheck::Unsupported) => {
+        let message = format!(
+          "Provider {provider} does not support the write check; the first writes show whether writing works"
+        );
+        log::warn!("{message}");
+        warnings.push(message);
+      }
+      Ok(WriteCheck::Checked(failures)) => {
+        for (key, error) in failures {
+          let message = format!("Cannot write {} at provider {provider}: {error}", key.name);
+          if !user_fixable(&error) {
+            warnings.push(message);
+            continue;
+          }
+          if let Some(record) = desired.iter_mut().find(|record| record.key == key) {
+            record.blocked = Some(match record.blocked.take() {
+              Some(previous) => format!("{previous}; {message}"),
+              None => message.clone(),
+            });
+          }
+          errors.push(UserError {
+            key: Some(key),
+            message,
+          });
+        }
+      }
+      Err(error) => warnings.push(format!(
+        "The write check with provider {provider} failed; the first writes show whether writing works: {error}"
+      )),
+    }
+  }
+
   /// One complete finite reconciliation, including a fresh provider read.
   pub async fn sync(&mut self) -> Result<CycleReport, DDNSControllerError> {
     self.poll(true).await
@@ -910,6 +971,11 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     self.check_credentials(&mut desired, &mut warnings).await;
     if let Some((_, coverage)) = &self.coverage {
       errors.extend(coverage.iter().cloned());
+    }
+    if self.options.apply_changes && self.options.write_check && !self.initialized {
+      self
+        .check_writes(&mut desired, &mut warnings, &mut errors)
+        .await;
     }
     if let Some(error) = &annotation_failure {
       warnings.push(format!(

@@ -198,6 +198,8 @@ pub fn defaults() -> Cbuilder<DefaultState> {
     .expect("Bad default value for `loop` setting. This is a bug.")
     .set_default("strict", true)
     .expect("Bad default value for `strict` setting. This is a bug.")
+    .set_default("skip_write_check", false)
+    .expect("Bad default value for `skip_write_check` setting. This is a bug.")
     .set_default("priority_fallback", true)
     .expect("Bad default value for `priority_fallback` setting. This is a bug.")
 }
@@ -243,6 +245,7 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
     )?
     .set_override_option("loop", cli.r#loop)?
     .set_override_option("strict", cli.strict)?
+    .set_override_option("skip_write_check", cli.skip_write_check)?
     .set_override_option("priority_fallback", cli.priority_fallback)?
     .set_override_option("log_level", cli.log_level.map(|level| level.as_str()))?
     .set_override_option(
@@ -375,6 +378,10 @@ fn from_env_with(
     )?
     .set_override_option("loop", parse_boolean_env("LOOP", env)?)?
     .set_override_option("strict", parse_boolean_env("STRICT", env)?)?
+    .set_override_option(
+      "skip_write_check",
+      parse_boolean_env("SKIP_WRITE_CHECK", env)?,
+    )?
     .set_override_option(
       "priority_fallback",
       parse_boolean_env("PRIORITY_FALLBACK", env)?,
@@ -798,8 +805,8 @@ fn optional_bool(config: &Config, key: &str, option: &str) -> Result<bool> {
   }
 }
 
-/// Cycle options from the `strict`, `priority_fallback` and
-/// `annotations_support` keys; missing or mistyped values are errors.
+/// Cycle options from the `strict`, `priority_fallback`, `annotations_support`
+/// and `skip_write_check` keys; missing or mistyped values are errors.
 ///
 /// `rosddns` keeps both overlap flags and maps them to one [`OverlapPolicy`]:
 /// a cross-source overlap is merged only when `strict` is false and
@@ -818,6 +825,11 @@ pub fn cycle_options(config: &Config) -> Result<CycleOptions> {
   };
   options.annotations = config.get_bool("annotations_support")?;
   options.strict = strict;
+  options.write_check = !optional_bool(
+    config,
+    "skip_write_check",
+    "--skip-write-check / SKIP_WRITE_CHECK",
+  )?;
   Ok(options)
 }
 

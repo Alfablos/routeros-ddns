@@ -21,7 +21,7 @@ use routeros_ddns::ddns::state::RecordKey;
 use routeros_ddns::provider::{
   Change, ChangeOutcome, NewRecord, Provider, ProviderError, ProviderRecord, ReadResult,
   RecordChange, RecordId, RequestLimit, RequestLimits, RequestPlan, SettingChange, SettingKind,
-  SettingSpec, SettingValue,
+  SettingSpec, SettingValue, WriteCheck,
 };
 use routeros_ddns::transport::{TransportError, TransportPolicy};
 use routeros_ddns::validators;
@@ -262,6 +262,12 @@ fn apply_transport(
 /// The longest record comment Cloudflare accepts on every plan: the Free-plan
 /// limit, in characters (paid plans allow 500).
 const COMMENT_LIMIT: usize = 100;
+
+/// First label of the write-check TXT record, `_rosddns-write-check.<zone>`.
+const WRITE_CHECK_LABEL: &str = "_rosddns-write-check";
+
+/// Text of the write-check TXT record.
+const WRITE_CHECK_CONTENT: &str = "rosddns write check; safe to delete";
 
 /// Settings Cloudflare accepts besides name, address and TTL.
 const SETTINGS: &[SettingSpec] = &[
@@ -699,6 +705,57 @@ impl CloudFlareClient {
     }
   }
 
+  /// The write check of one zone; see [`Provider::check_writes`].
+  async fn check_zone_writes(
+    &self,
+    zone: &CFZone,
+    headers: &HeaderMap,
+  ) -> std::result::Result<(), ProviderError> {
+    let name = format!("{WRITE_CHECK_LABEL}.{}", zone.name);
+    let mut url = self.records_url(&zone.id, &[])?;
+    url
+      .query_pairs_mut()
+      .append_pair("name.exact", &name)
+      .append_pair("type", "TXT")
+      .append_pair("match", "all");
+    let found: Vec<CFRecordResponse> = self
+      .paginate(url, headers)
+      .await
+      .map_err(|error| classify(error, Some(&zone.name)))?;
+    let mut probes: Vec<String> = found
+      .iter()
+      .filter(|record| {
+        record.r#type() == "TXT"
+          && record
+            .name()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&name)
+      })
+      .map(|record| record.id().to_string())
+      .collect();
+    if probes.is_empty() {
+      let body = serde_json::json!({
+        "type": "TXT",
+        "name": name,
+        "content": format!("\"{WRITE_CHECK_CONTENT}\""),
+      });
+      let url = self.records_url(&zone.id, &[])?;
+      let created: CFRecordResponse = self
+        .send(Method::POST, url, headers, Some(&body))
+        .await
+        .map_err(|error| classify_write(error, Some(&zone.name), None))?;
+      probes.push(created.id().to_string());
+    }
+    for id in probes {
+      let url = self.records_url(&zone.id, &[&id])?;
+      self
+        .send::<Value>(Method::DELETE, url, headers, None)
+        .await
+        .map_err(|error| classify_write(error, Some(&zone.name), None))?;
+    }
+    Ok(())
+  }
+
   /// Zone and credentials of a new record's name.
   async fn zone_for_new(
     &self,
@@ -1083,6 +1140,42 @@ impl Provider for CloudFlareClient {
   /// [`CloudFlareClient::with_request_limits`]; empty when the limiter is off.
   fn request_budget(&self) -> Vec<RequestLimit> {
     self.gate.limits()
+  }
+
+  /// Prove write access once per zone of `names` with the TXT record
+  /// `_rosddns-write-check.<zone>`: read it; delete a leftover of an interrupted
+  /// run; otherwise create it and delete it again.
+  ///
+  /// <div class="warning">
+  ///
+  /// This writes to every zone of the declared names at each start: one read and
+  /// at most two writes per zone. Only that name is read or changed. A name
+  /// whose zone cannot be found is left out: its reads already report why.
+  ///
+  /// </div>
+  async fn check_writes(
+    &self,
+    names: &[RecordKey],
+  ) -> std::result::Result<WriteCheck, ProviderError> {
+    let mut zones: BTreeMap<String, (CFZone, HeaderMap, Vec<RecordKey>)> = BTreeMap::new();
+    for key in names {
+      if let Ok((zone, headers)) = self.zone_for_new(key).await {
+        zones
+          .entry(zone.id.clone())
+          .or_insert_with(|| (zone, headers, Vec::new()))
+          .2
+          .push(key.clone());
+      }
+    }
+    let mut failures = BTreeMap::new();
+    for (zone, headers, keys) in zones.into_values() {
+      if let Err(error) = self.check_zone_writes(&zone, &headers).await {
+        for key in keys {
+          failures.insert(key, duplicate(&error));
+        }
+      }
+    }
+    Ok(WriteCheck::Checked(failures))
   }
 
   /// 20 seconds: with the declared 1,200 requests per 5 minutes, a cycle can

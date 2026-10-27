@@ -251,6 +251,16 @@ pub enum Change {
 /// Outcome of one [`Change`]: the resulting record, or `None` for a delete.
 pub type ChangeOutcome = Result<Option<ProviderRecord>, ProviderError>;
 
+/// Result of [`Provider::check_writes`].
+#[derive(Debug)]
+pub enum WriteCheck {
+  /// The provider has no write check; the library warns once.
+  Unsupported,
+  /// The check ran: the names whose writes failed, with the reason. Empty when
+  /// every name can be written.
+  Checked(BTreeMap<RecordKey, ProviderError>),
+}
+
 /// One request limit: at most `requests` requests in any window of length `per`.
 ///
 /// This is [`sliding_log_limiter::Limit`]; a provider can pass it straight to a
@@ -520,5 +530,32 @@ pub trait Provider: Send + Sync {
     _names: &[RecordKey],
   ) -> impl Future<Output = Result<BTreeMap<RecordKey, ProviderError>, ProviderError>> + Send {
     async { Ok(BTreeMap::new()) }
+  }
+
+  /// Prove, before the first real write, that the credentials can write where
+  /// these names live, for example with a probe record per zone.
+  ///
+  /// The library calls it once, in the first cycle of a run that applies
+  /// changes, after the credential check and before any write. Failures with a
+  /// category the user can fix block the names in that cycle; in strict mode
+  /// they refuse the start before anything is written. Outer `Err`: the check
+  /// could not run; the library warns and goes on.
+  ///
+  /// The default returns [`WriteCheck::Unsupported`], and the library warns that
+  /// this provider does not support the write check.
+  ///
+  /// <div class="warning">
+  ///
+  /// The check writes to the user's zone. Touch only a record name of your own,
+  /// make it idempotent, and remove a probe left by an interrupted run: deleting
+  /// it already proves the write access. Never read or change another record
+  /// (privacy rule).
+  ///
+  /// </div>
+  fn check_writes(
+    &self,
+    _names: &[RecordKey],
+  ) -> impl Future<Output = Result<WriteCheck, ProviderError>> + Send {
+    async { Ok(WriteCheck::Unsupported) }
   }
 }

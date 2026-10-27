@@ -72,7 +72,7 @@ A TOML file can hold the whole ordinary configuration, secrets included, so that
 
 [source,toml]
 ----
-log_level = "info"       # also: loop, strict, priority_fallback
+log_level = "info"       # also: loop, strict, priority_fallback, skip_write_check
 
 [routeros]
 endpoint = "https://router.lan"
@@ -249,7 +249,7 @@ There are different error boundaries:
 [cols="2,2,2",options="header"]
 |===
 |Condition |Strict (`--strict=true`, default) |Non-strict
-|At startup: a problem you can fix — an invalid declaration in the CLI, environment or an interface comment (unknown setting, bad value, duplicate, forbidden overlap, competing interfaces), a name no configured credential covers, credentials the provider rejects, or access it denies |The first complete cycle runs as a pre-flight check: it reads and compares everything, *writes nothing at the provider*, then lists *every* such problem and exits with a non-zero status. |The affected records are blocked and reported; every other record is reconciled.
+|At startup: a problem you can fix — an invalid declaration in the CLI, environment or an interface comment (unknown setting, bad value, duplicate, forbidden overlap, competing interfaces), a name no configured credential covers, credentials the provider rejects, a zone the write check cannot write (<<write-check>>), or access it denies |The first complete cycle runs as a pre-flight check: it reads and compares everything, *writes nothing at the provider*, then lists *every* such problem and exits with a non-zero status. |The affected records are blocked and reported; every other record is reconciled.
 |During a run: the same kinds of problem, for example a comment edited by someone else or a token revoked |Confined: only the affected records (or, for a revoked token, the names of its zone) are blocked; the error is printed every cycle with the notice "In strict mode, this error will prevent the next start."; polling continues. |Confined in the same way, without the notice.
 |A write the provider refuses for a value you declared or for the credentials (<<writes>>) |In the first cycle: like any startup problem, listed with the others, and the start is refused. Later: confined, printed every cycle with the notice; the record is read and written again at each provider read. |Confined; the record is read and written again at each provider read.
 |Temporary failures (timeouts, 5xx, HTTP 429), provider bugs or unexpected responses, unavailable addresses, and writes that fail for these reasons |Never an exit. The affected records are blocked (or their write reported as failed, with a warning); observations stay stale until a read succeeds. |Same.
@@ -478,6 +478,19 @@ When a change fails, the application does not retry it in the same cycle. The re
 |===
 
 Writes count against the provider's request limits. Each cycle that writes checks its reads together with its writes against the limits before it sends anything; when they do not fit, the cycle is refused (<<provider-request-limits>>).
+
+[#write-check]
+=== Write check at startup
+
+IMPORTANT: At every start of the normal command, the application *creates and deletes one TXT record in each zone* of the declared names: `_rosddns-write-check.<zone>`, with the text `"rosddns write check; safe to delete"`. It does this before writing any A record, so that credentials that can read but not write (for example a Cloudflare token with only `Zone.DNS:Read`) are found at startup instead of at the first real update. Turn it off with `--skip-write-check` or `SKIP_WRITE_CHECK=true` (`skip_write_check = true` in the configuration file).
+
+* *What it touches:* only that name. It reads it, deletes a probe left by an interrupted run (the deletion already proves the write access), and otherwise creates the probe and deletes it again. It never reads or changes another record.
+* *Cost:* one read and at most two writes per zone, once per start. The limiter handles them like any other request.
+* *Result:* a zone where the probe cannot be written is a problem you must fix: its records are blocked in the first cycle and the error says why. In strict mode the start is refused and nothing is written (<<strict-mode>>). A failure that is not yours to fix (a timeout, a 5xx) is a warning; the first real writes then show whether writing works.
+* *Providers without the check:* the application prints a warning that the provider does not support the write check and goes on.
+* `preview` never runs the check.
+
+The database is checked too: before the first cycle, the normal command commits a write that changes nothing (it rewrites the schema version with its own value). A database user without write permission therefore refuses the start, instead of failing the first save. Problems that appear only later, such as a full disk, are reported when they happen.
 
 [#reports]
 == Reading reconciliation reports
@@ -733,6 +746,7 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`LOG_LEVEL` |`off`, `error`, `warn`, `info`, `debug`, `trace` |INFO; debug/trace prints full reports each cycle.
 |`LOOP` |Boolean |`true`; false means one cycle.
 |`STRICT` |Boolean |`true`; refuses to start when the first cycle finds a problem you can fix, and rejects cross-source overlap (<<strict-mode>>).
+|`SKIP_WRITE_CHECK` |Boolean |`false`; `true` skips the TXT probe at startup (<<write-check>>). The database write check always runs.
 |`PRIORITY_FALLBACK` |Boolean |`true`; merging still requires strict=false.
 |`DATABASE_TYPE` |`internal` or `external`; compatibility `internal-default` |Implicit internal; external hints change that default. `internal-default` preserves inference, unlike explicit `internal`.
 |`DATABASE_ENDPOINT` |SurrealDB WebSocket URL, `wss://` or `ws://` |Required for external connection; no endpoint default. `ws://` prints a warning (<<database-transport>>).
@@ -774,6 +788,7 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--provider-read-interval` |A duration such as `20s` or `1m`; unset |How often the provider is read. See <<polling-recovery>>.
 |`--interface-mapping` |Repeatable mapping value |`-m`, `--iface-mapping`, `--mapping`, `--map`.
 |`--strict` |Boolean; true |Optional value; bare flag means true. Use `--strict=false` to disable.
+|`--skip-write-check` |Boolean; false |Optional value; bare flag means true. Skips the TXT probe at startup (<<write-check>>).
 |`--priority-fallback` |Boolean; true |Optional value; bare flag means true.
 |`--loop` |Boolean; false for preview, true otherwise |Value required; `--loop=false` runs one cycle. Works before or after the subcommand.
 |`--log-level` |Log level; INFO |`-v`, `--verbosity`; `-v debug`, not a repeatable verbosity counter.

@@ -419,6 +419,14 @@ pub trait Store: Send + Sync {
   /// Remove the history entries recorded before `before` (milliseconds since
   /// the Unix epoch, see [`crate::ddns::state::unix_millis`]); newer ones stay.
   fn prune_history(&self, before: u64) -> impl Future<Output = Result<()>> + Send;
+  /// Prove that this connection can commit a write, with a committed write
+  /// that changes nothing (`UPDATE ddns_schema:current SET version = version`).
+  ///
+  /// Call it at startup of a run that writes, before the first cycle, so that
+  /// missing write permission refuses the start instead of the first save.
+  /// Storage problems that appear only later (a full disk) are reported when
+  /// they happen.
+  fn check_writes(&self) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// SurrealDB implementation of [`Store`] using one selected namespace/database.
@@ -1139,6 +1147,16 @@ impl Store for SurrealStore {
       .db
       .query("DELETE history WHERE at < $before;")
       .bind(("before", before))
+      .await?
+      .check()?;
+    Ok(())
+  }
+
+  /// Rewrite the schema marker with its own value and commit.
+  async fn check_writes(&self) -> Result<()> {
+    self
+      .db
+      .query("UPDATE ddns_schema:current SET version = version;")
       .await?
       .check()?;
     Ok(())

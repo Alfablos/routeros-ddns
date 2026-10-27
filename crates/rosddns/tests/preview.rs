@@ -608,7 +608,17 @@ async fn a_normal_cycle_sends_one_batch_and_preview_only_reads() {
     }
     assert_eq!(home.write_status(), Some(&WriteStatus::Applied));
     let sent = writes(server.requests());
-    assert_eq!(sent.len(), 1, "{sent:?}");
+    // The write check comes first: a TXT probe created and deleted again.
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(
+      (sent[0].method.as_str(), sent[1].method.as_str()),
+      ("POST", "DELETE")
+    );
+    assert_eq!(
+      sent[0].body.as_ref().unwrap()["name"],
+      "_rosddns-write-check.example.com"
+    );
+    let sent = &sent[2..];
     assert_eq!(sent[0].method, "POST");
     assert_eq!(
       sent[0].path,
@@ -629,6 +639,6 @@ async fn a_normal_cycle_sends_one_batch_and_preview_only_reads() {
     // The next cycle finds the record as written and sends no write.
     let next = controller.sync().await.unwrap();
     assert_eq!(next.records()[0].action(), RecordAction::Unchanged);
-    assert_eq!(writes(server.requests()).len(), 1);
+    assert_eq!(writes(server.requests()).len(), 3);
   }
 }

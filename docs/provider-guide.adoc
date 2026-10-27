@@ -39,6 +39,7 @@ Five methods are required. The others have defaults, so a provider without setti
 |`read_interval` |no |60 seconds. |Read by the caller to schedule periodic reads; `rosddns` uses it unless the user sets `--provider-read-interval`. Choose a value at which the reads of all declared names fit `request_budget`; Cloudflare declares 20 seconds. An address change never waits for it: a changed desired state reads and writes in the same cycle.
 |`estimate_requests` |no |One request per name read and one per write. |With `request_budget`.
 |`check_credentials` |no |An empty map: every name is covered. |In the first cycle, and again whenever the set of declared names changes.
+|`check_writes` |no |`WriteCheck::Unsupported`: the library warns that the provider has no write check. |Once, in the first cycle of a run that applies changes, after `check_credentials` and before any write. Prove write access with a probe record of your own per zone, idempotent and removing a leftover of an interrupted run; touch no other record. Return the names whose zone failed, classified like any error; a user-fixable failure refuses a strict start. The Cloudflare client uses the TXT record `_rosddns-write-check.<zone>`.
 |===
 
 [#worked-example]

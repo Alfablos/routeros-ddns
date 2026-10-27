@@ -293,6 +293,8 @@ struct FakeState {
   refused_comment: Option<String>,
   /// A status every batch request receives, for example 503.
   batch_status: Option<u16>,
+  /// Every write is refused with 403.
+  deny_writes: bool,
 }
 
 /// Cloudflare's error body for a value it refuses.
@@ -336,6 +338,7 @@ impl FakeCloudflare {
         next_id: 0,
         refused_comment: None,
         batch_status: None,
+        deny_writes: false,
       })),
     }
   }
@@ -343,6 +346,16 @@ impl FakeCloudflare {
   /// Refuse every create or update that sets this comment, with Cloudflare's 400.
   pub fn refuse_comment(&self, comment: &str) {
     self.state.lock().refused_comment = Some(comment.into());
+  }
+
+  /// Store a record as if someone had created it, for example a leftover probe.
+  pub fn add_record(&self, zone: &str, body: Value) {
+    self.state.lock().create(zone, &body);
+  }
+
+  /// Refuse every write (`POST`, `PATCH`, `DELETE`) with 403, as a read-only token.
+  pub fn deny_writes(&self) {
+    self.state.lock().deny_writes = true;
   }
 
   /// Answer every batch request with this status, without applying it.
@@ -440,6 +453,10 @@ impl FakeState {
           .map(|(_, record)| record.clone())
           .collect(),
       )),
+      ("POST" | "PATCH" | "DELETE", ["zones", _, "dns_records", ..]) if self.deny_writes => (
+        403,
+        serde_json::json!({"success": false, "errors": [{"code": 10000, "message": "Authentication error"}], "result": null}),
+      ),
       ("POST" | "PATCH", ["zones", _, "dns_records", ..]) if self.refuses(body) => value_refused(),
       ("POST", ["zones", _, "dns_records", "batch"]) if self.batch_status.is_some() => (
         self.batch_status.unwrap_or(500),

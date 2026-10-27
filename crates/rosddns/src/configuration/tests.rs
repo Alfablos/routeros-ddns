@@ -18,6 +18,7 @@ fn cli() -> CLIConfig {
     dns_endpoint: None,
     allow_provider_http: None,
     skip_provider_tls_verify: None,
+    skip_write_check: None,
     provider_ca_cert: None,
     provider_rate_limit: Vec::new(),
     provider_read_interval: None,
@@ -1745,4 +1746,21 @@ fn the_provider_read_interval_comes_from_the_cli_the_environment_or_the_provider
       "{error}"
     );
   }
+}
+
+#[test]
+fn the_write_check_runs_unless_skipped() {
+  let (config, _) = parse_with_env(&authenticated_cli(), &environment(&[])).unwrap();
+  assert!(cycle_options(&config).unwrap().write_check);
+  let (config, _) = parse_with_env(
+    &authenticated_cli(),
+    &environment(&[("SKIP_WRITE_CHECK", "true")]),
+  )
+  .unwrap();
+  assert!(!cycle_options(&config).unwrap().write_check);
+  // The CLI wins over the environment.
+  let mut cli = authenticated_cli();
+  cli.skip_write_check = Some(false);
+  let (config, _) = parse_with_env(&cli, &environment(&[("SKIP_WRITE_CHECK", "true")])).unwrap();
+  assert!(cycle_options(&config).unwrap().write_check);
 }

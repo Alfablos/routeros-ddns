@@ -19,7 +19,7 @@ use routeros_ddns::ddns::{
 };
 use routeros_ddns::provider::{
   self, Change, NewRecord, Provider as ProviderTrait, ProviderError, ReadResult, RecordChange,
-  RecordId, RequestLimit, SettingChange, SettingKind, SettingSpec, SettingValue,
+  RecordId, RequestLimit, SettingChange, SettingKind, SettingSpec, SettingValue, WriteCheck,
 };
 
 const HOME: &str = "home.example.com";
@@ -167,6 +167,8 @@ enum Refusal {
   /// The record was deleted after the read: it disappears and the update
   /// returns `NotFound`.
   Vanished,
+  /// The credentials cannot write: `AccessDenied`. Only the write check uses it.
+  Denied,
 }
 
 /// Controlled provider: returns the configured records for every read, and the
@@ -180,6 +182,7 @@ struct Provider {
   writes: Mutex<Vec<Change>>,
   refusals: Mutex<BTreeMap<&'static str, Refusal>>,
   reads: Mutex<usize>,
+  supports_write_check: Mutex<bool>,
 }
 
 impl Provider {
@@ -194,6 +197,10 @@ impl Provider {
       Refusal::Temporary => ProviderError::Temporary {
         detail: "controlled outage".into(),
         retry_after: None,
+      },
+      Refusal::Denied => ProviderError::AccessDenied {
+        zone: None,
+        detail: "the token cannot write".into(),
       },
       Refusal::Vanished => {
         if let Ok(records) = self.response.lock().as_mut() {
@@ -303,6 +310,28 @@ impl ProviderTrait for Provider {
     unreachable!("deletion is not evaluated yet")
   }
 
+  async fn check_writes(&self, names: &[RecordKey]) -> Result<WriteCheck, ProviderError> {
+    if !*self.supports_write_check.lock() {
+      return Ok(WriteCheck::Unsupported);
+    }
+    let refusals = self.refusals.lock();
+    Ok(WriteCheck::Checked(
+      names
+        .iter()
+        .filter(|key| matches!(refusals.get(key.name()), Some(Refusal::Denied)))
+        .map(|key| {
+          (
+            key.clone(),
+            ProviderError::AccessDenied {
+              zone: None,
+              detail: "the token cannot write".into(),
+            },
+          )
+        })
+        .collect(),
+    ))
+  }
+
   fn request_budget(&self) -> Vec<RequestLimit> {
     self.budget.clone()
   }
@@ -379,6 +408,15 @@ impl Store for SaveFailureStore {
   async fn prune_history(&self, before: u64) -> db::Result<()> {
     self.inner.prune_history(before).await
   }
+
+  async fn check_writes(&self) -> db::Result<()> {
+    if *self.reject.lock() {
+      return Err(db::Error::IncompatibleSchema(
+        "test store rejects writes".into(),
+      ));
+    }
+    self.inner.check_writes().await
+  }
 }
 
 struct Fixture {
@@ -402,6 +440,7 @@ impl Fixture {
         writes: Mutex::new(Vec::new()),
         refusals: Mutex::new(BTreeMap::new()),
         reads: Mutex::new(0),
+        supports_write_check: Mutex::new(false),
       }),
     }
   }
@@ -971,6 +1010,7 @@ async fn unsupported_explicit_false_and_empty_are_rejected_but_policy_is_not_a_c
     writes: Mutex::new(Vec::new()),
     refusals: Mutex::new(BTreeMap::new()),
     reads: Mutex::new(0),
+    supports_write_check: Mutex::new(false),
   });
   for (field, declaration) in [
     (
@@ -2014,6 +2054,7 @@ async fn periodic_reads_over_the_request_budget_fail_startup_and_name_the_minimu
     writes: Mutex::new(Vec::new()),
     refusals: Mutex::new(BTreeMap::new()),
     reads: Mutex::new(0),
+    supports_write_check: Mutex::new(false),
   });
   let names = vec![
     bare("a.example.com", Source::CLI),
@@ -2479,6 +2520,7 @@ async fn startup_checks_the_budget_with_every_declared_name_written() {
     writes: Mutex::new(Vec::new()),
     refusals: Mutex::new(BTreeMap::new()),
     reads: Mutex::new(0),
+    supports_write_check: Mutex::new(false),
   });
   let names: Vec<_> = ["a.example.com", "b.example.com", "c.example.com"]
     .into_iter()
@@ -2525,4 +2567,79 @@ async fn an_address_change_reads_and_writes_the_provider_without_waiting_for_a_p
     Some(&WriteStatus::Applied)
   );
   assert_eq!(fixture.writes().len(), 2);
+}
+
+#[tokio::test]
+async fn a_provider_without_the_write_check_gets_a_warning_in_the_first_cycle_only() {
+  let fixture = Fixture::new().await;
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let warning = "Provider controlled-provider does not support the write check; the first writes show whether writing works";
+  let (first, _) = fixture.cycle(&mut controller).await;
+  assert!(
+    first.warnings().iter().any(|text| text == warning),
+    "{:?}",
+    first.warnings()
+  );
+  assert_eq!(fixture.writes().len(), 1, "the cycle goes on and writes");
+  let (second, _) = fixture.cycle(&mut controller).await;
+  assert!(!second.warnings().iter().any(|text| text == warning));
+  // Turned off, or in a run that applies nothing, there is no check and no warning.
+  for options in [CycleOptions::default(), {
+    let mut options = applying();
+    options.write_check = false;
+    options
+  }] {
+    let fixture = Fixture::new().await;
+    let mut controller = fixture
+      .controller(options, vec![bare(HOME, Source::CLI)])
+      .await
+      .unwrap();
+    let (report, _) = fixture.cycle(&mut controller).await;
+    assert!(!report.warnings().iter().any(|text| text == warning));
+  }
+}
+
+#[tokio::test]
+async fn a_failed_write_check_blocks_its_names_and_a_strict_start_writes_nothing() {
+  for strict in [true, false] {
+    let fixture = Fixture::new().await;
+    *fixture.provider.supports_write_check.lock() = true;
+    fixture.refuse(HOME, Refusal::Denied);
+    let mut options = applying();
+    options.strict = strict;
+    let mut controller = fixture
+      .controller(
+        options,
+        vec![bare(HOME, Source::CLI), bare(OTHER, Source::CLI)],
+      )
+      .await
+      .unwrap();
+    let (report, _) = fixture.cycle(&mut controller).await;
+    assert_eq!(
+      user_errors(&report),
+      format!(
+        "Cannot write {HOME} at provider controlled-provider: access denied: the token cannot write"
+      )
+    );
+    let home = result(&report, HOME);
+    assert_eq!(home.action(), RecordAction::Blocked);
+    assert!(home.reason().unwrap().contains("Cannot write"));
+    if strict {
+      // The pre-flight failed: nothing is written, not even the other name.
+      assert!(fixture.writes().is_empty());
+      assert_eq!(
+        result(&report, OTHER).write_status(),
+        Some(&WriteStatus::Proposed)
+      );
+    } else {
+      assert_eq!(fixture.writes().len(), 1);
+      assert_eq!(
+        result(&report, OTHER).write_status(),
+        Some(&WriteStatus::Applied)
+      );
+    }
+  }
 }
