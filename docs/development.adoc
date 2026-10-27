@@ -113,30 +113,34 @@ This boundary choice follows https://antoniogalanti.atlassian.net/browse/RD-9[RD
 [#database-write-check]
 === Manual check: a database user that cannot write
 
-The startup write check of the database (a committed `UPDATE ddns_schema:current SET version = version`) is tested only against the in-memory engine. Check once against a real SurrealDB server (3.3 or later) that a user with the Viewer role is refused at startup and that an Editor or Owner user is not:
+The startup write check of the database (a committed `UPDATE ddns_schema:current SET version = version`) is tested only against the in-memory engine. Check once against the local SurrealDB 3.3.4 fixture (<<local-surrealdb-fixture>>) that a user with the Viewer role is refused at startup and that an Editor or Owner user is not:
 
-. Start a disposable server: `surreal start --user root --pass root-secret memory`.
-. Create the users of database `ddns` in namespace `ddns`, with `surreal sql --endpoint ws://127.0.0.1:8000 --user root --pass root-secret --ns ddns --db ddns`:
+. Start the fixture and create its users: `docker compose up -d --wait`, then `sh crates/rosddns/tests/assets/setup-surrealdb.sh`. `db_user` is the Owner of database `ddns`.
+. Add an Editor and a Viewer to the same database:
 +
 ----
-DEFINE USER owner ON DATABASE PASSWORD 'owner-secret' ROLES OWNER;
-DEFINE USER editor ON DATABASE PASSWORD 'editor-secret' ROLES EDITOR;
-DEFINE USER viewer ON DATABASE PASSWORD 'viewer-secret' ROLES VIEWER;
+docker compose exec -T surrealdb /surreal sql --endpoint http://127.0.0.1:8000 \
+  --user root --pass password --ns ddns --db ddns <<'SQL'
+DEFINE USER OVERWRITE editor ON DATABASE PASSWORD 'password' ROLES EDITOR;
+DEFINE USER OVERWRITE viewer ON DATABASE PASSWORD 'password' ROLES VIEWER;
+SQL
 ----
-. Initialize the schema once with the owner, then repeat the same command with `editor` and with `viewer`. The provider and router endpoints point to closed local ports, so nothing outside the machine is contacted:
+. Run the normal command once with `db_user` (it also initializes the schema), then the same command with `DATABASE_USER=editor` and with `DATABASE_USER=viewer`. The router and provider endpoints point to closed local ports, so nothing outside the machine is contacted:
 +
 ----
 DATABASE_TYPE=external DATABASE_ENDPOINT=ws://127.0.0.1:8000 \
 DATABASE_NAMESPACE=ddns DATABASE_NAME=ddns DATABASE_AUTH_TYPE=database \
-DATABASE_USER=owner DATABASE_PASSWORD=owner-secret \
+DATABASE_USER=db_user DATABASE_PASSWORD=password \
 ROUTEROS_PASSWORD=unused DNS_PROVIDER_CREDENTIALS='token:example.com:unused' \
 cargo run --package rosddns --bin rosddns -- --loop=false \
   --routeros-endpoint https://127.0.0.1:3 --provider cloudflare \
   --dns-endpoint https://127.0.0.1:2/ --mapping 'wan:home.example.com'
 ----
-. Expected: with `owner` and `editor` the start passes the database check (the cycle then reports the unreachable router and provider); with `viewer` the start is refused with `The database refused a test write, so this run could not save its state: … Check that the database user may write.`
+. Expected: with `db_user` and `editor` the start passes the database check (the cycle then reports the unreachable router and provider); with `viewer` the start is refused with `The database refused a test write, so this run could not save its state: a test write changed nothing: the database user cannot write (for example a user with the VIEWER role). Check that the database user may write.`
 
-Record the date, the SurrealDB version and the three outputs in the issue tracker.
+SurrealDB 3.3.4 returns no error when a user without write permission writes: the statement changes nothing and returns no row. The check therefore requires the updated row back. Result of 2026-10-27 against the 3.3.4 fixture: `db_user` and `editor` passed, `viewer` was refused. Before the check required the row, `viewer` passed and every snapshot save was silently lost.
+
+Record the date and the three outputs in the issue tracker.
 
 === Boundaries still requiring separate evidence
 
@@ -209,6 +213,7 @@ For preview, seed state with the normal command, save the application tables and
 
 To check the executable's output and schedule, run `rosddns <options> preview --loop=false`, then `preview --loop=true` and interrupt after repeated cycles. Normal output must suppress identical reports without stopping reads; `--log-level debug` must show each accepted cycle. Exercise `dry-run` and `diff` too. Inspect the fixture request log for GET-only DNS traffic rather than relying on the report's wording.
 
+[#local-surrealdb-fixture]
 === Local SurrealDB 3.3.4 fixture
 
 The repository's `docker-compose.yml` starts SurrealDB 3.3.4 on `127.0.0.1:8000`, with root credentials `root` / `password`. The development shell deliberately has no `surreal` server: nixpkgs ships 3.0.0, which the application refuses. Automated tests use the embedded engine and need no server. A named volume retains state across container restarts and `docker compose down`. This is a local test service with publicly known passwords, not a production configuration.

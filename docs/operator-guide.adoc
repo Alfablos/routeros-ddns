@@ -564,7 +564,7 @@ IMPORTANT: At every start of the normal command, the application *creates and de
 * *Providers without the check:* the application prints a warning that the provider does not support the write check and goes on.
 * `preview` never runs the check.
 
-The database is checked too: before the first cycle, the normal command commits a write that changes nothing (it rewrites the schema version with its own value). A database user without write permission therefore refuses the start, instead of failing the first save. Problems that appear only later, such as a full disk, are reported when they happen.
+The database is checked too: before the first cycle, the normal command commits a write that changes nothing (it rewrites the schema version with its own value) and requires the updated row back. A database user without write permission therefore refuses the start. This matters because SurrealDB reports no error to such a user: its writes, including every saved state, would silently change nothing. Problems that appear only later, such as a full disk, are reported when they happen.
 
 [#reports]
 == Reading reconciliation reports

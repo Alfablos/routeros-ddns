@@ -273,6 +273,13 @@ pub enum Error {
   /// A SurrealDB connection, sign-in, query or transaction failure.
   #[error("Database error: {0}")]
   Database(#[source] Box<surrealdb::Error>),
+  /// A write changed nothing: the database user has no write permission.
+  /// SurrealDB reports no error in that case, so the application checks the
+  /// result of a test write ([`Store::check_writes`]).
+  #[error(
+    "a test write changed nothing: the database user cannot write (for example a user with the VIEWER role)"
+  )]
+  WriteRefused,
   /// Application state could not be converted to or from stored rows.
   #[error("State serialization error: {0}")]
   Serialization(#[from] serde_json::Error),
@@ -422,6 +429,9 @@ pub trait Store: Send + Sync {
   fn prune_history(&self, before: u64) -> impl Future<Output = Result<()>> + Send;
   /// Prove that this connection can commit a write, with a committed write
   /// that changes nothing (`UPDATE ddns_schema:current SET version = version`).
+  /// SurrealDB does not report an error for a user without write permission:
+  /// the write just changes nothing. So the check requires the updated row back
+  /// and returns [`Error::WriteRefused`] otherwise.
   ///
   /// Call it at startup of a run that writes, before the first cycle, so that
   /// missing write permission refuses the start instead of the first save.
@@ -1155,12 +1165,19 @@ impl Store for SurrealStore {
 
   /// Rewrite the schema marker with its own value and commit.
   async fn check_writes(&self) -> Result<()> {
-    self
+    let mut response = self
       .db
-      .query("UPDATE ddns_schema:current SET version = version;")
+      .query("UPDATE ddns_schema:current SET version = version RETURN AFTER;")
       .await?
       .check()?;
-    Ok(())
+    // A user without write permission gets no error from SurrealDB 3.3: the
+    // statement just changes nothing and returns no row.
+    let rows: Vec<serde_json::Value> = take(&mut response, 0)?;
+    if rows.len() == 1 {
+      Ok(())
+    } else {
+      Err(Error::WriteRefused)
+    }
   }
 }
 
