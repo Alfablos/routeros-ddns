@@ -684,3 +684,126 @@ async fn a_token_that_cannot_write_fails_the_names_of_its_zone() {
     ["POST /client/v4/zones/zone-test/dns_records"]
   );
 }
+
+/// A Cloudflare API that knows the zone `test.example` and answers every other
+/// request with `status` and `body`.
+fn refusing(status: u16, body: Value) -> TestServer {
+  TestServer::http(move |request| {
+    if request.method == "GET" && request.path == "/client/v4/zones" {
+      return (
+        200,
+        json!({"success": true, "errors": [], "messages": [],
+          "result": [{"id": "zone-test", "name": "test.example"}],
+          "result_info": {"page": 1, "total_pages": 1}}),
+      );
+    }
+    (status, body.clone())
+  })
+}
+
+/// The error of creating `a.test.example` against `server`.
+async fn refused_create(server: &TestServer) -> ProviderError {
+  token_client(server)
+    .create(&new_record("a.test.example", &[]))
+    .await
+    .unwrap_err()
+}
+
+fn errors_body(entries: &[(u64, String)]) -> Value {
+  json!({"success": false, "result": null, "errors": entries
+    .iter()
+    .map(|(code, message)| json!({"code": code, "message": message}))
+    .collect::<Vec<_>>()})
+}
+
+#[tokio::test]
+async fn a_refused_request_shows_cloudflares_codes_and_messages() {
+  let server = refusing(
+    400,
+    errors_body(&[
+      (
+        9005,
+        "Content for A record must be a valid IPv4 address.".into(),
+      ),
+      (1004, "DNS Validation Error".into()),
+    ]),
+  );
+  let error = refused_create(&server).await;
+  assert!(
+    matches!(error, ProviderError::InvalidRequest { .. }),
+    "{error:?}"
+  );
+  let text = error.to_string();
+  assert!(
+    text.contains("Cloudflare refused `POST ")
+      && text.contains("/zones/zone-test/dns_records` (400 Bad Request)"),
+    "{text}"
+  );
+  assert!(
+    text.ends_with(
+      ": 9005 Content for A record must be a valid IPv4 address.; 1004 DNS Validation Error"
+    ),
+    "{text}"
+  );
+  assert!(!text.contains(TOKEN), "{text}");
+}
+
+#[tokio::test]
+async fn long_and_many_messages_are_cut() {
+  let long = "x".repeat(400);
+  let server = refusing(400, errors_body(&[(9005, long)]));
+  let text = refused_create(&server).await.to_string();
+  assert!(
+    text.ends_with(&format!(": 9005 {}", "x".repeat(300))),
+    "{text}"
+  );
+
+  let many: Vec<(u64, String)> = (1..=7).map(|code| (code, format!("m{code}"))).collect();
+  let server = refusing(400, errors_body(&many));
+  let text = refused_create(&server).await.to_string();
+  assert!(text.ends_with(": 1 m1; 2 m2; 3 m3; 4 m4; 5 m5"), "{text}");
+}
+
+#[tokio::test]
+async fn a_body_that_is_not_cloudflares_envelope_shows_only_the_status() {
+  use axum::response::IntoResponse;
+  let server = TestServer::http_response(|request| {
+    if request.method == "GET" && request.path == "/client/v4/zones" {
+      return axum::Json(json!({"success": true, "errors": [], "messages": [],
+        "result": [{"id": "zone-test", "name": "test.example"}],
+        "result_info": {"page": 1, "total_pages": 1}}))
+      .into_response();
+    }
+    (
+      axum::http::StatusCode::BAD_REQUEST,
+      "<html>proxy error</html>",
+    )
+      .into_response()
+  });
+  let text = refused_create(&server).await.to_string();
+  assert!(text.ends_with("(400 Bad Request)"), "{text}");
+  assert!(!text.contains("proxy error"), "{text}");
+}
+
+#[tokio::test]
+async fn the_classification_of_refused_requests_is_unchanged() {
+  let body = errors_body(&[(1000, "message".into())]);
+  for (status, expected) in [
+    (400, "InvalidRequest"),
+    (401, "CredentialsRejected"),
+    (403, "AccessDenied"),
+    (503, "Temporary"),
+  ] {
+    let server = refusing(status, body.clone());
+    let error = refused_create(&server).await;
+    let category = match &error {
+      ProviderError::InvalidRequest { .. } => "InvalidRequest",
+      ProviderError::CredentialsRejected { .. } => "CredentialsRejected",
+      ProviderError::AccessDenied { .. } => "AccessDenied",
+      ProviderError::Temporary { .. } => "Temporary",
+      _ => "other",
+    };
+    assert_eq!(category, expected, "{status}: {error}");
+    assert!(error.to_string().contains(": 1000 message"), "{error}");
+  }
+}

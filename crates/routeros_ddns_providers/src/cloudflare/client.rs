@@ -183,7 +183,7 @@ impl CloudFlareClient {
             .send()
             .await
             .map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
-          checked(Method::GET, &url, response)
+          checked(Method::GET, &url, response).await
         })
         .await?;
       let response = response.json::<CFResponse<R>>().await.map_err(|_| {
@@ -408,22 +408,57 @@ impl CloudFlareClient {
 
 /// Turn an unsuccessful status into [`DNSClientError::BadStatusCode`], with any
 /// `Retry-After` value.
-fn checked(method: Method, url: &Url, response: reqwest::Response) -> Result<reqwest::Response> {
+async fn checked(
+  method: Method,
+  url: &Url,
+  response: reqwest::Response,
+) -> Result<reqwest::Response> {
   if response.status().is_success() {
     return Ok(response);
   }
+  let status_code = response.status();
+  let retry_after = retry_after(response.headers());
+  let messages = match response.bytes().await {
+    Ok(body) => error_messages(&body),
+    Err(_) => Vec::new(),
+  };
   Err(DNSClientError::BadStatusCode {
     method,
     url: url.to_string(),
-    status_code: response.status(),
-    retry_after: retry_after(response.headers()),
+    status_code,
+    retry_after,
+    messages,
   })
+}
+
+/// Cloudflare's `errors[].code` and `errors[].message` from an error body: at
+/// most 5 pairs, each message cut at 300 characters. A body that is not
+/// Cloudflare's JSON envelope gives none; no other part of it is kept.
+fn error_messages(body: &[u8]) -> Vec<(u64, String)> {
+  let Ok(body) = serde_json::from_slice::<Value>(body) else {
+    return Vec::new();
+  };
+  let Some(errors) = body.get("errors").and_then(Value::as_array) else {
+    return Vec::new();
+  };
+  errors
+    .iter()
+    .filter_map(|error| {
+      let code = error.get("code")?.as_u64()?;
+      let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+      Some((code, message.chars().take(300).collect()))
+    })
+    .take(5)
+    .collect()
 }
 
 /// Classify a Cloudflare failure by who can fix it (see [`ProviderError`]).
 ///
+/// The category comes from the status code only, never from the message text.
 /// The detail never contains a credential: request URLs carry zone IDs and names,
-/// credentials travel only in sensitive headers, and response bodies are not quoted.
+/// credentials travel only in sensitive headers, and of a response body only
+/// Cloudflare's own `errors[].code` and `errors[].message` are quoted, as
+/// received (see [`DNSClientError::BadStatusCode`]).
 pub(super) fn classify(error: DNSClientError, zone: Option<&str>) -> ProviderError {
   let detail = error.to_string();
   match &error {
@@ -645,7 +680,7 @@ impl CloudFlareClient {
           .send()
           .await
           .map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
-        checked(method.clone(), &url, response)
+        checked(method.clone(), &url, response).await
       })
       .await?;
     let response = response

@@ -21,6 +21,7 @@ fn status(code: StatusCode, retry_after: Option<u64>) -> DNSClientError {
     url: "https://api.cloudflare.test/zones".into(),
     status_code: code,
     retry_after: retry_after.map(Duration::from_secs),
+    messages: Vec::new(),
   }
 }
 

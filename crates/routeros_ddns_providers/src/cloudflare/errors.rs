@@ -72,8 +72,16 @@ pub enum DNSClientError {
     /// Cloudflare's error messages.
     errors: Vec<String>,
   },
-  /// Cloudflare answered with a non-success HTTP status.
-  #[error("Got bad status code ({status_code}) from `{method} {url}`")]
+  /// Cloudflare answered with a non-success HTTP status, followed by the
+  /// `code message` pairs Cloudflare sent, for example
+  /// `` Cloudflare refused `POST <url>` (400 Bad Request): 1004 <message> ``.
+  ///
+  /// The pairs are Cloudflare's own text from the `errors` array of the
+  /// response, shown as received: at most 5, each message cut at 300
+  /// characters. Nothing else from the body is kept. Credentials travel only in
+  /// request headers, which are never quoted, so the messages cannot contain
+  /// them.
+  #[error("Cloudflare refused `{method} {url}` ({status_code}){}", messages_text(.messages))]
   BadStatusCode {
     /// The HTTP method.
     method: reqwest::Method,
@@ -83,6 +91,9 @@ pub enum DNSClientError {
     status_code: StatusCode,
     /// Seconds from a `Retry-After` header, when the response had one.
     retry_after: Option<std::time::Duration>,
+    /// Cloudflare's `errors[].code` and `errors[].message`, when the body is
+    /// its JSON envelope; empty otherwise.
+    messages: Vec<(u64, String)>,
   },
 }
 
@@ -109,4 +120,17 @@ pub enum AuthError {
     /// What is wrong, without the secret.
     message: String,
   },
+}
+
+/// `: code message; code message` for the messages of a refused request, or
+/// nothing when Cloudflare sent none.
+fn messages_text(messages: &[(u64, String)]) -> String {
+  if messages.is_empty() {
+    return String::new();
+  }
+  let pairs: Vec<String> = messages
+    .iter()
+    .map(|(code, message)| format!("{code} {message}"))
+    .collect();
+  format!(": {}", pairs.join("; "))
 }
