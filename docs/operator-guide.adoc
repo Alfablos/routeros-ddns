@@ -479,6 +479,26 @@ When a change fails, the application does not retry it in the same cycle. The re
 
 Writes count against the provider's request limits. Each cycle that writes checks its reads together with its writes against the limits before it sends anything; when they do not fit, the cycle is refused (<<provider-request-limits>>).
 
+[#external-changes]
+=== Records changed outside the application
+
+When a record this application manages differs, at a provider read, from what the application last stored for it, someone else changed it. The application still writes the declared values, and prints on stderr, in every cycle that finds it and whatever the log level:
+
+----
+WARNING: home.example.com was changed outside this application since the last provider read (address "192.0.2.1" -> "192.0.2.9"). Is another application or person also managing this record? This application will set it back to the declared values.
+----
+
+The parenthesis lists every field that differs. When the record already has the declared values (for example only an undeclared TTL changed), the last sentence is left out, because nothing is written. The same text, without `WARNING:`, is one of the report's warnings.
+
+The comparison is exact, field by field, between the last stored observation and the current read:
+
+* *id*: the provider's record identifier, as text. A record deleted and created again by someone else has a new identifier, so it differs.
+* *address*: compared as an IP address, so two spellings of the same address are equal.
+* *ttl*: the number; a TTL present in one observation and absent in the other differs.
+* *settings*: only the settings the provider declares (Cloudflare: `proxied` and `comment`), compared by value; a setting present in one observation and absent in the other differs. Other attributes are ignored.
+
+The stored observation is the previous read or the record the provider returned after the application's own write, so the application's own changes never trigger the warning. Nothing is compared in the first cycle, for a record adopted in this cycle, or when the stored observation comes from a failed read. A managed record that someone deleted is not reported this way: the next read finds no record and the application creates it again.
+
 [#write-check]
 === Write check at startup
 

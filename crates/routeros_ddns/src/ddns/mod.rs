@@ -382,6 +382,7 @@ pub struct CycleReport {
   errors: Vec<UserError>,
   strict: bool,
   applying: bool,
+  external_changes: Vec<String>,
 }
 
 /// A problem the user can fix: an invalid declaration, a name the credentials do
@@ -430,6 +431,14 @@ impl CycleReport {
   /// router read or a merged overlap.
   pub fn warnings(&self) -> &[String] {
     &self.warnings
+  }
+
+  /// Managed records changed at the provider since the last provider read, one
+  /// `WARNING: ...` line per record (see [`external_change`]). They are also in
+  /// [`Self::warnings`]; unlike those, a caller should print them in every cycle
+  /// that finds them, because the change repeats while two writers disagree.
+  pub fn external_changes(&self) -> &[String] {
+    &self.external_changes
   }
 
   /// Select output by semantic state, without changing reconciliation classifications.
@@ -1066,6 +1075,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       || desired != self.state.desired;
     let mut observations = self.state.provider.clone();
     observations.retain(|key, _| keys.contains(key));
+    // Keys read successfully in this cycle, for the external-change check.
+    let mut fresh: BTreeSet<RecordKey> = BTreeSet::new();
     if refresh_provider {
       // One read for every key: the provider decides how failures are scoped,
       // and a failed name keeps its previous value as stale evidence.
@@ -1124,6 +1135,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
             error.clone(),
           ),
           None => {
+            fresh.insert(key.clone());
             let mut records: Vec<_> = found
               .iter()
               .filter(|record| record.key == *key)
@@ -1180,6 +1192,13 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         self.provider.as_ref(),
       ));
     }
+    let external_changes = self.external_changes(&records, &fresh);
+    // The report prints warnings with its own "Warning:" prefix.
+    warnings.extend(
+      external_changes
+        .iter()
+        .map(|change| change.trim_start_matches("WARNING: ").to_string()),
+    );
     // Strict mode: the first cycle is the pre-flight check. When it finds a
     // problem the user must fix, it writes nothing, and the caller refuses to start.
     let preflight_failed = self.options.strict
@@ -1220,7 +1239,65 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       errors,
       strict: self.options.strict,
       applying,
+      external_changes,
     })
+  }
+
+  /// The warnings for managed records that changed at the provider since the
+  /// last stored observation, one per record, in key order.
+  ///
+  /// A record is compared only when it was managed before this cycle, was read
+  /// successfully in this cycle (`fresh`), and has a stored successful
+  /// observation of exactly one record. The first cycle compares nothing. The
+  /// application's own write is stored as the observation, so it never warns.
+  fn external_changes(&self, records: &[RecordReport], fresh: &BTreeSet<RecordKey>) -> Vec<String> {
+    if !self.initialized {
+      return Vec::new();
+    }
+    let declared: BTreeSet<&str> = self
+      .provider
+      .settings()
+      .iter()
+      .map(|spec| spec.key)
+      .collect();
+    let mut changes = Vec::new();
+    for record in records {
+      if !fresh.contains(&record.key) || !self.state.managed.contains_key(&record.key) {
+        continue;
+      }
+      let previous = self
+        .state
+        .provider
+        .get(&record.key)
+        .filter(|observation| observation.error.is_none())
+        .and_then(|observation| observation.value.as_deref());
+      let (Some([previous]), Some([current])) = (previous, record.observed.value.as_deref()) else {
+        continue;
+      };
+      let differences = external_change(previous, current, &declared);
+      if differences.is_empty() {
+        continue;
+      }
+      let fields: Vec<String> = differences
+        .iter()
+        .map(|difference| {
+          format!(
+            "{} {} -> {}",
+            difference.field, difference.observed, difference.requested
+          )
+        })
+        .collect();
+      let mut message = format!(
+        "WARNING: {} was changed outside this application since the last provider read ({}). Is another application or person also managing this record?",
+        record.key.name,
+        fields.join(", ")
+      );
+      if record.change.is_some() {
+        message.push_str(" This application will set it back to the declared values.");
+      }
+      changes.push(message);
+    }
+    changes
   }
 
   /// Adopt the record of each declared name that has exactly one provider
@@ -1375,6 +1452,66 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     }
     Ok(())
   }
+}
+
+/// The fields of a managed record that differ between its last stored
+/// observation (`previous`) and the current read (`current`).
+///
+/// Compared fields and normalization:
+/// - `provider_id`: exact text, so a record deleted and created again differs;
+/// - `address`: parsed as an IP address, so `192.0.2.1` and another textual
+///   form of the same address are equal;
+/// - `ttl`: the number; absent and present differ;
+/// - `settings`: only the keys in `declared` (the provider's settings), with
+///   [`SettingValue`] equality; a key present in one observation and missing in
+///   the other differs. Other keys are ignored.
+///
+/// In each [`FieldDifference`], `observed` is the previous value and
+/// `requested` the current one.
+pub fn external_change(
+  previous: &ProviderRecord,
+  current: &ProviderRecord,
+  declared: &BTreeSet<&str>,
+) -> Vec<FieldDifference> {
+  let text = |value: &str| FieldValue::Text(value.to_string());
+  let mut differences = Vec::new();
+  if previous.provider_id != current.provider_id {
+    differences.push(FieldDifference {
+      field: "id".into(),
+      observed: text(&previous.provider_id),
+      requested: text(&current.provider_id),
+    });
+  }
+  let address = |value: &str| value.parse::<std::net::IpAddr>().ok();
+  if address(&previous.address) != address(&current.address)
+    || (address(&previous.address).is_none() && previous.address != current.address)
+  {
+    differences.push(FieldDifference {
+      field: "address".into(),
+      observed: text(&previous.address),
+      requested: text(&current.address),
+    });
+  }
+  if previous.ttl != current.ttl {
+    let ttl = |value: Option<u32>| value.map_or(FieldValue::Absent, FieldValue::Number);
+    differences.push(FieldDifference {
+      field: "ttl".into(),
+      observed: ttl(previous.ttl),
+      requested: ttl(current.ttl),
+    });
+  }
+  for key in declared {
+    let (before, after) = (previous.settings.get(*key), current.settings.get(*key));
+    if before != after {
+      let value = |value: Option<&SettingValue>| value.map_or(FieldValue::Absent, FieldValue::from);
+      differences.push(FieldDifference {
+        field: (*key).to_string(),
+        observed: value(before),
+        requested: value(after),
+      });
+    }
+  }
+  differences
 }
 
 /// The writes of the costliest cycle, for [`check_request_budget`]: a create

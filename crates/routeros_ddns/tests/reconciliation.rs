@@ -2643,3 +2643,207 @@ async fn a_failed_write_check_blocks_its_names_and_a_strict_start_writes_nothing
     }
   }
 }
+
+#[test]
+fn external_change_compares_id_address_ttl_and_declared_settings() {
+  use routeros_ddns::ddns::external_change;
+  use routeros_ddns::ddns::state::ProviderRecord;
+  use std::collections::BTreeSet;
+  let declared: BTreeSet<&str> = ["proxied", "comment"].into();
+  let record = |id: &str, address: &str, ttl: Option<u32>, settings: &[(&str, SettingValue)]| {
+    ProviderRecord::new(RecordKey::new(HOME, 4), id, address).with_settings(
+      ttl,
+      settings
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect(),
+    )
+  };
+  let base = record(
+    "r1",
+    ADDRESS,
+    Some(300),
+    &[("proxied", SettingValue::Bool(false))],
+  );
+  let fields = |current: &ProviderRecord| -> Vec<String> {
+    external_change(&base, current, &declared)
+      .iter()
+      .map(|difference| difference.field().to_string())
+      .collect()
+  };
+  assert!(fields(&base).is_empty());
+  assert_eq!(
+    fields(&record(
+      "r2",
+      ADDRESS,
+      Some(300),
+      &[("proxied", SettingValue::Bool(false))]
+    )),
+    ["id"]
+  );
+  assert_eq!(
+    fields(&record(
+      "r1",
+      OLD_ADDRESS,
+      Some(300),
+      &[("proxied", SettingValue::Bool(false))]
+    )),
+    ["address"]
+  );
+  assert_eq!(
+    fields(&record(
+      "r1",
+      ADDRESS,
+      None,
+      &[("proxied", SettingValue::Bool(false))]
+    )),
+    ["ttl"]
+  );
+  assert_eq!(
+    fields(&record(
+      "r1",
+      ADDRESS,
+      Some(300),
+      &[("proxied", SettingValue::Bool(true))]
+    )),
+    ["proxied"]
+  );
+  // A declared key that appears or disappears differs.
+  assert_eq!(
+    fields(&record(
+      "r1",
+      ADDRESS,
+      Some(300),
+      &[
+        ("proxied", SettingValue::Bool(false)),
+        ("comment", SettingValue::Text("x".into()))
+      ]
+    )),
+    ["comment"]
+  );
+  assert_eq!(fields(&record("r1", ADDRESS, Some(300), &[])), ["proxied"]);
+  // Another textual form of the same address is equal; undeclared keys are ignored.
+  let ipv6 = record("r1", "2001:db8::1", None, &[]);
+  let same = record(
+    "r1",
+    "2001:0db8:0:0:0:0:0:1",
+    None,
+    &[("tags", SettingValue::Text("a".into()))],
+  );
+  assert!(external_change(&ipv6, &same, &declared).is_empty());
+}
+
+#[tokio::test]
+async fn a_managed_record_changed_by_someone_else_is_reported_and_set_back() {
+  let fixture = Fixture::new().await;
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (created, _) = fixture.cycle(&mut controller).await;
+  assert!(created.external_changes().is_empty());
+  // Someone changes the address of the record the application created.
+  fixture.records(vec![DNSRecord::new(
+    HOME,
+    OLD_ADDRESS,
+    Some(1),
+    Some(false),
+    None,
+  )]);
+  let (changed, _) = fixture.cycle(&mut controller).await;
+  let expected = format!(
+    "WARNING: {HOME} was changed outside this application since the last provider read (address \"{ADDRESS}\" -> \"{OLD_ADDRESS}\"). Is another application or person also managing this record? This application will set it back to the declared values."
+  );
+  assert_eq!(changed.external_changes(), std::slice::from_ref(&expected));
+  assert!(
+    changed
+      .warnings()
+      .contains(&expected.trim_start_matches("WARNING: ").to_string())
+  );
+  assert_eq!(
+    result(&changed, HOME).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  // The application's own write is the stored observation: no warning next.
+  let (after, _) = fixture.cycle(&mut controller).await;
+  assert!(after.external_changes().is_empty());
+  // The other writer changes it again: warned again.
+  fixture.records(vec![DNSRecord::new(
+    HOME,
+    OLD_ADDRESS,
+    Some(1),
+    Some(false),
+    None,
+  )]);
+  let (again, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(again.external_changes(), [expected]);
+}
+
+#[tokio::test]
+async fn an_external_change_that_already_matches_is_reported_without_a_write() {
+  let fixture = Fixture::new().await;
+  let mut controller = fixture
+    .controller(
+      applying(),
+      vec![declaration(
+        HOME,
+        "wan",
+        Source::CLI,
+        None,
+        None,
+        None,
+        None,
+      )],
+    )
+    .await
+    .unwrap();
+  fixture.cycle(&mut controller).await;
+  // Someone changes an undeclared value (the TTL): nothing to set back.
+  fixture.records(vec![DNSRecord::new(
+    HOME,
+    ADDRESS,
+    Some(120),
+    Some(false),
+    None,
+  )]);
+  let (report, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(
+    report.external_changes(),
+    [format!(
+      "WARNING: {HOME} was changed outside this application since the last provider read (ttl 1 -> 120). Is another application or person also managing this record?"
+    )]
+  );
+  assert_eq!(result(&report, HOME).action(), RecordAction::Unchanged);
+  assert_eq!(fixture.writes().len(), 1);
+}
+
+#[tokio::test]
+async fn no_external_change_is_reported_in_the_first_cycle_or_after_a_failed_read() {
+  let fixture = Fixture::new().await;
+  // An existing record adopted in the first cycle is not an external change.
+  fixture.records(vec![DNSRecord::new(
+    HOME,
+    OLD_ADDRESS,
+    Some(1),
+    Some(false),
+    None,
+  )]);
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (first, _) = fixture.cycle(&mut controller).await;
+  assert!(first.external_changes().is_empty());
+  // A failed read leaves a stale observation: the next read is not compared.
+  *fixture.provider.response.lock() = Err("controlled outage");
+  controller.sync().await.unwrap();
+  fixture.records(vec![DNSRecord::new(
+    HOME,
+    "192.0.2.77",
+    Some(1),
+    Some(false),
+    None,
+  )]);
+  let report = controller.sync().await.unwrap();
+  assert!(report.external_changes().is_empty());
+}

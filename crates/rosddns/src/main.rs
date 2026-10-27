@@ -190,6 +190,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let refresh_provider = provider_reads.due(now);
     match controller.poll(refresh_provider).await {
       Ok(report) => {
+        // Printed in every cycle that finds one, whatever the log level: two
+        // writers on one record must not go unnoticed.
+        for change in report.external_changes() {
+          eprintln!("{change}");
+        }
         let output = report.render(previous.as_ref(), debug);
         if !output.is_empty() {
           let mut stdout = std::io::stdout().lock();
