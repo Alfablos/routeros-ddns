@@ -9,16 +9,17 @@ use std::sync::Arc;
 use routeros_ddns::db::{self, DatabaseOptions, Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{
-  CurrentState, Declaration, DesiredRecord, HistoryEntry, ProviderMetadata, RecordKey,
-  RouterSnapshot,
+  CurrentState, Declaration, DesiredRecord, HistoryEntry, ManagedRecord, Origin, ProviderMetadata,
+  RecordKey, RouterSnapshot,
 };
 use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, DDNSControllerError, FieldValue, OverlapPolicy,
   RecordAction, RecordReport, RouterReadError, RouterReader, Subdomain, SubdomainConfig,
+  WriteStatus,
 };
 use routeros_ddns::provider::{
   self, Change, NewRecord, Provider as ProviderTrait, ProviderError, ReadResult, RecordChange,
-  RecordId, RequestLimit, SettingKind, SettingSpec, SettingValue,
+  RecordId, RequestLimit, SettingChange, SettingKind, SettingSpec, SettingValue,
 };
 
 const HOME: &str = "home.example.com";
@@ -156,12 +157,53 @@ impl DNSRecord {
   }
 }
 
+/// How the controlled provider refuses a write to one name.
+#[derive(Clone, Copy)]
+enum Refusal {
+  /// A value the user declared is not acceptable.
+  InvalidSetting,
+  /// A failure expected to pass by itself.
+  Temporary,
+  /// The record was deleted after the read: it disappears and the update
+  /// returns `NotFound`.
+  Vanished,
+}
+
 /// Controlled provider: returns the configured records for every read, and the
-/// controller keeps only the records of the requested keys.
+/// controller keeps only the records of the requested keys. Writes change those
+/// records (the record id is its name) and are logged; `refusals` makes the
+/// writes to a name fail.
 struct Provider {
   response: Mutex<Result<Vec<DNSRecord>, &'static str>>,
   fields: &'static [&'static str],
   budget: Vec<RequestLimit>,
+  writes: Mutex<Vec<Change>>,
+  refusals: Mutex<BTreeMap<&'static str, Refusal>>,
+}
+
+impl Provider {
+  /// The error for a refused write to `name`, after its side effect.
+  fn refusal(&self, name: &str) -> Option<ProviderError> {
+    let refusal = *self.refusals.lock().get(name)?;
+    Some(match refusal {
+      Refusal::InvalidSetting => ProviderError::InvalidSetting {
+        key: "comment".into(),
+        detail: "the provider refuses this comment".into(),
+      },
+      Refusal::Temporary => ProviderError::Temporary {
+        detail: "controlled outage".into(),
+        retry_after: None,
+      },
+      Refusal::Vanished => {
+        if let Ok(records) = self.response.lock().as_mut() {
+          records.retain(|record| record.name != name);
+        }
+        ProviderError::NotFound {
+          id: RecordId::new(name),
+        }
+      }
+    })
+  }
 }
 
 const ALL_SETTINGS: &[SettingSpec] = &[
@@ -192,20 +234,71 @@ impl ProviderTrait for Provider {
     }
   }
 
-  async fn create(&self, _record: &NewRecord) -> Result<provider::ProviderRecord, ProviderError> {
-    unreachable!("the read-only controller never writes")
+  async fn create(&self, record: &NewRecord) -> Result<provider::ProviderRecord, ProviderError> {
+    self.writes.lock().push(Change::Create(record.clone()));
+    if let Some(error) = self.refusal(record.key.name()) {
+      return Err(error);
+    }
+    let created = DNSRecord {
+      name: record.key.name().into(),
+      address: record.address.to_string(),
+      ttl: record.ttl,
+      proxied: match record.settings.get("proxied") {
+        Some(SettingValue::Bool(value)) => Some(*value),
+        _ => None,
+      },
+      comment: match record.settings.get("comment") {
+        Some(SettingValue::Text(value)) => Some(value.clone()),
+        _ => None,
+      },
+    };
+    let mut response = self.response.lock();
+    response.as_mut().unwrap().push(created.clone());
+    Ok(created.to_provider_record())
   }
 
   async fn update(
     &self,
-    _id: &RecordId,
-    _change: &RecordChange,
+    id: &RecordId,
+    change: &RecordChange,
   ) -> Result<provider::ProviderRecord, ProviderError> {
-    unreachable!("the read-only controller never writes")
+    self
+      .writes
+      .lock()
+      .push(Change::Update(id.clone(), change.clone()));
+    if let Some(error) = self.refusal(id.as_str()) {
+      return Err(error);
+    }
+    let mut response = self.response.lock();
+    let Some(record) = response
+      .as_mut()
+      .unwrap()
+      .iter_mut()
+      .find(|record| record.name == id.as_str())
+    else {
+      return Err(ProviderError::NotFound { id: id.clone() });
+    };
+    if let Some(address) = change.address {
+      record.address = address.to_string();
+    }
+    if let Some(ttl) = change.ttl {
+      record.ttl = Some(ttl);
+    }
+    for (key, setting) in &change.settings {
+      match (key.as_str(), setting) {
+        ("proxied", SettingChange::Set(SettingValue::Bool(value))) => record.proxied = Some(*value),
+        ("comment", SettingChange::Set(SettingValue::Text(value))) => {
+          record.comment = Some(value.clone())
+        }
+        ("comment", SettingChange::Remove) => record.comment = None,
+        other => panic!("unexpected setting change {other:?}"),
+      }
+    }
+    Ok(record.to_provider_record())
   }
 
   async fn delete(&self, _id: &RecordId) -> Result<(), ProviderError> {
-    unreachable!("the read-only controller never writes")
+    unreachable!("deletion is not evaluated yet")
   }
 
   fn request_budget(&self) -> Vec<RequestLimit> {
@@ -304,8 +397,27 @@ impl Fixture {
         response: Mutex::new(Ok(Vec::new())),
         fields: &["ttl", "proxied", "comment"],
         budget: Vec::new(),
+        writes: Mutex::new(Vec::new()),
+        refusals: Mutex::new(BTreeMap::new()),
       }),
     }
+  }
+
+  /// Every write the provider received, in order.
+  fn writes(&self) -> Vec<Change> {
+    self.provider.writes.lock().clone()
+  }
+
+  fn refuse(&self, name: &'static str, refusal: Refusal) {
+    self.provider.refusals.lock().insert(name, refusal);
+  }
+
+  fn accept(&self, name: &'static str) {
+    self.provider.refusals.lock().remove(name);
+  }
+
+  fn address(&self, address: &str) {
+    *self.router.addresses.lock() = Reply::Value(snapshot(&[("wan", address)], &[]));
   }
 
   async fn controller(
@@ -345,7 +457,15 @@ impl Fixture {
           .iter()
           .find(|desired| desired.key() == record.key())
       );
-      if let Some(observed) = state.provider().get(record.key()) {
+      // A write replaces the stored observation; the report keeps the evidence
+      // read before it.
+      let written = matches!(
+        record.write_status(),
+        Some(WriteStatus::Applied | WriteStatus::Failed(_))
+      );
+      if let Some(observed) = state.provider().get(record.key())
+        && !written
+      {
         assert_eq!(record.observed(), observed);
       }
     }
@@ -845,6 +965,8 @@ async fn unsupported_explicit_false_and_empty_are_rejected_but_policy_is_not_a_c
     response: Mutex::new(Ok(Vec::new())),
     fields: &["ttl"],
     budget: Vec::new(),
+    writes: Mutex::new(Vec::new()),
+    refusals: Mutex::new(BTreeMap::new()),
   });
   for (field, declaration) in [
     (
@@ -1885,6 +2007,8 @@ async fn periodic_reads_over_the_request_budget_fail_startup_and_name_the_minimu
       requests: NonZeroU32::new(10).unwrap(),
       per: Duration::from_secs(60),
     }],
+    writes: Mutex::new(Vec::new()),
+    refusals: Mutex::new(BTreeMap::new()),
   });
   let names = vec![
     bare("a.example.com", Source::CLI),
@@ -1925,4 +2049,450 @@ async fn periodic_reads_over_the_request_budget_fail_startup_and_name_the_minimu
     panic!("a cycle over the budget was accepted");
   };
   assert!(error.contains("at most once every 24s"), "{error}");
+}
+
+/// Options of the normal `rosddns` run: changes are applied.
+fn applying() -> CycleOptions {
+  let mut options = CycleOptions::default();
+  options.apply_changes = true;
+  options
+}
+
+#[tokio::test]
+async fn a_new_declaration_is_created_once_stored_and_owned() {
+  let fixture = Fixture::new().await;
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (first, state) = fixture.cycle(&mut controller).await;
+  let home = result(&first, HOME);
+  assert_eq!(home.action(), RecordAction::Create);
+  assert_eq!(home.write_status(), Some(&WriteStatus::Applied));
+  assert_eq!(fixture.writes().len(), 1);
+  let key = RecordKey::new(HOME, 4);
+  let managed = &state.managed()[&key];
+  assert_eq!(managed.provider_id(), HOME);
+  assert_eq!(managed.origin(), Origin::Created);
+  // The stored observation is the record the provider returned.
+  let observed = state.provider()[&key].value().unwrap();
+  assert_eq!(observed.len(), 1);
+  assert_eq!(observed[0].provider_id(), HOME);
+  assert_eq!(observed[0].address(), ADDRESS);
+  let output = first.render(None, false);
+  assert!(
+    output.contains("creates and updates are applied"),
+    "{output}"
+  );
+  assert!(
+    output.contains(&format!("{HOME} IPv4: created\n")),
+    "{output}"
+  );
+  assert!(
+    output.contains(&format!("  Applied change: create: address {ADDRESS}")),
+    "{output}"
+  );
+
+  let (second, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&second, HOME).action(), RecordAction::Unchanged);
+  assert_eq!(result(&second, HOME).write_status(), None);
+  assert_eq!(
+    fixture.writes().len(),
+    1,
+    "an unchanged record is not written"
+  );
+}
+
+#[tokio::test]
+async fn an_address_change_updates_only_the_address() {
+  let fixture = Fixture::new().await;
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (_, created) = fixture.cycle(&mut controller).await;
+  fixture.address(OLD_ADDRESS);
+  let (report, state) = fixture.cycle(&mut controller).await;
+  let home = result(&report, HOME);
+  assert_eq!(home.action(), RecordAction::Update);
+  assert_eq!(home.write_status(), Some(&WriteStatus::Applied));
+  assert_eq!(
+    fixture.writes()[1],
+    Change::Update(
+      RecordId::new(HOME),
+      RecordChange {
+        address: Some(OLD_ADDRESS.parse().unwrap()),
+        ..RecordChange::default()
+      }
+    )
+  );
+  let key = RecordKey::new(HOME, 4);
+  assert_eq!(
+    state.provider()[&key].value().unwrap()[0].address(),
+    OLD_ADDRESS
+  );
+  // An update keeps the ownership the create stored.
+  assert_eq!(state.managed(), created.managed());
+  assert!(
+    report
+      .render(None, false)
+      .contains(&format!("{HOME} IPv4: updated\n"))
+  );
+}
+
+#[tokio::test]
+async fn an_update_of_a_vanished_record_ends_ownership_and_the_next_cycle_creates_it() {
+  let fixture = Fixture::new().await;
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  fixture.cycle(&mut controller).await;
+  // The record is deleted between the read and the update.
+  fixture.refuse(HOME, Refusal::Vanished);
+  fixture.address(OLD_ADDRESS);
+  let (failed, state) = fixture.cycle(&mut controller).await;
+  let home = result(&failed, HOME);
+  assert_eq!(home.action(), RecordAction::Update);
+  assert!(
+    matches!(home.write_status(), Some(WriteStatus::Failed(error)) if error.contains("not found")),
+    "{:?}",
+    home.write_status()
+  );
+  let key = RecordKey::new(HOME, 4);
+  assert!(!state.managed().contains_key(&key));
+  assert!(failed.errors().is_empty());
+  assert!(
+    failed
+      .warnings()
+      .iter()
+      .any(|warning| warning.contains("no longer exists")),
+    "{:?}",
+    failed.warnings()
+  );
+
+  fixture.accept(HOME);
+  let (recreated, state) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&recreated, HOME).action(), RecordAction::Create);
+  assert_eq!(
+    result(&recreated, HOME).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  assert_eq!(state.managed()[&key].origin(), Origin::Created);
+}
+
+#[tokio::test]
+async fn a_refused_write_is_a_user_error_every_cycle_and_the_other_records_go_on() {
+  let fixture = Fixture::new().await;
+  let mut options = applying();
+  options.strict = true;
+  let mut controller = fixture
+    .controller(
+      options,
+      vec![bare(HOME, Source::CLI), bare(OTHER, Source::CLI)],
+    )
+    .await
+    .unwrap();
+  fixture.refuse(HOME, Refusal::InvalidSetting);
+  let (first, _) = fixture.cycle(&mut controller).await;
+  assert!(matches!(
+    result(&first, HOME).write_status(),
+    Some(WriteStatus::Failed(_))
+  ));
+  assert_eq!(
+    result(&first, OTHER).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  let expected = format!(
+    "Cannot create {HOME} at provider controlled-provider: invalid setting comment: the provider refuses this comment"
+  );
+  assert_eq!(user_errors(&first), expected);
+  assert_eq!(first.errors()[0].key(), Some(&RecordKey::new(HOME, 4)));
+  let output = first.render(None, false);
+  assert!(
+    output.contains(&format!("{HOME} IPv4: create failed\n")),
+    "{output}"
+  );
+  assert!(
+    output.contains("In strict mode, this error will prevent the next start."),
+    "{output}"
+  );
+
+  // The next cycle reads the name again, tries again and prints the failure again.
+  let (second, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(fixture.writes().len(), 3, "HOME twice, OTHER once");
+  assert_eq!(user_errors(&second), expected);
+  let output = second.render(Some(&first), false);
+  assert!(
+    output.contains(&format!("{HOME} IPv4: create failed\n")),
+    "{output}"
+  );
+  assert!(output.contains("  Failed change: create: "), "{output}");
+}
+
+#[tokio::test]
+async fn a_temporary_write_failure_is_a_warning_and_waits_for_a_fresh_read() {
+  let fixture = Fixture::new().await;
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  fixture.refuse(HOME, Refusal::Temporary);
+  let (failed, _) = fixture.cycle(&mut controller).await;
+  assert!(failed.errors().is_empty());
+  assert!(
+    failed.warnings().contains(&format!(
+      "Cannot create {HOME} at provider controlled-provider: temporary failure: controlled outage"
+    )),
+    "{:?}",
+    failed.warnings()
+  );
+
+  // Without a provider read the record is blocked, not written again.
+  let cached = controller.poll(false).await.unwrap();
+  let home = result(&cached, HOME);
+  assert_eq!(home.action(), RecordAction::Blocked);
+  assert!(
+    home.reason().unwrap().contains("the last create failed"),
+    "{:?}",
+    home.reason()
+  );
+  assert_eq!(fixture.writes().len(), 1);
+
+  fixture.accept(HOME);
+  let (recovered, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(
+    result(&recovered, HOME).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  assert_eq!(fixture.writes().len(), 2);
+}
+
+#[tokio::test]
+async fn without_apply_changes_nothing_is_written() {
+  let fixture = Fixture::new().await;
+  fixture.records(vec![DNSRecord::new(OTHER, OLD_ADDRESS, None, None, None)]);
+  let mut controller = fixture
+    .controller(
+      CycleOptions::default(),
+      vec![bare(HOME, Source::CLI), bare(OTHER, Source::CLI)],
+    )
+    .await
+    .unwrap();
+  let (report, state) = fixture.cycle(&mut controller).await;
+  for (name, action) in [(HOME, RecordAction::Create), (OTHER, RecordAction::Update)] {
+    assert_eq!(result(&report, name).action(), action);
+    assert_eq!(
+      result(&report, name).write_status(),
+      Some(&WriteStatus::Proposed)
+    );
+  }
+  assert!(fixture.writes().is_empty());
+  assert!(state.managed().is_empty());
+  assert!(report.render(None, false).starts_with("Read-only"));
+}
+
+#[tokio::test]
+async fn a_single_existing_record_is_adopted_and_updated_in_the_same_cycle() {
+  let fixture = Fixture::new().await;
+  fixture.records(vec![DNSRecord::new(HOME, OLD_ADDRESS, None, None, None)]);
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (report, state) = fixture.cycle(&mut controller).await;
+  let home = result(&report, HOME);
+  assert_eq!(home.adopted(), Some(HOME));
+  assert_eq!(home.action(), RecordAction::Update);
+  assert_eq!(home.write_status(), Some(&WriteStatus::Applied));
+  let managed = &state.managed()[&RecordKey::new(HOME, 4)];
+  assert_eq!(managed.provider_id(), HOME);
+  assert_eq!(managed.origin(), Origin::Adopted);
+  assert_eq!(fixture.writes().len(), 1);
+  let output = report.render(None, false);
+  assert!(
+    output.contains(&format!(
+      "  Adopted existing record {HOME} for {HOME} (created outside this application)\n"
+    )),
+    "{output}"
+  );
+
+  // Adoption happens once; afterwards the record is simply managed.
+  let (next, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&next, HOME).adopted(), None);
+  assert_eq!(result(&next, HOME).action(), RecordAction::Unchanged);
+}
+
+#[tokio::test]
+async fn a_matching_existing_record_is_adopted_without_a_write() {
+  let fixture = Fixture::new().await;
+  fixture.records(vec![DNSRecord::new(HOME, ADDRESS, None, None, None)]);
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (report, state) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&report, HOME).action(), RecordAction::Unchanged);
+  assert_eq!(result(&report, HOME).adopted(), Some(HOME));
+  assert_eq!(
+    state.managed()[&RecordKey::new(HOME, 4)].origin(),
+    Origin::Adopted
+  );
+  assert!(fixture.writes().is_empty());
+}
+
+#[tokio::test]
+async fn several_matching_records_are_never_adopted() {
+  let fixture = Fixture::new().await;
+  fixture.records(vec![
+    DNSRecord::new(HOME, OLD_ADDRESS, None, None, None),
+    DNSRecord::new(HOME, ADDRESS, None, None, None),
+  ]);
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (report, state) = fixture.cycle(&mut controller).await;
+  let home = result(&report, HOME);
+  assert_eq!(home.action(), RecordAction::Blocked);
+  assert!(home.reason().unwrap().contains("ambiguous"));
+  assert_eq!(home.adopted(), None);
+  assert!(state.managed().is_empty());
+  assert!(fixture.writes().is_empty());
+}
+
+#[tokio::test]
+async fn a_record_owned_by_another_name_is_not_adopted() {
+  let fixture = Fixture::new().await;
+  // The stored state says OTHER owns the provider record whose id is HOME.
+  fixture
+    .store
+    .save(
+      &CurrentState::new(
+        Vec::new(),
+        Vec::new(),
+        Default::default(),
+        BTreeMap::new(),
+        Vec::new(),
+      )
+      .with_managed(BTreeMap::from([(
+        RecordKey::new(OTHER, 4),
+        ManagedRecord::new(HOME, Origin::Created, 1),
+      )])),
+    )
+    .await
+    .unwrap();
+  fixture.records(vec![DNSRecord::new(HOME, OLD_ADDRESS, None, None, None)]);
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (report, state) = fixture.cycle(&mut controller).await;
+  let home = result(&report, HOME);
+  assert_eq!(home.action(), RecordAction::Blocked);
+  assert!(
+    home
+      .reason()
+      .unwrap()
+      .contains("already managed for other.example.com"),
+    "{:?}",
+    home.reason()
+  );
+  assert_eq!(home.change(), None);
+  assert!(!state.managed().contains_key(&RecordKey::new(HOME, 4)));
+  assert!(fixture.writes().is_empty());
+}
+
+#[tokio::test]
+async fn without_apply_changes_an_adoption_is_only_reported() {
+  let fixture = Fixture::new().await;
+  fixture.records(vec![DNSRecord::new(HOME, OLD_ADDRESS, None, None, None)]);
+  let mut controller = fixture
+    .controller(CycleOptions::default(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (report, state) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&report, HOME).adopted(), Some(HOME));
+  assert!(state.managed().is_empty());
+  assert!(fixture.writes().is_empty());
+  assert!(
+    report
+      .render(None, false)
+      .contains(&format!("  Would adopt existing record {HOME} for {HOME}"))
+  );
+}
+
+#[tokio::test]
+async fn a_strict_first_cycle_with_a_user_error_writes_nothing() {
+  for strict in [true, false] {
+    let fixture = Fixture::new().await;
+    let invalid = Declaration::new(RecordKey::new(OTHER, 4), "wan", Source::Annotation)
+      .with_settings(
+        None,
+        None,
+        BTreeMap::from([("colour".to_string(), SettingValue::Text("red".into()))]),
+      );
+    fixture.annotations(vec![invalid]);
+    let mut options = applying();
+    options.strict = strict;
+    let mut controller = fixture
+      .controller(options, vec![bare(HOME, Source::CLI)])
+      .await
+      .unwrap();
+    let (report, state) = fixture.cycle(&mut controller).await;
+    assert!(!report.errors().is_empty());
+    let home = result(&report, HOME);
+    assert_eq!(home.action(), RecordAction::Create);
+    if strict {
+      assert_eq!(home.write_status(), Some(&WriteStatus::Proposed));
+      assert!(home.reason().unwrap().contains("strict mode"));
+      assert!(fixture.writes().is_empty());
+      assert!(state.managed().is_empty());
+      assert!(report.render(None, false).starts_with("Read-only"));
+    } else {
+      // Without strict mode the error stays confined and the valid record is written.
+      assert_eq!(home.write_status(), Some(&WriteStatus::Applied));
+      assert_eq!(fixture.writes().len(), 1);
+    }
+  }
+}
+
+#[tokio::test]
+async fn startup_checks_the_budget_with_every_declared_name_written() {
+  use std::num::NonZeroU32;
+  use std::time::Duration;
+  // 10 requests per minute and one request per name or write: three reads every
+  // 18 seconds fit exactly, but a cycle could also write all three names.
+  let mut fixture = Fixture::new().await;
+  fixture.provider = Arc::new(Provider {
+    response: Mutex::new(Ok(Vec::new())),
+    fields: &["ttl", "proxied", "comment"],
+    budget: vec![RequestLimit {
+      requests: NonZeroU32::new(10).unwrap(),
+      per: Duration::from_secs(60),
+    }],
+    writes: Mutex::new(Vec::new()),
+    refusals: Mutex::new(BTreeMap::new()),
+  });
+  let names: Vec<_> = ["a.example.com", "b.example.com", "c.example.com"]
+    .into_iter()
+    .map(|name| bare(name, Source::CLI))
+    .collect();
+  let mut options = applying();
+  options.provider_reads_every = Some(Duration::from_secs(18));
+  let Err(DDNSControllerError::Validation(error)) =
+    fixture.controller(options, names.clone()).await
+  else {
+    panic!("startup accepted a worst case over the budget");
+  };
+  assert!(
+    error.contains("one cycle that reads 3 records and applies 3 changes"),
+    "{error}"
+  );
+  assert!(error.contains("costs 6 requests"), "{error}");
+  // Every 36 seconds the worst case fits, and no cycle is refused for its writes.
+  options.provider_reads_every = Some(Duration::from_secs(36));
+  let mut controller = fixture.controller(options, names).await.unwrap();
+  controller.sync().await.unwrap();
+  assert_eq!(fixture.writes().len(), 3);
 }

@@ -2,7 +2,7 @@
 //!
 //! A provider connects the library to one DNS service (Cloudflare, a home DNS
 //! server, ...). The library decides *what* the records should look like; the
-//! provider reads records and, in a later epic, writes them. The library is
+//! provider reads and writes records. The library is
 //! generic over [`Provider`] (static dispatch), so a user can pass their own type
 //! without trait objects.
 //!
@@ -32,14 +32,30 @@
 //! `zone1.example` and one for `zone2.example`, a revoked first token fails only
 //! the names in `zone1.example`.
 //!
-//! # Writes are defined, not executed
+//! # How the library writes
 //!
 //! [`Provider::create`], [`Provider::update`], [`Provider::delete`] and
-//! [`Provider::apply`] define the write contract. The application does not call
-//! them in this version. It does build the exact [`Change`] values it would pass
-//! to [`Provider::apply`] and prints them as proposals
-//! ([`crate::ddns::RecordReport::change`]), so the write types already have a
-//! production caller.
+//! [`Provider::apply`] define the write contract. When
+//! [`crate::ddns::CycleOptions::apply_changes`] is set, each cycle passes all its
+//! changes to **one** [`Provider::apply`] call; the reports show the same
+//! [`Change`] values ([`crate::ddns::RecordReport::change`]). The library relies
+//! on these rules:
+//!
+//! - `apply` returns one outcome per change, in order. A different count fails
+//!   every change of the call.
+//! - A create or update returns the record **as the provider stored it**. The
+//!   library stores it as the new observation and compares the next cycle with
+//!   it, so a record that differs from what was requested shows up as a new
+//!   difference instead of being hidden.
+//! - An update of an identifier that no longer exists returns
+//!   [`ProviderError::NotFound`]. The library then stops managing that record and
+//!   reads its name again.
+//! - The error category decides what the user sees: a write refused for a user
+//!   value or for the credentials ([`ProviderError::InvalidSetting`],
+//!   [`ProviderError::CredentialsRejected`], [`ProviderError::AccessDenied`]) is a
+//!   user error in every cycle; other failures are warnings. The library does not
+//!   retry inside a cycle: the record is read again before the next attempt.
+//! - Deletion is not evaluated yet; `delete` has no production caller.
 //!
 //! To write a provider, follow the [provider guide](../../../provider-guide.html):
 //! it walks through a complete example (`examples/custom_provider.rs`), explains

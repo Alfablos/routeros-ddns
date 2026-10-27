@@ -3,7 +3,7 @@
 This cross-module overview belongs with [the documentation index](index.adoc).
 The [architecture guide](architecture.adoc#cycle) explains the decisions, validation and publication rules behind this diagram; the [rendered diagram](flow.svg) is its compact visual view.
 
-The application is a read-only reconciler: every provider interaction is an HTTP GET, and proposed creates/updates are reported as unapplied. It runs one finite reconciliation cycle at startup and then repeats that same cycle while polling (`--loop`, default `true`), doing a full provider reconciliation on its own periodic cadence so manual provider drift stays detectable.
+The normal run reads the provider with HTTP GET and applies its creates and updates in one batch request per zone; `preview` only reads, and reports the same changes as unapplied. It runs one finite reconciliation cycle at startup and then repeats that same cycle while polling (`--loop`, default `true`), doing a full provider reconciliation on its own periodic cadence so manual provider drift stays detectable.
 
 ```mermaid
 ---
@@ -16,7 +16,7 @@ sequenceDiagram
     participant config as configuration
     participant store as storage (SurrealDB)
     participant router as RouterOS client (GET only)
-    participant provider as Cloudflare client (GET only)
+    participant provider as Cloudflare client
     participant ddns as reconciliation cycle
 
     %% config
@@ -43,7 +43,7 @@ sequenceDiagram
     end
     end
 
-    %% read-only clients
+    %% clients
     rect rgb(171, 102, 209)
     main->>router: ROSClient::new(auth)
     main->>provider: configuration::provider_from_config()
@@ -60,9 +60,14 @@ sequenceDiagram
     ddns->>router: GET interfaces, addresses, annotations
     ddns->>provider: GET zones, records
     ddns->>ddns: compare desired state and observations, build candidate report
-    ddns->>store: atomically save declarations, desired state, observations
+    opt normal run, creates and updates (never in preview)
+        ddns->>provider: POST batch per zone (one apply call)
+        provider->>ddns: records as stored, or errors
+        note over ddns: applied writes store the returned record and ownership, failed ones mark the record stale until a new read
+    end
+    ddns->>store: atomically save declarations, desired state, observations, ownership
     store->>ddns: saved, publish accepted state and report
-    ddns->>main: report: create / update / unchanged / blocked / left unmanaged (proposed changes unapplied)
+    ddns->>main: report: created / updated / failed / unchanged / blocked / left unmanaged (preview: proposed, unapplied)
     end
 
     loop while --loop, default true (poll cadence plus periodic full provider check)

@@ -8,7 +8,7 @@ use std::fmt::{Display, Formatter};
 /// not given, so an environment value can still apply.
 #[derive(Parser)]
 #[command(
-  about = "Read-only RouterOS-to-Cloudflare DNS reconciliation.",
+  about = "RouterOS-to-Cloudflare DNS reconciliation.",
   long_about = None
 )]
 pub struct CLIConfig {
@@ -18,7 +18,7 @@ pub struct CLIConfig {
   /// DNS provider; `cloudflare` is the only built-in provider.
   #[arg(short, long, value_name = "PROVIDER", aliases = ["dns-provider"])]
   pub provider: Option<String>,
-  /// Override the read-only DNS API base URL (Cloudflare v4 by default).
+  /// Override the DNS API base URL (Cloudflare v4 by default).
   #[arg(long, value_name = "URL")]
   pub dns_endpoint: Option<String>,
   /// Permit plaintext HTTP to the DNS provider API (sends provider credentials unencrypted).

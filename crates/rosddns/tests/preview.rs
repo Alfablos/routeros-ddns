@@ -1,5 +1,7 @@
 //! Preview against normal runs: the same proposals and blocking, the exact
-//! `Change` values a later epic will apply, and no writes to stored state.
+//! `Change` values a normal run applies, no writes to stored state, and a normal
+//! cycle that sends one batch to a stateful fake Cloudflare API while preview
+//! only reads.
 
 mod support;
 
@@ -10,7 +12,7 @@ use routeros_ddns::db::{Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{CurrentState, Declaration, RecordKey};
 use routeros_ddns::ddns::{
-  CycleOptions, CycleReport, DDNSController, FieldValue, RecordAction, RecordReport,
+  CycleOptions, CycleReport, DDNSController, FieldValue, RecordAction, RecordReport, WriteStatus,
 };
 use routeros_ddns::provider::{
   Change, NewRecord, RecordChange, RecordId, SettingChange, SettingValue,
@@ -526,4 +528,107 @@ async fn preview_builds_the_create_with_the_labelled_provider_defaults() {
     ))
   );
   endpoint.assert_read_only();
+}
+
+/// RouterOS answers from fixed data on `wan`; Cloudflare is the stateful fake.
+fn writable_endpoint(fake: &support::FakeCloudflare) -> TestServer {
+  let handler = fake.handler();
+  TestServer::http(move |request| match request.path.as_str() {
+    "/rest/interface" => (
+      200,
+      json!([{".id": "*1", "name": "wan", "disabled": "false", "comment": ""}]),
+    ),
+    "/rest/ip/address" => (
+      200,
+      json!([{".id": "*2", "interface": "wan", "disabled": "false",
+        "address": format!("{ADDRESS}/24")}]),
+    ),
+    _ => handler(request),
+  })
+}
+
+#[tokio::test]
+async fn a_normal_cycle_sends_one_batch_and_preview_only_reads() {
+  for apply in [false, true] {
+    let fake = support::FakeCloudflare::new(&[("zone-example", "example.com")]);
+    let server = writable_endpoint(&fake);
+    let config = Config::builder()
+      .set_override("dns.provider", "cloudflare")
+      .unwrap()
+      .set_override("dns.endpoint", format!("{}/client/v4", server.base()))
+      .unwrap()
+      .set_override("provider_transport.allow_http", true)
+      .unwrap()
+      .set_override(
+        "dns.credentials",
+        "global:operator@example.com:provider-secret",
+      )
+      .unwrap()
+      .build()
+      .unwrap();
+    let provider = Arc::new(configuration::provider_from_config(&config).await.unwrap());
+    let router = Arc::new(
+      ROSClient::new(
+        ROSAuth::new(server.base(), "fixture".into(), "router-secret".into()),
+        TransportPolicy::Http,
+      )
+      .unwrap(),
+    );
+    let mut options = CycleOptions::default();
+    options.apply_changes = apply;
+    let mut controller = DDNSController::new(
+      Arc::new(SurrealStore::memory().await.unwrap()),
+      router,
+      provider,
+      options,
+      vec![declaration(
+        "home.example.com",
+        None,
+        Some(true),
+        Some("router"),
+      )],
+    )
+    .await
+    .unwrap();
+    let report = controller.sync().await.unwrap();
+    let home = &report.records()[0];
+    assert_eq!(home.action(), RecordAction::Create);
+    let writes = |requests: Vec<support::Request>| -> Vec<support::Request> {
+      requests
+        .into_iter()
+        .filter(|request| request.method != "GET")
+        .collect()
+    };
+    if !apply {
+      // Preview: the same proposal, and only reads.
+      assert_eq!(home.write_status(), Some(&WriteStatus::Proposed));
+      assert!(writes(server.requests()).is_empty());
+      assert!(fake.records().is_empty());
+      continue;
+    }
+    assert_eq!(home.write_status(), Some(&WriteStatus::Applied));
+    let sent = writes(server.requests());
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].method, "POST");
+    assert_eq!(
+      sent[0].path,
+      "/client/v4/zones/zone-example/dns_records/batch"
+    );
+    assert_eq!(
+      sent[0].body,
+      Some(json!({
+        "deletes": [],
+        "patches": [],
+        "posts": [{"type": "A", "name": "home.example.com", "content": ADDRESS,
+          "ttl": 1, "proxied": true, "comment": "router"}],
+      }))
+    );
+    let stored = fake.records();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["content"], ADDRESS);
+    // The next cycle finds the record as written and sends no write.
+    let next = controller.sync().await.unwrap();
+    assert_eq!(next.records()[0].action(), RecordAction::Unchanged);
+    assert_eq!(writes(server.requests()).len(), 1);
+  }
 }

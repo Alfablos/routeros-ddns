@@ -1,4 +1,4 @@
-//! Persistence for the read-only reconciliation loop.
+//! Persistence for the reconciliation loop.
 //!
 //! # Responsibilities and boundaries
 //!

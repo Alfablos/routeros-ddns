@@ -1,7 +1,7 @@
 = Contributor Guide
 :toc:
 
-This guide explains how to verify the read-only reconciler, why the tests use their current boundaries, and how to build the guides and API reference as one linked documentation set.
+This guide explains how to verify the reconciler, why the tests use their current boundaries, and how to build the guides and API reference as one linked documentation set.
 Start with the xref:operator-guide.adoc[operator guide] for configuration and the xref:architecture.adoc[architecture guide] for startup, the finite cycle and storage ownership. The xref:index.adoc[index] maps decisions to detailed explanations.
 Run the commands below from the repository root.
 
@@ -122,7 +122,7 @@ Run the targeted checks with `cargo test -p rosddns --test routeros_transport` a
 When changing one of those behaviors, add a case at the highest practical boundary that reproduces the failure: real HTTP decoding for a response-format bug, the storage API for persistence, or a complete cycle for merge/lifecycle behavior. Use a smaller helper-only test only when it exposes an otherwise hard-to-diagnose behavior.
 
 [#smoke-check]
-== Direct read-only checks and manual deployment checks
+== Direct checks and manual deployment checks
 
 Run the replacement checks without Python, a built executable, live credentials or an external database:
 
@@ -165,8 +165,11 @@ The table maps the removed runner's checks to their Rust coverage. Existing test
 |Unrecognized or incompatible database is not reset
 |`populated_unrecognized_database_is_rejected_without_mutation`, `compatible_marker_does_not_hide_structural_drift`, and `newer_version_is_refused_with_and_without_consent_and_keeps_retained_state`.
 
-|Real provider requests are read-only; secrets do not appear in reports or stored state
+|Cycles without `apply_changes` send only reads; secrets do not appear in reports or stored state
 |HTTP and preview tests record actual requests, including missing/different/removed records. Startup, config-dump and storage tests cover their respective error and credential outputs.
+
+|The normal run creates and updates; failed writes; preview sends only reads
+|In `crates/routeros_ddns/tests/reconciliation.rs`: `a_new_declaration_is_created_once_stored_and_owned`, `an_address_change_updates_only_the_address`, `an_update_of_a_vanished_record_ends_ownership_and_the_next_cycle_creates_it`, `a_refused_write_is_a_user_error_every_cycle_and_the_other_records_go_on`, `a_temporary_write_failure_is_a_warning_and_waits_for_a_fresh_read`, `without_apply_changes_nothing_is_written`, `a_strict_first_cycle_with_a_user_error_writes_nothing` and `startup_checks_the_budget_with_every_declared_name_written`. Adoption: `a_single_existing_record_is_adopted_and_updated_in_the_same_cycle`, `a_matching_existing_record_is_adopted_without_a_write`, `several_matching_records_are_never_adopted`, `a_record_owned_by_another_name_is_not_adopted` and `without_apply_changes_an_adoption_is_only_reported`. In `crates/rosddns/tests/preview.rs`, `a_normal_cycle_sends_one_batch_and_preview_only_reads` checks the batch request against the stateful fake Cloudflare API.
 |===
 
 These retained-state tests reopen the same embedded database. They do not prove external WebSocket connectivity, server authentication, operating-system process restarts, log output, or the executable's five-second schedule. Earlier smoke-run reports remain historical evidence; they are not results from this suite.

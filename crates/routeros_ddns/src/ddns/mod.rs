@@ -1,9 +1,10 @@
-//! Finite, read-only reconciliation of declarations, desired state and observations.
+//! Finite reconciliation of declarations, desired state and observations.
 //!
 //! Current CLI/environment declarations and fresh RouterOS annotations are inputs;
 //! stored observations are evidence, never replacement configuration. Each accepted
-//! cycle builds a complete snapshot, saves it, then publishes it in memory and returns
-//! a report. No DNS create, update or delete operation exists in this controller.
+//! cycle builds a complete snapshot, applies its creates and updates when
+//! [`CycleOptions::apply_changes`] is set, saves the snapshot, then publishes it in
+//! memory and returns a report. The controller never deletes DNS records yet.
 //!
 //! See the [cycle walkthrough](../../../architecture.html#cycle),
 //! [source-merging examples](../../../operator-guide.html#source-merging) and
@@ -27,7 +28,8 @@ pub mod state;
 
 pub use model::{Interface, Subdomain, SubdomainConfig};
 use state::{
-  CurrentState, Declaration, DesiredRecord, Observation, ProviderRecord, RecordKey, RouterSnapshot,
+  CurrentState, Declaration, DesiredRecord, ManagedRecord, Observation, Origin, ProviderRecord,
+  RecordKey, RouterSnapshot,
 };
 
 /// The only RouterOS operations used by a reconciliation cycle.
@@ -103,38 +105,47 @@ pub struct CycleOptions {
   /// Whether RouterOS interface comments (`@ddns(...)` annotations) are read as
   /// declarations. Strict mode does not turn unavailable addresses into errors.
   pub annotations: bool,
-  /// Strict mode (`--strict`). The library uses it only for the report: each
-  /// [`UserError`] is printed with the notice that it will prevent the next start.
-  /// Refusing to start is the caller's decision, after the first cycle
-  /// ([`CycleReport::errors`]).
+  /// Strict mode (`--strict`). The first cycle is a pre-flight check: when it
+  /// finds a [`UserError`] before writing, it applies nothing. Each [`UserError`]
+  /// is printed with the notice that it will prevent the next start. Refusing to
+  /// start is the caller's decision, after the first cycle ([`CycleReport::errors`]).
   pub strict: bool,
   /// How often the caller reads the provider. When set, construction and every
   /// cycle check that these periodic reads fit the provider's request limits
   /// (see [`check_request_budget`]); `None` skips the check.
   pub provider_reads_every: Option<Duration>,
+  /// Whether each cycle applies its creates and updates at the provider
+  /// ([`Provider::apply`]). `false` (the default) only reports them as
+  /// proposals, so a library user opts in to writes. `rosddns` sets it for the
+  /// normal run and leaves it off for `preview`.
+  pub apply_changes: bool,
 }
 
 impl Default for CycleOptions {
-  /// Rejects cross-source overlaps, reads annotations and skips the budget check.
+  /// Rejects cross-source overlaps, reads annotations, skips the budget check
+  /// and applies nothing.
   fn default() -> Self {
     Self {
       overlap: OverlapPolicy::Reject,
       annotations: true,
       strict: false,
       provider_reads_every: None,
+      apply_changes: false,
     }
   }
 }
 
-/// Read-only classification, not an instruction already executed against DNS.
+/// Classification of one record against the provider observation.
 ///
-/// Create/update are unapplied proposals; blocked means evidence is insufficient or
-/// ambiguous. Left-unmanaged records have no current declaration and remain untouched.
+/// Create and update say what the record needs; [`RecordReport::write_status`]
+/// says whether the cycle applied it. Blocked means the evidence is insufficient
+/// or ambiguous. Left-unmanaged records have no current declaration and remain
+/// untouched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordAction {
-  /// No record exists at the provider; a creation is proposed, not applied.
+  /// No record exists at the provider; the record needs a creation.
   Create,
-  /// The record differs from the requested fields; an update is proposed, not applied.
+  /// The record differs from the requested fields; it needs an update.
   Update,
   /// The record matches every requested field.
   Unchanged,
@@ -155,6 +166,25 @@ impl Display for RecordAction {
       Self::LeftUnmanaged => "left unmanaged",
     })
   }
+}
+
+/// What a cycle did with a record's [`RecordReport::change`].
+///
+/// Reports print it in the record line: `create (proposed, unapplied)`,
+/// `created` or `create failed`, and the same for an update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteStatus {
+  /// Not applied: the cycle does not apply changes ([`CycleOptions::apply_changes`]
+  /// is off, for example in `preview`), or a strict first cycle found a problem
+  /// the user must fix ([`RecordReport::reason`] says so).
+  Proposed,
+  /// The provider applied the change; the stored observation is the record it
+  /// returned.
+  Applied,
+  /// The provider refused the change or the request failed, with the reason. The
+  /// record keeps its previous observation, marked stale, so no further write is
+  /// proposed before the record is read again.
+  Failed(String),
 }
 
 /// Typed comparison value; absence is distinct from false, zero and empty text.
@@ -260,19 +290,32 @@ pub struct RecordReport {
   differences: Vec<FieldDifference>,
   create_defaults: Option<CreateDefaults>,
   change: Option<Change>,
+  write: Option<WriteStatus>,
+  adopted: Option<String>,
   reason: Option<String>,
   declarations: Vec<Declaration>,
 }
 
 impl RecordReport {
-  /// The exact write a later epic will pass to [`Provider::apply`] for this
-  /// record: [`Change::Create`] for a create proposal, [`Change::Update`] with
-  /// only the changed fields for an update proposal, `None` otherwise. The
-  /// report's differences and text are derived from it. Nothing executes it in
-  /// this version, and deletions are not evaluated, so there is no
-  /// [`Change::Delete`].
+  /// The exact write for [`Provider::apply`]: [`Change::Create`] for a create,
+  /// [`Change::Update`] with only the changed fields for an update, `None`
+  /// otherwise. The report's differences and text are derived from it.
+  /// Deletions are not evaluated yet, so there is no [`Change::Delete`].
   pub fn change(&self) -> Option<&Change> {
     self.change.as_ref()
+  }
+
+  /// What the cycle did with [`Self::change`]; `None` when there is no change.
+  pub fn write_status(&self) -> Option<&WriteStatus> {
+    self.write.as_ref()
+  }
+
+  /// The provider identifier of the existing record this cycle adopted, or
+  /// would adopt in a cycle that applies nothing: the declared name had exactly
+  /// one record and no ownership yet. An adopted record is updated like one the
+  /// application created.
+  pub fn adopted(&self) -> Option<&str> {
+    self.adopted.as_deref()
   }
 
   /// The normalized name and IP version this report is about.
@@ -291,7 +334,9 @@ impl RecordReport {
   }
 
   /// The provider records found for the key, with the read error when the
-  /// observation is stale or unknown.
+  /// observation is stale or unknown. This is the evidence the cycle compared,
+  /// read before any write; after an applied change the stored observation is
+  /// the record the provider returned.
   pub fn observed(&self) -> &Observation<Vec<ProviderRecord>> {
     &self.observed
   }
@@ -308,7 +353,8 @@ impl RecordReport {
     self.create_defaults.as_ref()
   }
 
-  /// Why the record is blocked, or why it is left unmanaged.
+  /// Why the record is blocked, why it is left unmanaged, or why its change is
+  /// not applied.
   pub fn reason(&self) -> Option<&str> {
     self.reason.as_deref()
   }
@@ -330,6 +376,7 @@ pub struct CycleReport {
   warnings: Vec<String>,
   errors: Vec<UserError>,
   strict: bool,
+  applying: bool,
 }
 
 /// A problem the user can fix: an invalid declaration, a name the credentials do
@@ -387,6 +434,9 @@ impl CycleReport {
   /// output, and warning removal is explicitly announced. Identical state is silent.
   /// Recovery after a rejected cycle is owned by the caller: pass `None` to force a
   /// full recovery report even if it matches the last accepted state.
+  ///
+  /// A record whose write failed is printed in every cycle that attempted it, like
+  /// a user error, even when its report equals the previous one.
   pub fn render(&self, previous: Option<&Self>, full: bool) -> String {
     let full = full || previous.is_none();
     let changed: Vec<_> = self
@@ -394,6 +444,7 @@ impl CycleReport {
       .iter()
       .filter(|record| {
         full
+          || matches!(record.write, Some(WriteStatus::Failed(_)))
           || previous.is_none_or(|previous| {
             previous.records.iter().find(|old| old.key == record.key) != Some(*record)
           })
@@ -404,7 +455,11 @@ impl CycleReport {
     if !full && changed.is_empty() && !warnings_changed && self.errors.is_empty() {
       return String::new();
     }
-    let mut output = String::from("Read-only DNS reconciliation; all proposals are unapplied.\n");
+    let mut output = String::from(if self.applying {
+      "DNS reconciliation; creates and updates are applied at the provider.\n"
+    } else {
+      "Read-only DNS reconciliation; all proposals are unapplied.\n"
+    });
     for error in &self.errors {
       let notice = if self.strict {
         " In strict mode, this error will prevent the next start."
@@ -433,11 +488,26 @@ impl CycleReport {
       writeln!(
         output,
         "{} IPv{}: {}",
-        record.key.name, record.key.ip_version, record.action
+        record.key.name,
+        record.key.ip_version,
+        action_text(record)
       )
       .expect("writing to String cannot fail");
       if let Some(reason) = &record.reason {
         writeln!(output, "  Reason: {reason}").expect("writing to String cannot fail");
+      }
+      if let Some(id) = &record.adopted {
+        writeln!(
+          output,
+          "  {} existing record {id} for {} (created outside this application)",
+          if self.applying {
+            "Adopted"
+          } else {
+            "Would adopt"
+          },
+          record.key.name
+        )
+        .expect("writing to String cannot fail");
       }
       for declaration in &record.declarations {
         writeln!(
@@ -495,15 +565,34 @@ impl CycleReport {
         None => output.push_str("  Observed: no successful provider observation.\n"),
       }
       if let Some(change) = &record.change {
-        writeln!(
-          output,
-          "  Proposed change (unapplied): {}",
-          change_text(record, change)
-        )
+        let text = change_text(record, change);
+        match &record.write {
+          Some(WriteStatus::Applied) => writeln!(output, "  Applied change: {text}"),
+          Some(WriteStatus::Failed(error)) => {
+            writeln!(output, "  Failed change: {text}; error: {error}")
+          }
+          _ => writeln!(output, "  Proposed change (unapplied): {text}"),
+        }
         .expect("writing to String cannot fail");
       }
     }
     output
+  }
+}
+
+/// The record line's action: the classification, then what the cycle did with
+/// the change, for example `created`, `update failed` or
+/// `create (proposed, unapplied)`.
+fn action_text(record: &RecordReport) -> String {
+  let verb = match record.action {
+    RecordAction::Create => "create",
+    RecordAction::Update => "update",
+    action => return action.to_string(),
+  };
+  match &record.write {
+    Some(WriteStatus::Applied) => format!("{verb}d"),
+    Some(WriteStatus::Failed(_)) => format!("{verb} failed"),
+    _ => record.action.to_string(),
   }
 }
 
@@ -574,6 +663,9 @@ pub struct DDNSController<S, R, P> {
   coverage: Option<(BTreeSet<RecordKey>, Vec<UserError>)>,
   /// User errors of the last provider read, kept until the next read.
   read_errors: Vec<UserError>,
+  /// User errors of the last writes, kept until the next provider read, which
+  /// comes before another attempt.
+  write_errors: Vec<UserError>,
   state: CurrentState,
   initialized: bool,
 }
@@ -616,7 +708,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         .chain(state.unmanaged.iter().cloned())
         .collect();
       let names: Vec<_> = names.into_iter().collect();
-      check_request_budget(provider.as_ref(), &names, interval)
+      let writes = worst_case_writes(options, desired.iter().map(|record| &record.key));
+      check_request_budget(provider.as_ref(), &names, &writes, interval)
         .map_err(DDNSControllerError::Validation)?;
     }
     Ok(Self {
@@ -630,6 +723,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       invalid_annotations: Vec::new(),
       coverage: None,
       read_errors: Vec::new(),
+      write_errors: Vec::new(),
       state,
       initialized: false,
     })
@@ -707,7 +801,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     }
   }
 
-  /// One complete finite read-only reconciliation, including a fresh provider read.
+  /// One complete finite reconciliation, including a fresh provider read.
   pub async fn sync(&mut self) -> Result<CycleReport, DDNSControllerError> {
     self.poll(true).await
   }
@@ -717,15 +811,31 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   ///
   /// Processing order is annotations, declaration validation/field merging, the
   /// credential check, router addresses, provider observations, classification,
-  /// then snapshot save.
+  /// writes (only with [`CycleOptions::apply_changes`]), then snapshot save.
+  ///
+  /// Adoption: a declared name with exactly one provider record and no ownership
+  /// yet adopts that record (stored as `managed` with origin adopted), unless
+  /// another name already owns it.
+  ///
+  /// Writes: every create and update goes to one [`Provider::apply`] call. In
+  /// strict mode the first cycle writes nothing when it finds a [`UserError`]
+  /// before writing. An applied change stores the record the
+  /// provider returned as the new observation; a create also stores ownership. A
+  /// failed change is not retried in the cycle: its observation is marked stale,
+  /// so the record is read again before another attempt. An update that finds no
+  /// record ([`ProviderError::NotFound`]) ends ownership. The snapshot is saved
+  /// after the writes.
   ///
   /// Errors are confined: an invalid declaration, an unreadable annotation
   /// comment, a name the credentials do not cover, rejected credentials or denied
-  /// access block only the records they concern and are returned as
-  /// [`CycleReport::errors`] in every cycle; the other records are reconciled.
+  /// access, and a write refused for one of those reasons block only the records
+  /// they concern and are returned as [`CycleReport::errors`] in every cycle; the
+  /// other records are reconciled. Other write failures are warnings.
   /// Only a reader contract violation, an invalid address read, a request budget
-  /// the periodic reads exceed, and a storage failure reject the whole attempt;
-  /// then nothing is published or saved.
+  /// the reads and the worst-case writes exceed, and a storage failure reject the whole
+  /// attempt; then nothing is published or saved. Writes already applied by a
+  /// cycle that the store then refuses cannot be undone; the next cycle reads
+  /// them as existing records.
   ///
   /// A failed annotation read retains only a baseline successfully accepted in this
   /// run, never historical annotations after restart. Dependent mappings are blocked.
@@ -875,7 +985,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       .collect();
     if let Some(interval) = self.options.provider_reads_every {
       let names: Vec<RecordKey> = keys.iter().cloned().collect();
-      check_request_budget(self.provider.as_ref(), &names, interval)
+      let writes = worst_case_writes(self.options, desired.iter().map(|record| &record.key));
+      check_request_budget(self.provider.as_ref(), &names, &writes, interval)
         .map_err(DDNSControllerError::Validation)?;
     }
     let refresh_provider = refresh_provider
@@ -900,6 +1011,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         .collect();
       let declared: BTreeSet<&RecordKey> = desired.iter().map(|record| &record.key).collect();
       self.read_errors.clear();
+      // The fresh read comes before any new attempt, which reports its own errors.
+      self.write_errors.clear();
       let mut read_error = |key: &RecordKey, error: &ProviderError| {
         if user_fixable(error) && declared.contains(key) {
           self.read_errors.push(UserError {
@@ -959,9 +1072,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         observations.insert(key.clone(), observation);
       }
     }
-    // Ownership and pending deletions change only through writes, which this
-    // cycle does not make yet; carry them over unchanged.
-    let state = CurrentState {
+    // Ownership changes only through the writes below; pending deletions are
+    // not evaluated yet and are carried over unchanged.
+    let mut state = CurrentState {
       declarations,
       desired,
       router,
@@ -996,9 +1109,33 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         self.provider.as_ref(),
       ));
     }
+    // Strict mode: the first cycle is the pre-flight check. When it finds a
+    // problem the user must fix, it writes nothing, and the caller refuses to start.
+    let preflight_failed = self.options.strict
+      && !self.initialized
+      && !(errors.is_empty() && self.read_errors.is_empty());
+    let applying = self.options.apply_changes && !preflight_failed;
+    Self::adopt(&mut state, &mut records, applying);
+    let mut writable = Vec::new();
+    for (index, record) in records.iter_mut().enumerate() {
+      if record.change.is_none() {
+        continue;
+      }
+      record.write = Some(WriteStatus::Proposed);
+      if self.options.apply_changes && preflight_failed {
+        record.reason = Some(STRICT_PREFLIGHT.into());
+      }
+      writable.push(index);
+    }
+    if applying && !writable.is_empty() {
+      self
+        .apply(&mut state, &mut records, &writable, &mut warnings)
+        .await?;
+    }
     warnings.sort();
     warnings.dedup();
     errors.extend(self.read_errors.iter().cloned());
+    errors.extend(self.write_errors.iter().cloned());
     errors.sort_by(|a, b| (&a.key, &a.message).cmp(&(&b.key, &b.message)));
     errors.dedup();
     self.store.save(&state).await?;
@@ -1011,7 +1148,216 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       warnings,
       errors,
       strict: self.options.strict,
+      applying,
     })
+  }
+
+  /// Adopt the record of each declared name that has exactly one provider
+  /// record and no ownership yet (RD-77), so that it is updated like a record
+  /// the application created.
+  ///
+  /// A record another name already owns is not adopted twice: that name is
+  /// blocked instead. Ownership is stored only when `applying`; otherwise the
+  /// report says the record would be adopted.
+  fn adopt(state: &mut CurrentState, records: &mut [RecordReport], applying: bool) {
+    let now = state::unix_millis(std::time::SystemTime::now());
+    for record in records {
+      if !matches!(
+        record.action,
+        RecordAction::Update | RecordAction::Unchanged
+      ) {
+        continue;
+      }
+      let Some([observed]) = record.observed.value.as_deref() else {
+        continue;
+      };
+      let id = observed.provider_id.clone();
+      if state
+        .managed
+        .get(&record.key)
+        .is_some_and(|managed| managed.provider_id() == id)
+      {
+        continue;
+      }
+      if let Some(owner) = state
+        .managed
+        .iter()
+        .find(|(key, managed)| **key != record.key && managed.provider_id() == id)
+        .map(|(key, _)| key.name.clone())
+      {
+        record.action = RecordAction::Blocked;
+        record.change = None;
+        record.differences.clear();
+        record.reason = Some(format!(
+          "Provider record {id} is already managed for {owner}; one record cannot be owned twice"
+        ));
+        continue;
+      }
+      if applying {
+        state.managed.insert(
+          record.key.clone(),
+          ManagedRecord::new(id.clone(), Origin::Adopted, now),
+        );
+      }
+      record.adopted = Some(id);
+    }
+  }
+
+  /// Send the changes of `records[writable]` in one [`Provider::apply`] call and
+  /// record each outcome in `state` and in its report.
+  async fn apply(
+    &mut self,
+    state: &mut CurrentState,
+    records: &mut [RecordReport],
+    writable: &[usize],
+    warnings: &mut Vec<String>,
+  ) -> Result<(), DDNSControllerError> {
+    let changes: Vec<Change> = writable
+      .iter()
+      .filter_map(|&index| records[index].change.clone())
+      .collect();
+    let handle = Arc::clone(&self.provider);
+    let provider = handle.name();
+    let outcomes: Vec<Result<Option<crate::provider::ProviderRecord>, WriteFailure>> =
+      match self.provider.apply(&changes).await {
+        Ok(outcomes) if outcomes.len() == changes.len() => outcomes
+          .into_iter()
+          .map(|outcome| outcome.map_err(WriteFailure::from))
+          .collect(),
+        Ok(outcomes) => vec![
+          Err(WriteFailure::other(format!(
+            "provider {provider} returned {} outcomes for {} changes",
+            outcomes.len(),
+            changes.len()
+          )));
+          changes.len()
+        ],
+        Err(error) => vec![Err(WriteFailure::from(error)); changes.len()],
+      };
+    let now = state::unix_millis(std::time::SystemTime::now());
+    for (&index, outcome) in writable.iter().zip(outcomes) {
+      let record = &mut records[index];
+      let key = record.key.clone();
+      let creating = matches!(record.change, Some(Change::Create(_)));
+      let verb = if creating { "create" } else { "update" };
+      let outcome = outcome.and_then(|written| {
+        written.ok_or_else(|| {
+          WriteFailure::other(format!(
+            "provider {provider} returned no record for a {verb}"
+          ))
+        })
+      });
+      match outcome {
+        Ok(written) => {
+          if creating {
+            state.managed.insert(
+              key.clone(),
+              ManagedRecord::new(written.id.as_str(), Origin::Created, now),
+            );
+          }
+          state.provider.insert(
+            key,
+            Observation::success(vec![ProviderRecord::from(&written)]),
+          );
+          record.write = Some(WriteStatus::Applied);
+        }
+        Err(failure) => {
+          if failure.not_found && !creating {
+            // RD-37: the record is gone, so ownership ends; the next read
+            // decides whether a create is needed.
+            state.managed.remove(&key);
+            warnings.push(format!(
+              "{} no longer exists at provider {provider}; the application stops managing it and reads the name again: {}",
+              key.name, failure.text
+            ));
+          } else {
+            let message = format!(
+              "Cannot {verb} {} at provider {provider}: {}",
+              key.name, failure.text
+            );
+            if failure.user_fixable {
+              self.write_errors.push(UserError {
+                key: Some(key.clone()),
+                message,
+              });
+            } else {
+              warnings.push(message);
+            }
+          }
+          let previous = state
+            .provider
+            .get(&key)
+            .and_then(|observation| observation.value.clone());
+          state.provider.insert(
+            key,
+            Observation::failed(
+              previous,
+              format!(
+                "the last {verb} failed, so the record is read again before another attempt: {}",
+                failure.text
+              ),
+            ),
+          );
+          record.write = Some(WriteStatus::Failed(failure.text));
+        }
+      }
+    }
+    Ok(())
+  }
+}
+
+/// The writes of the costliest cycle, for [`check_request_budget`]: a create
+/// for every declared name, or none when the cycle does not apply changes.
+/// The address is a placeholder; providers count requests, not values.
+fn worst_case_writes<'a>(
+  options: CycleOptions,
+  declared: impl Iterator<Item = &'a RecordKey>,
+) -> Vec<Change> {
+  if !options.apply_changes {
+    return Vec::new();
+  }
+  declared
+    .map(|key| {
+      Change::Create(NewRecord {
+        key: key.clone(),
+        address: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        ttl: None,
+        settings: BTreeMap::new(),
+      })
+    })
+    .collect()
+}
+
+/// The reason given to each change that a failed strict pre-flight holds back.
+const STRICT_PREFLIGHT: &str = "Not applied: in strict mode the first cycle writes nothing while it finds a problem the configuration must fix";
+
+/// One failed change, reduced to what the cycle needs. [`ProviderError`] is not
+/// `Clone`, and an outer error from [`Provider::apply`] fails every change.
+#[derive(Clone)]
+struct WriteFailure {
+  user_fixable: bool,
+  not_found: bool,
+  text: String,
+}
+
+impl WriteFailure {
+  /// A failure nobody classified, for example a provider breaking its contract.
+  fn other(text: String) -> Self {
+    Self {
+      user_fixable: false,
+      not_found: false,
+      text,
+    }
+  }
+}
+
+impl From<ProviderError> for WriteFailure {
+  fn from(error: ProviderError) -> Self {
+    Self {
+      user_fixable: user_fixable(&error),
+      not_found: matches!(error, ProviderError::NotFound { .. }),
+      text: error.to_string(),
+    }
   }
 }
 
@@ -1067,25 +1413,42 @@ pub struct InvalidDeclaration {
   pub message: String,
 }
 
-/// Check that reading `names` from `provider` every `interval` fits every request
-/// limit the provider declares ([`Provider::request_budget`]).
+/// Check that reading `names` from `provider` and applying `writes` every
+/// `interval` fits every request limit the provider declares
+/// ([`Provider::request_budget`]).
 ///
-/// One read costs [`Provider::estimate_requests`] for those names. Over a limit's
-/// window that is `cost * per / interval` requests on average; when that exceeds
-/// the limit, every window is throttled and the reads never keep up, so the
-/// configuration is refused. The error states the shortest interval that fits:
-/// `cost * per / requests`, rounded up to the millisecond. Only periodic reads are
-/// checked; a burst of writes (for example after a WAN address change) is only
-/// delayed by the provider's limiter. Integer arithmetic only.
+/// One cycle costs [`Provider::estimate_requests`] for those names and writes.
+/// Over a limit's window that is `cost * per / interval` requests on average;
+/// when that exceeds the limit, every window is throttled and the cycles never
+/// keep up, so the cycle is refused. The error states the shortest interval that
+/// fits: `cost * per / requests`, rounded up to the millisecond. Integer
+/// arithmetic only.
+///
+/// The controller passes the worst case as `writes` when it applies changes:
+/// every declared name written in the same cycle. Whether a cycle writes
+/// depends on the addresses and records it finds, so only the worst case can
+/// be checked at startup; then no later cycle is refused because of its
+/// writes. A write the provider keeps refusing is attempted again after every
+/// read, so writes can repeat at the read interval.
 pub fn check_request_budget(
   provider: &impl Provider,
   names: &[RecordKey],
+  writes: &[Change],
   interval: Duration,
 ) -> Result<(), String> {
   let cost = provider.estimate_requests(&RequestPlan {
     reads: names,
-    writes: &[],
+    writes,
   });
+  let cycle = if writes.is_empty() {
+    format!("one read of {} records", names.len())
+  } else {
+    format!(
+      "one cycle that reads {} records and applies {} changes",
+      names.len(),
+      writes.len()
+    )
+  };
   if cost == 0 {
     return Ok(());
   }
@@ -1101,8 +1464,7 @@ pub fn check_request_budget(
     let minimum_ms = (cost * per).div_ceil(requests * 1_000_000);
     let minimum = Duration::from_millis(u64::try_from(minimum_ms).unwrap_or(u64::MAX));
     errors.push(format!(
-      "one read of {} records from provider {} costs {cost} requests; reading every {} needs about {needed} requests per {}, above its limit of {requests} per {}. The reads fit only when they run at most once every {}. Declare fewer records, or raise the provider's request limit if the provider really allows more",
-      names.len(),
+      "{cycle} from provider {} costs {cost} requests; reading every {} needs about {needed} requests per {}, above its limit of {requests} per {}. The reads fit only when they run at most once every {}. Declare fewer records, or raise the provider's request limit if the provider really allows more",
       provider.name(),
       short_duration(interval),
       short_duration(limit.per),
@@ -1343,6 +1705,8 @@ fn make_report(
     differences: Vec::new(),
     create_defaults: None,
     change: None,
+    write: None,
+    adopted: None,
     reason: None,
     declarations,
   };
@@ -1357,7 +1721,7 @@ fn make_report(
   }
   if let Some(error) = &report.observed.error {
     report.reason = Some(format!(
-      "Provider read failed; a missing record cannot be inferred: {error}"
+      "No current provider observation; a missing record cannot be inferred: {error}"
     ));
     return report;
   }

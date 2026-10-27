@@ -3,8 +3,8 @@
 //! # Why these are separate models
 //!
 //! The user’s declarations, the desired state, and the observed DNS records are separate values.
-//! Keeping them separate lets the application report unapplied changes without
-//! claiming they succeeded, preserve provider settings the user did not request,
+//! Keeping them separate lets the application report proposed and failed changes
+//! without claiming they succeeded, preserve provider settings the user did not request,
 //! and recover from failed reads without confusing failure with record absence.
 //!
 //! | Type | Question it answers | What it must not be treated as |

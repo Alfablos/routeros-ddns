@@ -2,20 +2,20 @@
 = RouterOS DDNS
 :doc-guides: docs
 
-A read-only DDNS reconciler for RouterOS-managed interfaces and Cloudflare DNS records. It reads record declarations from RouterOS interface annotations, the command line, and the environment; observes real RouterOS interface addresses and Cloudflare records; and continuously reports what *would* change. Proposed creates and updates are labeled `unapplied` and are never sent to Cloudflare: the provider is only ever read.
+A DDNS reconciler for RouterOS-managed interfaces and Cloudflare DNS records. It reads record declarations from RouterOS interface annotations, the command line, and the environment; observes real RouterOS interface addresses and Cloudflare records; and continuously creates and updates the records so that they match. `preview` shows the same changes without applying them.
 
-image::{doc-guides}/flow.svg[Read-only reconciliation flow]
+image::{doc-guides}/flow.svg[Reconciliation flow]
 
 [WARNING]
-This is an in-progress refactoring checkpoint, not a production-ready sync tool. It deliberately does **not** write to DNS providers, evaluate or execute deletions, keep change history, or support IPv6. Old databases are migrated only with the operator's consent.
+This is an in-progress refactoring checkpoint, not a production-ready sync tool. It *writes DNS records*: it creates declared records, adopts the single existing record of a declared name, and updates the records it manages. It deliberately does **not** evaluate or execute deletions, keep change history, or support IPv6. Run `preview` first to see what it would change. Old databases are migrated only with the operator's consent.
 
 RouterOS verifies HTTPS certificates by default. Plain HTTP requires `--allow-ros-http`; HTTPS without certificate verification requires `--skip-ros-tls-verify`. For a private CA, use `--ros-ca-cert PATH` instead of disabling verification. See xref:{doc-guides}/operator-guide.adoc#routeros-transport-matrix[the transport compatibility matrix].
 
 == How it works
 
 * Declarations come from RouterOS annotations (comments), `--mapping` flags, and environment variables, merged per field by priority (annotation > CLI > environment) with strict-mode and fallback rules.
-* Polling reads RouterOS interfaces/addresses and periodically refreshes Cloudflare observations over HTTP GET, compares them with desired state, and persists accepted snapshots.
-* Results are reported as `create (proposed, unapplied)`, `update (proposed, unapplied)`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates and the exact proposed write (`Change`) printed for creates and updates.
+* Polling reads RouterOS interfaces/addresses and periodically refreshes Cloudflare observations, compares them with desired state, applies the creates and updates in one Cloudflare batch request per zone, and persists accepted snapshots. A failed write is not retried in the same cycle; the record is read again first.
+* Results are reported as `created`, `updated`, `create failed`, `update failed`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates and the exact write (`Change`) printed for creates and updates. In `preview`, creates and updates are reported as `create (proposed, unapplied)` and `update (proposed, unapplied)`.
 * State is kept in an isolated in-memory database by default, or in an external SurrealDB database (server 3.3 or later) that survives restarts. Fresh databases are initialized; compatible databases are reopened; older schema versions are migrated only with explicit consent (`--migrate-db=<version>`); incompatible ones are rejected without modification.
 
 == Quick start
@@ -32,7 +32,7 @@ cargo run --package rosddns --bin rosddns -- \
   --mapping "ether1:home.example.com<ttl=300;comment=home>"
 ----
 
-Append `preview` to run one read-only comparison without changing the configured persistent database. `dry-run` and `diff` are aliases. Preview uses a temporary copy of saved state and provider metadata; it never applies DNS changes. Use `preview --loop=false` to force one cycle if `LOOP=true` is set, or `preview --loop=true` to keep watching. See xref:{doc-guides}/operator-guide.adoc#preview[preview usage and guarantees].
+Append `preview` to run one read-only comparison without changing DNS or the configured persistent database. `dry-run` and `diff` are aliases. Preview uses a temporary copy of saved state and provider metadata and sends only `GET` requests to Cloudflare. Use `preview --loop=false` to force one cycle if `LOOP=true` is set, or `preview --loop=true` to keep watching. See xref:{doc-guides}/operator-guide.adoc#preview[preview usage and guarantees].
 
 == Documentation
 

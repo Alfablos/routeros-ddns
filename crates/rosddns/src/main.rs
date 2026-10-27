@@ -1,13 +1,15 @@
-//! Executable lifecycle and presentation ownership for read-only reconciliation.
+//! Executable lifecycle and presentation ownership for reconciliation.
 //!
 //! Startup parses ordinary configuration/current declarations, optionally dumps
-//! redacted configuration, then sets up logging/storage/read clients and checks
+//! redacted configuration, then sets up logging/storage/provider clients and checks
 //! the stored provider name before constructing the controller. Zone and record reads
-//! belong to polling, not client construction. All proposals remain unapplied.
+//! belong to polling, not client construction. The normal run applies creates and
+//! updates at the provider.
 //!
 //! `preview` (`dry-run`/`diff`) uses the same controller with an isolated copy of
-//! stored state and provider metadata. It leaves the persistent source
-//! unchanged and defaults to one cycle; an explicit loop setting still wins.
+//! stored state and provider metadata, and applies nothing: it only reads. It
+//! leaves the persistent source unchanged and defaults to one cycle; an explicit
+//! loop setting still wins.
 //!
 //! RouterOS transport conflicts and a provider `http://` endpoint without
 //! `--allow-provider-http` fail during configuration parsing in either strict
@@ -158,7 +160,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     .flat_map(HashMap::into_values)
     .flatten()
     .collect();
-  let mut controller = prepare_controller(&config, store, router, subdomains).await?;
+  let mut controller = prepare_controller(&config, store, router, subdomains, !preview).await?;
   if preview {
     println!(
       "Preview: no DNS changes are applied; the persistent database is unchanged. Results describe current observations, not a saved execution plan."
@@ -198,7 +200,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let message = error.to_string();
         if debug || previous_error.as_ref() != Some(&message) {
           eprintln!(
-            "Read-only reconciliation blocked by invalid configuration: {message}. No partial desired state was accepted; polling continues."
+            "Reconciliation blocked by invalid configuration: {message}. No partial desired state was accepted; polling continues."
           );
         }
         previous_error = Some(message);
@@ -246,11 +248,13 @@ fn database_error(error: db::Error) -> Box<dyn std::error::Error> {
 /// Build and validate the provider before checking the stored provider name.
 ///
 /// No RouterOS or provider observations are made until the returned controller is polled.
+/// `apply_changes` is true for the normal run and false for `preview`.
 async fn prepare_controller(
   config: &Config,
   store: Arc<db::SurrealStore>,
   router: Arc<ROSClient>,
   subdomains: Vec<Subdomain>,
+  apply_changes: bool,
 ) -> Result<DDNSController<db::SurrealStore, ROSClient, CloudFlareClient>, Box<dyn std::error::Error>>
 {
   let provider = Arc::new(configuration::provider_from_config(config).await?);
@@ -260,6 +264,7 @@ async fn prepare_controller(
   let mut options = configuration::cycle_options(config)?;
   // The periodic provider reads must fit the provider's request limits.
   options.provider_reads_every = Some(PROVIDER_CHECK_INTERVAL);
+  options.apply_changes = apply_changes;
   let metadata = configuration::provider_metadata(config)?;
   store.check_provider(&metadata).await?;
   Ok(
@@ -635,6 +640,7 @@ password = "database-inline-secret"
           "wan".into(),
           Source::CLI,
         )],
+        false,
       )
       .await
       {
@@ -696,6 +702,7 @@ password = "database-inline-secret"
         Arc::clone(&store),
         Arc::clone(&router),
         Vec::new(),
+        false,
       )
       .await
       {
@@ -805,6 +812,7 @@ password = "database-inline-secret"
         "wan".into(),
         Source::CLI,
       )],
+      false,
     )
     .await
     .unwrap();
@@ -830,6 +838,7 @@ password = "database-inline-secret"
         "wan".into(),
         Source::CLI,
       )],
+      false,
     )
     .await
     .unwrap();
@@ -938,6 +947,7 @@ password = "database-inline-secret"
             "wan".into(),
             Source::CLI,
           )],
+          false,
         )
         .await
         .unwrap(),
@@ -960,6 +970,7 @@ password = "database-inline-secret"
             "wan".into(),
             Source::CLI,
           )],
+          false,
         )
         .await
         .unwrap(),
@@ -1087,7 +1098,7 @@ password = "database-inline-secret"
         .iter()
         .map(|name| Subdomain::new(name.to_string(), "wan".into(), Source::CLI))
         .collect();
-      prepare_controller(&self.config(strict), store, router, subdomains)
+      prepare_controller(&self.config(strict), store, router, subdomains, false)
         .await
         .unwrap()
     }

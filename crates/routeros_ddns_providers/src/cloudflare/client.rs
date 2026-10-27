@@ -32,7 +32,7 @@ use std::net::Ipv4Addr;
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// Read-only HTTP client; credentials remain in sensitive authentication headers.
+/// Cloudflare v4 HTTP client; credentials remain in sensitive authentication headers.
 pub struct CloudFlareClient {
   inner: Client,
   auth: CloudflareAuth,
