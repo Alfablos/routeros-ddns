@@ -236,6 +236,7 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
       "provider_rate_limit",
       (!cli.provider_rate_limit.is_empty()).then(|| cli.provider_rate_limit.join(",")),
     )?
+    .set_override_option("provider_read_interval", cli.provider_read_interval.clone())?
     .set_override_option(
       "annotations_support",
       cli.ros_config.ignore_annotations.map(|v| !v),
@@ -314,6 +315,18 @@ fn from_env_with(
         Err(_) => {
           return Err(ConfigError::Message(
             "PROVIDER_RATE_LIMIT is not valid Unicode".into(),
+          ));
+        }
+      },
+    )?
+    .set_override_option(
+      "provider_read_interval",
+      match env("PROVIDER_READ_INTERVAL") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => {
+          return Err(ConfigError::Message(
+            "PROVIDER_READ_INTERVAL is not valid Unicode".into(),
           ));
         }
       },
@@ -1059,27 +1072,48 @@ pub fn request_limits(config: &Config) -> Result<RequestLimits> {
         "{requests:?} is not a positive number of requests"
       ))
     })?;
-    let digits = duration.trim_end_matches(|character: char| character.is_ascii_alphabetic());
-    let amount: u64 = digits
-      .parse()
-      .map_err(|_| invalid(&format!("{duration:?} is not a duration such as 5m")))?;
-    let per = match &duration[digits.len()..] {
-      "ms" => std::time::Duration::from_millis(amount),
-      "s" => std::time::Duration::from_secs(amount),
-      "m" => std::time::Duration::from_secs(amount.saturating_mul(60)),
-      "h" => std::time::Duration::from_secs(amount.saturating_mul(3600)),
-      unit => {
-        return Err(invalid(&format!(
-          "unknown duration unit {unit:?}; use ms, s, m or h"
-        )));
-      }
-    };
-    if per.is_zero() {
-      return Err(invalid("the duration must be longer than zero"));
-    }
+    let per = positive_duration(duration).map_err(|reason| invalid(&reason))?;
     limits.push(RequestLimit { requests, per });
   }
   Ok(RequestLimits::Custom(limits))
+}
+
+/// A positive integer with the unit `ms`, `s`, `m` or `h`, for example `5m`.
+fn positive_duration(text: &str) -> std::result::Result<std::time::Duration, String> {
+  let digits = text.trim_end_matches(|character: char| character.is_ascii_alphabetic());
+  let amount: u64 = digits
+    .parse()
+    .map_err(|_| format!("{text:?} is not a duration such as 5m"))?;
+  let duration = match &text[digits.len()..] {
+    "ms" => std::time::Duration::from_millis(amount),
+    "s" => std::time::Duration::from_secs(amount),
+    "m" => std::time::Duration::from_secs(amount.saturating_mul(60)),
+    "h" => std::time::Duration::from_secs(amount.saturating_mul(3600)),
+    unit => return Err(format!("unknown duration unit {unit:?}; use ms, s, m or h")),
+  };
+  if duration.is_zero() {
+    return Err("the duration must be longer than zero".into());
+  }
+  Ok(duration)
+}
+
+/// The provider read interval from `--provider-read-interval` /
+/// `PROVIDER_READ_INTERVAL` / `[provider] read_interval` (CLI over environment
+/// over file), in the duration syntax of the request limits (for example `20s`).
+///
+/// `None` keeps the interval the provider declares
+/// (`Provider::read_interval`). Zero and malformed values are errors.
+pub fn provider_read_interval(config: &Config) -> Result<Option<std::time::Duration>> {
+  let value = match config.get_string("provider_read_interval") {
+    Ok(value) => value,
+    Err(ConfigError::NotFound(_)) => return Ok(None),
+    Err(error) => return Err(error),
+  };
+  positive_duration(value.trim()).map(Some).map_err(|reason| {
+    ConfigError::Message(format!(
+      "--provider-read-interval / PROVIDER_READ_INTERVAL must be a duration such as 20s or 1m; got {value:?}: {reason}"
+    ))
+  })
 }
 
 /// Check the plain-HTTP permission for the provider API and report whether it is used.

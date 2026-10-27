@@ -85,6 +85,7 @@ ignore_annotations = false
 name = "cloudflare"
 credentials_file = "/run/secrets/cloudflare"   # or: credentials = "token:example.com:..."
 rate_limit = ["600/5m", "200/1s"]               # or "off"
+read_interval = "20s"                          # how often the provider is read
 # also: endpoint, allow_http, skip_tls_verify, ca_cert
 
 [database]
@@ -466,7 +467,7 @@ All the changes of one cycle go to the provider in one call. Cloudflare sends on
 
 After an applied change, the application stores the record that the provider returned as the new observation, so the next cycle compares against what the provider really stored. A create also records that the application now manages the record (the `managed` table, <<schema-versions>>).
 
-When a change fails, the application does not retry it in the same cycle. The record keeps its previous observation, marked stale, so nothing more is written until the record is read again; `rosddns` reads the provider every five seconds, so the next attempt follows the next read. What you see depends on who can fix the failure:
+When a change fails, the application does not retry it in the same cycle. The record keeps its previous observation, marked stale, so nothing more is written until the record is read again; the next attempt follows the next provider read (a periodic read, or a change of the desired state). What you see depends on who can fix the failure:
 
 [cols="2,3",options="header"]
 |===
@@ -512,9 +513,18 @@ Failed provider reads are never converted into successful empty observations. Th
 [#polling-recovery]
 == Polling, restart baselines and recovery
 
-Each cycle reads current RouterOS annotations (unless disabled) and addresses. The main loop sleeps five seconds *after* the cycle completes, so this is not an exact five-second wall-clock sampling promise: network and storage time add to it. The separate provider-check interval is also five seconds and is requested when its deadline is reached at the start of a cycle. There is currently no interval CLI option.
+Each cycle reads current RouterOS annotations (unless disabled) and addresses. The main loop sleeps five seconds *after* the cycle completes, so this is not an exact five-second wall-clock sampling promise: network and storage time add to it. The router interval is fixed. The provider is read on its own, longer interval: the one the provider declares (Cloudflare: 20 seconds), or `--provider-read-interval` / `PROVIDER_READ_INTERVAL` / `read_interval` in the configuration file, for example `30s` or `1m`. A periodic read is requested when its deadline is reached at the start of a cycle.
 
-The controller additionally forces provider refresh on its first cycle, when declarations change, or when desired state changes. This includes address and blocked-state changes. Provider observations are therefore not cached indefinitely when declarations are unchanged: periodic reads detect manual provider-side drift. Keys are read individually; a failed read can block one record without fabricating a successful empty result for it. Previously managed names remain in the observation/report set as unmanaged names.
+The provider interval does not delay address updates. Example with Cloudflare:
+
+* At 0 s the router reports `198.51.100.10`; the provider is read; the record matches.
+* At 5 s the router reports the same address. Nothing changed and no periodic read is due, so the provider is not read.
+* At 10 s the router reports `198.51.100.20`. The desired state changed, so the provider is read *in this cycle* and the record is updated at 10 s, not at 20 s.
+* At 20 s the periodic read runs. It only detects changes made at the provider by someone else.
+
+A shorter provider interval detects such changes sooner and costs more requests (<<provider-request-limits>>).
+
+The controller forces a provider read on its first cycle, when declarations change, or when desired state changes. This includes address and blocked-state changes. Provider observations are therefore not cached indefinitely when declarations are unchanged: periodic reads detect manual provider-side drift. Keys are read individually; a failed read can block one record without fabricating a successful empty result for it. Previously managed names remain in the observation/report set as unmanaged names.
 
 === First annotation read versus later failures
 
@@ -685,13 +695,13 @@ A malformed value, such as `0/5m`, `10/0s`, `10/5x` or `off` combined with a lim
 
 ==== Startup check of the periodic reads
 
-Each polling cycle reads every declared name (5-second interval). At startup, and again whenever the declarations change, the application estimates the requests one read costs, with the provider's own accounting (for Cloudflare: one request per name plus the zone lookups), and compares the rate with every limit. If the reads alone would exceed a limit, every window would be throttled and the application would never keep up, so startup fails in strict and non-strict mode. The message states the shortest interval at which the reads fit, for example:
+Each periodic provider read covers every declared name, once per provider read interval (Cloudflare: 20 seconds, see <<polling-recovery>>). At startup, and again whenever the declarations change, the application estimates the requests one read costs, with the provider's own accounting (for Cloudflare: one request per name plus the zone lookups), and compares the rate with every limit. If the reads alone would exceed a limit, every window would be throttled and the application would never keep up, so startup fails in strict and non-strict mode. The message states the shortest interval at which the reads fit, for example:
 
 ----
-The periodic provider reads exceed the request budget: one read of 120 records from provider cloudflare costs 122 requests; reading every 5s needs about 7320 requests per 5m, above its limit of 1200 per 5m. The reads fit only when they run at most once every 30500ms. Declare fewer records, or raise the provider's request limit if the provider really allows more
+The periodic provider reads exceed the request budget: one read of 500 records from provider cloudflare costs 502 requests; reading every 20s needs about 7530 requests per 5m, above its limit of 1200 per 5m. The reads fit only when they run at most once every 125500ms. Declare fewer records, or raise the provider's request limit if the provider really allows more
 ----
 
-There is no option to accept such a configuration: declare fewer records, or set the real limit with `--provider-rate-limit` if the provider allows more. When an annotation change makes a running cycle exceed the budget, that whole cycle is refused, unlike an invalid declaration, which blocks only its own record; polling continues with the last accepted state.
+There is no option to accept such a configuration: declare fewer records, read less often with `--provider-read-interval`, or set the real limit with `--provider-rate-limit` if the provider allows more. When an annotation change makes a running cycle exceed the budget, that whole cycle is refused, unlike an invalid declaration, which blocks only its own record; polling continues with the last accepted state.
 
 The normal command adds the worst-case writes to this check: every declared name written in the same cycle (for Cloudflare, one batch request per zone). Whether a cycle writes depends on the addresses and records it finds, so only the worst case can be checked before the first cycle; in exchange, no cycle is refused at run time because of its writes. The writes count as if they repeated at the read interval, because a write the provider keeps refusing is attempted again after every read. The message then starts with `one cycle that reads <n> records and applies <m> changes`. `preview` checks the reads alone.
 
@@ -734,6 +744,7 @@ Environment booleans use `true` or `false`. An invalid boolean is an error even 
 |`DATABASE_CA_CERT` |Path to a PEM CA file for the database |Unset; `wss://` only; added to the built-in roots. An external hint (<<database-transport>>).
 |`DATABASE_SKIP_TLS_VERIFY` |Boolean; skip database certificate verification |`false`; `wss://` only; cannot be combined with `DATABASE_CA_CERT`. An external hint.
 |`PROVIDER_RATE_LIMIT` |Comma-separated `REQUESTS/DURATION` limits, or `off` |Unset: the provider's declared limits (Cloudflare `1200/5m,200/1s`). See <<provider-request-limits>>.
+|`PROVIDER_READ_INTERVAL` |A duration such as `20s` or `1m` |Unset: the provider's interval (Cloudflare `20s`). How often the provider is read; see <<polling-recovery>>.
 |`MIGRATE_DB` |Schema version number, for example `2` |Unset: an older database is refused. Only the application's version migrates; see <<database-migrations>>.
 |===
 
@@ -760,6 +771,7 @@ The canonical mapping option is `--interface-mapping`, not `--mapping`; the latt
 |`--skip-provider-tls-verify` |Optional boolean; false |Bare flag means true. HTTPS only; see <<provider-connections>>.
 |`--provider-ca-cert` |Path |PEM CA added to the provider trust roots. HTTPS only.
 |`--provider-rate-limit` |Repeatable `REQUESTS/DURATION`, or `off`; unset |Replaces the provider's declared limits. See <<provider-request-limits>>.
+|`--provider-read-interval` |A duration such as `20s` or `1m`; unset |How often the provider is read. See <<polling-recovery>>.
 |`--interface-mapping` |Repeatable mapping value |`-m`, `--iface-mapping`, `--mapping`, `--map`.
 |`--strict` |Boolean; true |Optional value; bare flag means true. Use `--strict=false` to disable.
 |`--priority-fallback` |Boolean; true |Optional value; bare flag means true.

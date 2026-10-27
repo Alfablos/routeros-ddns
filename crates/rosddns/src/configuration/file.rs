@@ -23,6 +23,7 @@
 //! name = "cloudflare"
 //! credentials_file = "/run/secrets/cloudflare"
 //! rate_limit = ["600/5m", "200/1s"]
+//! read_interval = "30s"
 //!
 //! [database]
 //! endpoint = "wss://db.lan:8000"
@@ -88,6 +89,7 @@ struct ProviderSection {
   skip_tls_verify: Option<bool>,
   ca_cert: Option<String>,
   rate_limit: Option<RateLimit>,
+  read_interval: Option<String>,
 }
 
 /// `rate_limit = "off"`, `rate_limit = "600/5m"` or a list of limits.
@@ -252,6 +254,7 @@ pub(crate) fn load(path: &Path) -> Result<FileConfig, ConfigError> {
         RateLimit::Many(limits) => limits.join(","),
       }),
     )?
+    .set_override_option("provider_read_interval", provider.read_interval)?
     .set_override_option("database.type", database.kind)?
     .set_override_option("database.endpoint", database.endpoint)?
     .set_override_option("database.user", database.user)?

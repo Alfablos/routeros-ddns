@@ -1085,6 +1085,12 @@ impl Provider for CloudFlareClient {
     self.gate.limits()
   }
 
+  /// 20 seconds: with the declared 1,200 requests per 5 minutes, a cycle can
+  /// then spend up to 80 requests.
+  fn read_interval(&self) -> Duration {
+    Duration::from_secs(20)
+  }
+
   /// An upper bound of the requests `plan` sends, retries not included.
   ///
   /// - Each read costs one records request, plus one zone lookup per candidate zone

@@ -20,6 +20,7 @@ fn cli() -> CLIConfig {
     skip_provider_tls_verify: None,
     provider_ca_cert: None,
     provider_rate_limit: Vec::new(),
+    provider_read_interval: None,
     log_level: None,
     interface_mapping: Vec::new(),
     strict: None,
@@ -1473,6 +1474,7 @@ name = "cloudflare"
 endpoint = "https://dns.file.example/client/v4"
 credentials = "global:file@example.com:file-provider-secret"
 rate_limit = ["600/5m", "200/1s"]
+read_interval = "30s"
 
 [database]
 endpoint = "wss://db.file.example:8000"
@@ -1510,6 +1512,10 @@ fn file_values_apply_below_the_environment_and_the_command_line() {
   assert_eq!(get("routeros_transport.ca_cert"), ca);
   assert_eq!(get("dns.provider"), "cloudflare");
   assert_eq!(get("provider_rate_limit"), "600/5m,200/1s");
+  assert_eq!(
+    provider_read_interval(&config).unwrap(),
+    Some(std::time::Duration::from_secs(30))
+  );
   assert_eq!(
     get("dns.credentials"),
     "global:file@example.com:file-provider-secret"
@@ -1697,5 +1703,46 @@ fn configuration_file_problems_are_startup_errors_that_never_show_secrets() {
       }
     }
     assert_message(result, subjects);
+  }
+}
+
+#[test]
+fn the_provider_read_interval_comes_from_the_cli_the_environment_or_the_provider() {
+  use std::time::Duration;
+  // Missing: the provider's own interval applies.
+  let (config, _) = parse_with_env(&authenticated_cli(), &environment(&[])).unwrap();
+  assert_eq!(provider_read_interval(&config).unwrap(), None);
+
+  let (config, _) = parse_with_env(
+    &authenticated_cli(),
+    &environment(&[("PROVIDER_READ_INTERVAL", "1m")]),
+  )
+  .unwrap();
+  assert_eq!(
+    provider_read_interval(&config).unwrap(),
+    Some(Duration::from_secs(60))
+  );
+
+  // The CLI wins over the environment.
+  let mut cli = authenticated_cli();
+  cli.provider_read_interval = Some("20s".into());
+  let (config, _) =
+    parse_with_env(&cli, &environment(&[("PROVIDER_READ_INTERVAL", "1m")])).unwrap();
+  assert_eq!(
+    provider_read_interval(&config).unwrap(),
+    Some(Duration::from_secs(20))
+  );
+
+  for value in ["0s", "20", "20x", "fast", ""] {
+    let (config, _) = parse_with_env(
+      &authenticated_cli(),
+      &environment(&[("PROVIDER_READ_INTERVAL", value)]),
+    )
+    .unwrap();
+    let error = provider_read_interval(&config).unwrap_err().to_string();
+    assert!(
+      error.contains("--provider-read-interval / PROVIDER_READ_INTERVAL"),
+      "{error}"
+    );
   }
 }

@@ -36,6 +36,7 @@ Five methods are required. The others have defaults, so a provider without setti
 |`validate_ttl` |no |Accept every TTL. |For each declared `ttl`.
 |`default_ttl` |no |None. |When a report shows a proposed creation without a TTL; the value is labelled as the provider default.
 |`request_budget` |no |No limits. |At startup and in every cycle, for the request-budget check (<<request-limits>>).
+|`read_interval` |no |60 seconds. |Read by the caller to schedule periodic reads; `rosddns` uses it unless the user sets `--provider-read-interval`. Choose a value at which the reads of all declared names fit `request_budget`; Cloudflare declares 20 seconds. An address change never waits for it: a changed desired state reads and writes in the same cycle.
 |`estimate_requests` |no |One request per name read and one per write. |With `request_budget`.
 |`check_credentials` |no |An empty map: every name is covered. |In the first cycle, and again whenever the set of declared names changes.
 |===

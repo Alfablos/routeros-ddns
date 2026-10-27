@@ -491,6 +491,19 @@ pub trait Provider: Send + Sync {
     Vec::new()
   }
 
+  /// How often the caller should read this provider to notice changes made by
+  /// others. Default: 60 seconds, a conservative value for a provider that
+  /// declares nothing.
+  ///
+  /// This is not how fast an address change is applied: a change of the desired
+  /// state forces a read and the write in the same cycle, whatever this interval.
+  /// The request-budget check uses this interval, so choose one at which the
+  /// periodic reads fit [`Self::request_budget`]. `rosddns` lets the user
+  /// replace it with `--provider-read-interval`.
+  fn read_interval(&self) -> Duration {
+    Duration::from_secs(60)
+  }
+
   /// How many API requests `plan` costs, counting the provider's own batching
   /// and lookups. Default: one request per name read and one per write.
   fn estimate_requests(&self, plan: &RequestPlan<'_>) -> u32 {

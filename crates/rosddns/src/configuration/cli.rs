@@ -33,6 +33,9 @@ pub struct CLIConfig {
   /// Repeatable. Replace the provider's request limits: REQUESTS/DURATION (for example 1200/5m), or `off`.
   #[arg(long, value_name = "REQUESTS/DURATION|off")]
   pub provider_rate_limit: Vec<String>,
+  /// How often to read the DNS provider, for example 20s or 1m; the provider's own interval when omitted.
+  #[arg(long, value_name = "DURATION")]
+  pub provider_read_interval: Option<String>,
   /// Log verbosity.
   #[arg(long, short = 'v', value_name = "LEVEL", alias = "verbosity")]
   pub log_level: Option<log::LevelFilter>,

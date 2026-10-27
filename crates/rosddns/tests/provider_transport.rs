@@ -179,7 +179,13 @@ fn explicit_cli_false_overrides_environment_permission() {
 /// Start with the given permission and require one warning across two polling cycles.
 fn assert_permitted_http_warns_once(args: &[&str], env: &[(&str, &str)]) {
   let server = TestServer::http(fixture);
-  let child = rosddns(&server, &server.base(), args, env);
+  // Read the provider at every 5-second poll, so two cycles mean two reads.
+  let env: Vec<(&str, &str)> = env
+    .iter()
+    .copied()
+    .chain([("PROVIDER_READ_INTERVAL", "1s")])
+    .collect();
+  let child = rosddns(&server, &server.base(), args, &env);
   let output = run_cycles(&server, child, 2);
   let stderr = String::from_utf8_lossy(&output.stderr);
   let provider_reads = server

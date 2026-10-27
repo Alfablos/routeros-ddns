@@ -549,3 +549,34 @@ fn a_comment_over_the_free_plan_limit_or_with_a_line_break_is_refused() {
   );
   assert!(cloudflare.parse_setting("proxied", "yes").is_err());
 }
+
+#[test]
+fn a_20_second_read_interval_fits_what_5_seconds_could_not() {
+  use routeros_ddns::ddns::check_request_budget;
+  use std::time::Duration;
+  let (_fake, server) = fake();
+  let cloudflare = token_client(&server);
+  assert_eq!(cloudflare.read_interval(), Duration::from_secs(20));
+  // 40 names in one zone, all written in the worst case: 1 zone lookup,
+  // 40 reads and 1 batch = 42 requests per cycle.
+  let names: Vec<RecordKey> = (0..40)
+    .map(|index| RecordKey::new(format!("host{index}.test.example"), 4))
+    .collect();
+  let writes: Vec<Change> = names
+    .iter()
+    .map(|key| {
+      Change::Create(NewRecord {
+        key: key.clone(),
+        address: "192.0.2.10".parse().unwrap(),
+        ttl: None,
+        settings: BTreeMap::new(),
+      })
+    })
+    .collect();
+  // Every 5 s: 60 cycles in 5 minutes, 42 * 60 = 2,520 requests, over 1,200.
+  let error =
+    check_request_budget(&cloudflare, &names, &writes, Duration::from_secs(5)).unwrap_err();
+  assert!(error.contains("costs 42 requests"), "{error}");
+  // Every 20 s: 15 cycles in 5 minutes, 42 * 15 = 630 requests.
+  check_request_budget(&cloudflare, &names, &writes, cloudflare.read_interval()).unwrap();
+}

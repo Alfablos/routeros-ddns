@@ -179,6 +179,7 @@ struct Provider {
   budget: Vec<RequestLimit>,
   writes: Mutex<Vec<Change>>,
   refusals: Mutex<BTreeMap<&'static str, Refusal>>,
+  reads: Mutex<usize>,
 }
 
 impl Provider {
@@ -225,6 +226,7 @@ impl ProviderTrait for Provider {
   }
 
   async fn read(&self, _names: &[RecordKey]) -> Result<ReadResult, ProviderError> {
+    *self.reads.lock() += 1;
     match self.response.lock().clone() {
       Ok(records) => Ok(ReadResult {
         records: records.iter().map(DNSRecord::to_provider_record).collect(),
@@ -399,6 +401,7 @@ impl Fixture {
         budget: Vec::new(),
         writes: Mutex::new(Vec::new()),
         refusals: Mutex::new(BTreeMap::new()),
+        reads: Mutex::new(0),
       }),
     }
   }
@@ -967,6 +970,7 @@ async fn unsupported_explicit_false_and_empty_are_rejected_but_policy_is_not_a_c
     budget: Vec::new(),
     writes: Mutex::new(Vec::new()),
     refusals: Mutex::new(BTreeMap::new()),
+    reads: Mutex::new(0),
   });
   for (field, declaration) in [
     (
@@ -2009,6 +2013,7 @@ async fn periodic_reads_over_the_request_budget_fail_startup_and_name_the_minimu
     }],
     writes: Mutex::new(Vec::new()),
     refusals: Mutex::new(BTreeMap::new()),
+    reads: Mutex::new(0),
   });
   let names = vec![
     bare("a.example.com", Source::CLI),
@@ -2473,6 +2478,7 @@ async fn startup_checks_the_budget_with_every_declared_name_written() {
     }],
     writes: Mutex::new(Vec::new()),
     refusals: Mutex::new(BTreeMap::new()),
+    reads: Mutex::new(0),
   });
   let names: Vec<_> = ["a.example.com", "b.example.com", "c.example.com"]
     .into_iter()
@@ -2495,4 +2501,28 @@ async fn startup_checks_the_budget_with_every_declared_name_written() {
   let mut controller = fixture.controller(options, names).await.unwrap();
   controller.sync().await.unwrap();
   assert_eq!(fixture.writes().len(), 3);
+}
+
+#[tokio::test]
+async fn an_address_change_reads_and_writes_the_provider_without_waiting_for_a_periodic_read() {
+  let fixture = Fixture::new().await;
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  fixture.cycle(&mut controller).await;
+  let reads = *fixture.provider.reads.lock();
+  // No periodic read is due, and nothing changed: the provider is not read.
+  controller.poll(false).await.unwrap();
+  assert_eq!(*fixture.provider.reads.lock(), reads);
+  // The router reports a new address: the provider is read and written in
+  // the same cycle, even though no periodic read is due.
+  fixture.address(OLD_ADDRESS);
+  let report = controller.poll(false).await.unwrap();
+  assert_eq!(*fixture.provider.reads.lock(), reads + 1);
+  assert_eq!(
+    result(&report, HOME).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  assert_eq!(fixture.writes().len(), 2);
 }

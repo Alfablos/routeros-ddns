@@ -29,6 +29,7 @@ use routeros_ddns::db;
 use routeros_ddns::db::Store;
 use routeros_ddns::ddns::Subdomain;
 use routeros_ddns::ddns::{CycleReport, DDNSController, DDNSControllerError, declarations_for};
+use routeros_ddns::provider::Provider;
 use routeros_ddns::routeros::ROSClient;
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use simple_logger::SimpleLogger;
@@ -41,8 +42,6 @@ use tokio::time::{Duration, Instant};
 
 /// Delay after each completed loop attempt, not an exact wall-clock sampling period.
 const ROUTER_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Independently requests provider checks; controller input changes can force extra reads.
-const PROVIDER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Owns startup failures, loop scheduling and report/error suppression.
 ///
@@ -172,13 +171,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   let debug = log_level >= LevelFilter::Debug;
   let mut previous: Option<CycleReport> = None;
   let mut previous_error: Option<String> = None;
-  let mut next_provider_check = Instant::now();
+  let mut provider_reads = ProviderSchedule::new(
+    controller
+      .options()
+      .provider_reads_every
+      .expect("prepare_controller sets the provider read interval"),
+  );
   loop {
     let now = Instant::now();
-    let refresh_provider = now >= next_provider_check;
-    if refresh_provider {
-      next_provider_check = now + PROVIDER_CHECK_INTERVAL;
-    }
+    let refresh_provider = provider_reads.due(now);
     match controller.poll(refresh_provider).await {
       Ok(report) => {
         let output = report.render(previous.as_ref(), debug);
@@ -213,6 +214,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
       return Ok(());
     }
     tokio::time::sleep(ROUTER_POLL_INTERVAL).await;
+  }
+}
+
+/// When the next periodic provider read is due.
+///
+/// The router is polled every [`ROUTER_POLL_INTERVAL`]; the provider only when
+/// `interval` has passed since the last periodic read. A change of the desired
+/// state (for example a new address) still makes the controller read and write
+/// the provider in that same cycle, so this interval does not delay updates.
+struct ProviderSchedule {
+  interval: Duration,
+  next: Option<Instant>,
+}
+
+impl ProviderSchedule {
+  fn new(interval: Duration) -> Self {
+    Self {
+      interval,
+      next: None,
+    }
+  }
+
+  /// Whether a periodic read is due at `now`; when it is, the next one is
+  /// scheduled `interval` later. The first call is always due.
+  fn due(&mut self, now: Instant) -> bool {
+    if self.next.is_some_and(|next| now < next) {
+      return false;
+    }
+    self.next = Some(now + self.interval);
+    true
   }
 }
 
@@ -263,7 +294,9 @@ async fn prepare_controller(
   let (declarations, invalid) = declarations_for(&subdomains, provider.as_ref());
   let mut options = configuration::cycle_options(config)?;
   // The periodic provider reads must fit the provider's request limits.
-  options.provider_reads_every = Some(PROVIDER_CHECK_INTERVAL);
+  options.provider_reads_every = Some(
+    configuration::provider_read_interval(config)?.unwrap_or_else(|| provider.read_interval()),
+  );
   options.apply_changes = apply_changes;
   let metadata = configuration::provider_metadata(config)?;
   store.check_provider(&metadata).await?;
@@ -325,6 +358,17 @@ fn redact_config(value: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn the_provider_is_read_when_its_interval_has_passed_not_at_every_router_poll() {
+    let start = Instant::now();
+    let mut schedule = ProviderSchedule::new(Duration::from_secs(20));
+    let due: Vec<u64> = (0..=8)
+      .map(|poll| poll * ROUTER_POLL_INTERVAL.as_secs())
+      .filter(|&seconds| schedule.due(start + Duration::from_secs(seconds)))
+      .collect();
+    assert_eq!(due, [0, 20, 40]);
+  }
   use routeros_ddns::ddns::state::Declaration;
   use routeros_ddns::ddns::state::ProviderMetadata;
   use routeros_ddns::routeros::ROSAuth;

@@ -729,6 +729,11 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     })
   }
 
+  /// The options this controller was built with.
+  pub fn options(&self) -> &CycleOptions {
+    &self.options
+  }
+
   /// CLI or environment declarations that the provider refused
   /// ([`declarations_for`]). Their records are blocked and reported as
   /// [`UserError`]s in every cycle, while the valid declarations are reconciled.
