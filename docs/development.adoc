@@ -115,7 +115,7 @@ This boundary choice follows the testing decisions accepted for the read-only fi
 [#database-write-check]
 === Manual check: a database user that cannot write
 
-The startup write check of the database (a committed `UPDATE ddns_schema:current SET version = version`) is tested only against the in-memory engine. Check once against the local SurrealDB 3.3.4 fixture (<<local-surrealdb-fixture>>) that a user with the Viewer role is refused at startup and that an Editor or Owner user is not:
+The startup write check of the database (a committed `UPDATE ddns_schema:current SET version = version`) is tested only against the in-memory engine. `just e2e-j5` runs the check below against the local SurrealDB 3.3.4 fixture (<<local-surrealdb-fixture>>); the steps show what it does by hand. A user with the Viewer role is refused at startup, and an Editor or Owner user is not:
 
 . Start the fixture and create its users: `docker compose up -d --wait`, then `sh crates/rosddns/tests/assets/setup-surrealdb.sh`. `db_user` is the Owner of database `ddns`.
 . Add an Editor and a Viewer to the same database:
@@ -276,6 +276,7 @@ export ROSDDNS_ROUTEROS_PASSWORD='...'
 export ROSDDNS_DNS_PROVIDER_CREDENTIALS='token:antoniogalanti.com:...'
 export E2E_INTERFACE=pppoe-out3
 export E2E_DOMAIN=rosddnstest.antoniogalanti.com
+export E2E_READONLY_CREDENTIALS='token:antoniogalanti.com:...'   # only Zone.DNS:Read, for J2
 ----
 
 A recipe stops before it runs anything when a variable it needs is not set, and names the variable. Recipes write non-secret values into the command with `env('NAME')`, which `just` evaluates only when that recipe runs. Do not use `env()` in a top-level justfile variable: a missing variable would then stop every recipe, `just test` included. `env()` reads only the process environment, so an `export` line in the justfile does not satisfy it. Recipes never write a secret into a command, where `ps` could show it; they check it with the private `require` recipe, and `rosddns` reads it from the environment.
@@ -696,6 +697,50 @@ These cases show that `preview` proposes changes and writes none, at the provide
 |None. The recipe runs `preview` in a loop for `i2`, which has no record.
 |The create is proposed in one cycle and again in a later one, and never applied.
 |`rosddns configuration::tests::preview_runs_once_unless_looping_is_explicitly_requested`
+|===
+
+=== J. Startup checks
+
+These cases show the checks the normal command runs before the first write, so that credentials or a database user that cannot write are found at startup. J1 and J3 rely on the line `Write check passed: provider … can write the zones of N names`, which the application logs at the info level when the TXT probe was created and deleted. J2 needs a second Cloudflare token with only `Zone.DNS:Read` in `E2E_READONLY_CREDENTIALS`. J4 runs offline. J5 needs the <<local-surrealdb-fixture>> running (`docker compose up -d --wait`): it defines its own users in namespace `e2e`, database `j5`, and contacts nothing else.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|J1
+|writes
+|`just e2e-j1`
+|None. One normal cycle for `j1`.
+|"Write check passed: provider cloudflare can write the zones of 1 names".
+|`rosddns::cloudflare_writes the_write_check_creates_and_deletes_one_txt_probe_per_zone`
+
+|J2
+|writes
+|`just e2e-j2`
+|None. `j2` is deleted, then one cycle runs with the read-only token.
+|The strict start is refused with "Cannot write j2… at provider cloudflare", nothing is created, and Cloudflare still has no `j2`.
+|`routeros_ddns::reconciliation a_failed_write_check_blocks_its_names_and_a_strict_start_writes_nothing`
+
+|J3
+|writes
+|`just e2e-j3`
+|None. One cycle with `--skip-write-check`.
+|No "Write check passed" line; the record is still written.
+|`rosddns::cloudflare_writes the_write_check_creates_and_deletes_one_txt_probe_per_zone`
+
+|J4
+|preview
+|`just e2e-j4`
+|None. A preview with `--provider-rate-limit 1/1h`, offline.
+|The start is refused: "The periodic provider reads exceed the request budget".
+|`routeros_ddns::reconciliation startup_checks_the_budget_with_every_declared_name_written`
+
+|J5
+|SurrealDB fixture
+|`just e2e-j5`
+|Start the fixture first. The recipe defines an owner, an editor and a viewer, then starts rosddns as each of them.
+|The owner and the editor pass the database check; the viewer is refused with "The database refused a test write". This replaces the manual procedure in <<database-write-check>>.
+|None: the embedded engine used by the tests gives a viewer no error, so only a SurrealDB server shows it.
 |===
 
 // e2e-guide-check: end

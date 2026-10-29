@@ -878,6 +878,13 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         warnings.push(message);
       }
       Ok(WriteCheck::Checked(failures)) => {
+        if failures.is_empty() {
+          // The only sign of a passed check: the probe leaves nothing behind.
+          log::info!(
+            "Write check passed: provider {provider} can write the zones of {} names",
+            names.len()
+          );
+        }
         for (key, error) in failures {
           let message = format!("Cannot write {} at provider {provider}: {error}", key.name);
           if !user_fixable(&error) {

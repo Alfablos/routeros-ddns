@@ -17,6 +17,7 @@
 # Test setup (only the recipes read these):
 #   export E2E_INTERFACE=pppoe-out3                     # spare interface with one IPv4 address
 #   export E2E_DOMAIN=rosddnstest.antoniogalanti.com    # parent name of every test record
+#   export E2E_READONLY_CREDENTIALS=token:antoniogalanti.com:...   # secret; a token with only Zone.DNS:Read (J2)
 #
 # Recipes write non-secret values into commands with `env('NAME')`. They never
 # write a secret into a command, where `ps` could show it: they only check that
@@ -904,13 +905,95 @@ e2e-i2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   wait_for "a later cycle proposes it again: preview keeps polling" "$log" "$offset" "$name IPv4: create (proposed, unapplied)"
   expect_absent "nothing is applied" "$(cat "$log")" "Applied change:"
 
+# J1: the normal start runs the write check: it creates and deletes a TXT probe in the zone. Writes to Cloudflare.
+[group('e2e')]
+e2e-j1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  out="$(rosddns --loop false -m "{{ env('E2E_INTERFACE') }}:j1.{{ env('E2E_DOMAIN') }}" 2>&1)"
+  echo "$out"
+  expect_contains "the write check passes" "$out" "Write check passed: provider cloudflare can write the zones of 1 names"
+
+# J2: a token that can only read is found at startup: the strict start is refused and nothing is written.
+[group('e2e')]
+e2e-j2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS" "E2E_READONLY_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  name="j2.{{ env('E2E_DOMAIN') }}"
+  records delete "$name"
+  status=0
+  out="$(ROSDDNS_DNS_PROVIDER_CREDENTIALS="$E2E_READONLY_CREDENTIALS" \
+    rosddns --loop false -m "{{ env('E2E_INTERFACE') }}:$name" 2>&1)" || status=$?
+  echo "$out"
+  expect_failure "the strict start is refused" "$status"
+  expect_contains "because the zone cannot be written" "$out" "Cannot write $name at provider cloudflare"
+  expect_absent "nothing is written" "$out" "IPv4: created"
+  expect_contains "Cloudflare still has no record" "$(rosddns -m "{{ env('E2E_INTERFACE') }}:$name" preview 2>&1)" \
+    "Observed: no matching provider records."
+
+# J3: --skip-write-check skips the probe. Writes to Cloudflare.
+[group('e2e')]
+e2e-j3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  out="$(rosddns --loop false --skip-write-check -m "{{ env('E2E_INTERFACE') }}:j3.{{ env('E2E_DOMAIN') }}" 2>&1)"
+  echo "$out"
+  expect_absent "no write check runs" "$out" "Write check passed"
+  expect_record_written "the record is still written" "$out" "j3.{{ env('E2E_DOMAIN') }}"
+
+# J4: request limits too low for the periodic reads refuse the start, before any request.
+[group('e2e')]
+e2e-j4:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  status=0
+  out="$(rosddns --provider-rate-limit 1/1h -m wan:j4.example.com preview 2>&1)" || status=$?
+  echo "$out"
+  expect_failure "the start is refused" "$status"
+  expect_contains "the reads exceed the budget" "$out" "The periodic provider reads exceed the request budget"
+
+# J5: a database user that cannot write (VIEWER) refuses the start; Owner and Editor do not. Needs the SurrealDB fixture.
+[group('e2e')]
+e2e-j5:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  port="${SURREALDB_PORT:-8000}"
+  docker compose exec -T surrealdb /surreal sql --endpoint "http://127.0.0.1:8000" \
+    --user root --pass password --ns e2e --db j5 > /dev/null <<'SQL'
+  DEFINE NAMESPACE IF NOT EXISTS e2e;
+  DEFINE DATABASE IF NOT EXISTS j5;
+  DEFINE USER OVERWRITE owner ON DATABASE PASSWORD 'password' ROLES OWNER;
+  DEFINE USER OVERWRITE editor ON DATABASE PASSWORD 'password' ROLES EDITOR;
+  DEFINE USER OVERWRITE viewer ON DATABASE PASSWORD 'password' ROLES VIEWER;
+  SQL
+  run_as() {
+    ROSDDNS_DATABASE_PASSWORD=password rosddns --loop false --db-type external \
+      --db-endpoint "ws://127.0.0.1:$port" --db-auth-type database --db-namespace e2e --database j5 \
+      --db-user "$1" -m wan:j5.example.com 2>&1 || true
+  }
+  refused="The database refused a test write"
+  # The owner runs first: it also creates the application's schema.
+  expect_absent "the owner passes the database check" "$(run_as owner)" "$refused"
+  expect_absent "an editor passes the database check" "$(run_as editor)" "$refused"
+  expect_contains "a viewer is refused at startup" "$(run_as viewer)" "$refused"
+
 # Delete the Cloudflare records the end-to-end recipes wrote under E2E_DOMAIN, and nothing else.
 [group('e2e')]
 e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
   #!/usr/bin/env bash
   set -euo pipefail
   # Every record name a case writes. A new case that writes adds its names here.
-  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5 f1 f3 g1 g2 g3 g4 g5 h1 h2 h3 h4 h5 i1a i1b i2)
+  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5 f1 f3 g1 g2 g3 g4 g5 h1 h2 h3 h4 h5 i1a i1b i2 j1 j2 j3)
   names=()
   for case in "${cases[@]}"; do
     names+=("$case.{{ env('E2E_DOMAIN') }}")
