@@ -237,7 +237,8 @@ pub fn parse_interface_mapping(
       })?;
       let domain = DomainParser::parse_domain_spec(domain_spec, interface.to_string(), source)
         .map_err(|e| ParseError::Mapping(e.to_string()))?;
-      let declaration = format!("{interface}:{domain}");
+      // As written, not normalized: two spellings of one name must both be visible.
+      let declaration = format!("{interface}:{}", domain_spec.trim());
       if let Some(previous) = seen.insert(domain.name().to_string(), declaration.clone()) {
         return Err(ParseError::Mapping(format!(
           "Duplicate record `{}` in {source}: `{previous}` conflicts with `{declaration}`; a record cannot be declared twice or use competing interfaces",

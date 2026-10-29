@@ -998,6 +998,21 @@ fn invalid_mappings_fail_in_the_declaring_source() {
   }
 }
 
+/// A duplicate after normalization shows both declarations as written, so the
+/// two spellings that collide are visible.
+#[test]
+fn a_normalized_duplicate_shows_both_declarations_as_written() {
+  let mut cli = authenticated_cli();
+  cli.interface_mapping = vec!["wan:HOME.example.com.,home.example.com<ttl=60>".into()];
+  assert_message(
+    parse_with_env(&cli, &environment(&[])),
+    &[
+      "duplicate record `home.example.com`",
+      "`wan:home.example.com.` conflicts with `wan:home.example.com<ttl=60>`",
+    ],
+  );
+}
+
 #[test]
 fn unsupported_provider_and_malformed_environment_booleans_fail() {
   let mut cli = authenticated_cli();

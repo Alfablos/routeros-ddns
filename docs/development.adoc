@@ -365,7 +365,7 @@ These cases show the mapping syntax of the operator guide's "Declaring records" 
 |`just e2e-b2`
 |None. The recipe declares `HOME.example.com.` and `home.example.com` in one source.
 |The start stops with a duplicate-record error for `home.example.com`: the names are equal after trimming, lowercasing and removing the trailing dot.
-|`routeros_ddns::reconciliation normalized_duplicate_source_keys_and_competing_interfaces_are_errors`
+|`routeros_ddns::reconciliation normalized_duplicate_source_keys_and_competing_interfaces_are_errors`, `rosddns configuration::tests::a_normalized_duplicate_shows_both_declarations_as_written`
 
 |B3
 |preview
