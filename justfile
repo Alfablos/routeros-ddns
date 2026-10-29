@@ -505,6 +505,7 @@ e2e-e3:
   out="$(rosddns --strict false --priority-fallback false -m 'wan:e3.example.com<ttl=600>' preview 2>&1)"
   expect_contains "the overlap is rejected with the E1 message" "$out" "Overlapping declarations for e3.example.com IPv4: CLI on wan, Env on wan; the overlap policy rejects cross-source overlaps"
   expect_contains "the record is blocked" "$out" "e3.example.com IPv4: blocked"
+  expect_contains "its merged values are marked as not applied" "$out" "Desired (not applied while blocked):"
 
 # E4: the same record on two interfaces is rejected, even with --strict=false.
 [group('e2e')]
@@ -516,6 +517,7 @@ e2e-e4:
   export ROSDDNS_INTERFACE_MAPPING="lan:e4.example.com"
   out="$(rosddns --strict false -m 'wan:e4.example.com' preview 2>&1)"
   expect_contains "competing interfaces are rejected" "$out" "Competing interfaces for e4.example.com IPv4: CLI on wan, Env on lan"
+  expect_absent "nothing claims a merge" "$out" "merging explicitly supplied fields"
   expect_contains "the record is blocked" "$out" "e4.example.com IPv4: blocked"
 
 # E5: the operator guide's three-source example on your router: annotation > CLI > environment, field by field. Preview.

@@ -526,14 +526,14 @@ These cases show the overlap rules of the operator guide's "Strict mode, fallbac
 |preview
 |`just e2e-e3`
 |None. The same overlap with `--strict false --priority-fallback false`.
-|The record is blocked with the E1 message. The run does not stop, because it is not strict.
+|The record is blocked with the E1 message, and its line is `Desired (not applied while blocked)`. The run does not stop, because it is not strict.
 |`rosddns configuration::tests::only_non_strict_priority_fallback_merges_cross_source_overlaps`
 
 |E4
 |preview
 |`just e2e-e4`
 |None. `e4.example.com` is on `lan` in the environment and on `wan` on the command line, with `--strict false`.
-|The record is blocked: "Competing interfaces ... CLI on wan, Env on lan".
+|The record is blocked: "Competing interfaces ... CLI on wan, Env on lan". No warning claims a merge.
 |`routeros_ddns::reconciliation normalized_duplicate_source_keys_and_competing_interfaces_are_errors`
 
 |E5

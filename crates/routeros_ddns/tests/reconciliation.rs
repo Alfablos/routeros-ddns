@@ -1008,6 +1008,21 @@ async fn normalized_duplicate_source_keys_and_competing_interfaces_are_errors() 
     for part in expected {
       assert!(message.contains(part), "{message}");
     }
+    // Nothing is merged for a rejected record: no merge warning, and the merged
+    // values are labelled as not applied.
+    assert!(
+      !report
+        .warnings()
+        .iter()
+        .any(|warning| warning.contains("merging explicitly supplied fields")),
+      "{:?}",
+      report.warnings()
+    );
+    let text = report.render(None, true);
+    assert!(
+      text.contains("  Desired (not applied while blocked): interface="),
+      "{text}"
+    );
   }
 }
 

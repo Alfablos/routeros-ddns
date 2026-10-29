@@ -542,9 +542,16 @@ impl CycleReport {
         .expect("writing to String cannot fail");
       }
       if let Some(desired) = &record.desired {
+        // A blocked record keeps its merged values for the explanation, but nothing
+        // of them is written, for example after a rejected overlap.
+        let label = if record.action == RecordAction::Blocked {
+          "Desired (not applied while blocked)"
+        } else {
+          "Desired"
+        };
         writeln!(
           output,
-          "  Desired: interface={:?}, address={:?}, ttl={:?}, NoDelete={}{}",
+          "  {label}: interface={:?}, address={:?}, ttl={:?}, NoDelete={}{}",
           desired.interface,
           desired.address,
           desired.ttl,
@@ -2102,10 +2109,10 @@ fn merge_declarations(
       }
     }
     let first = declarations[0];
-    if declarations
+    let competing = declarations
       .iter()
-      .any(|declaration| declaration.interface != first.interface)
-    {
+      .any(|declaration| declaration.interface != first.interface);
+    if competing {
       problem(
         key,
         format!(
@@ -2123,7 +2130,8 @@ fn merge_declarations(
             key.name, key.ip_version
           ),
         );
-      } else {
+      } else if !competing {
+        // Competing interfaces are always an error, so nothing is merged then.
         warnings.push(format!("Overlapping declarations for {} IPv{}: {inputs}; merging explicitly supplied fields by Annotation > CLI > Env", key.name, key.ip_version));
       }
     }
