@@ -261,7 +261,7 @@ The automated tests run against local fixtures. The end-to-end checks run the re
 
 === Test setup
 
-* *Router:* a spare interface with exactly one IPv4 address, for example a PPPoE client that no other service uses. The application blocks an interface with several IPv4 addresses. Annotations for the cases go in the comment of that interface. Disabling the interface covers the unavailable-address cases; reconnecting a PPPoE client usually brings a new address and covers the address-change case.
+* *Router:* a spare interface with exactly one IPv4 address, for example a PPPoE client that no other service uses. The application blocks an interface with several IPv4 addresses. Annotations for the cases go in the comment of that interface. Disabling the interface covers the unavailable-address cases; reconnecting a PPPoE client usually brings a new address and covers the address-change case. The router must accept HTTPS from the machine that runs the recipes: if `/ip service` limits `www-ssl` with `available-from`, include that machine's address. Otherwise RouterOS closes the connection during the handshake, and the read fails with `tls handshake eof`, whatever the password and TLS options.
 * *Provider:* a Cloudflare zone and an API token for it. Every test record is named `<case>.<E2E_DOMAIN>`, for example `c1.rosddnstest.antoniogalanti.com` in the zone `antoniogalanti.com`. Nothing must be created at Cloudflare first: these are ordinary records of the zone. The write check at startup creates and deletes `_rosddns-write-check.<zone>`.
 * *Database:* in memory, unless the case says it needs the <<local-surrealdb-fixture>>.
 
@@ -296,15 +296,53 @@ Write each recipe as `` `just <recipe>` `` and each automated test exactly as `c
 
 === A. Configuration sources
 
-[cols="1,2,3,3,3",options="header"]
+These cases show where each option comes from: the configuration file, the environment or the command line (CLI > environment > file). They run `dump-config` or `preview`, change nothing and need no manual step. Each recipe checks its own result and prints one `PASS` line per check; the first `FAIL` stops it with exit code 1. A1 dumps your own configuration (`ROSDDNS_DNS_PROVIDER`, `ROSDDNS_ROUTEROS_ENDPOINT`, `ROSDDNS_DNS_PROVIDER_CREDENTIALS`, `E2E_DOMAIN` and, if set, `ROSDDNS_ROUTEROS_PASSWORD`) and contacts nothing. A6 logs in to your router without its password. A2 to A4 remove every `ROSDDNS_*` variable and set example values, so they run on any machine and contact nothing: precedence does not depend on the router. The helpers the recipes share are in `scripts/e2e-lib.sh`.
+
+[cols="1,1,2,3,3,3",options="header"]
 |===
-|Case |Recipe |Steps |Expected |Automated tests
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|A1
+|preview
+|`just e2e-a1`
+|The recipe adds `ROSDDNS_INTERFACE_MAPPING=e2e:a1.<E2E_DOMAIN><ttl=300;comment=>` and runs `dump-config` with no command-line option. Read the dump: it is your configuration.
+|The declaration is listed under `declarations.environment` as written, and `cli` is empty. The router password and the provider credentials show `[REDACTED]`, and none of their secret values appears in the output.
+|`rosddns::bin/rosddns tests::configuration_dump_lists_command_line_and_environment_declarations`, `rosddns::bin/rosddns tests::configuration_dump_removes_credentials_without_erasing_ordinary_settings`
+
+|A2
+|preview
+|`just e2e-a2`
+|None. The environment sets the router endpoint, `ROSDDNS_LOG_LEVEL=warn`, `ROSDDNS_PROVIDER_READ_INTERVAL=5m` and `ROSDDNS_STRICT=true`; the command line sets other values for all four.
+|The dump shows the command-line values: the CLI endpoint, `DEBUG`, `30s` and `"strict": false`. A log level from the command line is shown in capitals, one from the environment or the file as written.
+|`rosddns configuration::tests::omitted_cli_values_preserve_environment_and_explicit_values_override_it`, `rosddns configuration::tests::explicit_booleans_override_environment_in_both_directions`
+
+|A3
+|preview
+|`just e2e-a3`
+|None. The recipe writes a temporary configuration file with the router endpoint, the provider, `log_level`, `history_retention` and `read_interval`, then sets `ROSDDNS_CONFIG`, `ROSDDNS_LOG_LEVEL` and `ROSDDNS_PROVIDER_READ_INTERVAL`, and passes `--provider-read-interval`.
+|`history_retention` and the endpoint come from the file, the log level from the environment, the read interval from the command line.
+|`rosddns configuration::tests::file_values_apply_below_the_environment_and_the_command_line`
+
+|A4
+|preview
+|`just e2e-a4`
+|None. The recipe runs `dump-config` with `ROSDDNS_IGNORE_ANNOTATIONS=true`, then again with `--ignore-annotations=false`.
+|`"annotations_support": false` with the environment alone, `true` with the explicit `false` on the command line.
+|`rosddns configuration::tests::explicit_booleans_override_environment_in_both_directions`
 
 |A5
+|—
 |`just check-env-names`
 |None; a static check of the source, not a run.
 |Every environment variable name in `crates/rosddns/src` starts with `ROSDDNS_`, so no unprefixed name is read.
 |`rosddns configuration::tests::environment_variables_without_the_rosddns_prefix_have_no_effect`
+
+|A6
+|preview
+|`just e2e-a6`
+|None. The recipe runs `preview` with an external database and no `ROSDDNS_DATABASE_PASSWORD`, then against your router with your endpoint, user and TLS settings but without `ROSDDNS_ROUTEROS_PASSWORD`. The user must have a password. The provider and the database are closed local ports.
+|The first run exits with an error that names `ROSDDNS_DATABASE_PASSWORD` and the file keys. The second run starts and your router answers `401 Unauthorized`: a missing RouterOS password is an empty password, not a configuration error, because a RouterOS user can have none.
+|`rosddns configuration::tests::a_missing_external_database_login_names_where_to_set_it`
 |===
 
 // e2e-guide-check: end

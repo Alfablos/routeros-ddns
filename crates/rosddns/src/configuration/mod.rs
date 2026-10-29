@@ -1164,10 +1164,18 @@ fn infer_auth_scope(
   // All external authentication scopes require both credentials; in-memory
   // connections use DBAuthType::Memory and do not go through this constructor.
   let username = username
-    .ok_or_else(|| ConfigError::NotFound("An external database username is required".into()))?
+    .ok_or_else(|| {
+      ConfigError::Message(
+        "An external database needs a user: --db-user, ROSDDNS_DATABASE_USER or database.user in the configuration file".into(),
+      )
+    })?
     .to_string();
   let password = password
-    .ok_or_else(|| ConfigError::NotFound("An external database password is required".into()))?
+    .ok_or_else(|| {
+      ConfigError::Message(
+        "An external database needs a password: ROSDDNS_DATABASE_PASSWORD, or database.password or database.password_file in the configuration file (never from the command line)".into(),
+      )
+    })?
     .to_string();
   // Select the most specific scope supported by the supplied names: database
   // authentication needs both a database and its namespace; a namespace alone

@@ -115,6 +115,116 @@ e2e-guide-check:
   fi
   echo "$guide: every recipe and test it names exists"
 
+# A1: dump the configuration given only by your ROSDDNS_* variables; secrets are redacted.
+[group('e2e')]
+e2e-a1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  # The declaration also comes from the environment: no command-line option at all.
+  export ROSDDNS_INTERFACE_MAPPING="e2e:a1.{{ env('E2E_DOMAIN') }}<ttl=300;comment=>"
+  out="$(rosddns dump-config)"
+  echo "$out"
+  expect_contains "no declaration from the command line" "$out" '"cli": [],'
+  expect_contains "the declaration is listed as written" "$out" "\"e2e:a1.{{ env('E2E_DOMAIN') }}<ttl=300;comment=>\""
+  expect_contains "the router password is redacted" "$out" '"routeros_password": "[REDACTED]"'
+  expect_contains "the provider credentials are redacted" "$out" '"credentials": "[REDACTED]"'
+  expect_secret_absent "the router password does not appear" "$out" "${ROSDDNS_ROUTEROS_PASSWORD:-}"
+  for secret in $(tr ',' '\n' <<< "$ROSDDNS_DNS_PROVIDER_CREDENTIALS" | sed 's/.*://'); do
+    expect_secret_absent "a provider secret does not appear" "$out" "$secret"
+  done
+
+# A2: the same options in the environment and on the command line; the command line wins.
+[group('e2e')]
+e2e-a2:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  clean_env
+  export ROSDDNS_DNS_PROVIDER=cloudflare ROSDDNS_DNS_PROVIDER_CREDENTIALS=token:example.com:unused
+  export ROSDDNS_ROUTEROS_ENDPOINT=https://router-from-env.example
+  export ROSDDNS_LOG_LEVEL=warn ROSDDNS_PROVIDER_READ_INTERVAL=5m ROSDDNS_STRICT=true
+  out="$(rosddns --routeros-endpoint https://router-from-cli.example --log-level debug \
+    --provider-read-interval 30s --strict false dump-config)"
+  echo "$out"
+  expect_contains "routeros endpoint from the CLI" "$out" '"routeros_endpoint": "https://router-from-cli.example/"'
+  expect_contains "log level from the CLI" "$out" '"log_level": "DEBUG"'
+  expect_contains "provider read interval from the CLI" "$out" '"provider_read_interval": "30s"'
+  expect_contains "explicit --strict false over ROSDDNS_STRICT=true" "$out" '"strict": false'
+
+# A3: a configuration file under the environment and the command line: CLI > environment > file.
+[group('e2e')]
+e2e-a3:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  clean_env
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' EXIT
+  cat > "$dir/rosddns.toml" <<'TOML'
+  log_level = "warn"
+  history_retention = "7d"
+
+  [routeros]
+  endpoint = "https://router-from-file.example"
+
+  [provider]
+  name = "cloudflare"
+  credentials = "token:example.com:unused"
+  read_interval = "2m"
+  TOML
+  export ROSDDNS_CONFIG="$dir/rosddns.toml" ROSDDNS_LOG_LEVEL=info ROSDDNS_PROVIDER_READ_INTERVAL=1m
+  out="$(rosddns --provider-read-interval 30s dump-config)"
+  echo "$out"
+  expect_contains "history retention from the file" "$out" '"history_retention": "7d"'
+  expect_contains "router endpoint from the file" "$out" '"routeros_endpoint": "https://router-from-file.example/"'
+  expect_contains "log level from the environment over the file" "$out" '"log_level": "info"'
+  expect_contains "read interval from the CLI over the environment and the file" "$out" '"provider_read_interval": "30s"'
+
+# A4: an explicit --ignore-annotations=false on the command line wins over ROSDDNS_IGNORE_ANNOTATIONS=true.
+[group('e2e')]
+e2e-a4:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  clean_env
+  export ROSDDNS_DNS_PROVIDER=cloudflare ROSDDNS_DNS_PROVIDER_CREDENTIALS=token:example.com:unused
+  export ROSDDNS_ROUTEROS_ENDPOINT=https://router.example ROSDDNS_IGNORE_ANNOTATIONS=true
+  out="$(rosddns dump-config)"
+  expect_contains "the environment alone turns annotations off" "$out" '"annotations_support": false'
+  out="$(rosddns --ignore-annotations=false dump-config)"
+  echo "$out"
+  expect_contains "the explicit CLI false turns them back on" "$out" '"annotations_support": true'
+
+# A6: a missing database password stops the start; without its password your router refuses the login.
+[group('e2e')]
+e2e-a6: (require "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_ROUTEROS_PASSWORD")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  # Keep how to reach your router, but not its password.
+  router=()
+  for name in ROSDDNS_ROUTEROS_ENDPOINT ROSDDNS_ROUTEROS_USER ROSDDNS_ROUTEROS_CA_CERT \
+    ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY ROSDDNS_ROUTEROS_ALLOW_HTTP; do
+    [ -n "${!name:-}" ] && router+=("$name=${!name}")
+  done
+  clean_env
+  # The provider is a closed local port: Cloudflare is never contacted.
+  export ROSDDNS_DNS_PROVIDER=cloudflare ROSDDNS_DNS_PROVIDER_CREDENTIALS=token:example.com:unused
+  export ROSDDNS_DNS_ENDPOINT=https://127.0.0.1:2/ ROSDDNS_ROUTEROS_ENDPOINT=https://127.0.0.1:3
+  status=0
+  out="$(rosddns --db-type external --db-endpoint ws://127.0.0.1:1 --db-auth-type root --db-user root \
+    -m e2e:a6.example.com preview 2>&1)" || status=$?
+  echo "$out"
+  expect_failure "no ROSDDNS_DATABASE_PASSWORD with an external database" "$status"
+  expect_contains "the error names the missing password" "$out" "external database needs a password: ROSDDNS_DATABASE_PASSWORD"
+  # A missing RouterOS password is an empty password, not a configuration error:
+  # the run starts, and your router refuses the login of a user that has one.
+  export "${router[@]}"
+  out="$(rosddns -m e2e:a6.example.com preview 2>&1)"
+  echo "$out"
+  expect_contains "no ROSDDNS_ROUTEROS_PASSWORD: the run starts and your router refuses the login" "$out" "401 Unauthorized"
+
 # Regenerate every generated diagram with the Mermaid CLI of the dev shell.
 [group('docs')]
 diagrams:

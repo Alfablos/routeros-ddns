@@ -30,7 +30,7 @@ pub enum Error {
   #[error("Invalid RouterOS transport configuration: {0}")]
   TransportConfig(String),
   /// The request failed: connection, TLS, timeout or HTTP status.
-  #[error("Failed to {method} {url}: {source}")]
+  #[error("Failed to {method} {url}: {}", with_causes(source))]
   HTTPClientError {
     /// The underlying HTTP error.
     source: reqwest::Error,
@@ -58,4 +58,22 @@ pub enum Error {
   /// An interface comment holds a malformed `@ddns(...)` annotation.
   #[error("Invalid RouterOS annotation: {0}")]
   ParseError(crate::parser::ParseError),
+}
+
+/// The error and every cause under it, joined by `: `. reqwest's own text stops
+/// at "error sending request", which hides why: a refused connection, a TLS
+/// handshake failure or a timeout. No cause contains the password, because
+/// reqwest never puts request headers in its errors.
+fn with_causes(error: &reqwest::Error) -> String {
+  let mut text = error.to_string();
+  let mut cause = std::error::Error::source(error);
+  while let Some(next) = cause {
+    let next_text = next.to_string();
+    if !text.contains(&next_text) {
+      text.push_str(": ");
+      text.push_str(&next_text);
+    }
+    cause = next.source();
+  }
+  text
 }

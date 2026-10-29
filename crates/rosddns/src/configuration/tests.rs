@@ -1083,17 +1083,37 @@ fn external_database_scope_is_inferred_after_cli_environment_merging() {
   assert_eq!(database(&cli, &values).unwrap()["auth_type"], "root");
 }
 
+/// A missing database user or password names where to set it, and the password
+/// is never offered as a command-line option.
+#[test]
+fn a_missing_external_database_login_names_where_to_set_it() {
+  let endpoint = ("ROSDDNS_DATABASE_ENDPOINT", "ws://127.0.0.1:1");
+  let cli = authenticated_cli();
+  assert_message(
+    database(&cli, &[endpoint, ("ROSDDNS_DATABASE_PASSWORD", "secret")]),
+    &["--db-user", "rosddns_database_user", "database.user"],
+  );
+  assert_message(
+    database(&cli, &[endpoint, ("ROSDDNS_DATABASE_USER", "root")]),
+    &[
+      "rosddns_database_password",
+      "database.password_file",
+      "never from the command line",
+    ],
+  );
+}
+
 #[test]
 fn database_scope_alone_never_silently_selects_memory() {
   let mut cli = authenticated_cli();
   assert_eq!(database(&cli, &[]).unwrap()["type"], "internal");
   cli.db_config.db_auth_type = Some("namespace".into());
-  assert!(matches!(database(&cli, &[]), Err(ConfigError::NotFound(_))));
+  assert_message(database(&cli, &[]), &["external database needs a user"]);
   cli.db_config.db_auth_type = None;
-  assert!(matches!(
+  assert_message(
     database(&cli, &[("ROSDDNS_DATABASE_AUTH_TYPE", "database")]),
-    Err(ConfigError::NotFound(_))
-  ));
+    &["external database needs a user"],
+  );
   cli.db_config.db_type = Some(DBLocation::Internal);
   cli.db_config.db_auth_type = Some("root".into());
   assert_message(database(&cli, &[]), &["internal", "external"]);
@@ -1143,14 +1163,11 @@ fn invalid_database_modes_credentials_and_requested_scopes_fail() {
   );
   cli.db_config.db_type = Some(DBLocation::External);
   assert_message(database(&cli, &[]), &["external", "auth"]);
-  for values in [
-    vec![("ROSDDNS_DATABASE_USER", "user")],
-    vec![("ROSDDNS_DATABASE_PASSWORD", "password")],
+  for (values, missing) in [
+    (vec![("ROSDDNS_DATABASE_USER", "user")], "a password"),
+    (vec![("ROSDDNS_DATABASE_PASSWORD", "password")], "a user"),
   ] {
-    assert!(matches!(
-      database(&cli, &values),
-      Err(ConfigError::NotFound(_))
-    ));
+    assert_message(database(&cli, &values), &[missing]);
   }
   let values = [
     ("ROSDDNS_DATABASE_USER", "user"),
