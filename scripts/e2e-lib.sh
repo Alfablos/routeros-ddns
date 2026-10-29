@@ -56,6 +56,14 @@ expect_accepted() {
   echo "PASS: $1"
 }
 
+# step TEXT: show a manual step, for example a RouterOS command to paste, and
+# wait for Enter. The recipes never write to the router themselves.
+step() {
+  echo
+  echo ">>> $1"
+  read -r -p "    Press Enter when done. " < /dev/tty
+}
+
 # expect_contains LABEL TEXT NEEDLE: TEXT contains NEEDLE.
 expect_contains() {
   if grep -qF -- "$3" <<< "$2"; then
@@ -85,4 +93,56 @@ expect_failure() {
     echo "FAIL: $1: the command succeeded" >&2
     exit 1
   fi
+}
+
+# expect_record_written LABEL TEXT NAME: the run created the record of NAME, or
+# adopted it because an earlier run of the case had created it. The default
+# database is in memory, so a new process does not remember an earlier run.
+expect_record_written() {
+  if grep -qF -- "$3 IPv4: created" <<< "$2"; then
+    echo "PASS: $1 (created)"
+  elif grep -qF -- "for $3 (created outside this application)" <<< "$2"; then
+    echo "PASS: $1 (adopted from an earlier run)"
+  else
+    echo "FAIL: $1: $3 was neither created nor adopted" >&2
+    exit 1
+  fi
+}
+
+# start_loop LOG ARGS...: run rosddns in loop mode in the background, writing its
+# output to LOG. The process is stopped when the recipe ends, also on a failure.
+start_loop() {
+  local log="$1"
+  shift
+  cargo build --quiet --package rosddns --bin rosddns
+  rosddns --loop true "$@" > "$log" 2>&1 &
+  LOOP_PID=$!
+  trap 'kill "$LOOP_PID" 2>/dev/null || true' EXIT
+}
+
+# wait_for LABEL LOG OFFSET NEEDLE [SECONDS]: wait until LOG, after its first
+# OFFSET bytes, contains NEEDLE. The router is read every 5 seconds, so the
+# default 40 seconds cover several cycles.
+wait_for() {
+  local deadline=$((SECONDS + ${5:-40}))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if tail -c "+$(($3 + 1))" "$2" | grep -qF -- "$4"; then
+      echo "PASS: $1"
+      return
+    fi
+    if [ -n "${LOOP_PID:-}" ] && ! kill -0 "$LOOP_PID" 2>/dev/null; then
+      tail -n 40 "$2" >&2
+      echo "FAIL: $1: rosddns stopped" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  tail -n 40 "$2" >&2
+  echo "FAIL: $1: not seen within ${5:-40} seconds: $4" >&2
+  exit 1
+}
+
+# log_size LOG: the current size of LOG in bytes, to wait only for later output.
+log_size() {
+  wc -c < "$1"
 }

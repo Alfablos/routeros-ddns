@@ -307,6 +307,120 @@ e2e-b7:
   out="$(rosddns -m 'wan:home.example.com<>' dump-config)"
   expect_contains "the dump shows the empty block" "$out" '"wan:home.example.com<>"'
 
+# C1: an annotation in the comment of your test interface creates its record. Writes to Cloudflare.
+[group('e2e')]
+e2e-c1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  name="c1.{{ env('E2E_DOMAIN') }}"
+  step "On the router: /interface set [find name={{ env('E2E_INTERFACE') }}] comment=\"rosddns e2e @ddns($name)\""
+  out="$(rosddns --loop false 2>&1)"
+  echo "$out"
+  expect_record_written "the record is written" "$out" "$name"
+  expect_contains "it uses the test interface" "$out" "interface=\"{{ env('E2E_INTERFACE') }}\""
+
+# C2: two @ddns(...) tags in one comment create both records. Writes to Cloudflare.
+[group('e2e')]
+e2e-c2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  first="c2a.{{ env('E2E_DOMAIN') }}" second="c2b.{{ env('E2E_DOMAIN') }}"
+  step "On the router: /interface set [find name={{ env('E2E_INTERFACE') }}] comment=\"rosddns e2e @ddns($first) and @ddns($second<ttl=300>)\""
+  out="$(rosddns --loop false 2>&1)"
+  echo "$out"
+  expect_record_written "the first record is written" "$out" "$first"
+  expect_record_written "the second record is written" "$out" "$second"
+
+# C3: with --ignore-annotations=true only the command-line record is considered. Preview.
+[group('e2e')]
+e2e-c3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  annotated="c3a.{{ env('E2E_DOMAIN') }}" cli="c3b.{{ env('E2E_DOMAIN') }}"
+  step "On the router: /interface set [find name={{ env('E2E_INTERFACE') }}] comment=\"rosddns e2e @ddns($annotated)\""
+  out="$(rosddns --ignore-annotations=true -m "{{ env('E2E_INTERFACE') }}:$cli" preview 2>&1)"
+  echo "$out"
+  expect_contains "the command-line record is considered" "$out" "$cli IPv4:"
+  if grep -qF "$annotated" <<< "$out"; then
+    echo "FAIL: the annotated record appears although annotations are ignored" >&2
+    exit 1
+  fi
+  echo "PASS: the annotated record is not read"
+
+# C4: a typo in the comment during a run blocks only that record, and fixing it recovers without a restart. Writes to Cloudflare.
+[group('e2e')]
+e2e-c4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  iface="{{ env('E2E_INTERFACE') }}" annotated="c4.{{ env('E2E_DOMAIN') }}" cli="c4b.{{ env('E2E_DOMAIN') }}"
+  log="$(mktemp)"
+  step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($annotated)\""
+  # Debug output prints every cycle, so a record that stays unchanged is still visible.
+  start_loop "$log" --log-level debug -m "$iface:$cli"
+  echo "rosddns is running; its output goes to $log"
+  wait_for "the first cycle handles the annotated record" "$log" 0 "$annotated IPv4: "
+  offset="$(log_size "$log")"
+  step "On the router, add a typo: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($annotated<proxid=true>)\""
+  wait_for "the typo is reported" "$log" "$offset" "Field proxid is unsupported by provider cloudflare"
+  wait_for "with the strict-mode notice" "$log" "$offset" "In strict mode, this error will prevent the next start."
+  wait_for "the annotated record is blocked" "$log" "$offset" "$annotated IPv4: blocked"
+  wait_for "the command-line record still matches, so it is not blocked" "$log" "$offset" "$cli IPv4: unchanged"
+  offset="$(log_size "$log")"
+  step "On the router, fix the typo: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($annotated)\""
+  wait_for "the record recovers without a restart" "$log" "$offset" "$annotated IPv4: unchanged"
+
+# C5: the same typo present at startup refuses a strict start, and nothing is written.
+[group('e2e')]
+e2e-c5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  iface="{{ env('E2E_INTERFACE') }}" annotated="c5.{{ env('E2E_DOMAIN') }}" cli="c5b.{{ env('E2E_DOMAIN') }}"
+  step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($annotated<proxid=true>)\""
+  status=0
+  out="$(rosddns --loop false -m "$iface:$cli" 2>&1)" || status=$?
+  echo "$out"
+  expect_failure "the strict start is refused" "$status"
+  expect_contains "the reason lists the typo" "$out" "Field proxid is unsupported by provider cloudflare"
+  expect_contains "the command-line record is read and compared" "$out" "$cli IPv4: "
+  if grep -qF "IPv4: created" <<< "$out"; then
+    echo "FAIL: a record was written although the start was refused" >&2
+    exit 1
+  fi
+  echo "PASS: nothing is written"
+
+# C6: with --strict=false the same typo blocks only its record; the others are written. Writes to Cloudflare.
+[group('e2e')]
+e2e-c6: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  iface="{{ env('E2E_INTERFACE') }}" annotated="c6.{{ env('E2E_DOMAIN') }}" cli="c6b.{{ env('E2E_DOMAIN') }}"
+  step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($annotated<proxid=true>)\""
+  out="$(rosddns --loop false --strict false -m "$iface:$cli" 2>&1)"
+  echo "$out"
+  expect_contains "the annotated record is blocked" "$out" "$annotated IPv4: blocked"
+  expect_record_written "the command-line record is written" "$out" "$cli"
+
+# Delete the Cloudflare records the end-to-end recipes wrote under E2E_DOMAIN, and nothing else.
+[group('e2e')]
+e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  # Every record name a case writes. A new case that writes adds its names here.
+  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b)
+  names=()
+  for case in "${cases[@]}"; do
+    names+=("$case.{{ env('E2E_DOMAIN') }}")
+  done
+  cargo run --quiet --package rosddns --example e2e_cleanup -- "${names[@]}"
+  echo
+  echo "Also remove the @ddns(...) annotation from the comment of {{ env('E2E_INTERFACE') }}."
+
 # Regenerate every generated diagram with the Mermaid CLI of the dev shell.
 [group('docs')]
 diagrams:

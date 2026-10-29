@@ -280,7 +280,7 @@ export E2E_DOMAIN=rosddnstest.antoniogalanti.com
 
 A recipe stops before it runs anything when a variable it needs is not set, and names the variable. Recipes write non-secret values into the command with `env('NAME')`, which `just` evaluates only when that recipe runs. Do not use `env()` in a top-level justfile variable: a missing variable would then stop every recipe, `just test` included. `env()` reads only the process environment, so an `export` line in the justfile does not satisfy it. Recipes never write a secret into a command, where `ps` could show it; they check it with the private `require` recipe, and `rosddns` reads it from the environment.
 
-The cases marked *writes* change records under `E2E_DOMAIN`. Delete those records in the Cloudflare dashboard when you finish; the application deletes a record only in the deletion cases.
+The cases marked *writes* change records under `E2E_DOMAIN`. When you finish, run `just e2e-cleanup`: it reads every record name a case writes through the application's Cloudflare client (`crates/rosddns/examples/e2e_cleanup.rs`) and deletes the records it finds for exactly those names, nothing else in the zone. It prints `deleted`, `no record` or the reason a name could not be read, and exits with an error when something is left. A new case that writes adds its record names to the list in that recipe. The application itself deletes a record only in the deletion cases.
 
 === How a case is written
 
@@ -401,6 +401,59 @@ These cases show the mapping syntax of the operator guide's "Declaring records" 
 |None. The recipe declares `wan:home.example.com<>`.
 |No error, and the dump shows the empty block as written.
 |`rosddns configuration::tests::declarations_keep_source_and_omission_until_runtime_merging`
+|===
+
+=== C. RouterOS annotations
+
+These cases put `@ddns(...)` annotations in the comment of your test interface (`E2E_INTERFACE`) and run the normal command against your router and your Cloudflare zone. They need a token that can edit DNS records. The recipes never write to the router: at each manual step a recipe prints the RouterOS command to paste, then waits for Enter. Every record is named `<case>.<E2E_DOMAIN>`.
+
+The default database is in memory, so a new run does not remember an earlier one: a record that an earlier run of the case created is adopted, and the recipe accepts that as written. C4 runs in loop mode with `--log-level debug`, so every cycle prints every record, and the recipe stops the process when it ends. Afterwards, remove the annotation from the interface comment and run `just e2e-cleanup`.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|C1
+|writes, manual change
+|`just e2e-c1`
+|Set the comment `rosddns e2e @ddns(c1.<E2E_DOMAIN>)`; the recipe then runs one cycle.
+|The record is created (or adopted from an earlier run) with the interface's address.
+|`routeros_ddns::reconciliation a_new_declaration_is_created_once_stored_and_owned`
+
+|C2
+|writes, manual change
+|`just e2e-c2`
+|Set a comment with two tags: `@ddns(c2a.<E2E_DOMAIN>)` and `@ddns(c2b.<E2E_DOMAIN><ttl=300>)`.
+|Both records are written.
+|`routeros_ddns::reconciliation repeated_interface_domains_keep_independent_omitted_and_matching_settings`
+
+|C3
+|preview, manual change
+|`just e2e-c3`
+|Set the comment `@ddns(c3a.<E2E_DOMAIN>)`; the recipe previews with `--ignore-annotations=true` and the mapping `c3b.<E2E_DOMAIN>`.
+|Only `c3b` appears in the report; the annotation is not read.
+|`routeros_ddns::reconciliation typed_options_built_in_rust_run_a_cycle_without_configuration_parsing`
+
+|C4
+|writes, manual change
+|`just e2e-c4`
+|Set `@ddns(c4.<E2E_DOMAIN>)`; the recipe starts a loop with the mapping `c4b.<E2E_DOMAIN>`. When asked, change the comment to `@ddns(c4.<E2E_DOMAIN><proxid=true>)`, then back.
+|After the typo, `c4` is blocked and the error with "In strict mode, this error will prevent the next start." is printed, while `c4b` stays unchanged. After the fix, `c4` recovers without a restart.
+|`rosddns::bin/rosddns tests::an_error_after_a_strict_start_is_confined_and_printed_every_cycle_with_the_notice`
+
+|C5
+|writes, manual change
+|`just e2e-c5`
+|Set `@ddns(c5.<E2E_DOMAIN><proxid=true>)`; the recipe runs one cycle with the mapping `c5b.<E2E_DOMAIN>`.
+|The strict start is refused with the typo in the list of problems, and no record is written, not even `c5b`.
+|`rosddns::bin/rosddns tests::a_strict_start_lists_every_problem_of_the_first_cycle`, `routeros_ddns::reconciliation a_strict_first_cycle_with_a_user_error_writes_nothing`
+
+|C6
+|writes, manual change
+|`just e2e-c6`
+|Set `@ddns(c6.<E2E_DOMAIN><proxid=true>)`; the recipe runs one cycle with `--strict false` and the mapping `c6b.<E2E_DOMAIN>`.
+|The run starts; `c6` is blocked and `c6b` is written.
+|`routeros_ddns::reconciliation invalid_declarations_block_only_their_records_and_invalid_reads_keep_the_accepted_state`
 |===
 
 // e2e-guide-check: end
