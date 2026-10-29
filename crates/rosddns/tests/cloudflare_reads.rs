@@ -250,6 +250,23 @@ fn provider_with(
   .map_err(|error| error.to_string())
 }
 
+/// A failed request names its cause, not only reqwest's "error sending request",
+/// and never the token.
+#[tokio::test]
+async fn a_failed_request_names_its_cause_without_the_token() {
+  let server = TestServer::https(Certificate::SelfSigned, fixture);
+  let name = RecordKey::new("home.one.example", 4);
+  let result = provider_with(&server, TransportPolicy::default())
+    .unwrap()
+    .read(std::slice::from_ref(&name))
+    .await
+    .unwrap();
+  let text = result.failures[&name].to_string();
+  assert!(text.contains("error sending request"), "{text}");
+  assert!(text.contains("certificate"), "{text}");
+  assert!(!text.contains(GOOD_TOKEN), "{text}");
+}
+
 /// The provider follows the same transport matrix as RouterOS.
 #[tokio::test]
 async fn provider_tls_uses_the_transport_policy() {
