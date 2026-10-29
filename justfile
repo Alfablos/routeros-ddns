@@ -1,32 +1,30 @@
-export ROSDDNS_LOG_LEVEL := "debug"
-# export ROSDDNS_DATABASE_TYPE := "internal"
-export ROSDDNS_DATABASE_USER := "root"
-export ROSDDNS_DATABASE_PASSWORD := "password"
-export ROSDDNS_DATABASE_NAME := "mydns"
-# export ROSDDNS_DATABASE_NAMESPACE := "ddns"   # uses the default
-export ROSDDNS_DATABASE_AUTH_TYPE := "root"
-export ROSDDNS_IGNORE_ANNOTATIONS := "false"    # <===
+# RouterOS DDNS: development recipes and end-to-end checks.
+#
+# The development and documentation recipes need no configuration.
+#
+# The end-to-end recipes (group `e2e`) run rosddns against your own RouterOS and
+# Cloudflare zone; docs/development.adoc explains each case. They read these
+# variables from the environment, never from this file, so that secrets stay out
+# of the repository. Put them in an untracked `.envrc.local`, which `.envrc`
+# loads. A recipe stops and names a variable it needs that is not set.
+#
+# Router and provider (rosddns reads these names itself):
+#   export ROSDDNS_ROUTEROS_ENDPOINT=https://192.168.88.1   # RouterOS REST endpoint
+#   export ROSDDNS_ROUTEROS_USER=rosddns                     # RouterOS user; admin when unset
+#   export ROSDDNS_ROUTEROS_PASSWORD=...                     # secret
+#   export ROSDDNS_DNS_PROVIDER_CREDENTIALS=token:antoniogalanti.com:...   # secret
+#
+# Test setup (only the recipes read these):
+#   export E2E_INTERFACE=pppoe-out3                     # spare interface with one IPv4 address
+#   export E2E_DOMAIN=rosddnstest.antoniogalanti.com    # parent name of every test record
+#
+# Recipes write non-secret values into commands with `env('NAME')`. They never
+# write a secret into a command, where `ps` could show it: they only check that
+# it is set, with `require`.
+
 export RUST_BACKTRACE := "1"
 
-log_level := "debug"
-routeros_endpoint := env('ROSDDNS_ROUTEROS_ENDPOINT', '')
-routeros_user := env('ROSDDNS_ROUTEROS_USER', 'admin')
-routeros_password := env('ROSDDNS_ROUTEROS_PASSWORD', '')
-cloudflare_global_api_key_mapping := env('CLOUDFLARE_GLOBAL_API_KEY_MAPPING', '')
-cloudflare_api_token_mapping := env('CLOUDFLARE_API_TOKEN_MAPPING', '')
-# Provider credentials in the ROSDDNS_DNS_PROVIDER_CREDENTIALS syntax (environment only).
-cloudflare_global_credentials := "global:" + cloudflare_global_api_key_mapping
-cloudflare_token_credentials := "token:" + replace(cloudflare_api_token_mapping, ",", ",token:")
-database_endpoint := env('ROSDDNS_DATABASE_ENDPOINT', '')
-database_user := "root"
-database_password := "password"
-database_name := "mydns"
-database_namespace := "ddns"
-database_auth_type := "root"
-
-dns_provider := "cloudflare"
-
-run := "cargo run --package rosddns --bin rosddns"
+run := "cargo run --quiet --package rosddns --bin rosddns --"
 
 default:
   @ just --list
@@ -45,7 +43,80 @@ require +names:
     exit 1
   fi
 
+# Build the executable.
+[group('dev')]
+build:
+  cargo build
+
+# Run every automated test.
+[group('dev')]
+test:
+  cargo nextest run --workspace
+
+# Run clippy with warnings as errors, with and without the live Cloudflare tests.
+[group('dev')]
+lint:
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo clippy --workspace --all-targets --features rosddns/live-cloudflare -- -D warnings
+
+# Run every check a change must pass before it is done.
+[group('dev')]
+check: check-env-names e2e-guide-check
+  cargo fmt --all --check
+  {{ just_executable() }} --justfile {{ justfile() }} lint
+  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --features routeros_ddns/conformance
+  cargo hack check --each-feature --exclude-no-default-features --workspace
+  cargo nextest run --workspace
+  asciidoctor --failure-level WARN README.adoc docs/*.adoc
+  nix build --no-link "path:{{ justfile_directory() }}#default"
+
+# Fail when rosddns reads an environment variable without the ROSDDNS_ prefix.
+[group('dev')]
+check-env-names:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  # Every variable name is an all-caps string literal with an underscore. The
+  # configuration tests (tests.rs) use old names on purpose, to prove they are ignored.
+  wrong="$(grep -rhoE --include='*.rs' --exclude='tests.rs' '"[A-Z][A-Z0-9]*_[A-Z0-9_]+"' crates/rosddns/src \
+    | sort -u | grep -v '^"ROSDDNS_' || true)"
+  if [ -n "$wrong" ]; then
+    echo "error: environment variable names without the ROSDDNS_ prefix in crates/rosddns/src:" >&2
+    echo "$wrong" >&2
+    exit 1
+  fi
+
+# Fail when the end-to-end guide names a just recipe or an automated test that does not exist.
+[group('dev')]
+e2e-guide-check:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  guide=docs/development.adoc
+  # Only the text between the markers is checked: the end-to-end guide.
+  section="$(sed -n '/^\/\/ e2e-guide-check: begin$/,/^\/\/ e2e-guide-check: end$/p' "$guide")"
+  if [ -z "$section" ]; then
+    echo "error: $guide has no '// e2e-guide-check: begin' and '// e2e-guide-check: end' markers" >&2
+    exit 1
+  fi
+  recipes="$({{ just_executable() }} --justfile {{ justfile() }} --summary | tr ' ' '\n')"
+  # Tests are named as `cargo nextest list` prints them: `<binary id> <test name>`.
+  tests="$(cargo nextest list --workspace --all-features --message-format oneline)"
+  missing=()
+  while read -r recipe; do
+    grep -qxF "$recipe" <<< "$recipes" || missing+=("recipe: just $recipe")
+  done < <(grep -oE '`just [a-z0-9][a-z0-9-]*' <<< "$section" | sed 's/^`just //' | sort -u)
+  while read -r test; do
+    grep -qxF "$test" <<< "$tests" || missing+=("test: $test")
+  done < <(grep -oE '`[a-z_]+(::[a-z_/]+)? [a-z0-9_:]+`' <<< "$section" | grep -v '^`just ' | tr -d '`' | sort -u)
+  if [ ${#missing[@]} -gt 0 ]; then
+    echo "error: $guide names what does not exist:" >&2
+    printf '  %s\n' "${missing[@]}" >&2
+    exit 1
+  fi
+  echo "$guide: every recipe and test it names exists"
+
 # Regenerate every generated diagram with the Mermaid CLI of the dev shell.
+[group('docs')]
 diagrams:
   #!/usr/bin/env bash
   set -euo pipefail
@@ -55,278 +126,26 @@ diagrams:
   sed -n '/^```mermaid$/,/^```$/p' docs/basic_flow.md | sed '1d;$d' > "$source"
   mmdc --quiet --input "$source" --output docs/flow.svg
 
-help:
-  {{ run }} -- --help
-
-help-preview:
-  {{ run }} -- preview --help
-
-help-dump-config:
-  {{ run }} -- dump-config --help
-  
-# Build executable
-build:
-  cargo build
-
-# Same as run-cli but dumps config instead
-run-dump: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING" "ROSDDNS_DATABASE_ENDPOINT")
-  #!/usr/bin/env bash
-  set -euxo pipefail
-  unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
-  unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROSDDNS_ROUTEROS_USER
-  unset ROSDDNS_ROUTEROS_ENDPOINT
-  unset ROSDDNS_DATABASE_ENDPOINT
-  unset ROSDDNS_DATABASE_USER
-  unset ROSDDNS_DATABASE_NAMESPACE
-  unset ROSDDNS_DATABASE_NAME
-  unset ROSDDNS_DATABASE_AUTH_TYPE
-  unset ROSDDNS_DATABASE_TYPE
-  unset ROSDDNS_IGNORE_ANNOTATIONS
-  unset ROSDDNS_LOG_LEVEL
-  unset ROSDDNS_CONFIG
-  # unset ROSDDNS_INTERFACE_MAPPING # Keep this
-
-  # Secrets come only from the environment.
-  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
-  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
-
-  {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} \
-    --db-endpoint {{ database_endpoint }} \
-    --database-auth-type {{ database_auth_type }} \
-    --database-user {{ database_user }} \
-    --database-namespace {{ database_namespace }} \
-    --database-name {{ database_name }} \
-    --log-level {{ log_level }} \
-    -m "ether2:test.mydomanin.com<ttl=4000;comment=from CLI>" \
-    -m ether1:test.otherdomain.com \
-    -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>" dump-config
-
-run-dump-global-api-key: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_GLOBAL_API_KEY_MAPPING" "ROSDDNS_DATABASE_ENDPOINT")
-  #!/usr/bin/env bash
-  set -euxo pipefail
-  unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
-  unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROSDDNS_ROUTEROS_USER
-  unset ROSDDNS_ROUTEROS_ENDPOINT
-  unset ROSDDNS_DATABASE_ENDPOINT
-  unset ROSDDNS_DATABASE_USER
-  unset ROSDDNS_DATABASE_NAMESPACE
-  unset ROSDDNS_DATABASE_NAME
-  unset ROSDDNS_DATABASE_AUTH_TYPE
-  unset ROSDDNS_DATABASE_TYPE
-  unset ROSDDNS_IGNORE_ANNOTATIONS
-  unset ROSDDNS_LOG_LEVEL
-  unset ROSDDNS_CONFIG
-  # unset ROSDDNS_INTERFACE_MAPPING # Keep this
-
-  # Secrets come only from the environment.
-  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_global_credentials }}"
-  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
-
-  {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} \
-    --dns-provider {{ dns_provider }} \
-    --db-endpoint {{ database_endpoint }} \
-    --database-auth-type root \
-    --database-user {{ database_user }} \
-    --database-namespace {{ database_namespace }} \
-    --database-name {{ database_name }} \
-    --log-level {{ log_level }} \
-    -m "ether2:test.mydomanin.com<ttl=4000;comment=from CLI>" \
-    -m ether1:test.otherdomain.com \
-    -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>" dump-config
-
-# Run with parameters from CLI
-run-cli: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING" "ROSDDNS_DATABASE_ENDPOINT")
-  #!/usr/bin/env bash
-  set -euxo pipefail
-  unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
-  unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROSDDNS_ROUTEROS_USER
-  unset ROSDDNS_ROUTEROS_ENDPOINT
-  unset ROSDDNS_DATABASE_ENDPOINT
-  unset ROSDDNS_DATABASE_USER
-  unset ROSDDNS_DATABASE_NAMESPACE
-  unset ROSDDNS_DATABASE_NAME
-  unset ROSDDNS_DATABASE_AUTH_TYPE
-  unset ROSDDNS_DATABASE_TYPE
-  unset ROSDDNS_IGNORE_ANNOTATIONS
-  unset ROSDDNS_LOG_LEVEL
-  unset ROSDDNS_CONFIG
-  # unset ROSDDNS_INTERFACE_MAPPING # Keep this
-
-  # Secrets come only from the environment.
-  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
-  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
-
-  {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} \
-    --dns-provider {{ dns_provider }} \
-    --db-endpoint {{ database_endpoint }} \
-    --database-auth-type root \
-    --database-user {{ database_user }} \
-    --database-namespace {{ database_namespace }} \
-    --database-name {{ database_name }} \
-    --log-level {{ log_level }} \
-    -m "ether2:test.mydomanin.com<ttl=4000;comment=from CLI>" \
-    -m ether1:test.otherdomain.com \
-    -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>"
-
-
-run-cli-global-api-key: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_GLOBAL_API_KEY_MAPPING" "ROSDDNS_DATABASE_ENDPOINT")
-  #!/usr/bin/env bash
-  set -euxo pipefail
-  unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
-  unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROSDDNS_ROUTEROS_USER
-  unset ROSDDNS_ROUTEROS_ENDPOINT
-  unset ROSDDNS_DATABASE_ENDPOINT
-  unset ROSDDNS_DATABASE_USER
-  unset ROSDDNS_DATABASE_NAMESPACE
-  unset ROSDDNS_DATABASE_NAME
-  unset ROSDDNS_DATABASE_AUTH_TYPE
-  unset ROSDDNS_DATABASE_TYPE
-  unset ROSDDNS_IGNORE_ANNOTATIONS
-  unset ROSDDNS_LOG_LEVEL
-  unset ROSDDNS_CONFIG
-  # unset ROSDDNS_INTERFACE_MAPPING # Keep this
-
-  # Secrets come only from the environment.
-  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_global_credentials }}"
-  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
-
-  {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} \
-    --dns-provider {{ dns_provider }} \
-    --db-endpoint {{ database_endpoint }} \
-    --database-auth-type root \
-    --database-user {{ database_user }} \
-    --database-namespace {{ database_namespace }} \
-    --database-name {{ database_name }} \
-    --log-level {{ log_level }} \
-    -m "ether2:test.mydomanin.com<ttl=4000;comment=from CLI>" \
-    -m ether1:test.otherdomain.com \
-    -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>"
-
-run-cli-simple: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING" "ROSDDNS_DATABASE_ENDPOINT")
-  #!/usr/bin/env bash
-  set -euxo pipefail
-  unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
-  unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROSDDNS_ROUTEROS_USER
-  unset ROSDDNS_ROUTEROS_ENDPOINT
-  unset ROSDDNS_DATABASE_ENDPOINT
-  unset ROSDDNS_DATABASE_USER
-  unset ROSDDNS_DATABASE_NAMESPACE
-  unset ROSDDNS_DATABASE_NAME
-  unset ROSDDNS_DATABASE_AUTH_TYPE
-  unset ROSDDNS_DATABASE_TYPE
-  unset ROSDDNS_IGNORE_ANNOTATIONS
-  unset ROSDDNS_LOG_LEVEL
-  unset ROSDDNS_CONFIG
-  unset ROSDDNS_INTERFACE_MAPPING
-
-  # Secrets come only from the environment.
-  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
-  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
-
-  {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} \
-    --dns-provider {{ dns_provider }} \
-    --db-endpoint {{ database_endpoint }} \
-    --database-auth-type root \
-    --database-user {{ database_user }} \
-    --database-namespace {{ database_namespace }} \
-    --database-name {{ database_name }} \
-    --log-level debug
-
-run-cli-internal-noloop: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING")
-  #!/usr/bin/env bash
-  set -euxo pipefail
-  unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
-  unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROSDDNS_ROUTEROS_USER
-  unset ROSDDNS_ROUTEROS_ENDPOINT
-  unset ROSDDNS_DATABASE_ENDPOINT
-  unset ROSDDNS_DATABASE_USER
-  unset ROSDDNS_DATABASE_NAMESPACE
-  unset ROSDDNS_DATABASE_NAME
-  unset ROSDDNS_DATABASE_AUTH_TYPE
-  unset ROSDDNS_DATABASE_TYPE
-  unset ROSDDNS_IGNORE_ANNOTATIONS
-  unset ROSDDNS_LOG_LEVEL
-  unset ROSDDNS_CONFIG
-  unset ROSDDNS_INTERFACE_MAPPING
-
-  # Secrets come only from the environment.
-  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
-  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
-
-  {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} \
-    --dns-provider {{ dns_provider }} \
-    --log-level debug \
-    --loop false
-
-run-cli-internal-preview: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_API_TOKEN_MAPPING")
-  #!/usr/bin/env bash
-  set -euxo pipefail
-  unset CLOUDFLARE_GLOBAL_API_KEY_MAPPING
-  unset CLOUDFLARE_API_TOKEN_MAPPING
-  unset ROSDDNS_ROUTEROS_USER
-  unset ROSDDNS_ROUTEROS_ENDPOINT
-  unset ROSDDNS_DATABASE_ENDPOINT
-  unset ROSDDNS_DATABASE_USER
-  unset ROSDDNS_DATABASE_NAMESPACE
-  unset ROSDDNS_DATABASE_NAME
-  unset ROSDDNS_DATABASE_AUTH_TYPE
-  unset ROSDDNS_DATABASE_TYPE
-  unset ROSDDNS_IGNORE_ANNOTATIONS
-  unset ROSDDNS_LOG_LEVEL
-  unset ROSDDNS_CONFIG
-  unset ROSDDNS_INTERFACE_MAPPING
-
-  # Secrets come only from the environment.
-  export ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_token_credentials }}"
-  export ROSDDNS_ROUTEROS_PASSWORD="{{ routeros_password }}"
-  export ROSDDNS_DATABASE_PASSWORD="{{ database_password }}"
-
-  {{ run }} -- --ros-endpoint {{ routeros_endpoint }} \
-    --ros-user {{ routeros_user }} \
-    --dns-provider {{ dns_provider }} \
-    --log-level debug \
-    --loop false \
-    preview
-
-
-run-env:
-  {{ run }}
-
-
-run-flake: (require "ROSDDNS_ROUTEROS_ENDPOINT" "CLOUDFLARE_GLOBAL_API_KEY_MAPPING" "ROSDDNS_DATABASE_ENDPOINT")
-    ROSDDNS_DNS_PROVIDER_CREDENTIALS="{{ cloudflare_global_credentials }}" nix run -- --ros-endpoint {{ routeros_endpoint }} \
-      --ros-user {{ routeros_user }} \
-      --db-endpoint {{ database_endpoint }} \
-      --database-auth-type root \
-      --database-user {{ database_user }} \
-      --database-namespace {{ database_namespace }} \
-      --database-name {{ database_name }} \
-      --log-level {{ log_level }} \
-      -m "ether2:test.mydomanin.com<ttl=4000;comment=from CLI>" \
-      -m ether1:test.otherdomain.com \
-      -m "ether99:mymy.susubdomain.com<ttl=5;comment=shouldn't fail>"
-
+# Build the guides and the API reference into docs/.
+[group('docs')]
 docs:
   cargo doc --no-deps --document-private-items --features routeros_ddns/conformance && \
   doc_dir="$(cargo metadata --no-deps --format-version 1 | jq -r '.target_directory')/doc" && \
   rm -rf docs/generated && mkdir -p docs/generated && \
   cp -a "$doc_dir/." docs/generated/
   asciidoctor README.adoc docs/*.adoc
+
+# Show the command-line help.
+[group('usage')]
+help:
+  {{ run }} --help
+
+# Show the help of the preview command.
+[group('usage')]
+help-preview:
+  {{ run }} preview --help
+
+# Show the help of the dump-config command.
+[group('usage')]
+help-dump-config:
+  {{ run }} dump-config --help

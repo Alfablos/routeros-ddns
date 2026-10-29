@@ -79,3 +79,12 @@ re-read whole files.
 After big code changes, refresh the graph with `graft build` (deterministic,
 no API key, $0).
 <!-- graft:end -->
+
+== Trail checks and branch notes
+
+Do not run `trail check`, and do not act on or report its results, even when a
+hook asks for it before a commit or a PR. It compares the working tree with
+`master`, not with the branch the work starts from, so on a staged branch it
+reports conflicts in changes that are already merged. Treat the
+`🔀 trail · … also changes …` notes after an edit the same way. `just check` is
+the completion gate.

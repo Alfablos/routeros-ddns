@@ -15,11 +15,13 @@ cargo test --workspace
 cargo hack check --each-feature --exclude-no-default-features --workspace
 ----
 
+`just check` runs every check a change must pass before it is done: formatting, clippy with and without the live Cloudflare tests, Rustdoc with warnings as errors for public and private items, every feature alone, the test suite, the guides with warnings as errors, the Nix build, the prefix of environment variable names (`just check-env-names`) and the names in the <<end-to-end,end-to-end guide>> (`just e2e-guide-check`). It stops at the first failure.
+
 Every public item must be documented. The root `Cargo.toml` sets `missing_docs = "deny"` under `[workspace.lints.rust]`, and each package inherits it with `[lints] workspace = true`, so `cargo build` fails on an undocumented public item without any `RUSTDOCFLAGS`. Integration tests and examples are crates too and need a `//!` crate comment. Document what the item is for and any rule a caller must follow (units, accepted values, failure cases); do not restate its name. On a Clap field the doc comment is the `--help` text, so write it for operators.
 
 The workspace has three application packages. `routeros_ddns` is the core library: reconciliation cycle, storage, RouterOS client and the provider contract; it reads no CLI flags or environment variables. `routeros_ddns_providers` holds the built-in providers, one Cargo feature per provider (`cloudflare`). `rosddns` is the executable with command-line and environment parsing; its features forward to the providers package (`default = ["cloudflare"]`, plus `all-providers`), and it refuses to build without a provider. `cargo hack` checks every feature alone and all together; `--exclude-no-default-features` skips the provider-less build of `rosddns`, which fails on purpose.
 
-The core library's reconciliation tests live in `crates/routeros_ddns/tests/`, together with `conformance.rs`, which runs the public conformance suite (Cargo feature `conformance`, unstable until 1.0) against the in-memory reference provider `MemoryProvider` in `tests/support/`. Each deliberate bug of `MemoryProvider` must make the suite fail with the promise it breaks. The provider guide's worked example, `crates/routeros_ddns/examples/custom_provider.rs`, is built with `test = true`, so `cargo test` also runs the suite against it; the guide includes its code with tagged `include::` regions, so the guide shows only code that compiles and keeps the contract. The core enables the feature for its own tests with a dev-dependency on itself. The tests that need configuration parsing or the Cloudflare client live in `crates/rosddns/tests/`, together with the shared HTTP fixture in `tests/support/` (where shared test code should live is open in RD-58).
+The core library's reconciliation tests live in `crates/routeros_ddns/tests/`, together with `conformance.rs`, which runs the public conformance suite (Cargo feature `conformance`, unstable until 1.0) against the in-memory reference provider `MemoryProvider` in `tests/support/`. Each deliberate bug of `MemoryProvider` must make the suite fail with the promise it breaks. The provider guide's worked example, `crates/routeros_ddns/examples/custom_provider.rs`, is built with `test = true`, so `cargo test` also runs the suite against it; the guide includes its code with tagged `include::` regions, so the guide shows only code that compiles and keeps the contract. The core enables the feature for its own tests with a dev-dependency on itself. The tests that need configuration parsing or the Cloudflare client live in `crates/rosddns/tests/`, together with the shared HTTP fixture in `tests/support/`; shared test code stays in each package.
 
 These automated tests need no live credentials or external services.
 Each test owns its data and controls its readers; a passing run must not depend on the operator's exported credentials or another test's database.
@@ -102,13 +104,13 @@ Configuration tests supply values through the same lookup used by the production
 The config-dump test checks that ordinary settings survive while global keys, zone tokens, passwords and URL credentials disappear; it does not pin human-readable replacement text.
 
 Run just these tests with `cargo test -p rosddns --lib configuration::tests` and `cargo test -p rosddns --bin rosddns`.
-https://antoniogalanti.atlassian.net/browse/RD-21[RD-21] moved configuration checks to direct Rust calls. https://antoniogalanti.atlassian.net/browse/RD-22[RD-22] replaces the remaining reconciliation subprocess tests and the Python smoke runner with direct Rust behavior tests.
+Configuration checks are direct Rust calls. Direct Rust behavior tests replaced the former reconciliation subprocess tests and the Python smoke runner.
 
 Run preview's direct HTTP and storage regressions with `cargo test -p rosddns --test preview --test storage`. The configuration suite also checks preview's one-cycle default and explicit CLI/environment loop overrides.
 
 Finite-cycle tests pass refresh requests explicitly and do not wait for the five-second polling interval. Each fixture owns its database and loopback server, so tests can run together.
 
-This boundary choice follows https://antoniogalanti.atlassian.net/browse/RD-9[RD-9's accepted testing decisions]. Earlier discussion of fake-store application tests is not the delivered primary cycle boundary. See link:generated/routeros_ddns/db/trait.Store.html[`Store`], link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`] and the xref:architecture.adoc#cycle[cycle walkthrough] for the contracts the tests protect.
+This boundary choice follows the testing decisions accepted for the read-only first phase. Earlier discussion of fake-store application tests is not the delivered primary cycle boundary. See link:generated/routeros_ddns/db/trait.Store.html[`Store`], link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`] and the xref:architecture.adoc#cycle[cycle walkthrough] for the contracts the tests protect.
 
 [#database-write-check]
 === Manual check: a database user that cannot write
@@ -251,6 +253,61 @@ Set `SURREALDB_PORT` for both Compose and the setup script if port 8000 is occup
 Stop the fixture with `docker compose down`. To discard all fixture data and users, use `docker compose down --volumes`; this is destructive.
 
 The container runs as root to write the fresh named volume. This OS user is separate from SurrealDB's root authentication scope. See the official https://surrealdb.com/docs/running/docker[Docker instructions] and https://surrealdb.com/docs/reference/query-language/statements/define/user[scoped user definitions].
+
+[#end-to-end]
+== End-to-end checks
+
+The automated tests run against local fixtures. The end-to-end checks run the real executable against your own RouterOS and a Cloudflare zone, so they show what the fixtures cannot: the router's real responses, real provider permissions and the output an operator reads. Each case is a just recipe; `just --list` shows them in the `e2e` group. They are manual: `just test` and `just check` never run them, so run them before a release and after a change to the behavior a case covers.
+
+=== Test setup
+
+* *Router:* a spare interface with exactly one IPv4 address, for example a PPPoE client that no other service uses. The application blocks an interface with several IPv4 addresses. Annotations for the cases go in the comment of that interface. Disabling the interface covers the unavailable-address cases; reconnecting a PPPoE client usually brings a new address and covers the address-change case.
+* *Provider:* a Cloudflare zone and an API token for it. Every test record is named `<case>.<E2E_DOMAIN>`, for example `c1.rosddnstest.antoniogalanti.com` in the zone `antoniogalanti.com`. Nothing must be created at Cloudflare first: these are ordinary records of the zone. The write check at startup creates and deletes `_rosddns-write-check.<zone>`.
+* *Database:* in memory, unless the case says it needs the <<local-surrealdb-fixture>>.
+
+The recipes read their variables from the environment, never from the justfile. The comment at the top of the justfile lists them. Put them in `.envrc.local` in the repository root: git ignores it, and `.envrc` loads it. Run `direnv allow` after changing it.
+
+[source,shell]
+----
+# .envrc.local (never commit it)
+export ROSDDNS_ROUTEROS_ENDPOINT=https://192.168.88.1
+export ROSDDNS_ROUTEROS_USER=rosddns
+export ROSDDNS_ROUTEROS_PASSWORD='...'
+export ROSDDNS_DNS_PROVIDER_CREDENTIALS='token:antoniogalanti.com:...'
+export E2E_INTERFACE=pppoe-out3
+export E2E_DOMAIN=rosddnstest.antoniogalanti.com
+----
+
+A recipe stops before it runs anything when a variable it needs is not set, and names the variable. Recipes write non-secret values into the command with `env('NAME')`, which `just` evaluates only when that recipe runs. Do not use `env()` in a top-level justfile variable: a missing variable would then stop every recipe, `just test` included. `env()` reads only the process environment, so an `export` line in the justfile does not satisfy it. Recipes never write a secret into a command, where `ps` could show it; they check it with the private `require` recipe, and `rosddns` reads it from the environment.
+
+The cases marked *writes* change records under `E2E_DOMAIN`. Delete those records in the Cloudflare dashboard when you finish; the application deletes a record only in the deletion cases.
+
+=== How a case is written
+
+Each case states its mode, the recipe, the manual steps if any, the expected result and the automated tests that cover the same behavior. The mode is one of:
+
+* *preview*: the case runs `preview` and writes nothing at the provider.
+* *writes*: the case runs the normal command and changes records under `E2E_DOMAIN`.
+* *manual change*: during the run you change something by hand, on the router or in the Cloudflare dashboard, as the steps say.
+
+Write each recipe as `` `just <recipe>` `` and each automated test exactly as `cargo nextest list --workspace --all-features --message-format oneline` prints it: the binary id, a space and the test name, for example `` `rosddns::preview a_normal_cycle_sends_one_batch_and_preview_only_reads` ``. `just e2e-guide-check` fails when a recipe or test named between the markers below does not exist, so a renamed recipe or test cannot leave this guide out of date silently. `just check` runs it.
+
+// e2e-guide-check: begin
+
+=== A. Configuration sources
+
+[cols="1,2,3,3,3",options="header"]
+|===
+|Case |Recipe |Steps |Expected |Automated tests
+
+|A5
+|`just check-env-names`
+|None; a static check of the source, not a run.
+|Every environment variable name in `crates/rosddns/src` starts with `ROSDDNS_`, so no unprefixed name is read.
+|`rosddns configuration::tests::environment_variables_without_the_rosddns_prefix_have_no_effect`
+|===
+
+// e2e-guide-check: end
 
 [#documentation]
 == Build guides and Rustdoc together
