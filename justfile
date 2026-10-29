@@ -467,6 +467,84 @@ e2e-d5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   apply_mapping "a run without ttl" "$record"
   expect_contains "Cloudflare still stores TTL 300" "$(observed "$record")" "ttl=Some(300)"
 
+# E1: the same record in two sources is rejected by default.
+[group('e2e')]
+e2e-e1:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  export ROSDDNS_INTERFACE_MAPPING="wan:e1.example.com<ttl=300;proxied=true>"
+  status=0
+  out="$(rosddns -m 'wan:e1.example.com<ttl=600>' preview 2>&1)" || status=$?
+  expect_failure "the strict start is refused" "$status"
+  expect_contains "the overlap is rejected" "$out" "Overlapping declarations for e1.example.com IPv4: CLI on wan, Env on wan; the overlap policy rejects cross-source overlaps"
+
+# E2: with --strict=false the two declarations are merged field by field, CLI over environment.
+[group('e2e')]
+e2e-e2:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  export ROSDDNS_INTERFACE_MAPPING="wan:e2.example.com<ttl=300;proxied=true>"
+  out="$(rosddns --strict false -m 'wan:e2.example.com<ttl=600>' preview 2>&1)"
+  expect_contains "a warning says the declarations are merged" "$out" "merging explicitly supplied fields by Annotation > CLI > Env"
+  expect_contains "ttl comes from the CLI" "$out" "Source: ttl <- CLI declaration for e2.example.com"
+  expect_contains "proxied comes from the environment" "$out" "Source: proxied <- Env declaration for e2.example.com"
+  expect_contains "the desired record combines both" "$out" "ttl=Some(600), NoDelete=true, proxied=true"
+
+# E3: --strict=false --priority-fallback=false rejects the overlap as in E1.
+[group('e2e')]
+e2e-e3:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  export ROSDDNS_INTERFACE_MAPPING="wan:e3.example.com<ttl=300>"
+  out="$(rosddns --strict false --priority-fallback false -m 'wan:e3.example.com<ttl=600>' preview 2>&1)"
+  expect_contains "the overlap is rejected with the E1 message" "$out" "Overlapping declarations for e3.example.com IPv4: CLI on wan, Env on wan; the overlap policy rejects cross-source overlaps"
+  expect_contains "the record is blocked" "$out" "e3.example.com IPv4: blocked"
+
+# E4: the same record on two interfaces is rejected, even with --strict=false.
+[group('e2e')]
+e2e-e4:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  export ROSDDNS_INTERFACE_MAPPING="lan:e4.example.com"
+  out="$(rosddns --strict false -m 'wan:e4.example.com' preview 2>&1)"
+  expect_contains "competing interfaces are rejected" "$out" "Competing interfaces for e4.example.com IPv4: CLI on wan, Env on lan"
+  expect_contains "the record is blocked" "$out" "e4.example.com IPv4: blocked"
+
+# E5: the operator guide's three-source example on your router: annotation > CLI > environment, field by field. Preview.
+[group('e2e')]
+e2e-e5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  iface="{{ env('E2E_INTERFACE') }}" name="e5.{{ env('E2E_DOMAIN') }}"
+  export ROSDDNS_INTERFACE_MAPPING="$iface:$name<ttl=300;proxied=true;comment=environment;NoDelete=false>"
+  preview() { rosddns --strict false -m "$iface:$name<ttl=600;comment=CLI>" preview 2>&1; }
+
+  step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($name<proxied=false;comment=>)\""
+  out="$(preview)"
+  echo "$out" | grep -E "Desired:|Source:"
+  expect_contains "all three sources: TTL from the CLI, proxied false and cleared comment from the annotation, NoDelete from the environment" \
+    "$out" "ttl=Some(600), NoDelete=false, comment=\"\", proxied=false"
+  expect_contains "the annotation selects the interface" "$out" "Source: interface <- Annotation declaration for $name"
+
+  step "On the router, remove proxied from the annotation: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($name<comment=>)\""
+  out="$(preview)"
+  expect_contains "proxied falls back to the environment's true" "$out" "comment=\"\", proxied=true"
+  expect_contains "and its source is the environment" "$out" "Source: proxied <- Env declaration for $name"
+
+  step "On the router, remove the annotation: /interface set [find name=$iface] comment=\"rosddns e2e\""
+  out="$(preview)"
+  expect_contains "the comment falls back to the CLI" "$out" "comment=\"CLI\", proxied=true"
+  expect_contains "the CLI selects the interface" "$out" "Source: interface <- CLI declaration for $name"
+
 # Delete the Cloudflare records the end-to-end recipes wrote under E2E_DOMAIN, and nothing else.
 [group('e2e')]
 e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")

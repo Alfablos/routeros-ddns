@@ -500,6 +500,50 @@ These cases show the difference between clearing a setting and leaving it out, o
 |`routeros_ddns::reconciliation creates_use_provider_defaults_without_turning_them_into_desired_fields`
 |===
 
+=== E. Merging and strict mode
+
+These cases show the overlap rules of the operator guide's "Strict mode, fallback, and unavailable addresses" section. The rules do not depend on which sources overlap, so E1 to E4 use the environment and the command line with `offline_env`, and run on any machine with no manual step. E5 reproduces the guide's three-source worked example with a real annotation. It previews against your router and zone and asks for three comment changes. It writes nothing.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|E1
+|preview
+|`just e2e-e1`
+|None. `e1.example.com` is declared in the environment and on the command line, with the defaults.
+|The strict start is refused: "the overlap policy rejects cross-source overlaps".
+|`rosddns configuration::tests::only_non_strict_priority_fallback_merges_cross_source_overlaps`
+
+|E2
+|preview
+|`just e2e-e2`
+|None. The same overlap with `--strict false`.
+|A warning says the declarations are merged; TTL comes from the CLI and `proxied` from the environment, and each `Source:` line names its declaration.
+|`routeros_ddns::reconciliation merges_each_explicit_field_and_persists_its_source`
+
+|E3
+|preview
+|`just e2e-e3`
+|None. The same overlap with `--strict false --priority-fallback false`.
+|The record is blocked with the E1 message. The run does not stop, because it is not strict.
+|`rosddns configuration::tests::only_non_strict_priority_fallback_merges_cross_source_overlaps`
+
+|E4
+|preview
+|`just e2e-e4`
+|None. `e4.example.com` is on `lan` in the environment and on `wan` on the command line, with `--strict false`.
+|The record is blocked: "Competing interfaces ... CLI on wan, Env on lan".
+|`routeros_ddns::reconciliation normalized_duplicate_source_keys_and_competing_interfaces_are_errors`
+
+|E5
+|preview, manual change
+|`just e2e-e5`
+|The environment and the command line hold the guide's declarations for `e5.<E2E_DOMAIN>`. Set the annotation `@ddns(e5...<proxied=false;comment=>)`, then `@ddns(e5...<comment=>)`, then remove it.
+|First TTL 600 from the CLI, `proxied=false` and a cleared comment from the annotation, NoDelete false from the environment. Then `proxied` falls back to the environment's `true`. Without the annotation, the comment falls back to `CLI` and the CLI selects the interface.
+|`routeros_ddns::reconciliation explicit_false_and_empty_override_lower_values_until_fields_disappear`, `routeros_ddns::reconciliation live_removal_restores_lower_fields_then_leaves_the_last_record_unmanaged`
+|===
+
 // e2e-guide-check: end
 
 [#documentation]
