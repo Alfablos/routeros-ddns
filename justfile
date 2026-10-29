@@ -313,6 +313,7 @@ e2e-c1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   #!/usr/bin/env bash
   set -euo pipefail
   source scripts/e2e-lib.sh
+  own_declarations
   name="c1.{{ env('E2E_DOMAIN') }}"
   step "On the router: /interface set [find name={{ env('E2E_INTERFACE') }}] comment=\"rosddns e2e @ddns($name)\""
   out="$(rosddns --loop false 2>&1)"
@@ -326,6 +327,7 @@ e2e-c2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   #!/usr/bin/env bash
   set -euo pipefail
   source scripts/e2e-lib.sh
+  own_declarations
   first="c2a.{{ env('E2E_DOMAIN') }}" second="c2b.{{ env('E2E_DOMAIN') }}"
   step "On the router: /interface set [find name={{ env('E2E_INTERFACE') }}] comment=\"rosddns e2e @ddns($first) and @ddns($second<ttl=300>)\""
   out="$(rosddns --loop false 2>&1)"
@@ -339,6 +341,7 @@ e2e-c3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   #!/usr/bin/env bash
   set -euo pipefail
   source scripts/e2e-lib.sh
+  own_declarations
   annotated="c3a.{{ env('E2E_DOMAIN') }}" cli="c3b.{{ env('E2E_DOMAIN') }}"
   step "On the router: /interface set [find name={{ env('E2E_INTERFACE') }}] comment=\"rosddns e2e @ddns($annotated)\""
   out="$(rosddns --ignore-annotations=true -m "{{ env('E2E_INTERFACE') }}:$cli" preview 2>&1)"
@@ -356,8 +359,9 @@ e2e-c4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   #!/usr/bin/env bash
   set -euo pipefail
   source scripts/e2e-lib.sh
+  own_declarations
   iface="{{ env('E2E_INTERFACE') }}" annotated="c4.{{ env('E2E_DOMAIN') }}" cli="c4b.{{ env('E2E_DOMAIN') }}"
-  log="$(mktemp)"
+  log="$(case_log c4)"
   step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($annotated)\""
   # Debug output prints every cycle, so a record that stays unchanged is still visible.
   start_loop "$log" --log-level debug -m "$iface:$cli"
@@ -379,6 +383,7 @@ e2e-c5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   #!/usr/bin/env bash
   set -euo pipefail
   source scripts/e2e-lib.sh
+  own_declarations
   iface="{{ env('E2E_INTERFACE') }}" annotated="c5.{{ env('E2E_DOMAIN') }}" cli="c5b.{{ env('E2E_DOMAIN') }}"
   step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($annotated<proxid=true>)\""
   status=0
@@ -399,6 +404,7 @@ e2e-c6: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   #!/usr/bin/env bash
   set -euo pipefail
   source scripts/e2e-lib.sh
+  own_declarations
   iface="{{ env('E2E_INTERFACE') }}" annotated="c6.{{ env('E2E_DOMAIN') }}" cli="c6b.{{ env('E2E_DOMAIN') }}"
   step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($annotated<proxid=true>)\""
   out="$(rosddns --loop false --strict false -m "$iface:$cli" 2>&1)"
@@ -412,6 +418,7 @@ e2e-d1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   #!/usr/bin/env bash
   set -euo pipefail
   source scripts/e2e-lib.sh
+  own_declarations no-annotations
   record="{{ env('E2E_INTERFACE') }}:d1.{{ env('E2E_DOMAIN') }}"
   apply_mapping "the record gets a comment" "$record<comment=e2e seed>"
   expect_contains "Cloudflare stores the comment" "$(observed "$record")" 'comment="e2e seed"'
@@ -424,6 +431,7 @@ e2e-d2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   #!/usr/bin/env bash
   set -euo pipefail
   source scripts/e2e-lib.sh
+  own_declarations no-annotations
   record="{{ env('E2E_INTERFACE') }}:d2.{{ env('E2E_DOMAIN') }}"
   apply_mapping "the record gets a comment" "$record<comment=e2e seed>"
   expect_contains "Cloudflare stores the comment" "$(observed "$record")" 'comment="e2e seed"'
@@ -436,6 +444,7 @@ e2e-d3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   #!/usr/bin/env bash
   set -euo pipefail
   source scripts/e2e-lib.sh
+  own_declarations no-annotations
   record="{{ env('E2E_INTERFACE') }}:d3.{{ env('E2E_DOMAIN') }}"
   apply_mapping "the record gets a comment" "$record<comment=e2e seed>"
   apply_mapping "a run without comment" "$record"
@@ -447,6 +456,7 @@ e2e-d4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   #!/usr/bin/env bash
   set -euo pipefail
   source scripts/e2e-lib.sh
+  own_declarations no-annotations
   record="{{ env('E2E_INTERFACE') }}:d4.{{ env('E2E_DOMAIN') }}"
   apply_mapping "bare proxied" "$record<proxied>"
   expect_contains "the record is proxied" "$(observed "$record")" "proxied=true"
@@ -461,6 +471,7 @@ e2e-d5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   #!/usr/bin/env bash
   set -euo pipefail
   source scripts/e2e-lib.sh
+  own_declarations no-annotations
   record="{{ env('E2E_INTERFACE') }}:d5.{{ env('E2E_DOMAIN') }}"
   apply_mapping "the record gets TTL 300" "$record<ttl=300>"
   expect_contains "Cloudflare stores TTL 300" "$(observed "$record")" "ttl=Some(300)"
@@ -526,6 +537,7 @@ e2e-e5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   #!/usr/bin/env bash
   set -euo pipefail
   source scripts/e2e-lib.sh
+  own_declarations
   iface="{{ env('E2E_INTERFACE') }}" name="e5.{{ env('E2E_DOMAIN') }}"
   export ROSDDNS_INTERFACE_MAPPING="$iface:$name<ttl=300;proxied=true;comment=environment;NoDelete=false>"
   preview() { rosddns --strict false -m "$iface:$name<ttl=600;comment=CLI>" preview 2>&1; }
@@ -547,13 +559,125 @@ e2e-e5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   expect_contains "the comment falls back to the CLI" "$out" "comment=\"CLI\", proxied=true"
   expect_contains "the CLI selects the interface" "$out" "Source: interface <- CLI declaration for $name"
 
+# F1: a disabled interface blocks its record, polling goes on, and enabling it writes the record. Writes to Cloudflare.
+[group('e2e')]
+e2e-f1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  iface="{{ env('E2E_INTERFACE') }}" name="f1.{{ env('E2E_DOMAIN') }}"
+  log="$(case_log f1)"
+  step "On the router, disable the test interface: /interface disable [find name=$iface]"
+  start_loop "$log" --log-level debug -m "$iface:$name"
+  echo "rosddns is running; its output goes to $log"
+  wait_for "the record is blocked" "$log" 0 "$name IPv4: blocked"
+  wait_for "the reason is the disabled interface" "$log" 0 "Interface $iface is disabled"
+  offset="$(log_size "$log")"
+  wait_for "polling goes on: a later cycle reports the record again" "$log" "$offset" "$name IPv4: blocked"
+  offset="$(log_size "$log")"
+  step "On the router, enable it again: /interface enable [find name=$iface] (wait until the PPPoE client is connected)"
+  wait_for_match "the record is written once the address is back" "$log" "$offset" \
+    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)" 90
+
+# F2: the same in one-shot mode: the run ends successfully with the record blocked. Preview.
+[group('e2e')]
+e2e-f2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  iface="{{ env('E2E_INTERFACE') }}" name="f2.{{ env('E2E_DOMAIN') }}"
+  step "On the router, disable the test interface: /interface disable [find name=$iface]"
+  status=0
+  out="$(rosddns -m "$iface:$name" preview 2>&1)" || status=$?
+  echo "$out"
+  expect_contains "the record is blocked" "$out" "$name IPv4: blocked"
+  expect_contains "because the interface is disabled" "$out" "Interface $iface is disabled"
+  if [ "$status" -ne 0 ]; then
+    echo "FAIL: the run ended with exit code $status" >&2
+    exit 1
+  fi
+  echo "PASS: the run ends with exit code 0, although a record is blocked"
+  step "On the router, enable it again: /interface enable [find name=$iface]"
+
+# F3: a new address after a PPPoE reconnect is written as soon as the router reports it. Writes to Cloudflare.
+[group('e2e')]
+e2e-f3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  iface="{{ env('E2E_INTERFACE') }}" name="f3.{{ env('E2E_DOMAIN') }}"
+  log="$(case_log f3)"
+  start_loop "$log" --log-level debug -m "$iface:$name"
+  echo "rosddns is running; its output goes to $log"
+  wait_for_match "the first cycle handles the record" "$log" 0 \
+    "$name IPv4: (created|unchanged|blocked)|for $name \(created outside this application\)"
+  # The case starts from a connected interface, whatever an earlier case left.
+  if grep -qF "$name IPv4: blocked" "$log"; then
+    grep -m1 "^  Reason:" "$log" >&2 || true
+    echo "FAIL: $iface has no usable address; enable it, wait until it is connected, and run again" >&2
+    exit 1
+  fi
+  echo "PASS: the record is written"
+  # The report may still be half written when its first line appears.
+  old=""
+  for _ in $(seq 20); do
+    old="$(desired_address "$log" 0 "$name")"
+    [ -n "$old" ] && break
+    sleep 1
+  done
+  if [ -z "$old" ]; then
+    echo "FAIL: the report shows no address for $name" >&2
+    exit 1
+  fi
+  echo "Address before the reconnect: $old"
+  offset="$(log_size "$log")"
+  step "On the router, reconnect the PPPoE client: /interface disable [find name=$iface]; :delay 3s; /interface enable [find name=$iface]"
+  # The provider read interval is 20 seconds, so a write within a few cycles of the
+  # new address shows that the address change itself triggered the read.
+  deadline=$((SECONDS + 90))
+  new=""
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    new="$(desired_address "$log" "$offset" "$name")"
+    [ -n "$new" ] && [ "$new" != "$old" ] && break
+    sleep 1
+  done
+  if [ -z "$new" ] || [ "$new" = "$old" ]; then
+    echo "FAIL: the router still reports $old after the reconnect; the provider gave the same address, reconnect again" >&2
+    exit 1
+  fi
+  echo "PASS: the router reports a new address: $new"
+  # The change prints addresses quoted: address "192.0.2.1" -> "192.0.2.9".
+  wait_for "the record is updated to it" "$log" "$offset" "address \"$old\" -> \"$new\"" 30
+
+# F4: an interface the router does not have blocks its record but does not stop the run. Preview.
+[group('e2e')]
+e2e-f4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  name="f4.{{ env('E2E_DOMAIN') }}"
+  status=0
+  out="$(rosddns -m "rosddns-e2e-no-such-interface:$name" preview 2>&1)" || status=$?
+  echo "$out"
+  expect_contains "the record is blocked" "$out" "$name IPv4: blocked"
+  expect_contains "because the interface is missing" "$out" "Interface rosddns-e2e-no-such-interface is missing or has no available IPv4 address"
+  if [ "$status" -ne 0 ]; then
+    echo "FAIL: the run ended with exit code $status" >&2
+    exit 1
+  fi
+  echo "PASS: the run ends with exit code 0"
+
 # Delete the Cloudflare records the end-to-end recipes wrote under E2E_DOMAIN, and nothing else.
 [group('e2e')]
 e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
   #!/usr/bin/env bash
   set -euo pipefail
   # Every record name a case writes. A new case that writes adds its names here.
-  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5)
+  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5 f1 f3)
   names=()
   for case in "${cases[@]}"; do
     names+=("$case.{{ env('E2E_DOMAIN') }}")

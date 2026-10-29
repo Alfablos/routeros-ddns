@@ -114,10 +114,20 @@ expect_record_written() {
 start_loop() {
   local log="$1"
   shift
+  # Another loop would also write to the test records and make the checks lie.
+  local others
+  others="$(pgrep -f 'rosddns --loop true' || true)"
+  if [ -n "$others" ]; then
+    echo "FAIL: another rosddns loop is running (PID $(echo $others)); stop it with: kill $(echo $others)" >&2
+    exit 1
+  fi
   cargo build --quiet --package rosddns --bin rosddns
-  rosddns --loop true "$@" > "$log" 2>&1 &
+  # `exec`, so that $! is the PID of rosddns itself. A backgrounded shell function
+  # runs in a subshell: killing that PID would leave rosddns running and writing.
+  (exec cargo run --quiet --package rosddns --bin rosddns -- --loop true "$@" > "$log" 2>&1) &
   LOOP_PID=$!
   trap 'kill "$LOOP_PID" 2>/dev/null || true' EXIT
+  trap 'exit 130' INT TERM HUP
 }
 
 # wait_for LABEL LOG OFFSET NEEDLE [SECONDS]: wait until LOG, after its first
@@ -179,4 +189,56 @@ expect_absent() {
     exit 1
   fi
   echo "PASS: $1"
+}
+
+# wait_for_match LABEL LOG OFFSET REGEX [SECONDS]: like wait_for, with an extended
+# regular expression instead of a fixed text.
+wait_for_match() {
+  local deadline=$((SECONDS + ${5:-40}))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if tail -c "+$(($3 + 1))" "$2" | grep -qE -- "$4"; then
+      echo "PASS: $1"
+      return
+    fi
+    if [ -n "${LOOP_PID:-}" ] && ! kill -0 "$LOOP_PID" 2>/dev/null; then
+      tail -n 40 "$2" >&2
+      echo "FAIL: $1: rosddns stopped" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  tail -n 40 "$2" >&2
+  echo "FAIL: $1: not seen within ${5:-40} seconds: $4" >&2
+  exit 1
+}
+
+# desired_address LOG OFFSET NAME: the last address the report wanted for NAME
+# after OFFSET, or nothing when no address was available.
+desired_address() {
+  tail -c "+$(($2 + 1))" "$1" \
+    | grep -A10 -F "$3 IPv4: " \
+    | sed -n 's/^  Desired[^:]*: interface="[^"]*", address=Some("\([^"]*\)").*/\1/p' \
+    | tail -n 1
+}
+
+# case_log NAME: an empty log file for a loop case, target/e2e/NAME.log. It stays
+# after the recipe, so you can read it after a failure. Not under TMPDIR, which
+# the Nix shell removes when it exits.
+case_log() {
+  mkdir -p target/e2e
+  : > "target/e2e/$1.log"
+  echo "target/e2e/$1.log"
+}
+
+# own_declarations [no-annotations]: the case uses only the declarations it
+# gives itself. It drops ROSDDNS_INTERFACE_MAPPING from your environment and, with
+# `no-annotations`, ignores every annotation on the router, so a comment left by
+# an earlier case (for example C5's typo) cannot block or change this one.
+own_declarations() {
+  unset ROSDDNS_INTERFACE_MAPPING
+  if [ "${1:-}" = no-annotations ]; then
+    export ROSDDNS_IGNORE_ANNOTATIONS=true
+  else
+    unset ROSDDNS_IGNORE_ANNOTATIONS
+  fi
 }

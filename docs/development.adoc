@@ -280,6 +280,8 @@ export E2E_DOMAIN=rosddnstest.antoniogalanti.com
 
 A recipe stops before it runs anything when a variable it needs is not set, and names the variable. Recipes write non-secret values into the command with `env('NAME')`, which `just` evaluates only when that recipe runs. Do not use `env()` in a top-level justfile variable: a missing variable would then stop every recipe, `just test` included. `env()` reads only the process environment, so an `export` line in the justfile does not satisfy it. Recipes never write a secret into a command, where `ps` could show it; they check it with the private `require` recipe, and `rosddns` reads it from the environment.
 
+Each case is independent of the others: it uses only the declarations it gives itself. It drops `ROSDDNS_INTERFACE_MAPPING` from your environment, and the cases that do not test annotations (groups D and F) also ignore every annotation on the router. So a comment that an earlier case left on the test interface, for example C5's typo, cannot block or change them. A case that needs the interface connected (F3) checks it first and says so when it is not.
+
 The cases marked *writes* change records under `E2E_DOMAIN`. When you finish, run `just e2e-cleanup`: it reads every record name a case writes through the application's Cloudflare client (`crates/rosddns/examples/e2e_cleanup.rs`) and deletes the records it finds for exactly those names, nothing else in the zone. It prints `deleted`, `no record` or the reason a name could not be read, and exits with an error when something is left. A new case that writes adds its record names to the list in that recipe. The application itself deletes a record only in the deletion cases.
 
 === How a case is written
@@ -542,6 +544,43 @@ These cases show the overlap rules of the operator guide's "Strict mode, fallbac
 |The environment and the command line hold the guide's declarations for `e5.<E2E_DOMAIN>`. Set the annotation `@ddns(e5...<proxied=false;comment=>)`, then `@ddns(e5...<comment=>)`, then remove it.
 |First TTL 600 from the CLI, `proxied=false` and a cleared comment from the annotation, NoDelete false from the environment. Then `proxied` falls back to the environment's `true`. Without the annotation, the comment falls back to `CLI` and the CLI selects the interface.
 |`routeros_ddns::reconciliation explicit_false_and_empty_override_lower_values_until_fields_disappear`, `routeros_ddns::reconciliation live_removal_restores_lower_fields_then_leaves_the_last_record_unmanaged`
+|===
+
+=== F. Interface addresses
+
+These cases change the state of your test interface (`E2E_INTERFACE`) on the router: disabling it removes its address, and reconnecting a PPPoE client usually brings a new one. F1 and F3 run in loop mode with `--log-level debug` and stop the process when they end, also on Ctrl+C. The loop cases (C4, F1 and F3) keep their output in `target/e2e/<case>.log` after they end, so a failure can be read afterwards. A loop case refuses to start while another `rosddns --loop true` runs, because that process would also write to the test records and the checks would see its writes as external changes. Waits are up to 90 seconds, because a PPPoE client needs a few seconds to connect again.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|F1
+|writes, manual change
+|`just e2e-f1`
+|Disable the interface; the recipe starts a loop for `f1.<E2E_DOMAIN>`. When asked, enable it again.
+|The record is blocked with "Interface <name> is disabled", later cycles still report it, and once the address is back the record is written without a restart.
+|`routeros_ddns::reconciliation unavailable_and_missing_addresses_recover_without_stopping_strict_mode_peers`
+
+|F2
+|preview, manual change
+|`just e2e-f2`
+|Disable the interface; the recipe runs one preview; then enable it again.
+|The record is blocked and the run ends with exit code 0: a successful exit does not mean every record is ready.
+|`rosddns::preview preview_matches_normal_blocking_for_unavailable_addresses_and_failed_provider_reads`
+
+|F3
+|writes, manual change
+|`just e2e-f3`
+|The recipe starts a loop for `f3.<E2E_DOMAIN>` and notes the address. When asked, reconnect the PPPoE client.
+|The router reports a new address, and the record is updated to it (`address "<old>" -> "<new>"`) within 30 seconds of the new address, without waiting for a periodic read. If the provider gives the same address again, the recipe says so: reconnect again.
+|`routeros_ddns::reconciliation an_address_change_updates_only_the_address`
+
+|F4
+|preview
+|`just e2e-f4`
+|None. The recipe previews a record on `rosddns-e2e-no-such-interface`.
+|The record is blocked with "Interface … is missing or has no available IPv4 address", and the run ends with exit code 0.
+|`routeros_ddns::reconciliation unavailable_and_missing_addresses_recover_without_stopping_strict_mode_peers`
 |===
 
 // e2e-guide-check: end

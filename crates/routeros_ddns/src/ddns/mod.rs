@@ -625,7 +625,7 @@ fn action_text(record: &RecordReport) -> String {
 }
 
 /// One line for a proposed write, for example
-/// `update zone/1: address 192.0.2.1 -> 192.0.2.10, comment removed` or
+/// `update zone/1: address "192.0.2.1" -> "192.0.2.10", comment removed` or
 /// `create: address 192.0.2.10, ttl: 1 (provider default)`.
 fn change_text(record: &RecordReport, change: &Change) -> String {
   match change {
