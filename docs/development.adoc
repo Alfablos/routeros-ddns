@@ -675,6 +675,29 @@ H4 uses the default in-memory database. The second run therefore remembers nothi
 |`routeros_ddns::reconciliation a_record_still_required_by_another_declaration_is_not_deleted`
 |===
 
+=== I. Preview
+
+These cases show that `preview` proposes changes and writes none, at the provider or in the database. I1 prepares its records with `records` and checks them at Cloudflare afterwards. A deletion cannot be proposed here: with the default in-memory database a preview manages no record, so it has nothing it could delete. The proposed deletion is case L6, with the external database.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|I1
+|preview
+|`just e2e-i1`
+|None. `i1a` has no record and `i1b` has one made outside rosddns (`192.0.2.1`); one preview runs for both.
+|`i1a … create (proposed, unapplied)`, "Would adopt existing record … for i1b…" and `update (proposed, unapplied)`, no applied change. Afterwards Cloudflare still has no `i1a` and `i1b` keeps `192.0.2.1`.
+|`rosddns::preview a_normal_cycle_sends_one_batch_and_preview_only_reads`, `routeros_ddns::reconciliation without_apply_changes_an_adoption_is_only_reported`
+
+|I2
+|preview
+|`just e2e-i2`
+|None. The recipe runs `preview` in a loop for `i2`, which has no record.
+|The create is proposed in one cycle and again in a later one, and never applied.
+|`rosddns configuration::tests::preview_runs_once_unless_looping_is_explicitly_requested`
+|===
+
 // e2e-guide-check: end
 
 [#documentation]
