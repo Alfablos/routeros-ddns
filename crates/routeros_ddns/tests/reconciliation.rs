@@ -1888,7 +1888,7 @@ async fn save_failure_on_first_cycle_does_not_activate_rejected_annotations() {
 }
 
 /// A library user builds every input as a Rust value: no CLI, environment or
-/// `config` crate is involved (RD-41). Annotations are turned off through the
+/// `config` crate is involved. Annotations are turned off through the
 /// public field, so a declaration in an interface comment is not read.
 #[tokio::test]
 async fn typed_options_built_in_rust_run_a_cycle_without_configuration_parsing() {

@@ -1,4 +1,4 @@
-//! The conformance suite against the in-memory reference provider (RD-63).
+//! The conformance suite against the in-memory reference provider.
 //!
 //! A correct `MemoryProvider` passes, and each deliberate bug makes the suite fail
 //! with the promise that the bug breaks. That tests the suite itself.

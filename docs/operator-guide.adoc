@@ -737,7 +737,7 @@ Unlike RouterOS and the provider, plain `ws://` needs no permission option: exis
 WARNING: The database uses plain ws://. The database password and the stored state are sent without TLS encryption; use wss://.
 ----
 
-Use `ws://` only to a database on the same host or a trusted network. The owner decided this on 2026-10-23 (RD-72), to be revisited when the application leaves the refactoring phase.
+Use `ws://` only to a database on the same host or a trusted network. The owner decided this on 2026-10-23, to be revisited when the application leaves the refactoring phase.
 ====
 
 The database trusts the built-in Mozilla roots, while the HTTP clients of RouterOS and the provider use the operating system's roots. A later release applies one rule to every connection: the bundle named by `SSL_CERT_FILE` when set, otherwise the built-in roots. See link:generated/routeros_ddns/db/struct.ExternalDatabase.html[`ExternalDatabase`] and link:generated/routeros_ddns/transport/enum.TransportPolicy.html#method.rustls_config[`TransportPolicy::rustls_config`].

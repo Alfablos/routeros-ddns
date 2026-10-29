@@ -250,7 +250,7 @@ fn provider_with(
   .map_err(|error| error.to_string())
 }
 
-/// The provider follows the same transport matrix as RouterOS (RD-43).
+/// The provider follows the same transport matrix as RouterOS.
 #[tokio::test]
 async fn provider_tls_uses_the_transport_policy() {
   let name = [RecordKey::new("home.one.example", 4)];

@@ -237,7 +237,7 @@ impl CloudFlareClient {
 ///
 /// Same rules as the RouterOS client in the core library; the duplication is
 /// accepted so that no public `reqwest` helper ties the core API to `reqwest`
-/// versions (RD-43).
+/// versions.
 fn apply_transport(
   builder: reqwest::ClientBuilder,
   transport: &TransportPolicy,

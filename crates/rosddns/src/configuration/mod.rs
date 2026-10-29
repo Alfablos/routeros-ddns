@@ -643,7 +643,7 @@ fn parse_boolean_env(
 
 // Typed values for the library.
 //
-// The library never reads CLI flags, environment variables or files (RD-41): the
+// The library never reads CLI flags, environment variables or files: the
 // functions below turn the merged `Config` into the typed values it receives.
 // They belong to the executable side and move into `rosddns` with this module.
 
@@ -931,8 +931,8 @@ pub fn database_warning(options: &DatabaseOptions) -> Option<String> {
 ///
 /// The endpoint must be `wss://` or `ws://`. `wss://` is verified against the
 /// built-in roots plus `ca_cert`, or not verified with `skip_tls_verify`; the
-/// two conflict. `ws://` is allowed without a permission (owner decision on
-/// RD-72, 2026-10-23), and the TLS options are errors with it; see
+/// two conflict. `ws://` is allowed without a permission (owner decision of
+/// 2026-10-23), and the TLS options are errors with it; see
 /// [`database_warning`] for the startup warning.
 pub fn database_options(config: &HashMap<String, String>) -> Result<DatabaseOptions> {
   let required = |key: &str| -> Result<String> {

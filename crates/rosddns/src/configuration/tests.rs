@@ -1263,7 +1263,7 @@ fn database_tls_options_select_the_transport_from_cli_or_environment() {
     &TransportPolicy::default()
   );
 
-  // Plain ws:// needs no permission (RD-72 decision) but always warns.
+  // Plain ws:// needs no permission (owner decision, 2026-10-23) but always warns.
   let plain = external_transport(
     &cli,
     &[("ROSDDNS_DATABASE_ENDPOINT", "ws://127.0.0.1:8000")],

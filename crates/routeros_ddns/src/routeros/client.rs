@@ -213,7 +213,7 @@ impl RouterReader for ROSClient {
 /// HTTPS-only stays enforced (also on redirects) unless the policy is
 /// [`TransportPolicy::Http`]. An extra CA file is merged into the normal roots, so
 /// hostname checks stay. Kept private on purpose: a public `reqwest` helper would
-/// tie the library's API to `reqwest` versions (RD-43); providers keep their own copy.
+/// tie the library's API to `reqwest` versions; providers keep their own copy.
 fn apply_transport(
   builder: reqwest::ClientBuilder,
   transport: &TransportPolicy,

@@ -27,7 +27,7 @@
 //! [`TransportPolicy::rustls_config`] builds the rustls configuration a client
 //! uses: the Mozilla roots built into the binary plus the extra CA file. The
 //! database connection uses it today. The HTTP clients still use the operating
-//! system's roots through reqwest; decision RD-70 moves every connection to one
+//! system's roots through reqwest; it is decided that every connection moves to one
 //! rule (the `SSL_CERT_FILE` bundle when set, otherwise the built-in roots) in
 //! the release stage, by changing this function.
 
