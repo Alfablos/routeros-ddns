@@ -225,6 +225,88 @@ e2e-a6: (require "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_ROUTEROS_PASSWORD")
   echo "$out"
   expect_contains "no ROSDDNS_ROUTEROS_PASSWORD: the run starts and your router refuses the login" "$out" "401 Unauthorized"
 
+# B1: domains after the first share its interface; settings belong to one record only.
+[group('e2e')]
+e2e-b1:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  out="$(rosddns -m 'wan:a.example.com,b.example.com<ttl=300>' dump-config)"
+  expect_contains "a.example.com uses wan and has no settings" "$out" '"wan:a.example.com",'
+  expect_contains "b.example.com uses wan and has ttl=300" "$out" '"wan:b.example.com<ttl=300>"'
+
+# B2: names are compared after trimming, lowercasing and removing the trailing dot.
+[group('e2e')]
+e2e-b2:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  expect_refused "HOME.example.com. and home.example.com are the same record" \
+    'wan:HOME.example.com.,home.example.com' 'Duplicate record `home.example.com` in CLI'
+
+# B3: every input the operator guide lists as rejected stops the start with its reason.
+[group('e2e')]
+e2e-b3:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  expect_refused "no interface" 'home.example.com' 'Missing interface'
+  expect_refused "empty record after the comma" 'wan:home.example.com,' 'Malformed domain specification'
+  expect_refused "duplicate after normalization" 'wan:HOME.example.com.,home.example.com' 'Duplicate record'
+  expect_refused "repeated field" 'wan:home.example.com<ttl=300;ttl=600>' 'Repeated field `ttl`'
+  expect_refused "boolean other than true or false" 'wan:home.example.com<proxied=no>' 'expected true or false, got "no"'
+  expect_refused "negative TTL" 'wan:home.example.com<ttl=-1>' 'Offending value: `-1`'
+  expect_refused "unknown setting" 'wan:home.example.com<nodelete=true>' 'Field nodelete is unsupported by provider cloudflare'
+  expect_refused "proxied cannot be cleared" 'wan:home.example.com<proxied=>' 'Field proxied of provider cloudflare needs a value'
+  expect_refused "unclosed settings block" 'wan:home.example.com<ttl=300' 'Malformed domain specification'
+
+# B4: Cloudflare accepts TTL 1 (automatic) and 60 to 86400 seconds.
+[group('e2e')]
+e2e-b4:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  for ttl in 1 60 86400; do
+    expect_accepted "TTL $ttl" "wan:home.example.com<ttl=$ttl>"
+  done
+
+# B5: any other TTL is refused when the declaration is read, before any request.
+[group('e2e')]
+e2e-b5:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  for ttl in 0 30 59 86401; do
+    expect_refused "TTL $ttl" "wan:home.example.com<ttl=$ttl>" "1 (automatic) or 60 to 86400 seconds, not $ttl"
+  done
+
+# B6: a comment over 100 characters or with a line break is refused before any request.
+[group('e2e')]
+e2e-b6:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  expect_accepted "100 characters" "wan:home.example.com<comment=$(printf 'x%.0s' {1..100})>"
+  expect_refused "101 characters" "wan:home.example.com<comment=$(printf 'x%.0s' {1..101})>" 'at most 100 characters'
+  expect_refused "a line break" $'wan:home.example.com<comment=first\nsecond>' 'does not accept a line break'
+
+# B7: an empty settings block is accepted and supplies no field.
+[group('e2e')]
+e2e-b7:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  expect_accepted "empty settings block" 'wan:home.example.com<>'
+  out="$(rosddns -m 'wan:home.example.com<>' dump-config)"
+  expect_contains "the dump shows the empty block" "$out" '"wan:home.example.com<>"'
+
 # Regenerate every generated diagram with the Mermaid CLI of the dev shell.
 [group('docs')]
 diagrams:

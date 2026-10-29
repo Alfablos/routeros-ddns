@@ -22,6 +22,40 @@ clean_env() {
   fi
 }
 
+# Clear the environment, then point the router and the provider at closed local
+# ports, so a case that checks only configuration contacts nothing outside this
+# machine. Router and provider reads fail; that is a warning, not an error.
+offline_env() {
+  clean_env
+  export ROSDDNS_DNS_PROVIDER=cloudflare ROSDDNS_DNS_PROVIDER_CREDENTIALS=token:example.com:unused
+  export ROSDDNS_ROUTEROS_ENDPOINT=https://127.0.0.1:3 ROSDDNS_DNS_ENDPOINT=https://127.0.0.1:2/
+}
+
+# expect_refused LABEL MAPPING NEEDLE: `preview` with the mapping stops with an
+# error whose text contains NEEDLE.
+expect_refused() {
+  local out status=0
+  out="$(rosddns -m "$2" preview 2>&1)" || status=$?
+  if [ "$status" -eq 0 ]; then
+    echo "$out" >&2
+    echo "FAIL: $1: \`$2\` was accepted" >&2
+    exit 1
+  fi
+  expect_contains "$1 (exit code $status)" "$(grep '^Error' <<< "$out" || true)" "$3"
+}
+
+# expect_accepted LABEL MAPPING: `preview` with the mapping reports no error.
+expect_accepted() {
+  local out status=0
+  out="$(rosddns -m "$2" preview 2>&1)" || status=$?
+  if [ "$status" -ne 0 ] || grep -q '^Error' <<< "$out"; then
+    echo "$out" >&2
+    echo "FAIL: $1: \`$2\` was refused" >&2
+    exit 1
+  fi
+  echo "PASS: $1"
+}
+
 # expect_contains LABEL TEXT NEEDLE: TEXT contains NEEDLE.
 expect_contains() {
   if grep -qF -- "$3" <<< "$2"; then

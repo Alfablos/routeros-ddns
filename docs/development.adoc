@@ -345,6 +345,64 @@ These cases show where each option comes from: the configuration file, the envir
 |`rosddns configuration::tests::a_missing_external_database_login_names_where_to_set_it`
 |===
 
+=== B. Declaration parsing
+
+These cases show the mapping syntax of the operator guide's "Declaring records" section with inputs that work and inputs that fail. They need no manual step and use none of your variables. Each recipe calls `offline_env` from `scripts/e2e-lib.sh`, which clears every `ROSDDNS_*` variable and points the router and the provider at closed local ports. Parsing and validation do not depend on the router, so the cases run on any machine and contact nothing; the failed reads are warnings. A rejected input is checked with `preview`, because the provider checks settings at startup: `dump-config` lists a declaration without asking the provider.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|B1
+|preview
+|`just e2e-b1`
+|None. The recipe dumps `wan:a.example.com,b.example.com<ttl=300>`.
+|Both records use `wan`; only `b.example.com` has `ttl=300`.
+|`routeros_ddns::reconciliation repeated_interface_domains_keep_independent_omitted_and_matching_settings`
+
+|B2
+|preview
+|`just e2e-b2`
+|None. The recipe declares `HOME.example.com.` and `home.example.com` in one source.
+|The start stops with a duplicate-record error for `home.example.com`: the names are equal after trimming, lowercasing and removing the trailing dot.
+|`routeros_ddns::reconciliation normalized_duplicate_source_keys_and_competing_interfaces_are_errors`
+
+|B3
+|preview
+|`just e2e-b3`
+|None. The recipe runs each of the nine rejected inputs of the operator guide.
+|Each start stops with its own reason: missing interface, malformed specification (empty record, unclosed block), duplicate record, repeated field, a boolean other than `true` or `false`, a TTL that is not an unsigned number, an unknown setting (`nodelete`), and `proxied=`, which cannot be cleared.
+|`rosddns configuration::tests::invalid_mappings_fail_in_the_declaring_source`, `rosddns::cloudflare_writes an_empty_comment_is_never_sent_and_unknown_settings_are_refused`, `routeros_ddns::reconciliation unsupported_explicit_false_and_empty_are_rejected_but_policy_is_not_a_capability`
+
+|B4
+|preview
+|`just e2e-b4`
+|None. The recipe declares TTL 1, 60 and 86400.
+|No error.
+|`rosddns::cloudflare_reads cloudflare_ttl_rules_are_checked_by_the_provider`
+
+|B5
+|preview
+|`just e2e-b5`
+|None. The recipe declares TTL 0, 30, 59 and 86401.
+|Each start stops with `Cloudflare accepts 1 (automatic) or 60 to 86400 seconds, not <ttl>`, before any request to the provider.
+|`rosddns::cloudflare_reads cloudflare_ttl_rules_are_checked_by_the_provider`
+
+|B6
+|preview
+|`just e2e-b6`
+|None. The recipe declares a comment of 100 characters, one of 101 and one with a line break.
+|100 characters are accepted. 101 characters stop the start with `at most 100 characters`, and the line break with `does not accept a line break`.
+|`rosddns::cloudflare_writes a_comment_over_the_free_plan_limit_or_with_a_line_break_is_refused`
+
+|B7
+|preview
+|`just e2e-b7`
+|None. The recipe declares `wan:home.example.com<>`.
+|No error, and the dump shows the empty block as written.
+|`rosddns configuration::tests::declarations_keep_source_and_omission_until_runtime_merging`
+|===
+
 // e2e-guide-check: end
 
 [#documentation]
