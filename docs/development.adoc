@@ -282,7 +282,7 @@ A recipe stops before it runs anything when a variable it needs is not set, and 
 
 Each case is independent of the others: it uses only the declarations it gives itself. It drops `ROSDDNS_INTERFACE_MAPPING` from your environment, and the cases that do not test annotations (groups D and F) also ignore every annotation on the router. So a comment that an earlier case left on the test interface, for example C5's typo, cannot block or change them. A case that needs the interface connected (F3) checks it first and says so when it is not.
 
-The cases marked *writes* change records under `E2E_DOMAIN`. When you finish, run `just e2e-cleanup`: it reads every record name a case writes through the application's Cloudflare client (`crates/rosddns/examples/e2e_cleanup.rs`) and deletes the records it finds for exactly those names, nothing else in the zone. It prints `deleted`, `no record` or the reason a name could not be read, and exits with an error when something is left. A new case that writes adds its record names to the list in that recipe. The application itself deletes a record only in the deletion cases.
+The cases marked *writes* change records under `E2E_DOMAIN`. When you finish, run `just e2e-cleanup`: it reads every record name a case writes through the application's Cloudflare client (`crates/rosddns/examples/e2e_records.rs`) and deletes the records it finds for exactly those names, nothing else in the zone. It prints `deleted`, `no record` or the reason a name could not be read, and exits with an error when something is left. A new case that writes adds its record names to the list in that recipe. The application itself deletes a record only in the deletion cases.
 
 === How a case is written
 
@@ -582,6 +582,52 @@ These cases change the state of your test interface (`E2E_INTERFACE`) on the rou
 |The record is blocked with "Interface … is missing or has no available IPv4 address", and the run ends with exit code 0.
 |`routeros_ddns::reconciliation unavailable_and_missing_addresses_recover_without_stopping_strict_mode_peers`
 |===
+
+=== G. What the normal run writes
+
+These cases need records that rosddns did not write: a record "created by hand", two records for one name, a record someone else changes or deletes during a run. The recipes make them with `records` from `scripts/e2e-lib.sh`, which runs `crates/rosddns/examples/e2e_records.rs`. That is the application's Cloudflare client with three commands: `delete`, `create` and `set-address`, for the given names only. So no step happens in the dashboard. Each case first deletes its own record, so it starts from a known state. G4 and G5 run a loop and wait up to 60 seconds, because rosddns sees a change at the provider only at its next periodic read (20 seconds for Cloudflare).
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|G1
+|writes
+|`just e2e-g1`
+|None. `g1` is deleted, then one cycle runs.
+|`g1 … IPv4: created`.
+|`routeros_ddns::reconciliation a_new_declaration_is_created_once_stored_and_owned`
+
+|G2
+|writes
+|`just e2e-g2`
+|None. `g2` is created outside rosddns with address `192.0.2.1`, then one cycle runs.
+|"Adopted existing record … for g2… (created outside this application)", and in the same cycle an applied update from `192.0.2.1` to the interface address.
+|`routeros_ddns::reconciliation a_single_existing_record_is_adopted_and_updated_in_the_same_cycle`
+
+|G3
+|writes
+|`just e2e-g3`
+|None. `g3` gets two A records (`192.0.2.1` and `192.0.2.2`), then one cycle runs with `--strict false`; the recipe deletes both afterwards.
+|The record is blocked: "2 matching provider records are ambiguous", and no change is applied.
+|`routeros_ddns::reconciliation several_matching_records_are_never_adopted`
+
+|G4
+|writes
+|`just e2e-g4`
+|None. The recipe starts a loop for `g4`, then sets its address to `192.0.2.99` outside rosddns.
+|`WARNING: g4… was changed outside this application` on stderr, and the address is set back.
+|`routeros_ddns::reconciliation external_change_compares_id_address_ttl_and_declared_settings`
+
+|G5
+|writes
+|`just e2e-g5`
+|None. The recipe starts a loop for `g5`, then deletes the record outside rosddns.
+|After the next read, `g5 … IPv4: created`.
+|`routeros_ddns::reconciliation an_update_of_a_vanished_record_ends_ownership_and_the_next_cycle_creates_it`
+|===
+
+Cases that depend on provider answers you cannot cause on purpose stay covered by the automated tests only: the batch sent again one change per request after HTTP 400 or 422 (`rosddns::cloudflare_writes a_batch_refused_for_one_value_is_sent_again_one_change_at_a_time`), HTTP 429 and its retries (`rosddns::cloudflare_writes a_429_with_retry_after_is_waited_out_and_retried_also_with_the_limiter_off`), `null` lists in a batch result, and a 5xx during a write.
 
 // e2e-guide-check: end
 

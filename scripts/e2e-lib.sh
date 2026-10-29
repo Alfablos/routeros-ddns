@@ -242,3 +242,10 @@ own_declarations() {
     unset ROSDDNS_IGNORE_ANNOTATIONS
   fi
 }
+
+# records ARGS...: prepare or delete test records without rosddns, through the
+# application's Cloudflare client (crates/rosddns/examples/e2e_records.rs):
+# `delete NAME...`, `create NAME ADDRESS` or `set-address NAME ADDRESS`.
+records() {
+  cargo run --quiet --package rosddns --example e2e_records -- "$@"
+}

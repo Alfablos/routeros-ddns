@@ -671,18 +671,104 @@ e2e-f4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   fi
   echo "PASS: the run ends with exit code 0"
 
+# G1: a name without a record is created. Writes to Cloudflare.
+[group('e2e')]
+e2e-g1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  name="g1.{{ env('E2E_DOMAIN') }}"
+  records delete "$name"
+  out="$(rosddns --loop false -m "{{ env('E2E_INTERFACE') }}:$name" 2>&1)"
+  echo "$out"
+  expect_contains "the record is created" "$out" "$name IPv4: created"
+
+# G2: a single record created outside rosddns is adopted and updated in the same cycle. Writes to Cloudflare.
+[group('e2e')]
+e2e-g2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  name="g2.{{ env('E2E_DOMAIN') }}"
+  records delete "$name"
+  records create "$name" 192.0.2.1
+  out="$(rosddns --loop false -m "{{ env('E2E_INTERFACE') }}:$name" 2>&1)"
+  echo "$out"
+  expect_contains "the record is adopted" "$out" "for $name (created outside this application)"
+  expect_contains "and updated in the same cycle" "$out" "address \"192.0.2.1\" -> "
+  expect_contains "the update is applied" "$out" "Applied change: update"
+
+# G3: two A records for one name are ambiguous: the record is blocked and nothing is written. Writes nothing.
+[group('e2e')]
+e2e-g3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  name="g3.{{ env('E2E_DOMAIN') }}"
+  records delete "$name"
+  records create "$name" 192.0.2.1
+  records create "$name" 192.0.2.2
+  out="$(rosddns --loop false --strict false -m "{{ env('E2E_INTERFACE') }}:$name" 2>&1)"
+  echo "$out"
+  expect_contains "the record is blocked" "$out" "$name IPv4: blocked"
+  expect_contains "because the two records are ambiguous" "$out" "2 matching provider records are ambiguous"
+  expect_absent "nothing is written" "$out" "Applied change:"
+  records delete "$name"
+
+# G4: a record changed outside rosddns during a run is reported and set back. Writes to Cloudflare.
+[group('e2e')]
+e2e-g4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  name="g4.{{ env('E2E_DOMAIN') }}"
+  log="$(case_log g4)"
+  start_loop "$log" --log-level debug -m "{{ env('E2E_INTERFACE') }}:$name"
+  echo "rosddns is running; its output goes to $log"
+  wait_for_match "the first cycle writes the record" "$log" 0 \
+    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)"
+  offset="$(log_size "$log")"
+  echo "Changing the address at Cloudflare, outside rosddns:"
+  records set-address "$name" 192.0.2.99
+  # The change is seen at the next periodic read (20 seconds for Cloudflare).
+  wait_for "the change is reported on stderr" "$log" "$offset" \
+    "WARNING: $name was changed outside this application" 60
+  wait_for "and the address is set back" "$log" "$offset" "address \"192.0.2.99\" -> " 60
+
+# G5: a managed record deleted outside rosddns during a run is created again. Writes to Cloudflare.
+[group('e2e')]
+e2e-g5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  name="g5.{{ env('E2E_DOMAIN') }}"
+  log="$(case_log g5)"
+  start_loop "$log" --log-level debug -m "{{ env('E2E_INTERFACE') }}:$name"
+  echo "rosddns is running; its output goes to $log"
+  wait_for_match "the first cycle writes the record" "$log" 0 \
+    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)"
+  offset="$(log_size "$log")"
+  echo "Deleting the record at Cloudflare, outside rosddns:"
+  records delete "$name"
+  wait_for "the record is created again after the next read" "$log" "$offset" "$name IPv4: created" 60
+
 # Delete the Cloudflare records the end-to-end recipes wrote under E2E_DOMAIN, and nothing else.
 [group('e2e')]
 e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
   #!/usr/bin/env bash
   set -euo pipefail
   # Every record name a case writes. A new case that writes adds its names here.
-  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5 f1 f3)
+  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5 f1 f3 g1 g2 g3 g4 g5)
   names=()
   for case in "${cases[@]}"; do
     names+=("$case.{{ env('E2E_DOMAIN') }}")
   done
-  cargo run --quiet --package rosddns --example e2e_cleanup -- "${names[@]}"
+  cargo run --quiet --package rosddns --example e2e_records -- delete "${names[@]}"
   echo
   echo "Also remove the @ddns(...) annotation from the comment of {{ env('E2E_INTERFACE') }}."
 
