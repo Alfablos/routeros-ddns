@@ -2553,11 +2553,17 @@ async fn startup_checks_the_budget_with_every_declared_name_written() {
     .collect();
   let mut options = applying();
   options.provider_reads_every = Some(Duration::from_secs(18));
-  let Err(DDNSControllerError::Validation(error)) =
+  let Err(refused @ DDNSControllerError::Validation(_)) =
     fixture.controller(options, names.clone()).await
   else {
     panic!("startup accepted a worst case over the budget");
   };
+  // The declarations are valid; only the request budget is too low.
+  let error = refused.to_string();
+  assert!(
+    error.starts_with("Cycle refused: The periodic provider reads exceed the request budget"),
+    "{error}"
+  );
   assert!(
     error.contains("one cycle that reads 3 records and applies 3 changes"),
     "{error}"

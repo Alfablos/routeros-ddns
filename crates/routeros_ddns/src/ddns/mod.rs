@@ -2384,6 +2384,6 @@ pub enum DDNSControllerError {
   /// The whole cycle or construction is refused: a router reader that breaks
   /// its contract, an invalid address read, or periodic reads over the request
   /// budget. Errors confined to records are in [`CycleReport::errors`] instead.
-  #[error("Invalid declarations: {0}")]
+  #[error("Cycle refused: {0}")]
   Validation(String),
 }
