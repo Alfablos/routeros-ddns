@@ -629,6 +629,52 @@ These cases need records that rosddns did not write: a record "created by hand",
 
 Cases that depend on provider answers you cannot cause on purpose stay covered by the automated tests only: the batch sent again one change per request after HTTP 400 or 422 (`rosddns::cloudflare_writes a_batch_refused_for_one_value_is_sent_again_one_change_at_a_time`), HTTP 429 and its retries (`rosddns::cloudflare_writes a_429_with_retry_after_is_waited_out_and_retried_also_with_the_limiter_off`), `null` lists in a batch result, and a 5xx during a write.
 
+=== H. Deletion
+
+These cases show the rules of the operator guide's "Deletion" section on real records. Each case writes its record from an annotation on your test interface, then removes the annotation in a way the case describes. H1, H2, H3 and H5 run a loop with `--log-level debug`. After each case the recipe checks Cloudflare with a preview: the record is gone (H1) or still there (the others).
+
+H4 uses the default in-memory database. The second run therefore remembers nothing of the first, and it shows only that a start never deletes. The restart with an external database, where a pending deletion is cancelled, is covered by the automated test listed in the table.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|H1
+|writes, manual change
+|`just e2e-h1`
+|Set `@ddns(h1.<E2E_DOMAIN><NoDelete=false>)`; when the record is written, remove the annotation.
+|`h1 … IPv4: deleted`, and Cloudflare has no record any more.
+|`routeros_ddns::reconciliation an_annotation_removed_with_no_delete_false_deletes_the_record`
+
+|H2
+|writes, manual change
+|`just e2e-h2`
+|Set `@ddns(h2.<E2E_DOMAIN>)` (default NoDelete); then remove it.
+|`h2 … IPv4: left unmanaged`; the record stays at Cloudflare.
+|`routeros_ddns::reconciliation an_annotation_removed_with_the_default_no_delete_only_ends_management`
+
+|H3
+|writes, manual change
+|`just e2e-h3`
+|Set `@ddns(h3.<E2E_DOMAIN><NoDelete=false>)`. Then disable the RouterOS user of rosddns (`/user disable`), remove the annotation and enable the user again. The case refuses `admin`, which would lock you out. Disabling the `www-ssl` service does not work here: RouterOS keeps the connection rosddns already has open.
+|"The annotation for h3… disappeared while RouterOS could not be observed. Its DNS record will not be deleted…"; the record stays.
+|`routeros_ddns::reconciliation a_removal_seen_after_a_failed_router_read_deletes_nothing`
+
+|H4
+|writes, manual change
+|`just e2e-h4`
+|Set `@ddns(h4.<E2E_DOMAIN><NoDelete=false>)`; one run writes it. With rosddns stopped, remove the annotation; a second run starts.
+|The second run deletes nothing; the record stays.
+|`routeros_ddns::reconciliation a_declaration_omitted_at_restart_never_deletes`, `routeros_ddns::reconciliation a_restart_cancels_pending_deletions`
+
+|H5
+|writes, manual change
+|`just e2e-h5`
+|Set `@ddns(h5.<E2E_DOMAIN><NoDelete=false>)`; the loop also declares `h5` on the command line, with `--strict false`. Then remove the annotation.
+|The command line selects the interface from then on, and the record is not deleted.
+|`routeros_ddns::reconciliation a_record_still_required_by_another_declaration_is_not_deleted`
+|===
+
 // e2e-guide-check: end
 
 [#documentation]

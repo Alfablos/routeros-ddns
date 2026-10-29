@@ -757,13 +757,122 @@ e2e-g5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   records delete "$name"
   wait_for "the record is created again after the next read" "$log" "$offset" "$name IPv4: created" 60
 
+# H1: NoDelete=false and the annotation removed during a run: the record is deleted. Writes to Cloudflare.
+[group('e2e')]
+e2e-h1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations
+  iface="{{ env('E2E_INTERFACE') }}" name="h1.{{ env('E2E_DOMAIN') }}"
+  log="$(case_log h1)"
+  step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($name<NoDelete=false>)\""
+  start_loop "$log" --log-level debug
+  echo "rosddns is running; its output goes to $log"
+  wait_for_match "the record is written" "$log" 0 \
+    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)"
+  offset="$(log_size "$log")"
+  step "On the router, remove the annotation: /interface set [find name=$iface] comment=\"rosddns e2e\""
+  wait_for "the record is deleted" "$log" "$offset" "$name IPv4: deleted"
+  out="$(rosddns -m "$iface:$name" preview 2>&1)"
+  expect_contains "Cloudflare has no record any more" "$out" "Observed: no matching provider records."
+
+# H2: with the default NoDelete, removing the annotation only ends management; the record stays. Writes to Cloudflare.
+[group('e2e')]
+e2e-h2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations
+  iface="{{ env('E2E_INTERFACE') }}" name="h2.{{ env('E2E_DOMAIN') }}"
+  log="$(case_log h2)"
+  step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($name)\""
+  start_loop "$log" --log-level debug
+  echo "rosddns is running; its output goes to $log"
+  wait_for_match "the record is written" "$log" 0 \
+    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)"
+  offset="$(log_size "$log")"
+  step "On the router, remove the annotation: /interface set [find name=$iface] comment=\"rosddns e2e\""
+  wait_for "the record is left unmanaged" "$log" "$offset" "$name IPv4: left unmanaged"
+  expect_absent "it is not deleted" "$(tail -c "+$((offset + 1))" "$log")" "$name IPv4: deleted"
+  expect_contains "Cloudflare still has it" "$(observed "$iface:$name")" "Observed: id="
+
+# H3: NoDelete=false, the annotation removed while the router cannot be read: nothing is deleted. Writes to Cloudflare.
+[group('e2e')]
+e2e-h3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_ROUTEROS_USER" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations
+  iface="{{ env('E2E_INTERFACE') }}" name="h3.{{ env('E2E_DOMAIN') }}" user="$ROSDDNS_ROUTEROS_USER"
+  # The router must refuse reads while rosddns keeps its connection open, so the
+  # case disables the rosddns user: disabling the www-ssl service does not close
+  # an open connection. Never disable admin, which would lock you out.
+  if [ "$user" = admin ]; then
+    echo "FAIL: H3 disables the RouterOS user of rosddns for a moment; use a dedicated user, not admin" >&2
+    exit 1
+  fi
+  log="$(case_log h3)"
+  step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($name<NoDelete=false>)\""
+  start_loop "$log" --log-level debug
+  echo "rosddns is running; its output goes to $log"
+  wait_for_match "the record is written" "$log" 0 \
+    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)"
+  offset="$(log_size "$log")"
+  step "On the router, disable the rosddns user for a moment: /user disable [find name=$user]"
+  wait_for "the router read fails" "$log" "$offset" "Annotation read failed"
+  step "On the router, remove the annotation: /interface set [find name=$iface] comment=\"rosddns e2e\""
+  step "On the router, enable the rosddns user again: /user enable [find name=$user]"
+  wait_for "the disappearance is not trusted" "$log" "$offset" \
+    "The annotation for $name disappeared while RouterOS could not be observed. Its DNS record will not be deleted"
+  expect_absent "the record is not deleted" "$(tail -c "+$((offset + 1))" "$log")" "$name IPv4: deleted"
+  expect_contains "Cloudflare still has it" "$(observed "$iface:$name")" "Observed: id="
+
+# H4: NoDelete=false, the annotation removed while rosddns was stopped: the next start deletes nothing. Writes to Cloudflare.
+[group('e2e')]
+e2e-h4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations
+  iface="{{ env('E2E_INTERFACE') }}" name="h4.{{ env('E2E_DOMAIN') }}"
+  step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($name<NoDelete=false>)\""
+  out="$(rosddns --loop false 2>&1)"
+  expect_record_written "the first run writes the record" "$out" "$name"
+  step "rosddns is stopped. On the router, remove the annotation: /interface set [find name=$iface] comment=\"rosddns e2e\""
+  out="$(rosddns --loop false 2>&1)"
+  echo "$out"
+  expect_absent "the next start deletes nothing" "$out" "IPv4: deleted"
+  expect_contains "Cloudflare still has the record" "$(observed "$iface:$name")" "Observed: id="
+
+# H5: NoDelete=false, but the command line still declares the name: removing the annotation deletes nothing. Writes to Cloudflare.
+[group('e2e')]
+e2e-h5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations
+  iface="{{ env('E2E_INTERFACE') }}" name="h5.{{ env('E2E_DOMAIN') }}"
+  log="$(case_log h5)"
+  step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($name<NoDelete=false>)\""
+  # The same name in two sources needs --strict false to be merged (case E2).
+  start_loop "$log" --log-level debug --strict false -m "$iface:$name"
+  echo "rosddns is running; its output goes to $log"
+  wait_for_match "the record is written" "$log" 0 \
+    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)"
+  offset="$(log_size "$log")"
+  step "On the router, remove the annotation: /interface set [find name=$iface] comment=\"rosddns e2e\""
+  wait_for "the command line now selects the interface" "$log" "$offset" "Source: interface <- CLI declaration for $name"
+  expect_absent "the record is not deleted" "$(tail -c "+$((offset + 1))" "$log")" "$name IPv4: deleted"
+  expect_contains "Cloudflare still has it" "$(observed "$iface:$name")" "Observed: id="
+
 # Delete the Cloudflare records the end-to-end recipes wrote under E2E_DOMAIN, and nothing else.
 [group('e2e')]
 e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
   #!/usr/bin/env bash
   set -euo pipefail
   # Every record name a case writes. A new case that writes adds its names here.
-  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5 f1 f3 g1 g2 g3 g4 g5)
+  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5 f1 f3 g1 g2 g3 g4 g5 h1 h2 h3 h4 h5)
   names=()
   for case in "${cases[@]}"; do
     names+=("$case.{{ env('E2E_DOMAIN') }}")
