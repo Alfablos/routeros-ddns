@@ -406,13 +406,74 @@ e2e-c6: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   expect_contains "the annotated record is blocked" "$out" "$annotated IPv4: blocked"
   expect_record_written "the command-line record is written" "$out" "$cli"
 
+# D1: `comment=` removes a comment the record already has. Writes to Cloudflare.
+[group('e2e')]
+e2e-d1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  record="{{ env('E2E_INTERFACE') }}:d1.{{ env('E2E_DOMAIN') }}"
+  apply_mapping "the record gets a comment" "$record<comment=e2e seed>"
+  expect_contains "Cloudflare stores the comment" "$(observed "$record")" 'comment="e2e seed"'
+  apply_mapping "comment= removes it" "$record<comment=>"
+  expect_absent "Cloudflare stores no comment" "$(observed "$record")" "comment="
+
+# D2: a bare `comment` removes the comment too. Writes to Cloudflare.
+[group('e2e')]
+e2e-d2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  record="{{ env('E2E_INTERFACE') }}:d2.{{ env('E2E_DOMAIN') }}"
+  apply_mapping "the record gets a comment" "$record<comment=e2e seed>"
+  expect_contains "Cloudflare stores the comment" "$(observed "$record")" 'comment="e2e seed"'
+  apply_mapping "a bare comment removes it" "$record<comment>"
+  expect_absent "Cloudflare stores no comment" "$(observed "$record")" "comment="
+
+# D3: a declaration without `comment` keeps the comment the record has. Writes to Cloudflare.
+[group('e2e')]
+e2e-d3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  record="{{ env('E2E_INTERFACE') }}:d3.{{ env('E2E_DOMAIN') }}"
+  apply_mapping "the record gets a comment" "$record<comment=e2e seed>"
+  apply_mapping "a run without comment" "$record"
+  expect_contains "Cloudflare still stores the comment" "$(observed "$record")" 'comment="e2e seed"'
+
+# D4: bare `proxied` is true, omission keeps the value, `proxied=false` is false. Writes to Cloudflare.
+[group('e2e')]
+e2e-d4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  record="{{ env('E2E_INTERFACE') }}:d4.{{ env('E2E_DOMAIN') }}"
+  apply_mapping "bare proxied" "$record<proxied>"
+  expect_contains "the record is proxied" "$(observed "$record")" "proxied=true"
+  apply_mapping "a run without proxied" "$record"
+  expect_contains "the record stays proxied" "$(observed "$record")" "proxied=true"
+  apply_mapping "proxied=false" "$record<proxied=false>"
+  expect_contains "the record is not proxied" "$(observed "$record")" "proxied=false"
+
+# D5: a declaration without `ttl` keeps the TTL the record has. Writes to Cloudflare.
+[group('e2e')]
+e2e-d5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  record="{{ env('E2E_INTERFACE') }}:d5.{{ env('E2E_DOMAIN') }}"
+  apply_mapping "the record gets TTL 300" "$record<ttl=300>"
+  expect_contains "Cloudflare stores TTL 300" "$(observed "$record")" "ttl=Some(300)"
+  apply_mapping "a run without ttl" "$record"
+  expect_contains "Cloudflare still stores TTL 300" "$(observed "$record")" "ttl=Some(300)"
+
 # Delete the Cloudflare records the end-to-end recipes wrote under E2E_DOMAIN, and nothing else.
 [group('e2e')]
 e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
   #!/usr/bin/env bash
   set -euo pipefail
   # Every record name a case writes. A new case that writes adds its names here.
-  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b)
+  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5)
   names=()
   for case in "${cases[@]}"; do
     names+=("$case.{{ env('E2E_DOMAIN') }}")

@@ -456,6 +456,50 @@ The default database is in memory, so a new run does not remember an earlier one
 |`routeros_ddns::reconciliation invalid_declarations_block_only_their_records_and_invalid_reads_keep_the_accepted_state`
 |===
 
+=== D. Record settings at the provider
+
+These cases show the difference between clearing a setting and leaving it out, on real records of your zone. They need no manual step. Each recipe first gives the record a value with the application itself (for example `comment=e2e seed`), then runs the declaration under test. Then it previews the record, so the check reads the record exactly as Cloudflare stores it: the report's `Observed:` line. A value written by the application and a value written in the dashboard are the same for the comparison, which reads only what Cloudflare stores. The records use the address of `E2E_INTERFACE`, which must be public for `proxied`. Each run is a new process with an in-memory database, so it adopts the record and then updates it in the same cycle.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|D1
+|writes
+|`just e2e-d1`
+|None. `d1` gets `comment=e2e seed`, then the declaration `comment=`.
+|Cloudflare stores the comment after the first run and no comment after the second.
+|`rosddns::cloudflare_writes an_empty_comment_is_never_sent_and_unknown_settings_are_refused`, `routeros_ddns::reconciliation explicit_false_and_empty_override_lower_values_until_fields_disappear`
+
+|D2
+|writes
+|`just e2e-d2`
+|None. Like D1, with a bare `comment`.
+|The comment is removed.
+|`rosddns::cloudflare_writes cloudflare_declares_proxied_and_a_clearable_comment_and_refuses_other_keys`
+
+|D3
+|writes
+|`just e2e-d3`
+|None. `d3` gets `comment=e2e seed`, then a declaration without `comment`.
+|The comment is kept.
+|`rosddns::storage every_setting_kind_an_omission_a_cleared_value_and_per_key_provenance_round_trip`, `routeros_ddns::reconciliation repeated_interface_domains_keep_independent_omitted_and_matching_settings`
+
+|D4
+|writes
+|`just e2e-d4`
+|None. `d4` is declared with a bare `proxied`, then without `proxied`, then with `proxied=false`.
+|`proxied=true`, still `true`, then `false`.
+|`rosddns::cloudflare_writes cloudflare_declares_proxied_and_a_clearable_comment_and_refuses_other_keys`
+
+|D5
+|writes
+|`just e2e-d5`
+|None. `d5` gets `ttl=300`, then a declaration without `ttl`.
+|Cloudflare keeps TTL 300.
+|`routeros_ddns::reconciliation creates_use_provider_defaults_without_turning_them_into_desired_fields`
+|===
+
 // e2e-guide-check: end
 
 [#documentation]

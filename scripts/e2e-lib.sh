@@ -146,3 +146,37 @@ wait_for() {
 log_size() {
   wc -c < "$1"
 }
+
+# apply_mapping LABEL MAPPING: one normal cycle (`--loop false`) that writes the
+# record of MAPPING. It fails when the run fails or reports a failed change.
+apply_mapping() {
+  local out status=0
+  out="$(rosddns --loop false -m "$2" 2>&1)" || status=$?
+  if [ "$status" -ne 0 ] || grep -q "Failed change:" <<< "$out"; then
+    echo "$out" >&2
+    echo "FAIL: $1: the run with \`$2\` failed" >&2
+    exit 1
+  fi
+  echo "PASS: $1"
+}
+
+# observed MAPPING: the `Observed:` line that a `preview` with MAPPING prints,
+# that is, the record as Cloudflare stores it now.
+observed() {
+  local out
+  out="$(rosddns -m "$1" preview 2>&1)"
+  grep -m1 '^  Observed: id=' <<< "$out" || {
+    echo "$out" >&2
+    echo "FAIL: no record observed for \`$1\`" >&2
+    exit 1
+  }
+}
+
+# expect_absent LABEL TEXT NEEDLE: TEXT does not contain NEEDLE.
+expect_absent() {
+  if grep -qF -- "$3" <<< "$2"; then
+    echo "FAIL: $1: the output contains: $3" >&2
+    exit 1
+  fi
+  echo "PASS: $1"
+}
