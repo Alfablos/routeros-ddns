@@ -987,6 +987,44 @@ e2e-j5:
   expect_absent "an editor passes the database check" "$(run_as editor)" "$refused"
   expect_contains "a viewer is refused at startup" "$(run_as viewer)" "$refused"
 
+# K1: a name in a zone no credential covers is blocked, and a strict start is refused. Offline.
+[group('e2e')]
+e2e-k1:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  status=0
+  out="$(rosddns -m wan:k1.example.net preview 2>&1)" || status=$?
+  echo "$out"
+  expect_failure "the strict start is refused" "$status"
+  expect_contains "the name is not covered" "$out" \
+    "no Cloudflare credentials are configured for a zone containing k1.example.net"
+
+# K2: a token Cloudflare does not accept is refused for its zone, and a strict start is refused.
+[group('e2e')]
+e2e-k2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  name="k2.{{ env('E2E_DOMAIN') }}" zone="{{ env('E2E_DOMAIN') }}"
+  zone="${zone#*.}"
+  # A well-formed token that no account has: 40 random letters and digits.
+  # head stops reading early, so tr ends with SIGPIPE; that is expected here.
+  fake="$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 40; true)"
+  status=0
+  out="$(ROSDDNS_DNS_PROVIDER_CREDENTIALS="token:$zone:$fake" \
+    rosddns -m "{{ env('E2E_INTERFACE') }}:$name" preview 2>&1)" || status=$?
+  echo "$out"
+  expect_failure "the strict start is refused" "$status"
+  # Cloudflare answers an unknown token with 403 and error 9109 "Invalid access
+  # token"; rosddns classifies by status, so it says "access denied", followed by
+  # Cloudflare's own message.
+  expect_contains "the token is refused for the zone" "$out" "access denied for zone $zone"
+  expect_contains "with Cloudflare's reason" "$out" "Invalid access token"
+  expect_secret_absent "the token does not appear" "$out" "$fake"
+
 # Delete the Cloudflare records the end-to-end recipes wrote under E2E_DOMAIN, and nothing else.
 [group('e2e')]
 e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")

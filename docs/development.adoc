@@ -743,6 +743,29 @@ These cases show the checks the normal command runs before the first write, so t
 |None: the embedded engine used by the tests gives a viewer no error, so only a SurrealDB server shows it.
 |===
 
+=== K. Provider credentials
+
+These cases show how credential problems are reported. K1 runs offline. K2 sends one read to Cloudflare with a random, well-formed token that no account has, and checks that the token does not appear in the output. The global API key has no manual case: it gives access to the whole Cloudflare account, so the checks do not ask for it. The automated test `rosddns::cloudflare_reads global_key_looks_zones_up_by_name_and_never_lists_them` covers it.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|K1
+|preview
+|`just e2e-k1`
+|None. A preview of `k1.example.net` with credentials for `example.com` only, offline.
+|The strict start is refused: "no Cloudflare credentials are configured for a zone containing k1.example.net".
+|`rosddns::cloudflare_reads a_rejected_token_fails_only_the_names_of_its_zone`
+
+|K2
+|preview
+|`just e2e-k2`
+|None. A preview of `k2` with a random 40-character token for your zone.
+|The strict start is refused with "access denied for zone <zone>" and Cloudflare's reason "9109 Invalid access token", and the token does not appear. Cloudflare answers an unknown token with 403, and rosddns classifies by status code.
+|`rosddns::cloudflare_reads a_rejected_token_fails_only_the_names_of_its_zone`, `rosddns::bin/rosddns tests::a_rejected_token_blocks_only_its_zone_and_recovers_without_restart`
+|===
+
 // e2e-guide-check: end
 
 [#documentation]
