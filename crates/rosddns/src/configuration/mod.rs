@@ -767,9 +767,18 @@ fn transport_policy(config: &Config, options: &TransportOptions) -> Result<Trans
     }
   };
   if allow_http && (skip_tls_verify || ca_cert.is_some()) {
+    // Name only the options actually given, so the message points at them.
+    let given: Vec<&str> = [
+      (skip_tls_verify, options.skip_tls_verify_option),
+      (ca_cert.is_some(), options.ca_cert_option),
+    ]
+    .into_iter()
+    .filter_map(|(set, option)| set.then_some(option))
+    .collect();
     return Err(ConfigError::Message(format!(
-      "{} conflicts with {} and {}",
-      options.allow_http_option, options.skip_tls_verify_option, options.ca_cert_option
+      "{} conflicts with {}: plain HTTP has no TLS to verify",
+      options.allow_http_option,
+      given.join(" and ")
     )));
   }
   if skip_tls_verify && ca_cert.is_some() {

@@ -277,6 +277,7 @@ export ROSDDNS_DNS_PROVIDER_CREDENTIALS='token:antoniogalanti.com:...'
 export E2E_INTERFACE=pppoe-out3
 export E2E_DOMAIN=rosddnstest.antoniogalanti.com
 export E2E_READONLY_CREDENTIALS='token:antoniogalanti.com:...'   # only Zone.DNS:Read, for J2
+export E2E_ROUTER_CA=/path/to/router-ca.pem   # the CA of the router certificate, for M1
 ----
 
 A recipe stops before it runs anything when a variable it needs is not set, and names the variable. Recipes write non-secret values into the command with `env('NAME')`, which `just` evaluates only when that recipe runs. Do not use `env()` in a top-level justfile variable: a missing variable would then stop every recipe, `just test` included. `env()` reads only the process environment, so an `export` line in the justfile does not satisfy it. Recipes never write a secret into a command, where `ps` could show it; they check it with the private `require` recipe, and `rosddns` reads it from the environment.
@@ -815,6 +816,36 @@ These cases show what survives a restart with each database, and how a migration
 |Set `@ddns(l6.<E2E_DOMAIN><NoDelete=false>)`; a normal run manages it. The recipe then runs `preview` in a loop; when asked, remove the annotation.
 |`l6 … IPv4: delete (proposed, unapplied)`; the database stores no pending deletion, and Cloudflare still has the record.
 |`rosddns::preview preview_matches_normal_annotation_removal_and_keeps_seeded_source_state`
+|===
+
+=== M. RouterOS transport
+
+These cases show the RouterOS rows of the operator guide's transport matrix against your router. They are previews and write nothing. Each recipe removes the RouterOS TLS variables of your environment (`ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY`, `ROSDDNS_ROUTEROS_CA_CERT`, `ROSDDNS_ROUTEROS_ALLOW_HTTP`) and sets only the options of its case. M1 needs the CA that signed the router certificate in `E2E_ROUTER_CA`. The certificate must name the address of `ROSDDNS_ROUTEROS_ENDPOINT`, because the hostname check stays on. M2 expects a router certificate that the public roots do not trust, as a RouterOS certificate usually is. M3 runs offline.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|M1
+|preview
+|`just e2e-m1`
+|None. A preview with `--ros-ca-cert $E2E_ROUTER_CA`.
+|The router is read, with verification on: no warning and no read failure.
+|`rosddns::routeros_transport explicitly_trusted_ca_allows_matching_dns_and_ip_names`
+
+|M2
+|preview
+|`just e2e-m2`
+|None. A preview without TLS options, then one with `--skip-ros-tls-verify`.
+|The first read fails, and the error names the certificate. The second reads the router and prints "WARNING: RouterOS TLS certificate verification is disabled".
+|`rosddns::routeros_transport default_client_rejects_untrusted_certificate_before_authentication`, `rosddns::routeros_transport explicit_unverified_mode_allows_invalid_certificates_without_changing_to_http`
+
+|M3
+|preview
+|`just e2e-m3`
+|None. `--allow-ros-http` together with `--ros-ca-cert`, offline.
+|The start is refused, and the error names only the two options given.
+|`rosddns configuration::tests::routeros_transport_conflicts_across_cli_and_environment_are_fatal`
 |===
 
 // e2e-guide-check: end

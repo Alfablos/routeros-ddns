@@ -18,6 +18,7 @@
 #   export E2E_INTERFACE=pppoe-out3                     # spare interface with one IPv4 address
 #   export E2E_DOMAIN=rosddnstest.antoniogalanti.com    # parent name of every test record
 #   export E2E_READONLY_CREDENTIALS=token:antoniogalanti.com:...   # secret; a token with only Zone.DNS:Read (J2)
+#   export E2E_ROUTER_CA=/path/to/router-ca.pem      # the CA that signed the router certificate (M1)
 #
 # Recipes write non-secret values into commands with `env('NAME')`. They never
 # write a secret into a command, where `ps` could show it: they only check that
@@ -1147,6 +1148,52 @@ e2e-l6: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   kill "$LOOP_PID"
   expect_contains "the database stores no pending deletion" "$(db_sql l6 'SELECT VALUE key.name FROM pending_deletion;')" "[]"
   expect_contains "Cloudflare still has the record" "$(ROSDDNS_IGNORE_ANNOTATIONS=true observed "$iface:$name")" "Observed: id="
+
+# M1: HTTPS to your router verified with its private CA (--ros-ca-cert). Preview.
+[group('e2e')]
+e2e-m1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS" "E2E_ROUTER_CA")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  unset ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY ROSDDNS_ROUTEROS_ALLOW_HTTP
+  out="$(rosddns --ros-ca-cert "$E2E_ROUTER_CA" -m "{{ env('E2E_INTERFACE') }}:m1.{{ env('E2E_DOMAIN') }}" preview 2>&1)"
+  echo "$out"
+  expect_absent "verification stays on" "$out" "certificate verification is disabled"
+  expect_absent "the router is read" "$out" "Router address read failed"
+
+# M2: an untrusted router certificate is refused before any login; --skip-ros-tls-verify accepts it with a warning. Preview.
+[group('e2e')]
+e2e-m2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  unset ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY ROSDDNS_ROUTEROS_CA_CERT ROSDDNS_ROUTEROS_ALLOW_HTTP
+  record="{{ env('E2E_INTERFACE') }}:m2.{{ env('E2E_DOMAIN') }}"
+  out="$(rosddns -m "$record" preview 2>&1)"
+  echo "$out"
+  expect_contains "without options the router read fails" "$out" "Router address read failed"
+  expect_contains "because of the certificate" "$out" "certificate"
+  out="$(rosddns --skip-ros-tls-verify -m "$record" preview 2>&1)"
+  echo "$out"
+  expect_contains "skipping verification is warned about" "$out" "WARNING: RouterOS TLS certificate verification is disabled"
+  expect_absent "and the router is read" "$out" "Router address read failed"
+
+# M3: --allow-ros-http together with --ros-ca-cert is a configuration error. Offline.
+[group('e2e')]
+e2e-m3:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  offline_env
+  status=0
+  out="$(rosddns --allow-ros-http --ros-ca-cert crates/rosddns/tests/assets/ca.pem -m wan:m3.example.com preview 2>&1)" || status=$?
+  echo "$out"
+  expect_failure "the start is refused" "$status"
+  expect_contains "the error names the two options" "$out" \
+    "--allow-ros-http / ROSDDNS_ROUTEROS_ALLOW_HTTP conflicts with --ros-ca-cert / ROSDDNS_ROUTEROS_CA_CERT"
+  expect_absent "and not an option that was not given" "$out" "skip-ros-tls-verify"
 
 # Delete the Cloudflare records the end-to-end recipes wrote under E2E_DOMAIN, and nothing else.
 [group('e2e')]

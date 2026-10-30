@@ -177,24 +177,32 @@ fn routeros_transport_conflicts_across_cli_and_environment_are_fatal() {
     );
     cli.ros_config.skip_ros_tls_verify = None;
     cli.ros_config.allow_ros_http = Some(true);
-    for (key, value, option) in [
+    for (key, value, option, not_given) in [
       (
         "ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY",
         "true",
         "skip-ros-tls-verify",
+        "ros-ca-cert",
       ),
-      ("ROSDDNS_ROUTEROS_CA_CERT", "env-ca.pem", "ros-ca-cert"),
+      (
+        "ROSDDNS_ROUTEROS_CA_CERT",
+        "env-ca.pem",
+        "ros-ca-cert",
+        "skip-ros-tls-verify",
+      ),
     ] {
-      assert_message(
-        parse_with_env(
-          &cli,
-          &environment(&[
-            ("ROSDDNS_ROUTEROS_ENDPOINT", "http://router.example.com"),
-            (key, value),
-          ]),
-        ),
-        &["allow-ros-http", option],
+      let result = parse_with_env(
+        &cli,
+        &environment(&[
+          ("ROSDDNS_ROUTEROS_ENDPOINT", "http://router.example.com"),
+          (key, value),
+        ]),
       );
+      // The message names only the option that was given.
+      if let Err(ConfigError::Message(message)) = &result {
+        assert!(!message.contains(not_given), "{message}");
+      }
+      assert_message(result, &["allow-ros-http", option]);
     }
   }
 }
