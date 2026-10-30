@@ -157,11 +157,12 @@ log_size() {
   wc -c < "$1"
 }
 
-# apply_mapping LABEL MAPPING: one normal cycle (`--loop false`) that writes the
-# record of MAPPING. It fails when the run fails or reports a failed change.
+# apply_mapping LABEL MAPPING [OPTION...]: one normal cycle (`--loop false`) with
+# the extra options, which writes the record of MAPPING. It fails when the run
+# fails or reports a failed change.
 apply_mapping() {
   local out status=0
-  out="$(rosddns --loop false -m "$2" 2>&1)" || status=$?
+  out="$(rosddns --loop false "${@:3}" -m "$2" 2>&1)" || status=$?
   if [ "$status" -ne 0 ] || grep -q "Failed change:" <<< "$out"; then
     echo "$out" >&2
     echo "FAIL: $1: the run with \`$2\` failed" >&2
@@ -248,4 +249,26 @@ own_declarations() {
 # `delete NAME...`, `create NAME ADDRESS` or `set-address NAME ADDRESS`.
 records() {
   cargo run --quiet --package rosddns --example e2e_records -- "$@"
+}
+
+# db_sql DB SQL: run SurrealQL in namespace e2e, database DB, of the docker-compose
+# fixture, as its root user. Prints one JSON array per statement.
+db_sql() {
+  printf '%s' "$2" | docker compose exec -T surrealdb /surreal sql --endpoint http://127.0.0.1:8000 \
+    --user root --pass password --ns e2e --db "$1" --hide-welcome --json
+}
+
+# fresh_db DB: an empty database e2e/DB in the fixture, removing an earlier one.
+fresh_db() {
+  printf 'DEFINE NAMESPACE IF NOT EXISTS e2e; USE NS e2e; REMOVE DATABASE IF EXISTS %s; DEFINE DATABASE %s;' "$1" "$1" \
+    | docker compose exec -T surrealdb /surreal sql --endpoint http://127.0.0.1:8000 \
+      --user root --pass password --hide-welcome --json > /dev/null
+}
+
+# external_db DB: make rosddns use database e2e/DB of the fixture, as root.
+external_db() {
+  export ROSDDNS_DATABASE_TYPE=external ROSDDNS_DATABASE_AUTH_TYPE=root
+  export ROSDDNS_DATABASE_ENDPOINT="ws://127.0.0.1:${SURREALDB_PORT:-8000}"
+  export ROSDDNS_DATABASE_USER=root ROSDDNS_DATABASE_PASSWORD=password
+  export ROSDDNS_DATABASE_NAMESPACE=e2e ROSDDNS_DATABASE_NAME="$1"
 }

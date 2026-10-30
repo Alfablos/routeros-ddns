@@ -1025,13 +1025,136 @@ e2e-k2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   expect_contains "with Cloudflare's reason" "$out" "Invalid access token"
   expect_secret_absent "the token does not appear" "$out" "$fake"
 
+# L1: with the in-memory database a restart remembers nothing: the record is adopted again. Writes to Cloudflare.
+[group('e2e')]
+e2e-l1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  # The in-memory database: no external database option from your environment.
+  for name in $(env | sed -n 's/^\(ROSDDNS_DATABASE_[A-Z_]*\)=.*/\1/p'); do unset "$name"; done
+  record="{{ env('E2E_INTERFACE') }}:l1.{{ env('E2E_DOMAIN') }}" name="l1.{{ env('E2E_DOMAIN') }}"
+  apply_mapping "the first run writes the record" "$record"
+  out="$(rosddns --loop false -m "$record" 2>&1)"
+  echo "$out"
+  expect_contains "the second run adopts it again: it remembers nothing" "$out" "for $name (created outside this application)"
+
+# L2: with the external database a restart keeps the state and the history. Writes to Cloudflare. Needs the fixture.
+[group('e2e')]
+e2e-l2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  fresh_db l2
+  external_db l2
+  record="{{ env('E2E_INTERFACE') }}:l2.{{ env('E2E_DOMAIN') }}" name="l2.{{ env('E2E_DOMAIN') }}"
+  apply_mapping "the first run writes the record" "$record"
+  out="$(rosddns --loop false -m "$record" 2>&1)"
+  echo "$out"
+  expect_absent "the second run does not adopt it again" "$out" "for $name (created outside this application)"
+  expect_contains "it already manages the record" "$out" "$name IPv4: unchanged"
+  expect_contains "the database keeps the record as managed" "$(db_sql l2 'SELECT VALUE key.name FROM managed;')" "$name"
+  expect_contains "and the history of the first run" "$(db_sql l2 'SELECT VALUE key.name FROM history;')" "$name"
+
+# L3: an older schema refuses the start without --migrate-db; preview shows the migrated state; consent migrates. Needs the fixture.
+[group('e2e')]
+e2e-l3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  fresh_db l3
+  external_db l3
+  record="{{ env('E2E_INTERFACE') }}:l3.{{ env('E2E_DOMAIN') }}"
+  apply_mapping "a first run creates a current database" "$record"
+  # Version 2 is version 3 without these three tables.
+  db_sql l3 'REMOVE TABLE managed; REMOVE TABLE pending_deletion; REMOVE TABLE history; UPDATE ddns_schema:current SET version = 2;' > /dev/null
+  echo "PASS: the database now has schema version 2"
+  status=0
+  out="$(rosddns --loop false -m "$record" 2>&1)" || status=$?
+  echo "$out"
+  expect_failure "the normal start is refused" "$status"
+  expect_contains "the error names the option that migrates" "$out" "--migrate-db=3 or ROSDDNS_MIGRATE_DB=3"
+  out="$(rosddns -m "$record" preview 2>&1)"
+  expect_contains "preview runs on the migrated state" "$out" "IPv4: "
+  expect_absent "without asking for consent" "$out" "--migrate-db"
+  expect_contains "and leaves the database at version 2" "$(db_sql l3 'SELECT VALUE version FROM ddns_schema:current;')" "[2]"
+  apply_mapping "with --migrate-db=3 the start migrates" "$record" --migrate-db=3
+  expect_contains "the database is at version 3" "$(db_sql l3 'SELECT VALUE version FROM ddns_schema:current;')" "[3]"
+
+# L4: --history-retention removes older history entries at startup. Writes to Cloudflare. Needs the fixture.
+[group('e2e')]
+e2e-l4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  fresh_db l4
+  external_db l4
+  record="{{ env('E2E_INTERFACE') }}:l4.{{ env('E2E_DOMAIN') }}" name="l4.{{ env('E2E_DOMAIN') }}"
+  apply_mapping "a first run writes history" "$record"
+  old=$(( ($(date +%s) - 7200) * 1000 ))
+  db_sql l4 "CREATE history:old SET at = $old, key = { name: 'old.$name', ip_version: 4 }, action = 'create', change = 'e2e entry two hours old', outcome = 'applied';" > /dev/null
+  expect_contains "a history entry two hours old is added" "$(db_sql l4 'SELECT VALUE id FROM history:old;')" "history:old"
+  apply_mapping "a run with --history-retention 90m" "$record" --history-retention 90m
+  expect_contains "the old entry is removed" "$(db_sql l4 'SELECT VALUE id FROM history:old;')" "[]"
+  expect_contains "the recent entries stay" "$(db_sql l4 'SELECT VALUE key.name FROM history;')" "$name"
+
+# L5: a deletion still pending when rosddns stopped is cancelled at the next start. Writes to Cloudflare. Needs the fixture.
+[group('e2e')]
+e2e-l5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  fresh_db l5
+  external_db l5
+  iface="{{ env('E2E_INTERFACE') }}" name="l5.{{ env('E2E_DOMAIN') }}" other="l5b.{{ env('E2E_DOMAIN') }}"
+  apply_mapping "a first run manages the record" "$iface:$name"
+  # What a stop between storing the deletion and sending it leaves behind.
+  db_sql l5 "LET \$id = (SELECT VALUE provider_id FROM managed WHERE key.name = '$name')[0]; CREATE pending_deletion SET key = { name: '$name', ip_version: 4 }, provider_id = \$id, authorized_at = $(date +%s)000, failed_attempts = 0;" > /dev/null
+  expect_contains "a pending deletion is stored, as if rosddns had stopped before sending it" \
+    "$(db_sql l5 'SELECT VALUE key.name FROM pending_deletion;')" "$name"
+  out="$(rosddns --loop false -m "$iface:$other" 2>&1)"
+  echo "$out"
+  expect_contains "the restart cancels it" "$out" "Previous deletion of $name did not complete before shutdown. The record still exists."
+  expect_absent "nothing is deleted" "$out" "IPv4: deleted"
+  expect_contains "Cloudflare still has the record" "$(observed "$iface:$name")" "Observed: id="
+  expect_contains "no pending deletion is left" "$(db_sql l5 'SELECT VALUE key.name FROM pending_deletion;')" "[]"
+
+# L6: preview with a managed record whose annotation is removed proposes the deletion and stores nothing. Needs the fixture.
+[group('e2e')]
+e2e-l6: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations
+  fresh_db l6
+  external_db l6
+  iface="{{ env('E2E_INTERFACE') }}" name="l6.{{ env('E2E_DOMAIN') }}"
+  step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($name<NoDelete=false>)\""
+  out="$(rosddns --loop false 2>&1)"
+  expect_record_written "a normal run manages the record" "$out" "$name"
+  log="$(case_log l6)"
+  start_loop "$log" --log-level debug preview
+  echo "rosddns preview is running; its output goes to $log"
+  wait_for "the preview reads the record" "$log" 0 "$name IPv4: "
+  offset="$(log_size "$log")"
+  step "On the router, remove the annotation: /interface set [find name=$iface] comment=\"rosddns e2e\""
+  wait_for "the deletion is only proposed" "$log" "$offset" "$name IPv4: delete (proposed, unapplied)"
+  kill "$LOOP_PID"
+  expect_contains "the database stores no pending deletion" "$(db_sql l6 'SELECT VALUE key.name FROM pending_deletion;')" "[]"
+  expect_contains "Cloudflare still has the record" "$(ROSDDNS_IGNORE_ANNOTATIONS=true observed "$iface:$name")" "Observed: id="
+
 # Delete the Cloudflare records the end-to-end recipes wrote under E2E_DOMAIN, and nothing else.
 [group('e2e')]
 e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
   #!/usr/bin/env bash
   set -euo pipefail
   # Every record name a case writes. A new case that writes adds its names here.
-  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5 f1 f3 g1 g2 g3 g4 g5 h1 h2 h3 h4 h5 i1a i1b i2 j1 j2 j3)
+  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5 f1 f3 g1 g2 g3 g4 g5 h1 h2 h3 h4 h5 i1a i1b i2 j1 j2 j3 l1 l2 l3 l4 l5 l5b l6)
   names=()
   for case in "${cases[@]}"; do
     names+=("$case.{{ env('E2E_DOMAIN') }}")

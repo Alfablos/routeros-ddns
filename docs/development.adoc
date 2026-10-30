@@ -766,6 +766,57 @@ These cases show how credential problems are reported. K1 runs offline. K2 sends
 |`rosddns::cloudflare_reads a_rejected_token_fails_only_the_names_of_its_zone`, `rosddns::bin/rosddns tests::a_rejected_token_blocks_only_its_zone_and_recovers_without_restart`
 |===
 
+=== L. Database
+
+These cases show what survives a restart with each database, and how a migration asks for consent. L1 uses the in-memory database. L2 to L6 need the <<local-surrealdb-fixture>> running (`docker compose up -d --wait`). Each of these cases starts from an empty database `e2e/<case>` that it creates itself, as the fixture's root user. The recipes reach the fixture through `docker compose exec`, so they need neither `curl` nor `jq`. Where a case needs a state that is hard to produce on purpose, the recipe writes it with SurrealQL. Examples are a schema at version 2 (L3), a history entry two hours old (L4), and a deletion stored but never sent, as when rosddns stops at the wrong moment (L5).
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|L1
+|writes
+|`just e2e-l1`
+|None. Two normal runs for `l1` with the in-memory database.
+|The second run adopts the record again: a new process remembers nothing.
+|`routeros_ddns::reconciliation a_single_existing_record_is_adopted_and_updated_in_the_same_cycle`
+
+|L2
+|writes, SurrealDB fixture
+|`just e2e-l2`
+|None. Two normal runs for `l2` with database `e2e/l2`.
+|The second run does not adopt the record again and reports it unchanged. The database holds `l2` in `managed` and in `history`.
+|`rosddns::storage fresh_and_compatible_reopen_preserve_distinct_snapshot_values`
+
+|L3
+|writes, SurrealDB fixture
+|`just e2e-l3`
+|None. A first run creates the schema; the recipe turns it into version 2 (removes the three version 3 tables and sets the version).
+|The normal start is refused and names `--migrate-db=3`. `preview` runs on the migrated state and leaves version 2. With `--migrate-db=3` the start migrates, and the version is 3.
+|`rosddns::bin/rosddns tests::a_refused_older_database_names_both_versions_and_the_option_that_migrates_it`, `rosddns::storage preview_copies_snapshot_and_provider_without_retaining_source_connection`
+
+|L4
+|writes, SurrealDB fixture
+|`just e2e-l4`
+|None. After a first run, the recipe adds a history entry two hours old; a second run uses `--history-retention 90m`.
+|The old entry is removed at startup, and the recent entries stay.
+|`rosddns::storage history_is_appended_outside_the_snapshot_read_in_order_and_pruned_by_age`, `rosddns::bin/rosddns tests::pruning_removes_only_the_entries_older_than_the_retention`
+
+|L5
+|writes, SurrealDB fixture
+|`just e2e-l5`
+|None. A first run manages `l5`; the recipe stores a pending deletion for it; a second run declares only `l5b`.
+|"Previous deletion of l5… did not complete before shutdown. The record still exists." Nothing is deleted, Cloudflare still has `l5`, and no pending deletion is left.
+|`routeros_ddns::reconciliation a_restart_cancels_pending_deletions`
+
+|L6
+|preview, manual change, SurrealDB fixture
+|`just e2e-l6`
+|Set `@ddns(l6.<E2E_DOMAIN><NoDelete=false>)`; a normal run manages it. The recipe then runs `preview` in a loop; when asked, remove the annotation.
+|`l6 … IPv4: delete (proposed, unapplied)`; the database stores no pending deletion, and Cloudflare still has the record.
+|`rosddns::preview preview_matches_normal_annotation_removal_and_keeps_seeded_source_state`
+|===
+
 // e2e-guide-check: end
 
 [#documentation]
