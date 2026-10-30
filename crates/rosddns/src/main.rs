@@ -135,7 +135,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     .map(|(key, value)| (key, value.to_string()))
     .collect();
   let preview = matches!(cli.command, Some(configuration::cli::Cmd::Preview));
-  let db_options = configuration::database_options(&configuration::parse_db_config(&db_config)?)?;
+  let mut db_options =
+    configuration::database_options(&configuration::parse_db_config(&db_config)?)?;
+  if let db::DatabaseOptions::External(external) = &mut db_options {
+    external.transport = external
+      .transport
+      .clone()
+      .with_root_bundle(configuration::root_bundle(&config)?);
+  }
   if let Some(warning) = configuration::database_warning(&db_options) {
     eprintln!("WARNING: {warning}");
   }

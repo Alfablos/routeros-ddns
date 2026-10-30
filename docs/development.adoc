@@ -338,7 +338,7 @@ These cases show where each option comes from: the configuration file, the envir
 |—
 |`just check-env-names`
 |None; a static check of the source, not a run.
-|Every environment variable name in `crates/rosddns/src` starts with `ROSDDNS_`, so no unprefixed name is read.
+|Every environment variable name in `crates/rosddns/src` starts with `ROSDDNS_`, so no unprefixed name is read. The one exception is `SSL_CERT_FILE`, the standard name for a root bundle (operator guide, "Trusted roots").
 |`rosddns configuration::tests::environment_variables_without_the_rosddns_prefix_have_no_effect`
 
 |A6
@@ -820,7 +820,7 @@ These cases show what survives a restart with each database, and how a migration
 
 === M. RouterOS transport
 
-These cases show the RouterOS rows of the operator guide's transport matrix against your router. They are previews and write nothing. Each recipe removes the RouterOS TLS variables of your environment (`ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY`, `ROSDDNS_ROUTEROS_CA_CERT`, `ROSDDNS_ROUTEROS_ALLOW_HTTP`) and sets only the options of its case. M1 needs the CA that signed the router certificate in `E2E_ROUTER_CA`. The certificate must name the address of `ROSDDNS_ROUTEROS_ENDPOINT`, because the hostname check stays on. M2 expects a router certificate that the public roots do not trust, as a RouterOS certificate usually is. M3 runs offline.
+These cases show the RouterOS rows of the operator guide's transport matrix, and the trusted-root rule, against your router. They are previews and write nothing. Each recipe removes the TLS variables of your environment (`ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY`, `ROSDDNS_ROUTEROS_CA_CERT`, `ROSDDNS_ROUTEROS_ALLOW_HTTP` and, except M4, `SSL_CERT_FILE`) and sets only the options of its case. M1 needs the CA that signed the router certificate in `E2E_ROUTER_CA`. The certificate must name the address of `ROSDDNS_ROUTEROS_ENDPOINT`, because the hostname check stays on. M2 expects a router certificate that the public roots do not trust, as a RouterOS certificate usually is. M3 runs offline.
 
 [cols="1,1,2,3,3,3",options="header"]
 |===
@@ -846,6 +846,13 @@ These cases show the RouterOS rows of the operator guide's transport matrix agai
 |None. `--allow-ros-http` together with `--ros-ca-cert`, offline.
 |The start is refused, and the error names only the two options given.
 |`rosddns configuration::tests::routeros_transport_conflicts_across_cli_and_environment_are_fatal`
+
+|M4
+|preview
+|`just e2e-m4`
+|None. A preview with `SSL_CERT_FILE=$E2E_ROUTER_CA` and no CA option.
+|The router is read, trusted through the bundle alone, and the Cloudflare read fails with `UnknownIssuer`: the bundle replaced the built-in roots instead of adding to them.
+|`rosddns::routeros_transport a_root_bundle_replaces_the_built_in_roots_and_a_ca_file_adds_to_it`, `rosddns configuration::tests::ssl_cert_file_is_the_root_bundle_of_every_verified_connection`
 |===
 
 // e2e-guide-check: end

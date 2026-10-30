@@ -35,6 +35,7 @@ fn options(endpoint: String, transport: TransportPolicy) -> DatabaseOptions {
 fn trusted_ca() -> TransportPolicy {
   TransportPolicy::Verified {
     ca_cert: Some(asset_path("ca.pem")),
+    root_bundle: None,
   }
 }
 
@@ -66,6 +67,19 @@ async fn built_in_roots_alone_refuse_a_private_ca() {
   let server = server(Certificate::Valid);
   let endpoint = format!("wss://{}", server.address());
   assert!(!reaches(&server, endpoint, TransportPolicy::default()).await);
+}
+
+/// The database connection follows the same root rule as the HTTP clients.
+#[tokio::test]
+async fn a_root_bundle_replaces_the_built_in_roots() {
+  let server = server(Certificate::Valid);
+  let endpoint = format!("wss://{}", server.address());
+  let bundle = |file: &str| TransportPolicy::Verified {
+    ca_cert: None,
+    root_bundle: Some(asset_path(file)),
+  };
+  assert!(reaches(&server, endpoint.clone(), bundle("ca.pem")).await);
+  assert!(!reaches(&server, endpoint, bundle("unrelated-ca.pem")).await);
 }
 
 #[tokio::test]
@@ -134,6 +148,7 @@ async fn mismatched_schemes_and_unreadable_cas_fail_before_connecting() {
   }
   let unreadable = TransportPolicy::Verified {
     ca_cert: Some(asset_path("does-not-exist.pem")),
+    root_bundle: None,
   };
   assert!(matches!(
     db::open_preview(&options("wss://127.0.0.1:1".into(), unreadable)).await,
@@ -141,6 +156,7 @@ async fn mismatched_schemes_and_unreadable_cas_fail_before_connecting() {
   ));
   let not_a_certificate = TransportPolicy::Verified {
     ca_cert: Some(asset_path("generate.sh")),
+    root_bundle: None,
   };
   assert!(matches!(
     db::open(

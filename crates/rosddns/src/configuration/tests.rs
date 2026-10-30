@@ -132,7 +132,7 @@ fn routeros_transport_matrix_is_validated_after_source_merging() {
             if valid {
               let (config, _) = result.unwrap();
               match ros_transport(&config).unwrap() {
-                TransportPolicy::Verified { ca_cert: path } => {
+                TransportPolicy::Verified { ca_cert: path, .. } => {
                   assert_eq!(scheme, "https");
                   assert!(!skip_tls_verify);
                   assert_eq!(path, ca_cert.then(|| "router-ca.pem".into()));
@@ -151,6 +151,44 @@ fn routeros_transport_matrix_is_validated_after_source_merging() {
       }
     }
   }
+}
+
+/// `SSL_CERT_FILE` becomes the root bundle of every verified connection, and a
+/// CA option still adds to it.
+#[test]
+fn ssl_cert_file_is_the_root_bundle_of_every_verified_connection() {
+  let bundle = ("SSL_CERT_FILE", "/etc/ssl/bundle.pem");
+  let mut cli = authenticated_cli();
+  cli.ros_config.ros_ca_cert = Some("router-ca.pem".into());
+  let (config, _) = parse_with_env(&cli, &environment(&[bundle])).unwrap();
+  let expected = Some(PathBuf::from("/etc/ssl/bundle.pem"));
+  assert_eq!(root_bundle(&config).unwrap(), expected);
+  assert_eq!(
+    ros_transport(&config).unwrap(),
+    TransportPolicy::Verified {
+      ca_cert: Some("router-ca.pem".into()),
+      root_bundle: expected.clone(),
+    }
+  );
+  assert_eq!(
+    provider_transport(&config).unwrap(),
+    TransportPolicy::Verified {
+      ca_cert: None,
+      root_bundle: expected,
+    }
+  );
+
+  let (config, _) = parse_with_env(&authenticated_cli(), &environment(&[])).unwrap();
+  assert_eq!(root_bundle(&config).unwrap(), None);
+  assert_eq!(ros_transport(&config).unwrap(), TransportPolicy::default());
+
+  assert_message(
+    parse_with_env(
+      &authenticated_cli(),
+      &environment(&[("SSL_CERT_FILE", " ")]),
+    ),
+    &["ssl_cert_file must not be empty"],
+  );
 }
 
 #[test]
@@ -222,7 +260,7 @@ fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
   let (config, _) = parse_with_env(&cli, &environment(&values)).unwrap();
   assert!(matches!(
     ros_transport(&config).unwrap(),
-    TransportPolicy::Verified { ca_cert: None }
+    TransportPolicy::Verified { ca_cert: None, .. }
   ));
 
   let values = [
@@ -248,7 +286,7 @@ fn routeros_cli_false_overrides_environment_and_omission_preserves_it() {
   )
   .unwrap();
   assert!(
-    matches!(ros_transport(&config).unwrap(), TransportPolicy::Verified { ca_cert: Some(path) } if path == std::path::Path::new("cli-ca.pem"))
+    matches!(ros_transport(&config).unwrap(), TransportPolicy::Verified { ca_cert: Some(path), .. } if path == std::path::Path::new("cli-ca.pem"))
   );
 }
 
@@ -462,7 +500,7 @@ fn provider_https_and_default_endpoints_need_no_permission() {
     let (config, _) = parse_with_env(&cli, &environment(values)).unwrap();
     assert_eq!(
       provider_transport(&config).unwrap(),
-      TransportPolicy::Verified { ca_cert: None }
+      TransportPolicy::default()
     );
     assert!(!provider_plain_http(&config).unwrap());
   }
@@ -489,7 +527,8 @@ fn provider_transport_matrix_matches_routeros_and_rejects_every_other_combinatio
   assert_eq!(
     accepted(&[https, ca]),
     TransportPolicy::Verified {
-      ca_cert: Some("/etc/ssl/provider-ca.pem".into())
+      ca_cert: Some("/etc/ssl/provider-ca.pem".into()),
+      root_bundle: None,
     }
   );
   assert_eq!(accepted(&[https, skip]), TransportPolicy::Unverified);
@@ -1275,7 +1314,8 @@ fn database_tls_options_select_the_transport_from_cli_or_environment() {
   assert_eq!(
     transport_of(&env_ca),
     &TransportPolicy::Verified {
-      ca_cert: Some("/etc/ddns/env-ca.pem".into())
+      ca_cert: Some("/etc/ddns/env-ca.pem".into()),
+      root_bundle: None,
     }
   );
   // The command line wins over the environment.
@@ -1284,7 +1324,8 @@ fn database_tls_options_select_the_transport_from_cli_or_environment() {
   assert_eq!(
     transport_of(&external_transport(&cli_ca, &[wss, ca]).unwrap()),
     &TransportPolicy::Verified {
-      ca_cert: Some("/etc/ddns/cli-ca.pem".into())
+      ca_cert: Some("/etc/ddns/cli-ca.pem".into()),
+      root_bundle: None,
     }
   );
 
@@ -1656,7 +1697,8 @@ fn file_values_apply_below_the_environment_and_the_command_line() {
   assert_eq!(
     transport_of(&database_options(&database).unwrap()),
     &TransportPolicy::Verified {
-      ca_cert: Some("/etc/ddns/db-ca.pem".into())
+      ca_cert: Some("/etc/ddns/db-ca.pem".into()),
+      root_bundle: None,
     }
   );
   // The file holds no declarations.

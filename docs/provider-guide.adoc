@@ -234,9 +234,10 @@ The library offers link:generated/routeros_ddns/transport/enum.TransportPolicy.h
 |===
 |Helper |Use
 |`TransportPolicy::validate_endpoint(&url)` |Refuse an `http://` endpoint without `TransportPolicy::Http`, and `Http` with an `https://` endpoint.
-|`TransportPolicy::ca_pem()` |Read the extra CA file, if any, and add its certificates to the normal trust roots. Keep hostname checks.
+|`TransportPolicy::rustls_config()` |The rustls client configuration of the policy, or `None` for plain HTTP. Use it as your client's whole TLS configuration, for example with reqwest's `ClientBuilder::tls_backend_preconfigured`. It holds the trusted roots of every connection (the root bundle or the built-in Mozilla roots, plus the extra CA file), so your provider trusts exactly what RouterOS and the database trust, and never the operating system's store. It installs the cryptography provider itself.
+|`TransportPolicy::ca_pem()` |The bytes of the extra CA file, if any, for a client that cannot take a rustls configuration. Such a client must still trust only the roots of the module documentation of `routeros_ddns::transport`.
 |`TransportPolicy::warning("HomeDns")` |The startup warning for unverified HTTPS or plain HTTP. The library never prints; print it once.
-|`transport::install_crypto_provider()` |Call it before you build a rustls client. The workspace links two rustls cryptography providers, and rustls panics if none is chosen.
+|`transport::install_crypto_provider()` |Call it before you build a rustls client yourself. The workspace links two rustls cryptography providers, and rustls panics if none is chosen. `rustls_config()` calls it for you.
 |===
 
 Disable redirects, or keep HTTPS through them, so that a redirect cannot downgrade the connection. Never fall back to an insecure mode after a TLS failure: report the read as failed.

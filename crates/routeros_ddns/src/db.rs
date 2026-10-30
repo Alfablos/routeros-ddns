@@ -1196,7 +1196,7 @@ impl Store for SurrealStore {
 ///
 /// let options = DatabaseOptions::External(ExternalDatabase {
 ///   endpoint: "wss://db.example:8000".into(),
-///   transport: TransportPolicy::Verified { ca_cert: Some("/etc/ddns/db-ca.pem".into()) },
+///   transport: TransportPolicy::Verified { ca_cert: Some("/etc/ddns/db-ca.pem".into()), root_bundle: None },
 ///   scope: AuthScope::Database,
 ///   username: "db_user".into(),
 ///   password: SecretString::from("password"),

@@ -211,24 +211,17 @@ impl RouterReader for ROSClient {
 /// Apply a transport policy to a `reqwest` client builder.
 ///
 /// HTTPS-only stays enforced (also on redirects) unless the policy is
-/// [`TransportPolicy::Http`]. An extra CA file is merged into the normal roots, so
-/// hostname checks stay. Kept private on purpose: a public `reqwest` helper would
+/// [`TransportPolicy::Http`]. TLS uses [`TransportPolicy::rustls_config`], the one
+/// configuration every connection shares, so the trusted roots never come from
+/// the operating system. Kept private on purpose: a public `reqwest` helper would
 /// tie the library's API to `reqwest` versions; providers keep their own copy.
 fn apply_transport(
   builder: reqwest::ClientBuilder,
   transport: &TransportPolicy,
 ) -> Result<reqwest::ClientBuilder, TransportError> {
-  let mut builder = builder.https_only(!matches!(transport, TransportPolicy::Http));
-  if let Some(pem) = transport.ca_pem()? {
-    let certificates =
-      reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| TransportError::CaInvalid)?;
-    if certificates.is_empty() {
-      return Err(TransportError::CaInvalid);
-    }
-    builder = builder.tls_certs_merge(certificates);
-  }
-  if matches!(transport, TransportPolicy::Unverified) {
-    builder = builder.tls_danger_accept_invalid_certs(true);
-  }
-  Ok(builder)
+  let builder = builder.https_only(!matches!(transport, TransportPolicy::Http));
+  Ok(match transport.rustls_config()? {
+    Some(tls) => builder.tls_backend_preconfigured(tls),
+    None => builder,
+  })
 }

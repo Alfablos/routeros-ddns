@@ -9,8 +9,8 @@
 //!
 //! | Endpoint | Policy | Result |
 //! | --- | --- | --- |
-//! | `https://` | [`TransportPolicy::Verified`] without CA | Normal certificate and hostname checks. |
-//! | `https://` | [`TransportPolicy::Verified`] with a CA file | The CA is added to the normal roots; hostname checks stay. |
+//! | `https://` | [`TransportPolicy::Verified`] without CA | Certificate and hostname checks against the trusted roots. |
+//! | `https://` | [`TransportPolicy::Verified`] with a CA file | The CA is added to the trusted roots; hostname checks stay. |
 //! | `https://` | [`TransportPolicy::Unverified`] | Encrypted, but the server identity is not checked; warn. |
 //! | `http://` | [`TransportPolicy::Http`] | No encryption; credentials travel in clear text; warn. |
 //!
@@ -24,12 +24,21 @@
 //!
 //! # Trusted roots
 //!
-//! [`TransportPolicy::rustls_config`] builds the rustls configuration a client
-//! uses: the Mozilla roots built into the binary plus the extra CA file. The
-//! database connection uses it today. The HTTP clients still use the operating
-//! system's roots through reqwest; it is decided that every connection moves to one
-//! rule (the `SSL_CERT_FILE` bundle when set, otherwise the built-in roots) in
-//! the release stage, by changing this function.
+//! Every connection trusts the same roots, on every operating system:
+//!
+//! - the certificates of the root bundle, when the policy names one
+//!   (`root_bundle`; `rosddns` sets it from `SSL_CERT_FILE`);
+//! - otherwise the Mozilla roots built into the binary (`webpki-roots`);
+//! - in both cases plus the certificates of the extra CA file (`ca_cert`).
+//!
+//! The operating system's certificate store is never read, so the result does
+//! not depend on the host, and a binary in an empty `FROM scratch` image still
+//! verifies public servers. The cost: a root installed only in the operating
+//! system, such as a company CA on Windows, is not trusted unless it is given as
+//! a CA file or in the bundle, and the operating system's revocation checks do
+//! not apply. [`TransportPolicy::rustls_config`] builds the one rustls
+//! configuration that the RouterOS client, the providers and the database
+//! connection all use.
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
@@ -43,10 +52,14 @@ use url::Url;
 /// Exactly one transport mode applies; TLS exceptions cannot coexist with HTTP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportPolicy {
-  /// Normal trust roots, optionally extended by PEM certificates loaded at startup.
+  /// Certificate and hostname checks against the trusted roots (see the module
+  /// documentation), optionally extended by PEM certificates loaded at startup.
   Verified {
-    /// PEM file whose certificates are added to the normal trust roots.
+    /// PEM file whose certificates are added to the trusted roots.
     ca_cert: Option<PathBuf>,
+    /// PEM bundle that replaces the Mozilla roots built into the binary;
+    /// `None` keeps them. `rosddns` sets it from `SSL_CERT_FILE`.
+    root_bundle: Option<PathBuf>,
   },
   /// HTTPS encryption without server certificate verification; never permits HTTP.
   Unverified,
@@ -56,7 +69,10 @@ pub enum TransportPolicy {
 
 impl Default for TransportPolicy {
   fn default() -> Self {
-    Self::Verified { ca_cert: None }
+    Self::Verified {
+      ca_cert: None,
+      root_bundle: None,
+    }
   }
 }
 
@@ -84,6 +100,12 @@ pub enum TransportError {
   /// The CA file holds no valid PEM certificate.
   #[error("the CA certificate file must contain PEM certificates")]
   CaInvalid,
+  /// The root bundle could not be read.
+  #[error("unable to read the root certificate bundle: {0}")]
+  RootBundleUnreadable(String),
+  /// The root bundle holds no valid PEM certificate.
+  #[error("the root certificate bundle must contain PEM certificates")]
+  RootBundleInvalid,
 }
 
 /// Make aws-lc-rs the TLS cryptography for this process, once.
@@ -128,8 +150,9 @@ impl TransportPolicy {
   /// The rustls client configuration for this policy, or `None` for
   /// [`TransportPolicy::Http`], which uses no TLS.
   ///
-  /// [`TransportPolicy::Verified`] trusts the Mozilla roots built into the
-  /// binary plus the certificates of the extra CA file; hostname checks stay.
+  /// [`TransportPolicy::Verified`] trusts the root bundle, or the Mozilla roots
+  /// built into the binary without one, plus the certificates of the extra CA
+  /// file; hostname checks stay.
   /// [`TransportPolicy::Unverified`] accepts any server certificate but still
   /// checks the handshake signatures. Installs the process cryptography first
   /// ([`install_crypto_provider`]).
@@ -138,9 +161,27 @@ impl TransportPolicy {
     let builder = ClientConfig::builder();
     let config = match self {
       Self::Http => return Ok(None),
-      Self::Verified { .. } => {
+      Self::Verified { root_bundle, .. } => {
         let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        match root_bundle {
+          Some(path) => {
+            let pem = std::fs::read(path)
+              .map_err(|error| TransportError::RootBundleUnreadable(error.kind().to_string()))?;
+            let mut added = 0;
+            for certificate in CertificateDer::pem_slice_iter(&pem) {
+              let certificate = certificate.map_err(|_| TransportError::RootBundleInvalid)?;
+              // A system bundle can hold certificates rustls cannot use as a
+              // root (an unsupported algorithm): skip them, as OpenSSL does.
+              if roots.add(certificate).is_ok() {
+                added += 1;
+              }
+            }
+            if added == 0 {
+              return Err(TransportError::RootBundleInvalid);
+            }
+          }
+          None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        }
         if let Some(pem) = self.ca_pem()? {
           let mut added = 0;
           for certificate in CertificateDer::pem_slice_iter(&pem) {
@@ -169,6 +210,19 @@ impl TransportPolicy {
     Ok(Some(config))
   }
 
+  /// This policy with `root_bundle` as the root bundle of
+  /// [`TransportPolicy::Verified`]; the other policies verify nothing, so they
+  /// stay as they are.
+  pub fn with_root_bundle(self, root_bundle: Option<PathBuf>) -> Self {
+    match self {
+      Self::Verified { ca_cert, .. } => Self::Verified {
+        ca_cert,
+        root_bundle,
+      },
+      other => other,
+    }
+  }
+
   /// Startup warning for an insecure policy, or `None` for verified HTTPS.
   ///
   /// `peer` names the server, for example `RouterOS` or `The DNS provider API`.
@@ -193,6 +247,7 @@ impl TransportPolicy {
     match self {
       Self::Verified {
         ca_cert: Some(path),
+        ..
       } => std::fs::read(path)
         .map(Some)
         .map_err(|error| TransportError::CaUnreadable(error.kind().to_string())),
@@ -303,6 +358,7 @@ mod tests {
     );
     let unreadable = TransportPolicy::Verified {
       ca_cert: Some("/nonexistent/ca.pem".into()),
+      root_bundle: None,
     };
     assert!(matches!(
       unreadable.rustls_config(),

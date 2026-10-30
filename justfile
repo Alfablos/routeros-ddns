@@ -80,8 +80,9 @@ check-env-names:
   set -euo pipefail
   # Every variable name is an all-caps string literal with an underscore. The
   # configuration tests (tests.rs) use old names on purpose, to prove they are ignored.
+  # SSL_CERT_FILE keeps its standard name, the one OpenSSL and other tools read.
   wrong="$(grep -rhoE --include='*.rs' --exclude='tests.rs' '"[A-Z][A-Z0-9]*_[A-Z0-9_]+"' crates/rosddns/src \
-    | sort -u | grep -v '^"ROSDDNS_' || true)"
+    | sort -u | grep -v -e '^"ROSDDNS_' -e '^"SSL_CERT_FILE"$' || true)"
   if [ -n "$wrong" ]; then
     echo "error: environment variable names without the ROSDDNS_ prefix in crates/rosddns/src:" >&2
     echo "$wrong" >&2
@@ -1156,7 +1157,8 @@ e2e-m1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   set -euo pipefail
   source scripts/e2e-lib.sh
   own_declarations no-annotations
-  unset ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY ROSDDNS_ROUTEROS_ALLOW_HTTP
+  # The built-in roots, not a bundle from your environment (M4 tests SSL_CERT_FILE).
+  unset SSL_CERT_FILE ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY ROSDDNS_ROUTEROS_ALLOW_HTTP
   out="$(rosddns --ros-ca-cert "$E2E_ROUTER_CA" -m "{{ env('E2E_INTERFACE') }}:m1.{{ env('E2E_DOMAIN') }}" preview 2>&1)"
   echo "$out"
   expect_absent "verification stays on" "$out" "certificate verification is disabled"
@@ -1169,7 +1171,7 @@ e2e-m2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   set -euo pipefail
   source scripts/e2e-lib.sh
   own_declarations no-annotations
-  unset ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY ROSDDNS_ROUTEROS_CA_CERT ROSDDNS_ROUTEROS_ALLOW_HTTP
+  unset SSL_CERT_FILE ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY ROSDDNS_ROUTEROS_CA_CERT ROSDDNS_ROUTEROS_ALLOW_HTTP
   record="{{ env('E2E_INTERFACE') }}:m2.{{ env('E2E_DOMAIN') }}"
   out="$(rosddns -m "$record" preview 2>&1)"
   echo "$out"
@@ -1179,6 +1181,20 @@ e2e-m2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   echo "$out"
   expect_contains "skipping verification is warned about" "$out" "WARNING: RouterOS TLS certificate verification is disabled"
   expect_absent "and the router is read" "$out" "Router address read failed"
+
+# M4: SSL_CERT_FILE replaces the built-in roots: with only the router's CA in it, the router is read and Cloudflare is refused. Preview.
+[group('e2e')]
+e2e-m4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS" "E2E_ROUTER_CA")
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source scripts/e2e-lib.sh
+  own_declarations no-annotations
+  unset ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY ROSDDNS_ROUTEROS_CA_CERT ROSDDNS_ROUTEROS_ALLOW_HTTP
+  out="$(SSL_CERT_FILE="$E2E_ROUTER_CA" rosddns --skip-write-check \
+    -m "{{ env('E2E_INTERFACE') }}:m4.{{ env('E2E_DOMAIN') }}" preview 2>&1)"
+  echo "$out"
+  expect_absent "the router is trusted through the bundle alone" "$out" "Router address read failed"
+  expect_contains "Cloudflare is not: the bundle replaced the built-in roots" "$out" "invalid peer certificate: UnknownIssuer"
 
 # M3: --allow-ros-http together with --ros-ca-cert is a configuration error. Offline.
 [group('e2e')]

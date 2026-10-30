@@ -52,6 +52,7 @@ fn auth(server: &TestServer) -> ROSAuth {
 fn trusted_transport() -> TransportPolicy {
   TransportPolicy::Verified {
     ca_cert: Some(asset_path("ca.pem")),
+    root_bundle: None,
   }
 }
 
@@ -72,6 +73,50 @@ fn router_reply(request: Request) -> (u16, Value) {
       }]),
     ),
     _ => (404, json!({"error": "unexpected route"})),
+  }
+}
+
+/// The root bundle (`SSL_CERT_FILE`) replaces the built-in roots, and a CA file
+/// still adds to it. The fixture certificate is signed by `ca.pem`.
+#[tokio::test]
+async fn a_root_bundle_replaces_the_built_in_roots_and_a_ca_file_adds_to_it() {
+  let server = TestServer::https(Certificate::Valid, router_reply);
+  let policy = |ca: Option<&str>, bundle: &str| TransportPolicy::Verified {
+    ca_cert: ca.map(asset_path),
+    root_bundle: Some(asset_path(bundle)),
+  };
+  for (transport, trusted) in [
+    // The bundle holds the signing CA: trusted without any CA file.
+    (policy(None, "ca.pem"), true),
+    // The bundle holds another CA only: nothing else is trusted, not even the
+    // built-in roots or the operating system's.
+    (policy(None, "unrelated-ca.pem"), false),
+    // A CA file adds to the bundle.
+    (policy(Some("ca.pem"), "unrelated-ca.pem"), true),
+  ] {
+    let client = ROSClient::new(auth(&server), transport.clone()).unwrap();
+    assert_eq!(
+      client.get_addresses().await.is_ok(),
+      trusted,
+      "{transport:?}"
+    );
+  }
+
+  for (bundle, expected) in [
+    (
+      "does-not-exist.pem",
+      "unable to read the root certificate bundle",
+    ),
+    (
+      "generate.sh",
+      "the root certificate bundle must contain PEM certificates",
+    ),
+  ] {
+    let Err(error) = ROSClient::new(auth(&server), policy(None, bundle)) else {
+      panic!("an unusable root bundle {bundle} was accepted");
+    };
+    let error = error.to_string();
+    assert!(error.contains(expected), "{error}");
   }
 }
 
@@ -111,6 +156,7 @@ async fn unrelated_ca_expiry_hostname_and_self_signed_fail_before_http_authentic
       Certificate::Valid,
       TransportPolicy::Verified {
         ca_cert: Some(asset_path("unrelated-ca.pem")),
+        root_bundle: None,
       },
     ),
     (Certificate::Expired, trusted_transport()),
@@ -173,6 +219,7 @@ fn ca_loading_errors_are_fatal_before_any_request() {
   for name in ["does-not-exist.pem", "generate.sh", "localhost-key.pem"] {
     let transport = TransportPolicy::Verified {
       ca_cert: Some(asset_path(name)),
+      root_bundle: None,
     };
     assert!(matches!(
       ROSClient::new(auth(&server), transport),

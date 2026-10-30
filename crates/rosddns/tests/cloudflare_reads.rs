@@ -273,6 +273,7 @@ async fn provider_tls_uses_the_transport_policy() {
   let name = [RecordKey::new("home.one.example", 4)];
   let trusted = || TransportPolicy::Verified {
     ca_cert: Some(asset_path("ca.pem")),
+    root_bundle: None,
   };
 
   // A private CA added with --provider-ca-cert is trusted, hostname checks included.
@@ -292,6 +293,7 @@ async fn provider_tls_uses_the_transport_policy() {
       Certificate::Valid,
       TransportPolicy::Verified {
         ca_cert: Some(asset_path("unrelated-ca.pem")),
+        root_bundle: None,
       },
     ),
     (Certificate::SelfSigned, TransportPolicy::default()),
@@ -337,6 +339,7 @@ async fn provider_tls_uses_the_transport_policy() {
   for file in ["does-not-exist.pem", "generate.sh"] {
     let transport = TransportPolicy::Verified {
       ca_cert: Some(asset_path(file)),
+      root_bundle: None,
     };
     assert!(provider_with(&server, transport).is_err());
   }

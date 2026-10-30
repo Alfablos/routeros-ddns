@@ -409,7 +409,13 @@ fn from_env_with(
       "database.skip_tls_verify",
       parse_boolean_env("ROSDDNS_DATABASE_SKIP_TLS_VERIFY", env)?,
     )?
-    .set_override_option("migrate_db", schema_version_env("ROSDDNS_MIGRATE_DB", env)?)?;
+    .set_override_option("migrate_db", schema_version_env("ROSDDNS_MIGRATE_DB", env)?)?
+    // The standard name, not ROSDDNS_*: the same variable OpenSSL and other tools
+    // read, and it replaces the built-in roots of every connection.
+    .set_override_option(
+      "ssl_cert_file",
+      non_empty_path_env("SSL_CERT_FILE", "SSL_CERT_FILE", env)?,
+    )?;
   Ok((config.build()?, mapping))
 }
 
@@ -702,6 +708,21 @@ const PROVIDER_TRANSPORT: TransportOptions = TransportOptions {
   http_refused: "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires --allow-provider-http / ROSDDNS_ALLOW_PROVIDER_HTTP and cannot use --skip-provider-tls-verify / ROSDDNS_PROVIDER_SKIP_TLS_VERIFY or --provider-ca-cert / ROSDDNS_PROVIDER_CA_CERT",
 };
 
+/// The root bundle of every verified connection: the PEM file named by
+/// `SSL_CERT_FILE`, or `None` for the Mozilla roots built into the binary.
+///
+/// The bundle replaces the built-in roots; `--ros-ca-cert`, `--provider-ca-cert`
+/// and `--db-ca-cert` still add to it. See [`TransportPolicy::rustls_config`].
+pub fn root_bundle(config: &Config) -> Result<Option<PathBuf>> {
+  match config.get_string("ssl_cert_file") {
+    Ok(path) => Ok(Some(PathBuf::from(path))),
+    Err(ConfigError::NotFound(_)) => Ok(None),
+    Err(_) => Err(ConfigError::Message(
+      "SSL_CERT_FILE must be a certificate bundle path".into(),
+    )),
+  }
+}
+
 /// Select the RouterOS transport from effective CLI/environment values before requests.
 ///
 /// Conflicting or unused options fail independently of reconciliation strictness.
@@ -792,7 +813,10 @@ fn transport_policy(config: &Config, options: &TransportOptions) -> Result<Trans
   } else if skip_tls_verify {
     TransportPolicy::Unverified
   } else {
-    TransportPolicy::Verified { ca_cert }
+    TransportPolicy::Verified {
+      ca_cert,
+      root_bundle: root_bundle(config)?,
+    }
   };
   let url = Url::parse(&endpoint).map_err(|_| invalid_endpoint())?;
   transport.validate_endpoint(&url).map_err(|error| {
@@ -904,7 +928,12 @@ fn database_transport(endpoint: &str, config: &HashMap<String, String>) -> Resul
       )));
     }
     _ if skip_tls_verify => TransportPolicy::Unverified,
-    _ => TransportPolicy::Verified { ca_cert },
+    // The root bundle is added by the caller ([`root_bundle`]): this function
+    // sees only the database table of the configuration.
+    _ => TransportPolicy::Verified {
+      ca_cert,
+      root_bundle: None,
+    },
   };
   transport.validate_websocket_endpoint(&url).map_err(|_| {
     ConfigError::Message(format!(

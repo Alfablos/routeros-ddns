@@ -652,6 +652,21 @@ RouterOS uses HTTP Basic authentication and GETs `/rest/interface` and `/rest/ip
 
 HTTPS verifies the certificate's trust, validity period and hostname by default. An IP-address endpoint must match an IP address in the certificate's subject alternative names. Neither certificate failures nor redirects cause a fallback from HTTPS to HTTP.
 
+[#trusted-roots]
+=== Trusted roots
+
+Every verified connection, to RouterOS, to the DNS provider and to an external database, trusts the same roots, on every operating system:
+
+* the certificates of the PEM bundle named by `SSL_CERT_FILE`, when it is set;
+* otherwise the Mozilla roots built into the binary;
+* in both cases, plus the certificates of the connection's own CA option (`--ros-ca-cert`, `--provider-ca-cert`, `--db-ca-cert`).
+
+The application never reads the operating system's certificate store. The trusted roots are therefore the same on every host, and the binary verifies public servers such as Cloudflare even in an empty container image (`FROM scratch`) with no certificate bundle at all.
+
+IMPORTANT: A root installed only in the operating system is *not* trusted, for example a company CA added to the Windows certificate store. Give it with the connection's CA option, or put it in the bundle of `SSL_CERT_FILE`. Windows and macOS revocation checks do not apply. The built-in roots change only with a new release of the application.
+
+`SSL_CERT_FILE` *replaces* the built-in roots; it does not add to them. Point it at a complete bundle, such as `/etc/ssl/certs/ca-certificates.crt`, when the connection to Cloudflare must still be verified. An unreadable file, an empty value or a file without any usable PEM certificate stops startup. Certificates in the bundle that cannot serve as a root are skipped.
+
 [#routeros-transport-matrix]
 === RouterOS flag compatibility
 
@@ -660,8 +675,8 @@ These are the *only* valid combinations. The table describes enabled flags; an e
 [cols="1,2,3",options="header"]
 |===
 |Endpoint |Transport flags |Behavior
-|HTTPS |None |Verify using normal system trust roots.
-|HTTPS |`--ros-ca-cert PATH` only |Verify using normal trust roots plus the supplied PEM CA certificate(s). Hostname checks remain enabled.
+|HTTPS |None |Verify against the trusted roots (<<trusted-roots>>).
+|HTTPS |`--ros-ca-cert PATH` only |Verify against the trusted roots plus the supplied PEM CA certificate(s). Hostname checks remain enabled.
 |HTTPS |`--skip-ros-tls-verify` only |Keep TLS encryption, but do not verify the server certificate. Warn once at startup.
 |HTTP |`--allow-ros-http` only |Permit plain HTTP. Warn once at startup.
 |===
@@ -687,7 +702,7 @@ rosddns <other-options> \
   --ros-ca-cert /etc/rosddns/router-ca.pem preview
 ----
 
-The file may contain multiple PEM certificates. The application adds them to the normal trust roots; it does not modify the machine's trust store. An unreadable file, an invalid certificate, or a file containing no certificates stops startup. The file is loaded once when constructing the client; restart after changing it.
+The file may contain multiple PEM certificates. The application adds them to the trusted roots (<<trusted-roots>>); it does not modify the machine's trust store. An unreadable file, an invalid certificate, or a file containing no certificates stops startup. The file is loaded once when constructing the client; restart after changing it.
 
 When replacing the router's certificate, retain the correct hostname/IP names and a trusted issuing CA. For a CA change, distribute the new CA certificate first, restart the application with the updated CA file, then replace the router certificate. Remove old CA trust when it is no longer needed. Connections already established are not reverified on every HTTP request; the new certificate is checked on new TLS connections.
 
@@ -704,7 +719,7 @@ The provider connection follows the same transport matrix as RouterOS, with its 
 |===
 |Endpoint |Options |Result
 |`https://` (or omitted) |none |Normal certificate and hostname verification.
-|`https://` |`--provider-ca-cert PATH` / `ROSDDNS_PROVIDER_CA_CERT` |The PEM CA is added to the normal roots; hostname checks stay. For a local provider with a private CA.
+|`https://` |`--provider-ca-cert PATH` / `ROSDDNS_PROVIDER_CA_CERT` |The PEM CA is added to the trusted roots (<<trusted-roots>>); hostname checks stay. For a local provider with a private CA.
 |`https://` |`--skip-provider-tls-verify` / `ROSDDNS_PROVIDER_SKIP_TLS_VERIFY` |Encrypted, but anyone on the path can impersonate the provider; one warning at startup.
 |`http://` |`--allow-provider-http` / `ROSDDNS_ALLOW_PROVIDER_HTTP` |No encryption; one warning at startup.
 |===
@@ -723,7 +738,7 @@ An external SurrealDB database follows the same rules with its own options. The 
 [cols="1,2,3",options="header"]
 |===
 |Endpoint |Options |Result
-|`wss://` |none |Certificate and hostname verification against the Mozilla roots built into the binary.
+|`wss://` |none |Certificate and hostname verification against the trusted roots (<<trusted-roots>>).
 |`wss://` |`--db-ca-cert PATH` / `ROSDDNS_DATABASE_CA_CERT` |The PEM CA is added to the built-in roots; hostname checks stay. For a database server with a private CA.
 |`wss://` |`--skip-db-tls-verify` / `ROSDDNS_DATABASE_SKIP_TLS_VERIFY` |Encrypted, but anyone on the path can impersonate the database and read its password; one warning at startup.
 |`ws://` |none needed |No encryption: the database password and the stored state travel in clear text. One warning at startup.
@@ -742,7 +757,7 @@ WARNING: The database uses plain ws://. The database password and the stored sta
 Use `ws://` only to a database on the same host or a trusted network. The owner decided this on 2026-10-23, to be revisited when the application leaves the refactoring phase.
 ====
 
-The database trusts the built-in Mozilla roots, while the HTTP clients of RouterOS and the provider use the operating system's roots. A later release applies one rule to every connection: the bundle named by `SSL_CERT_FILE` when set, otherwise the built-in roots. See link:generated/routeros_ddns/db/struct.ExternalDatabase.html[`ExternalDatabase`] and link:generated/routeros_ddns/transport/enum.TransportPolicy.html#method.rustls_config[`TransportPolicy::rustls_config`].
+The database trusts the same roots as RouterOS and the provider (<<trusted-roots>>). See link:generated/routeros_ddns/db/struct.ExternalDatabase.html[`ExternalDatabase`] and link:generated/routeros_ddns/transport/enum.TransportPolicy.html#method.rustls_config[`TransportPolicy::rustls_config`].
 
 [#provider-request-limits]
 === Provider request limits, HTTP 429 and retries
@@ -814,6 +829,7 @@ Earlier versions read the same variables without the prefix. The old names are n
 |===
 |Variable |Meaning / format |Default or important rule
 |`ROSDDNS_CONFIG` |Path to the TOML configuration file |Unset: no file is read. `--config` wins. See <<configuration-file>>.
+|`SSL_CERT_FILE` |Path to a PEM bundle of trusted root certificates |Unset: the Mozilla roots built into the binary. The bundle *replaces* them for every connection; CA options still add to it (<<trusted-roots>>). The standard name, without the `ROSDDNS_` prefix.
 |`ROSDDNS_INTERFACE_MAPPING` |Comma-separated mapping specifications |No declarations; separate lowest-priority source.
 |`ROSDDNS_ROUTEROS_ENDPOINT` |RouterOS server base URL |Required for a normal run; no default.
 |`ROSDDNS_ROUTEROS_USER` |Basic-auth username |`admin`.
@@ -826,7 +842,7 @@ Earlier versions read the same variables without the prefix. The old names are n
 |`ROSDDNS_DNS_ENDPOINT` |Cloudflare HTTP(S) API base URL |Cloudflare v4 URL in <<transport-security>>.
 |`ROSDDNS_ALLOW_PROVIDER_HTTP` |Boolean; permit plain HTTP to the provider API |`false`; required for, and only valid with, an `http://` provider endpoint. Independent of `ROSDDNS_ROUTEROS_ALLOW_HTTP`.
 |`ROSDDNS_PROVIDER_SKIP_TLS_VERIFY` |Boolean; skip provider certificate verification |`false`; HTTPS only; cannot be combined with `ROSDDNS_PROVIDER_CA_CERT`.
-|`ROSDDNS_PROVIDER_CA_CERT` |Path to a PEM CA file for the provider |Unset; HTTPS only; added to the normal trust roots.
+|`ROSDDNS_PROVIDER_CA_CERT` |Path to a PEM CA file for the provider |Unset; HTTPS only; added to the trusted roots.
 |`ROSDDNS_DNS_PROVIDER_CREDENTIALS` |Provider-defined; Cloudflare: comma-separated `global:EMAIL:KEY` or `token:ZONE:TOKEN` entries |Required here or in the file. Never from the command line; parsed by the selected provider.
 |`ROSDDNS_LOG_LEVEL` |`off`, `error`, `warn`, `info`, `debug`, `trace` |INFO; debug/trace prints full reports each cycle.
 |`ROSDDNS_LOOP` |Boolean |`true`; false means one cycle.

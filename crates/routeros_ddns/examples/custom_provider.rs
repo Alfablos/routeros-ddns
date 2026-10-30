@@ -79,9 +79,9 @@ impl HomeDns {
     transport
       .validate_endpoint(&endpoint)
       .map_err(|error| format!("HomeDns endpoint: {error}"))?;
-    // A real client also adds `transport.ca_pem()` to its trust roots, calls
-    // `routeros_ddns::transport::install_crypto_provider()` before it builds a
-    // rustls client, and prints `transport.warning("HomeDns")` once.
+    // A real client also builds its TLS from `transport.rustls_config()`, so it
+    // trusts the same roots as every other connection, and prints
+    // `transport.warning("HomeDns")` once.
     Ok(Self {
       endpoint,
       records: Mutex::new(BTreeMap::new()),

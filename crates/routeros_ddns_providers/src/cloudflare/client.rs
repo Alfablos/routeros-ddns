@@ -242,19 +242,11 @@ fn apply_transport(
   builder: reqwest::ClientBuilder,
   transport: &TransportPolicy,
 ) -> std::result::Result<reqwest::ClientBuilder, TransportError> {
-  let mut builder = builder.https_only(!matches!(transport, TransportPolicy::Http));
-  if let Some(pem) = transport.ca_pem()? {
-    let certificates =
-      reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| TransportError::CaInvalid)?;
-    if certificates.is_empty() {
-      return Err(TransportError::CaInvalid);
-    }
-    builder = builder.tls_certs_merge(certificates);
-  }
-  if matches!(transport, TransportPolicy::Unverified) {
-    builder = builder.tls_danger_accept_invalid_certs(true);
-  }
-  Ok(builder)
+  let builder = builder.https_only(!matches!(transport, TransportPolicy::Http));
+  Ok(match transport.rustls_config()? {
+    Some(tls) => builder.tls_backend_preconfigured(tls),
+    None => builder,
+  })
 }
 
 /// The longest record comment Cloudflare accepts on every plan: the Free-plan
