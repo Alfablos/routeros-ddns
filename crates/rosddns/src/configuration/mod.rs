@@ -643,7 +643,7 @@ fn parse_boolean_env(
 
 // Typed values for the library.
 //
-// The library never reads CLI flags, environment variables or files (RD-41): the
+// The library never reads CLI flags, environment variables or files: the
 // functions below turn the merged `Config` into the typed values it receives.
 // They belong to the executable side and move into `rosddns` with this module.
 
@@ -767,9 +767,18 @@ fn transport_policy(config: &Config, options: &TransportOptions) -> Result<Trans
     }
   };
   if allow_http && (skip_tls_verify || ca_cert.is_some()) {
+    // Name only the options actually given, so the message points at them.
+    let given: Vec<&str> = [
+      (skip_tls_verify, options.skip_tls_verify_option),
+      (ca_cert.is_some(), options.ca_cert_option),
+    ]
+    .into_iter()
+    .filter_map(|(set, option)| set.then_some(option))
+    .collect();
     return Err(ConfigError::Message(format!(
-      "{} conflicts with {} and {}",
-      options.allow_http_option, options.skip_tls_verify_option, options.ca_cert_option
+      "{} conflicts with {}: plain HTTP has no TLS to verify",
+      options.allow_http_option,
+      given.join(" and ")
     )));
   }
   if skip_tls_verify && ca_cert.is_some() {
@@ -931,8 +940,8 @@ pub fn database_warning(options: &DatabaseOptions) -> Option<String> {
 ///
 /// The endpoint must be `wss://` or `ws://`. `wss://` is verified against the
 /// built-in roots plus `ca_cert`, or not verified with `skip_tls_verify`; the
-/// two conflict. `ws://` is allowed without a permission (owner decision on
-/// RD-72, 2026-10-23), and the TLS options are errors with it; see
+/// two conflict. `ws://` is allowed without a permission (owner decision of
+/// 2026-10-23), and the TLS options are errors with it; see
 /// [`database_warning`] for the startup warning.
 pub fn database_options(config: &HashMap<String, String>) -> Result<DatabaseOptions> {
   let required = |key: &str| -> Result<String> {
@@ -1164,10 +1173,18 @@ fn infer_auth_scope(
   // All external authentication scopes require both credentials; in-memory
   // connections use DBAuthType::Memory and do not go through this constructor.
   let username = username
-    .ok_or_else(|| ConfigError::NotFound("An external database username is required".into()))?
+    .ok_or_else(|| {
+      ConfigError::Message(
+        "An external database needs a user: --db-user, ROSDDNS_DATABASE_USER or database.user in the configuration file".into(),
+      )
+    })?
     .to_string();
   let password = password
-    .ok_or_else(|| ConfigError::NotFound("An external database password is required".into()))?
+    .ok_or_else(|| {
+      ConfigError::Message(
+        "An external database needs a password: ROSDDNS_DATABASE_PASSWORD, or database.password or database.password_file in the configuration file (never from the command line)".into(),
+      )
+    })?
     .to_string();
   // Select the most specific scope supported by the supplied names: database
   // authentication needs both a database and its namespace; a namespace alone

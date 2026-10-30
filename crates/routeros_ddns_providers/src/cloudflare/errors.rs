@@ -57,7 +57,7 @@ pub enum DNSClientError {
   #[error("Parse error: {0}")]
   ParseError(String),
   /// The request failed before a response: connection, TLS or timeout.
-  #[error("HTTP error: {0}")]
+  #[error("HTTP error: {}", with_causes(.0))]
   HTTPClientError(#[from] reqwest::Error),
   /// The response is not the JSON shape Cloudflare documents.
   #[error("Unexpected response: {0}")]
@@ -133,4 +133,23 @@ fn messages_text(messages: &[(u64, String)]) -> String {
     .map(|(code, message)| format!("{code} {message}"))
     .collect();
   format!(": {}", pairs.join("; "))
+}
+
+/// The error and every cause under it, joined by `: `. reqwest's own text stops
+/// at "error sending request", which hides why: a refused connection, a TLS
+/// handshake failure or a timeout. The causes carry no credentials, because
+/// reqwest never puts request headers in its errors. The core library's RouterOS
+/// client keeps its own copy, so that no public helper ties the two crates.
+fn with_causes(error: &reqwest::Error) -> String {
+  let mut text = error.to_string();
+  let mut cause = std::error::Error::source(error);
+  while let Some(next) = cause {
+    let next_text = next.to_string();
+    if !text.contains(&next_text) {
+      text.push_str(": ");
+      text.push_str(&next_text);
+    }
+    cause = next.source();
+  }
+  text
 }

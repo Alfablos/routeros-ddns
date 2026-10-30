@@ -1,6 +1,6 @@
 //! Test support shared by the core package's integration tests.
 //!
-//! Shared test code stays per package (RD-58, decided 2026-10-23).
+//! Shared test code stays per package (decided 2026-10-23).
 
 use parking_lot::Mutex;
 use routeros_ddns::ddns::state::RecordKey;

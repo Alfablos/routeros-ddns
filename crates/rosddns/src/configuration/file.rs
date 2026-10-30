@@ -7,7 +7,7 @@
 //! read from another file with a `*_file` key, which is how Docker and
 //! Kubernetes provide secrets. Relative paths in the file are resolved against
 //! the file's own directory. The file's permissions are not checked: RouterOS
-//! containers cannot change them (RD-50).
+//! containers cannot change them.
 //!
 //! ```toml
 //! log_level = "info"

@@ -26,6 +26,11 @@ path = "src/main.rs"
 name = "cloudflare_live"
 required-features = ["live-cloudflare"]
 
+# Prepares and deletes the records of the end-to-end recipes (`just e2e-cleanup`).
+[[example]]
+name = "e2e_records"
+required-features = ["cloudflare"]
+
 [dependencies]
 routeros_ddns = { path = "../routeros_ddns" }
 routeros_ddns_providers = { path = "../routeros_ddns_providers" }

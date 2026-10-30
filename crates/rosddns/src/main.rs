@@ -97,7 +97,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
   let (config, source_mapping) = configuration::parse(&cli).await?;
   if let Some(configuration::cli::Cmd::DumpConfig { path }) = &cli.command {
-    let text = dump_config(config)?;
+    let text = dump_config(
+      config,
+      source_mapping
+        .values()
+        .flat_map(|interfaces| interfaces.values().flatten()),
+    )?;
     match path {
       None => println!("{text}"),
       Some(path) => tokio::fs::write(path, text).await?,
@@ -345,12 +350,59 @@ async fn prepare_controller(
 #[path = "../tests/support/mod.rs"]
 mod support;
 
-/// Serializes ordinary effective configuration, not desired state or annotations,
-/// after best-effort structural redaction; this path deliberately avoids live reads.
-fn dump_config(config: Config) -> anyhow::Result<String> {
+/// Serializes ordinary effective configuration, after best-effort structural
+/// redaction, and the command-line and environment declarations as written.
+/// Annotations and desired state are not shown: this path deliberately avoids
+/// live reads.
+fn dump_config<'a>(
+  config: Config,
+  declarations: impl IntoIterator<Item = &'a Subdomain>,
+) -> anyhow::Result<String> {
   let mut value = config.try_deserialize::<serde_json::Value>()?;
   redact_config(&mut value);
+  let mut by_source: [(&str, Vec<String>); 2] = [("cli", Vec::new()), ("environment", Vec::new())];
+  for subdomain in declarations {
+    let index = match subdomain.source() {
+      configuration::Source::CLI => 0,
+      configuration::Source::Env => 1,
+      _ => continue,
+    };
+    by_source[index].1.push(declaration_text(subdomain));
+  }
+  if let serde_json::Value::Object(fields) = &mut value {
+    let mut sources = serde_json::Map::new();
+    for (name, mut texts) in by_source {
+      texts.sort();
+      sources.insert(name.into(), texts.into());
+    }
+    fields.insert("declarations".into(), sources.into());
+  }
   Ok(serde_json::to_string_pretty(&value)?)
+}
+
+/// One declaration in the mapping syntax, for example
+/// `wan:home.example.com<ttl=300;NoDelete=false;comment=>`. A bare key stays bare
+/// and `key=` stays empty, so the dump shows a clear apart from an omission.
+/// `ttl` and `NoDelete` come first, then the provider settings by key.
+fn declaration_text(subdomain: &Subdomain) -> String {
+  let mut text = format!("{}:{}", subdomain.interface(), subdomain.name());
+  if let Some(config) = subdomain.config() {
+    let mut fields = Vec::new();
+    if let Some(ttl) = config.ttl() {
+      fields.push(format!("ttl={ttl}"));
+    }
+    if let Some(no_delete) = config.no_delete() {
+      fields.push(format!("NoDelete={no_delete}"));
+    }
+    for (key, value) in config.settings() {
+      fields.push(match value {
+        Some(value) => format!("{key}={value}"),
+        None => key.clone(),
+      });
+    }
+    text.push_str(&format!("<{}>", fields.join(";")));
+  }
+  text
 }
 
 /// Redact known credential-key patterns recursively, including the complete auth
@@ -526,6 +578,48 @@ mod tests {
     assert!(!newer.contains("--migrate-db"), "{newer}");
   }
 
+  /// The dump lists the command-line and environment declarations as written, so
+  /// an operator can check them; a clear (`comment=`) stays apart from a bare key.
+  #[test]
+  fn configuration_dump_lists_command_line_and_environment_declarations() {
+    let cli = CLIConfig::parse_from([
+      "rosddns",
+      "-m",
+      "wan:b.example.com<ttl=300;comment=>,a.example.com",
+      "-m",
+      "lan:c.example.com<proxied;NoDelete=false>",
+      "dump-config",
+    ]);
+    let env = |key: &str| match key {
+      "ROSDDNS_DNS_PROVIDER" => Ok("cloudflare".to_owned()),
+      "ROSDDNS_ROUTEROS_ENDPOINT" => Ok("https://router.example".to_owned()),
+      "ROSDDNS_DNS_PROVIDER_CREDENTIALS" => Ok("token:example.com:dump-token-secret".to_owned()),
+      "ROSDDNS_INTERFACE_MAPPING" => Ok("wan:env.example.com<comment=from env>".to_owned()),
+      _ => Err(std::env::VarError::NotPresent),
+    };
+    let (config, mapping) = configuration::parse_with_env(&cli, &env).unwrap();
+    let output = dump_config(
+      config,
+      mapping
+        .values()
+        .flat_map(|interfaces| interfaces.values().flatten()),
+    )
+    .unwrap();
+    assert!(!output.contains("dump-token-secret"), "{output}");
+    let dump: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+      dump["declarations"],
+      json!({
+        "cli": [
+          "lan:c.example.com<NoDelete=false;proxied>",
+          "wan:a.example.com",
+          "wan:b.example.com<ttl=300;comment=>",
+        ],
+        "environment": ["wan:env.example.com<comment=from env>"],
+      })
+    );
+  }
+
   #[test]
   fn configuration_dump_hides_secrets_from_the_configuration_file_and_its_secret_files() {
     let dir = std::env::temp_dir().join(format!("rosddns-dump-{}", std::process::id()));
@@ -557,7 +651,7 @@ password = "database-inline-secret"
     let cli = CLIConfig::parse_from(["rosddns", "--config", path.to_str().unwrap(), "dump-config"]);
     let (config, _) =
       configuration::parse_with_env(&cli, &|_| Err(std::env::VarError::NotPresent)).unwrap();
-    let output = dump_config(config).unwrap();
+    let output = dump_config(config, []).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     for secret in [
       "router-file-secret",
@@ -614,7 +708,7 @@ password = "database-inline-secret"
         ))
         .build()
         .unwrap();
-      let output = dump_config(config).unwrap();
+      let output = dump_config(config, []).unwrap();
       for secret in [
         "global-key-secret",
         "zone-token-secret",

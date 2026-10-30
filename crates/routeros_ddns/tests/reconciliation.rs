@@ -1008,6 +1008,21 @@ async fn normalized_duplicate_source_keys_and_competing_interfaces_are_errors() 
     for part in expected {
       assert!(message.contains(part), "{message}");
     }
+    // Nothing is merged for a rejected record: no merge warning, and the merged
+    // values are labelled as not applied.
+    assert!(
+      !report
+        .warnings()
+        .iter()
+        .any(|warning| warning.contains("merging explicitly supplied fields")),
+      "{:?}",
+      report.warnings()
+    );
+    let text = report.render(None, true);
+    assert!(
+      text.contains("  Desired (not applied while blocked): interface="),
+      "{text}"
+    );
   }
 }
 
@@ -1888,7 +1903,7 @@ async fn save_failure_on_first_cycle_does_not_activate_rejected_annotations() {
 }
 
 /// A library user builds every input as a Rust value: no CLI, environment or
-/// `config` crate is involved (RD-41). Annotations are turned off through the
+/// `config` crate is involved. Annotations are turned off through the
 /// public field, so a declaration in an interface comment is not read.
 #[tokio::test]
 async fn typed_options_built_in_rust_run_a_cycle_without_configuration_parsing() {
@@ -2538,11 +2553,17 @@ async fn startup_checks_the_budget_with_every_declared_name_written() {
     .collect();
   let mut options = applying();
   options.provider_reads_every = Some(Duration::from_secs(18));
-  let Err(DDNSControllerError::Validation(error)) =
+  let Err(refused @ DDNSControllerError::Validation(_)) =
     fixture.controller(options, names.clone()).await
   else {
     panic!("startup accepted a worst case over the budget");
   };
+  // The declarations are valid; only the request budget is too low.
+  let error = refused.to_string();
+  assert!(
+    error.starts_with("Cycle refused: The periodic provider reads exceed the request budget"),
+    "{error}"
+  );
   assert!(
     error.contains("one cycle that reads 3 records and applies 3 changes"),
     "{error}"

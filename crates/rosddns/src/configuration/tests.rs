@@ -177,24 +177,32 @@ fn routeros_transport_conflicts_across_cli_and_environment_are_fatal() {
     );
     cli.ros_config.skip_ros_tls_verify = None;
     cli.ros_config.allow_ros_http = Some(true);
-    for (key, value, option) in [
+    for (key, value, option, not_given) in [
       (
         "ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY",
         "true",
         "skip-ros-tls-verify",
+        "ros-ca-cert",
       ),
-      ("ROSDDNS_ROUTEROS_CA_CERT", "env-ca.pem", "ros-ca-cert"),
+      (
+        "ROSDDNS_ROUTEROS_CA_CERT",
+        "env-ca.pem",
+        "ros-ca-cert",
+        "skip-ros-tls-verify",
+      ),
     ] {
-      assert_message(
-        parse_with_env(
-          &cli,
-          &environment(&[
-            ("ROSDDNS_ROUTEROS_ENDPOINT", "http://router.example.com"),
-            (key, value),
-          ]),
-        ),
-        &["allow-ros-http", option],
+      let result = parse_with_env(
+        &cli,
+        &environment(&[
+          ("ROSDDNS_ROUTEROS_ENDPOINT", "http://router.example.com"),
+          (key, value),
+        ]),
       );
+      // The message names only the option that was given.
+      if let Err(ConfigError::Message(message)) = &result {
+        assert!(!message.contains(not_given), "{message}");
+      }
+      assert_message(result, &["allow-ros-http", option]);
     }
   }
 }
@@ -998,6 +1006,21 @@ fn invalid_mappings_fail_in_the_declaring_source() {
   }
 }
 
+/// A duplicate after normalization shows both declarations as written, so the
+/// two spellings that collide are visible.
+#[test]
+fn a_normalized_duplicate_shows_both_declarations_as_written() {
+  let mut cli = authenticated_cli();
+  cli.interface_mapping = vec!["wan:HOME.example.com.,home.example.com<ttl=60>".into()];
+  assert_message(
+    parse_with_env(&cli, &environment(&[])),
+    &[
+      "duplicate record `home.example.com`",
+      "`wan:home.example.com.` conflicts with `wan:home.example.com<ttl=60>`",
+    ],
+  );
+}
+
 #[test]
 fn unsupported_provider_and_malformed_environment_booleans_fail() {
   let mut cli = authenticated_cli();
@@ -1083,17 +1106,37 @@ fn external_database_scope_is_inferred_after_cli_environment_merging() {
   assert_eq!(database(&cli, &values).unwrap()["auth_type"], "root");
 }
 
+/// A missing database user or password names where to set it, and the password
+/// is never offered as a command-line option.
+#[test]
+fn a_missing_external_database_login_names_where_to_set_it() {
+  let endpoint = ("ROSDDNS_DATABASE_ENDPOINT", "ws://127.0.0.1:1");
+  let cli = authenticated_cli();
+  assert_message(
+    database(&cli, &[endpoint, ("ROSDDNS_DATABASE_PASSWORD", "secret")]),
+    &["--db-user", "rosddns_database_user", "database.user"],
+  );
+  assert_message(
+    database(&cli, &[endpoint, ("ROSDDNS_DATABASE_USER", "root")]),
+    &[
+      "rosddns_database_password",
+      "database.password_file",
+      "never from the command line",
+    ],
+  );
+}
+
 #[test]
 fn database_scope_alone_never_silently_selects_memory() {
   let mut cli = authenticated_cli();
   assert_eq!(database(&cli, &[]).unwrap()["type"], "internal");
   cli.db_config.db_auth_type = Some("namespace".into());
-  assert!(matches!(database(&cli, &[]), Err(ConfigError::NotFound(_))));
+  assert_message(database(&cli, &[]), &["external database needs a user"]);
   cli.db_config.db_auth_type = None;
-  assert!(matches!(
+  assert_message(
     database(&cli, &[("ROSDDNS_DATABASE_AUTH_TYPE", "database")]),
-    Err(ConfigError::NotFound(_))
-  ));
+    &["external database needs a user"],
+  );
   cli.db_config.db_type = Some(DBLocation::Internal);
   cli.db_config.db_auth_type = Some("root".into());
   assert_message(database(&cli, &[]), &["internal", "external"]);
@@ -1143,14 +1186,11 @@ fn invalid_database_modes_credentials_and_requested_scopes_fail() {
   );
   cli.db_config.db_type = Some(DBLocation::External);
   assert_message(database(&cli, &[]), &["external", "auth"]);
-  for values in [
-    vec![("ROSDDNS_DATABASE_USER", "user")],
-    vec![("ROSDDNS_DATABASE_PASSWORD", "password")],
+  for (values, missing) in [
+    (vec![("ROSDDNS_DATABASE_USER", "user")], "a password"),
+    (vec![("ROSDDNS_DATABASE_PASSWORD", "password")], "a user"),
   ] {
-    assert!(matches!(
-      database(&cli, &values),
-      Err(ConfigError::NotFound(_))
-    ));
+    assert_message(database(&cli, &values), &[missing]);
   }
   let values = [
     ("ROSDDNS_DATABASE_USER", "user"),
@@ -1263,7 +1303,7 @@ fn database_tls_options_select_the_transport_from_cli_or_environment() {
     &TransportPolicy::default()
   );
 
-  // Plain ws:// needs no permission (RD-72 decision) but always warns.
+  // Plain ws:// needs no permission (owner decision, 2026-10-23) but always warns.
   let plain = external_transport(
     &cli,
     &[("ROSDDNS_DATABASE_ENDPOINT", "ws://127.0.0.1:8000")],

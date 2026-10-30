@@ -26,3 +26,6 @@ node_modules/
 *.html
 docs/generated
 
+
+# Local environment with secrets for the end-to-end checks
+.envrc.local

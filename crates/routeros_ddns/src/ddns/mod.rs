@@ -542,9 +542,16 @@ impl CycleReport {
         .expect("writing to String cannot fail");
       }
       if let Some(desired) = &record.desired {
+        // A blocked record keeps its merged values for the explanation, but nothing
+        // of them is written, for example after a rejected overlap.
+        let label = if record.action == RecordAction::Blocked {
+          "Desired (not applied while blocked)"
+        } else {
+          "Desired"
+        };
         writeln!(
           output,
-          "  Desired: interface={:?}, address={:?}, ttl={:?}, NoDelete={}{}",
+          "  {label}: interface={:?}, address={:?}, ttl={:?}, NoDelete={}{}",
           desired.interface,
           desired.address,
           desired.ttl,
@@ -618,7 +625,7 @@ fn action_text(record: &RecordReport) -> String {
 }
 
 /// One line for a proposed write, for example
-/// `update zone/1: address 192.0.2.1 -> 192.0.2.10, comment removed` or
+/// `update zone/1: address "192.0.2.1" -> "192.0.2.10", comment removed` or
 /// `create: address 192.0.2.10, ttl: 1 (provider default)`.
 fn change_text(record: &RecordReport, change: &Change) -> String {
   match change {
@@ -871,6 +878,13 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         warnings.push(message);
       }
       Ok(WriteCheck::Checked(failures)) => {
+        if failures.is_empty() {
+          // The only sign of a passed check: the probe leaves nothing behind.
+          log::info!(
+            "Write check passed: provider {provider} can write the zones of {} names",
+            names.len()
+          );
+        }
         for (key, error) in failures {
           let message = format!("Cannot write {} at provider {provider}: {error}", key.name);
           if !user_fixable(&error) {
@@ -2102,10 +2116,10 @@ fn merge_declarations(
       }
     }
     let first = declarations[0];
-    if declarations
+    let competing = declarations
       .iter()
-      .any(|declaration| declaration.interface != first.interface)
-    {
+      .any(|declaration| declaration.interface != first.interface);
+    if competing {
       problem(
         key,
         format!(
@@ -2123,7 +2137,8 @@ fn merge_declarations(
             key.name, key.ip_version
           ),
         );
-      } else {
+      } else if !competing {
+        // Competing interfaces are always an error, so nothing is merged then.
         warnings.push(format!("Overlapping declarations for {} IPv{}: {inputs}; merging explicitly supplied fields by Annotation > CLI > Env", key.name, key.ip_version));
       }
     }
@@ -2369,6 +2384,6 @@ pub enum DDNSControllerError {
   /// The whole cycle or construction is refused: a router reader that breaks
   /// its contract, an invalid address read, or periodic reads over the request
   /// budget. Errors confined to records are in [`CycleReport::errors`] instead.
-  #[error("Invalid declarations: {0}")]
+  #[error("Cycle refused: {0}")]
   Validation(String),
 }

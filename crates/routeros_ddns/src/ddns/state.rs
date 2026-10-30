@@ -96,7 +96,7 @@ use std::collections::BTreeMap;
 
 /// Declaration priority: Annotation > CLI > Env.
 ///
-/// `#[non_exhaustive]` so that a configuration-file source (RD-50) can be added
+/// `#[non_exhaustive]` so that a configuration-file source can be added
 /// without breaking code outside this crate that matches on the variants.
 ///
 /// Ordering expresses declaration priority, not chronological order or a

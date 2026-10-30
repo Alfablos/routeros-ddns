@@ -29,6 +29,22 @@ async fn default_client_rejects_untrusted_certificate_before_authentication() {
   assert!(server.requests().is_empty());
 }
 
+/// A failed request names its cause, not only reqwest's "error sending request",
+/// and never the password.
+#[tokio::test]
+async fn a_failed_request_names_its_cause_without_the_password() {
+  let server = TestServer::https(Certificate::SelfSigned, |_| (200, json!([])));
+  let client = ROSClient::new(
+    ROSAuth::new(server.base(), "reader".into(), "test-only-password".into()),
+    TransportPolicy::default(),
+  )
+  .unwrap();
+  let text = client.get_addresses().await.unwrap_err().to_string();
+  assert!(text.contains("error sending request"), "{text}");
+  assert!(text.contains("certificate"), "{text}");
+  assert!(!text.contains("test-only-password"), "{text}");
+}
+
 fn auth(server: &TestServer) -> ROSAuth {
   ROSAuth::new(server.base(), "reader".into(), "test-only-password".into())
 }
