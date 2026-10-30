@@ -1227,14 +1227,27 @@ e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
   echo "Also remove the @ddns(...) annotation from the comment of {{ env('E2E_INTERFACE') }}."
 
 # Each build takes several minutes, because of link-time optimisation.
-# Build the static release binaries for the RouterOS container architectures into result-static-*/.
+# The copies in dist/ are the build context of the Dockerfile.
+# Build the static release binaries into result-static-*/ and copy them to dist/linux/<platform>/.
 [group('release')]
 static:
   #!/usr/bin/env bash
   set -euo pipefail
+  declare -A platform=([x86_64]=amd64 [aarch64]=arm64 [armv7]=armv7)
   for arch in x86_64 aarch64 armv7; do
     nix build "path:{{ justfile_directory() }}#static-$arch" --out-link "result-static-$arch"
+    install -D -m 0755 "result-static-$arch/bin/rosddns" "dist/linux/${platform[$arch]}/rosddns"
     echo "result-static-$arch/bin/rosddns: $(stat -L -c %s "result-static-$arch/bin/rosddns") bytes"
+  done
+
+# Build the FROM scratch images with Nix into result-image-*, one docker-save tar per architecture.
+[group('release')]
+images:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  for arch in x86_64 aarch64 armv7; do
+    nix build "path:{{ justfile_directory() }}#image-$arch" --out-link "result-image-$arch"
+    echo "result-image-$arch: $(stat -L -c %s "result-image-$arch") bytes"
   done
 
 # Regenerate every generated diagram with the Mermaid CLI of the dev shell.

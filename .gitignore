@@ -30,6 +30,7 @@ docs/generated
 # Local environment with secrets for the end-to-end checks
 .envrc.local
 
-# Nix build links (nix build, just static)
+# Nix build links and the Dockerfile build context (nix build, just static, just images)
+/dist
 /result
 /result-*

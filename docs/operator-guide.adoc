@@ -31,6 +31,156 @@ Error: Database error: WebSocket error: IO error: Connection refused (os error 1
 
 The binary is `rosddns`. Resolve Cargo's build directory with `cargo metadata --format-version 1 --no-deps | jq -r '.target_directory'`; the binary is then under `debug/rosddns` or `release/rosddns`. Examples use documentation-only names, addresses and credential placeholders. Replace placeholders locally; do not paste actual secrets into shared tickets, shell transcripts or reports.
 
+[#containers]
+== Container images and RouterOS containers
+
+The image is `FROM scratch`: it holds only the static binary, `/bin/rosddns`, which is also the entrypoint. It has no shell and no certificate bundle; the binary verifies Cloudflare with its built-in roots (<<trusted-roots>>). The process runs as user and group 65534, not as root. It polls by default (`ROSDDNS_LOOP` is `true`), so the container needs no command arguments.
+
+=== Building the image
+
+Build the images with Nix, from the repository root:
+
+[source,shell]
+----
+just images     # or: nix build .#image-armv7 (also image-x86_64, image-aarch64)
+----
+
+Each result, `result-image-<arch>`, is an uncompressed `docker save` tar for one architecture, the format RouterOS imports. Load it elsewhere with `docker load -i result-image-<arch>`. The build is reproducible: the same revision gives the same file.
+
+Without Nix, the `Dockerfile` in the repository root builds the same image from a static binary that already exists. Put the binaries at `dist/linux/<platform>/rosddns` (`just static` does it), then run, for example:
+
+[source,shell]
+----
+docker buildx build --platform linux/arm/v7 --tag rosddns:armv7 --load .
+docker save rosddns:armv7 --output rosddns-armv7.tar
+----
+
+Choose the image from the architecture that `/system/resource/print` shows on the router (`architecture-name`):
+
+[cols="1,1,2",options="header"]
+|===
+|RouterOS architecture |Image |Dockerfile platform
+|`arm64` |`image-aarch64` |`linux/arm64`
+|`arm` |`image-armv7` |`linux/arm/v7`
+|`x86` (also CHR) |`image-x86_64` |`linux/amd64`
+|===
+
+There is no image for RouterOS devices with the EN7562CT CPU, such as the hEX refresh: their `arm` architecture is ARMv5, and the binary needs a newer CPU (<<limitations>>). Devices with other architectures, such as MIPS, have no container support.
+
+The image is about 54 MB for ARM and 66 MB for x86_64. Most routerboards need an external disk (USB or NVMe) for the image file and the container root directory. The examples below use `disk1`.
+
+=== Installing on RouterOS 7
+
+The commands use the syntax of RouterOS 7.20 and later. Older versions name some properties differently, for example `envlist` and `mounts` instead of `envlists` and `mountlists`; check with `/container/add ?`. Replace the example addresses and names.
+
+. *Enable container mode.* Run the command below, then confirm it within five minutes by pressing the reset or mode button, or with a cold reboot (unplug the power). An ordinary reboot cancels it.
++
+[source]
+----
+/system/device-mode/update container=yes
+----
+
+. *Give the container its own veth.* The veth has a /30 network of its own, 172.17.0.4/30 in the example: the router is 172.17.0.5 and the container is 172.17.0.6. The router address goes on the veth itself, without a bridge, so the firewall can tell the container apart by its interface, and the next /30 networks stay free for other containers. The container uses the router's DNS servers (`/ip/dns`), which must be set.
++
+[source]
+----
+/interface/veth/add name=veth-rosddns address=172.17.0.6/30 gateway=172.17.0.5
+/ip/address/add address=172.17.0.5/30 interface=veth-rosddns
+/ip/firewall/nat/add chain=srcnat action=masquerade src-address=172.17.0.4/30
+----
+
+. *Accept the container's HTTPS requests to the router.* With the default firewall, the `input` chain drops traffic that does not come from the `LAN` interface list. Accept TCP 443 from the container on its veth only, and drop the container's address on any other interface, so that nothing else can use it. `place-before=0` puts both rules before the default drop rule.
++
+[source]
+----
+/ip/firewall/filter/add chain=input action=drop src-address=172.17.0.6 in-interface=!veth-rosddns place-before=0 comment="rosddns: container address only on its veth"
+/ip/firewall/filter/add chain=input action=accept protocol=tcp dst-port=443 src-address=172.17.0.6 in-interface=veth-rosddns place-before=0 comment="rosddns: REST API"
+----
++
+The REST API uses the `www-ssl` service with a certificate (<<private-ca>>). The service must also accept the container's address. An empty `available-from` accepts every address; otherwise add `172.17.0.6/32` to the addresses already listed, or RouterOS closes the connection during the handshake (`tls handshake eof`). For example, with a LAN of 192.168.88.0/24:
++
+[source]
+----
+/ip/service/print where name~"www"
+/ip/service/set www-ssl available-from=192.168.88.0/24,172.17.0.6/32
+----
++
+The `www` service (plain HTTP) needs the same change, and an `input` rule for TCP 80, only if you choose plain HTTP to the router (`allow_http`, <<routeros-transport-matrix>>).
+
+. *Give the router a certificate for the container's endpoint.* The container reads the router at `https://172.17.0.5`, the router's address on the veth. Every router address works through the veth, so an address or a name that the `www-ssl` certificate already holds also works. Check the names of the current certificate with `/certificate/print detail` (`subject-alt-name`). Then choose one of these:
++
+--
+* *Verify the certificate (recommended).* Create a server certificate that holds the endpoint address, sign it with the router's CA, and give it to `www-ssl`. Replace `<router address>` with the address you use on the LAN and `<CA name>` with the name of the CA in `/certificate`:
++
+[source]
+----
+/certificate/add name=api-tls common-name=<router address> subject-alt-name=IP:<router address>,IP:172.17.0.5 key-size=prime256v1 days-valid=825 key-usage=digital-signature,key-encipherment,tls-server
+/certificate/sign api-tls ca=<CA name>
+/ip/service/set www-ssl certificate=api-tls
+----
++
+The container then needs the CA certificate, not its private key. Export it as PEM to a folder on the disk that the container mounts; without `export-passphrase`, RouterOS exports only the certificate. The result is `disk1/rosddns/router-ca.crt`:
++
+[source]
+----
+/certificate/export-certificate <CA name> type=pem file-name=disk1/rosddns/router-ca
+----
+* *Skip the verification.* Set `ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY=true` in the next steps and skip the CA file. The connection stays encrypted, but the application accepts any certificate, so anything that can intercept the veth traffic can read the RouterOS password. The application warns once at startup (<<routeros-transport-matrix>>).
+--
+
+. *Create a read-only RouterOS user for the application.* The application only reads interfaces and addresses. The group has no `sensitive` policy, so the user cannot read secrets from the router configuration. `address` accepts logins from the container's address only, which the firewall rules above allow only on its veth.
++
+[source]
+----
+/user/group/add name=rosddns policy=read,rest-api
+/user/add name=rosddns group=rosddns address=172.17.0.6/32 password="<a long random password>"
+----
+
+. *Configure the application with container environment variables.* Each variable is one entry of the `rosddns` list (<<environment-reference>>). Declare the records with `@ddns(...)` annotations in the interface comments (<<routeros-annotations>>), or with `ROSDDNS_INTERFACE_MAPPING`.
++
+[source]
+----
+/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_ENDPOINT value=https://172.17.0.5
+/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_USER value=rosddns
+/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_PASSWORD value="<the password of the rosddns user>"
+/container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER value=cloudflare
+/container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER_CREDENTIALS value="token:example.com:<API token>"
+/container/envs/add list=rosddns key=ROSDDNS_INTERFACE_MAPPING value="pppoe-out1:home.example.com"
+----
++
+With a verified certificate, mount the folder that holds the CA certificate and name the file:
++
+[source]
+----
+/container/mounts/add list=rosddns src=disk1/rosddns dst=/config
+/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_CA_CERT value=/config/router-ca.crt
+----
++
+Without verification, add `ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY` instead:
++
+[source]
+----
+/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY value=true
+----
++
+IMPORTANT: Every router user that can read `/container/envs` sees the passwords and the provider credentials in it. To keep them out of the router configuration, put them in a configuration file in the mounted folder instead (<<configuration-file>>), and set only `ROSDDNS_CONFIG=/config/rosddns.toml`.
+
+. *Upload the image and create the container.* Copy the tar to the router, for example `scp result-image-armv7 admin@192.0.2.1:disk1/rosddns.tar` (use a LAN address of the router). Without a CA file, leave out `mountlists=rosddns`.
++
+[source]
+----
+/container/add file=disk1/rosddns.tar interface=veth-rosddns root-dir=disk1/rosddns-root envlists=rosddns mountlists=rosddns logging=yes start-on-boot=yes
+/container/start [find interface=veth-rosddns]
+----
++
+With `logging=yes`, the application's output appears in the RouterOS log (`/log/print`). A new container does not start by itself the first time; `start-on-boot` starts it after later reboots.
+
+To update, stop and remove the container, upload the new tar and add the container again with the same properties. The configuration stays on the disk.
+
+=== State across restarts
+
+Without an external database, the state lives in memory and starts empty at each start of the container (<<database-authentication>>). To keep it, for example the history of changes, run SurrealDB as a second container with a mount on the disk for its data, and point `ROSDDNS_DATABASE_ENDPOINT` (or `[database] endpoint`) at it. Check that a SurrealDB image exists for the router's architecture, and that its version is one the application accepts.
+
 [#preview]
 == Preview without changing stored state
 
@@ -179,6 +329,7 @@ Examples that are rejected:
 
 A key the selected provider does not declare is a configuration error that names the provider; an explicit false or empty value is still supplied and cannot bypass this rule. The check runs when the declaration meets the provider: at startup for CLI and environment mappings, and in each cycle for annotations. For current Cloudflare records, TTL, `proxied` and `comment` are supported; NoDelete remains separate application policy. See link:generated/routeros_ddns/ddns/state/struct.Declaration.html[`Declaration`], link:generated/routeros_ddns/ddns/state/struct.RecordKey.html[`RecordKey`], and xref:architecture.adoc#validation[validation boundaries].
 
+[#routeros-annotations]
 === RouterOS annotations
 
 An interface comment can contain ordinary prose and one or more `@ddns(...)` annotations. The enclosing interface supplies the interface name:
@@ -691,6 +842,7 @@ Warnings go to stderr once per process startup, including when the log level is 
 
 The provider has its own plain-HTTP control, `--allow-provider-http`; see <<provider-connections>>. The two controls are independent. `--allow-ros-http` never permits HTTP to the provider, and `--allow-provider-http` never permits HTTP to RouterOS. If both endpoints use `http://`, supply both options.
 
+[#private-ca]
 === Trusting a private CA
 
 Obtain the CA certificate through a trusted channel and save it as a PEM file. Supply the *public certificate*, not the CA's private key. For example:
@@ -921,6 +1073,7 @@ This phase implements real reads, declaration/desired/observed separation, curre
 * Database reset or repair, downgrades to an older schema version, alternate storage backends, or concurrent writers to one application database. Migrations to a newer schema version run only with consent (<<database-migrations>>).
 * IPv6, multiple addresses per interface, interface failover, or built-in DNS providers other than Cloudflare. You can write your own provider with the library: see xref:provider-guide.adoc[the provider guide].
 * Several instances on the same zones (<<zones-and-instances>>).
+* A build for ARMv5 CPUs, such as the EN7562CT of the hEX refresh: the embedded database needs 64-bit atomic operations, which these CPUs lack.
 * Automatic certificate provisioning or renewal, provider-specific transport permission flags, or any general production-readiness claim.
 
 These are explicit boundaries, not features implied by a stored field, a proposed action, or a ticket's existence. See xref:architecture.adoc#current-scope[current scope] and xref:architecture.adoc#decisions[decision rationale] for how the first-phase implementation fits the longer-term direction.

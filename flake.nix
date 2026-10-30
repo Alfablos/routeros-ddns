@@ -130,21 +130,51 @@
               };
             in
             staticCraneLib.buildPackage (args // { cargoArtifacts = staticCraneLib.buildDepsOnly args; });
+
+          # No armv5te build (RouterOS devices with the EN7562CT CPU, such as the
+          # hEX refresh): the embedded SurrealDB engine needs 64-bit atomics,
+          # which armv5te lacks. On stand-by while a replacement is examined.
+          static = {
+            x86_64 = staticPackage "x86_64-unknown-linux-musl" pkgs.pkgsCross.musl64;
+            aarch64 = staticPackage "aarch64-unknown-linux-musl" pkgs.pkgsCross.aarch64-multiplatform-musl;
+            armv7 = staticPackage "armv7-unknown-linux-musleabihf" (
+              import nixpkgs {
+                localSystem = pkgs.stdenv.hostPlatform.system;
+                crossSystem.config = "armv7l-unknown-linux-musleabihf";
+              }
+            );
+          };
+
+          # A FROM scratch image that holds only the static binary, as
+          # /bin/rosddns. The tar is uncompressed, like `docker save` output,
+          # which RouterOS imports. The fixed creation date keeps it reproducible.
+          # dockerTools sets no platform variant, so the armv7 image says
+          # linux/arm, not linux/arm/v7.
+          image =
+            binary: architecture:
+            pkgs.dockerTools.buildImage {
+              name = "rosddns";
+              tag = binary.version;
+              copyToRoot = binary;
+              inherit architecture;
+              compressor = "none";
+              config = {
+                Entrypoint = [ "/bin/rosddns" ];
+                # No root: the process only reads its configuration and
+                # opens outgoing connections.
+                User = "65534:65534";
+              };
+            };
         in
         {
           default = releasePackage;
           debug = debugPackage;
-          static-x86_64 = staticPackage "x86_64-unknown-linux-musl" pkgs.pkgsCross.musl64;
-          static-aarch64 = staticPackage "aarch64-unknown-linux-musl" pkgs.pkgsCross.aarch64-multiplatform-musl;
-          static-armv7 = staticPackage "armv7-unknown-linux-musleabihf" (
-            import nixpkgs {
-              localSystem = pkgs.stdenv.hostPlatform.system;
-              crossSystem.config = "armv7l-unknown-linux-musleabihf";
-            }
-          );
-          # No armv5te build (RouterOS devices with the EN7562CT CPU, such as the
-          # hEX refresh): the embedded SurrealDB engine needs 64-bit atomics,
-          # which armv5te lacks. On stand-by while a replacement is examined.
+          static-x86_64 = static.x86_64;
+          static-aarch64 = static.aarch64;
+          static-armv7 = static.armv7;
+          image-x86_64 = image static.x86_64 "amd64";
+          image-aarch64 = image static.aarch64 "arm64";
+          image-armv7 = image static.armv7 "arm";
         }
       );
 

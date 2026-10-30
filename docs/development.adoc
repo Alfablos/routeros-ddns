@@ -860,7 +860,7 @@ These cases show the RouterOS rows of the operator guide's transport matrix, and
 [#static-binaries]
 == Static release binaries
 
-`just static` builds a static `rosddns` for each RouterOS container architecture with the flake, and links each result as `result-static-<arch>`. Without `just`, run `nix build .#static-<arch>`.
+`just static` builds a static `rosddns` for each RouterOS container architecture with the flake, and links each result as `result-static-<arch>`. Without `just`, run `nix build .#static-<arch>`. The recipe also copies each binary to `dist/linux/<platform>/rosddns`, the build context of the `Dockerfile`. `just images` builds the container images; the operator guide describes both ways to build them (xref:operator-guide.adoc#containers[Container images and RouterOS containers]).
 
 [cols="1,2,2",options="header"]
 |===
