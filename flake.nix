@@ -82,22 +82,69 @@
               version
               ;
             cargoExtraArgs = "--locked --package rosddns";
-            # The build sandbox has no system trust store; reqwest's rustls client
-            # fails to build without one, so the check phase gets the nixpkgs bundle.
-            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+            # No SSL_CERT_FILE: the clients use the roots built into the binary and
+            # never the system store, so the sandbox needs no certificate bundle.
           };
           releaseCargoArtifacts = craneLib.buildDepsOnly releaseBuildArgs;
-          releasePackage = craneLib.buildPackage (releaseBuildArgs // { inherit releaseCargoArtifacts; });
+          releasePackage = craneLib.buildPackage (
+            releaseBuildArgs // { cargoArtifacts = releaseCargoArtifacts; }
+          );
 
           debugBuildArgs = releaseBuildArgs // {
             CARGO_PROFILE = "dev";
           };
           debugCargoArtifacts = craneLib.buildDepsOnly debugBuildArgs;
-          debugPackage = craneLib.buildPackage (debugBuildArgs // { inherit debugCargoArtifacts; });
+          debugPackage = craneLib.buildPackage (
+            debugBuildArgs // { cargoArtifacts = debugCargoArtifacts; }
+          );
+
+          # Static binaries for RouterOS containers and other hosts without a C
+          # library: one musl target per container architecture. `cross` is the
+          # nixpkgs set whose C compiler builds the C parts (aws-lc-sys) and links.
+          staticPackage =
+            target: cross:
+            let
+              toolchain = pkgs.rust-bin.stable."${rustVersion}".minimal.override {
+                targets = [ target ];
+              };
+              staticCraneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
+              cc = "${cross.stdenv.cc}/bin/${cross.stdenv.cc.targetPrefix}cc";
+              ar = "${cross.stdenv.cc}/bin/${cross.stdenv.cc.targetPrefix}ar";
+              envTarget = pkgs.lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] target);
+              args = releaseBuildArgs // {
+                pname = "rosddns-${target}";
+                CARGO_BUILD_TARGET = target;
+                "CARGO_TARGET_${envTarget}_LINKER" = cc;
+                "CARGO_TARGET_${envTarget}_RUSTFLAGS" = "-C target-feature=+crt-static";
+                "CC_${builtins.replaceStrings [ "-" ] [ "_" ] target}" = cc;
+                "AR_${builtins.replaceStrings [ "-" ] [ "_" ] target}" = ar;
+                nativeBuildInputs = [ pkgs.cmake ];
+                # Small binaries for routerboards with little storage: no symbols,
+                # whole-program optimisation, one code unit.
+                CARGO_PROFILE_RELEASE_STRIP = "symbols";
+                CARGO_PROFILE_RELEASE_LTO = "fat";
+                CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
+                # The tests cannot run on the build machine for every target;
+                # `nix build .#default` runs them for the native build.
+                doCheck = false;
+              };
+            in
+            staticCraneLib.buildPackage (args // { cargoArtifacts = staticCraneLib.buildDepsOnly args; });
         in
         {
           default = releasePackage;
           debug = debugPackage;
+          static-x86_64 = staticPackage "x86_64-unknown-linux-musl" pkgs.pkgsCross.musl64;
+          static-aarch64 = staticPackage "aarch64-unknown-linux-musl" pkgs.pkgsCross.aarch64-multiplatform-musl;
+          static-armv7 = staticPackage "armv7-unknown-linux-musleabihf" (
+            import nixpkgs {
+              localSystem = pkgs.stdenv.hostPlatform.system;
+              crossSystem.config = "armv7l-unknown-linux-musleabihf";
+            }
+          );
+          # No armv5te build (RouterOS devices with the EN7562CT CPU, such as the
+          # hEX refresh): the embedded SurrealDB engine needs 64-bit atomics,
+          # which armv5te lacks. On stand-by while a replacement is examined.
         }
       );
 

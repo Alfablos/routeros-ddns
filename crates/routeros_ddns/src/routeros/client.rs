@@ -213,15 +213,21 @@ impl RouterReader for ROSClient {
 /// HTTPS-only stays enforced (also on redirects) unless the policy is
 /// [`TransportPolicy::Http`]. TLS uses [`TransportPolicy::rustls_config`], the one
 /// configuration every connection shares, so the trusted roots never come from
-/// the operating system. Kept private on purpose: a public `reqwest` helper would
-/// tie the library's API to `reqwest` versions; providers keep their own copy.
+/// the operating system. [`TransportPolicy::Http`] gets the built-in roots:
+/// without a configuration, `reqwest` builds one from the operating system's
+/// store and fails when `SSL_CERT_FILE` names an unreadable file. Kept private on
+/// purpose: a public `reqwest` helper would tie the library's API to `reqwest`
+/// versions; providers keep their own copy.
 fn apply_transport(
   builder: reqwest::ClientBuilder,
   transport: &TransportPolicy,
 ) -> Result<reqwest::ClientBuilder, TransportError> {
   let builder = builder.https_only(!matches!(transport, TransportPolicy::Http));
-  Ok(match transport.rustls_config()? {
-    Some(tls) => builder.tls_backend_preconfigured(tls),
-    None => builder,
-  })
+  let tls = match transport.rustls_config()? {
+    Some(tls) => tls,
+    None => TransportPolicy::default()
+      .rustls_config()?
+      .expect("the default policy verifies TLS"),
+  };
+  Ok(builder.tls_backend_preconfigured(tls))
 }

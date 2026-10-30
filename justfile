@@ -1226,6 +1226,17 @@ e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
   echo
   echo "Also remove the @ddns(...) annotation from the comment of {{ env('E2E_INTERFACE') }}."
 
+# Each build takes several minutes, because of link-time optimisation.
+# Build the static release binaries for the RouterOS container architectures into result-static-*/.
+[group('release')]
+static:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  for arch in x86_64 aarch64 armv7; do
+    nix build "path:{{ justfile_directory() }}#static-$arch" --out-link "result-static-$arch"
+    echo "result-static-$arch/bin/rosddns: $(stat -L -c %s "result-static-$arch/bin/rosddns") bytes"
+  done
+
 # Regenerate every generated diagram with the Mermaid CLI of the dev shell.
 [group('docs')]
 diagrams:

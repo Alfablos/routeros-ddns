@@ -857,6 +857,29 @@ These cases show the RouterOS rows of the operator guide's transport matrix, and
 
 // e2e-guide-check: end
 
+[#static-binaries]
+== Static release binaries
+
+`just static` builds a static `rosddns` for each RouterOS container architecture with the flake, and links each result as `result-static-<arch>`. Without `just`, run `nix build .#static-<arch>`.
+
+[cols="1,2,2",options="header"]
+|===
+|Flake package |Rust target |Container platform
+|`static-x86_64` |`x86_64-unknown-linux-musl` |`linux/amd64`
+|`static-aarch64` |`aarch64-unknown-linux-musl` |`linux/arm64`
+|`static-armv7` |`armv7-unknown-linux-musleabihf` |`linux/arm/v7`
+|===
+
+Use these packages for container images and for copies to other hosts, not the output of `cargo build`. A dynamically linked binary records the path of its dynamic loader and needs the C library it was linked against. A binary built in the Nix development shell names a loader in `/nix/store`, so it starts only on a host with that store path. A binary built on another distribution names the system loader, but needs a glibc at least as new as the build host's. In an image with an older glibc, with musl (for example Alpine) or with no C library, it does not start. Check a binary with `file`: it reports the loader after "interpreter".
+
+The binaries link musl statically and have no runtime dependency, so they run from an empty `FROM scratch` image. They hold the Mozilla roots for HTTPS (operator guide, "Trusted roots"), so they need no certificate bundle either. The C compiler of each target comes from nixpkgs cross-compilation; it also builds `aws-lc-sys`, the C part of the TLS cryptography. Check a binary with `file`: it reports "statically linked" (x86_64: "static-pie linked").
+
+Each package strips all symbols and uses fat link-time optimisation with one codegen unit, so that the binary fits routerboards with little storage. On 2026-10-30 the x86_64 binary was 65.6 MB (133 MB with symbols), 26.8 MB compressed with gzip. Most of it is the embedded SurrealDB engine. A build takes about 15 minutes per target.
+
+The package tests do not run for these targets; `nix build .#default` runs them for the native build. To try an ARM binary on an x86_64 machine, run it under qemu, for example `nix shell nixpkgs#qemu-user --command qemu-arm result-static-armv7/bin/rosddns --help`.
+
+There is no build for `armv5te` (RouterOS devices with the EN7562CT CPU, such as the hEX refresh). The embedded SurrealDB engine uses 64-bit atomics, which armv5te does not have. Whether another embedded database, or an external-database-only build, can serve that target is under examination.
+
 [#documentation]
 == Build guides and Rustdoc together
 

@@ -243,10 +243,13 @@ fn apply_transport(
   transport: &TransportPolicy,
 ) -> std::result::Result<reqwest::ClientBuilder, TransportError> {
   let builder = builder.https_only(!matches!(transport, TransportPolicy::Http));
-  Ok(match transport.rustls_config()? {
-    Some(tls) => builder.tls_backend_preconfigured(tls),
-    None => builder,
-  })
+  let tls = match transport.rustls_config()? {
+    Some(tls) => tls,
+    None => TransportPolicy::default()
+      .rustls_config()?
+      .expect("the default policy verifies TLS"),
+  };
+  Ok(builder.tls_backend_preconfigured(tls))
 }
 
 /// The longest record comment Cloudflare accepts on every plan: the Free-plan

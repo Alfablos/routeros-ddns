@@ -43,15 +43,9 @@ fn fixture(request: Request) -> (u16, Value) {
 }
 
 /// Build a hermetic invocation: the inherited environment cannot add options.
-///
-/// `SSL_CERT_FILE` is kept because it selects the trust store, not an option:
-/// in the Nix build sandbox the HTTP client cannot be built without it.
 fn rosddns(router: &TestServer, provider: &str, args: &[&str], env: &[(&str, &str)]) -> Child {
   let mut command = Command::new(env!("CARGO_BIN_EXE_rosddns"));
   command.env_clear();
-  if let Some(trust_store) = std::env::var_os("SSL_CERT_FILE") {
-    command.env("SSL_CERT_FILE", trust_store);
-  }
   // Secrets are accepted only from the environment.
   command
     .env("ROSDDNS_ROUTEROS_PASSWORD", ROUTER_SECRET)
@@ -217,6 +211,28 @@ fn cli_provider_http_permission_warns_once_while_polling_continues() {
 #[test]
 fn environment_provider_http_permission_warns_once_while_polling_continues() {
   assert_permitted_http_warns_once(&[], &[("ROSDDNS_ALLOW_PROVIDER_HTTP", "true")]);
+}
+
+/// Plain HTTP uses no root bundle: an unreadable `SSL_CERT_FILE` stops neither
+/// startup nor the HTTP clients. The Nix build sandbox sets one, for example.
+#[test]
+fn plain_http_ignores_an_unreadable_root_bundle() {
+  let server = TestServer::http(fixture);
+  let child = rosddns(
+    &server,
+    &server.base(),
+    &["--allow-provider-http"],
+    &[("SSL_CERT_FILE", "/does-not-exist/bundle.pem")],
+  );
+  let output = run_cycles(&server, child, 1);
+  assert!(
+    server
+      .requests()
+      .iter()
+      .any(|request| request.path == "/client/v4/zones"),
+    "the provider was not read"
+  );
+  assert_no_secrets(&output);
 }
 
 #[tokio::test]

@@ -29,3 +29,7 @@ docs/generated
 
 # Local environment with secrets for the end-to-end checks
 .envrc.local
+
+# Nix build links (nix build, just static)
+/result
+/result-*
