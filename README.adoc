@@ -2,21 +2,149 @@
 = RouterOS DDNS
 :doc-guides: docs
 
-A DDNS reconciler for RouterOS-managed interfaces and Cloudflare DNS records. It reads record declarations from RouterOS interface annotations, the command line, and the environment; observes real RouterOS interface addresses and Cloudflare records; and continuously creates and updates the records so that they match. `preview` shows the same changes without applying them.
-
-image::{doc-guides}/flow.svg[Reconciliation flow]
-
-[WARNING]
-This is an in-progress refactoring checkpoint, not a production-ready sync tool. It *writes DNS records*: it creates declared records, adopts the single existing record of a declared name, and updates the records it manages. It deletes a record only when you remove its RouterOS annotation during a run and its `NoDelete` is `false`. It records every write in a history kept for 30 days by default (`--history-retention`). It deliberately does **not** support IPv6. Run `preview` first to see what it would change. At every start it also creates and deletes one TXT record per zone, `_rosddns-write-check.<zone>`, to prove that it can write (`--skip-write-check` turns this off). Old databases are migrated only with the operator's consent.
-
-RouterOS verifies HTTPS certificates by default. Plain HTTP requires `--allow-ros-http`; HTTPS without certificate verification requires `--skip-ros-tls-verify`. For a private CA, use `--ros-ca-cert PATH` instead of disabling verification. See xref:{doc-guides}/operator-guide.adoc#routeros-transport-matrix[the transport compatibility matrix].
+A DDNS reconciler for RouterOS-managed interfaces and your favorite DNS Provider. It reads record declarations from RouterOS interface annotations (comments), the command line, and the environment, RouterOS interface addresses and provider records and continuously creates and updates the records so that they match in each loop cycle.
 
 == How it works
+The program reads a static source (CLI, env) or a dynamic one (RouterOS interface comments containing `@ddns(...)`) to create a desired state configuration and then discreetly reads the provider to assess the gap. Lastly, it applies the changes needed to fullfil the desired state.
 
-* Declarations come from RouterOS annotations (comments), `--mapping` flags, and environment variables, merged per field by priority (annotation > CLI > environment) with strict-mode and fallback rules.
-* Polling reads RouterOS interfaces/addresses and periodically refreshes Cloudflare observations, compares them with desired state, applies the creates and updates in one Cloudflare batch request per zone, and persists accepted snapshots. A failed write is not retried in the same cycle; the record is read again first.
-* Results are reported as `created`, `updated`, `create failed`, `update failed`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates and the exact write (`Change`) printed for creates and updates. In `preview`, creates and updates are reported as `create (proposed, unapplied)` and `update (proposed, unapplied)`.
+More specifically it:
+
+*  **creates** declared records, **adopts** the single existing record of a declared name, and **updates** the records it manages.
+* by default **never deletes a record*** once its declaration is deleted from annotations, CLI or env **unless** the `NoDelete=false` option is set for the record.
+* **only supports A records**. does **not** currently support **IPv6**. Planned.
+* keeps a 30-days (or n-days with `--history-retention=n`) **history** of changes
+* allows for a **preview** of the changes before the actual run
+* provides a `strict-mode`
+* performs a complete suite of pre-flight checks aimed at minimizing authentication/authorization issues
+* prevents accidental schema migrations for the external database configuration
+* allows extensive **transport tuning** for RouterOS, DB and the provider, with custom CAs and TLS verification.
+* allows **each provider to specify their own options**
+* allows you to control the request **rate limit for your DNS provider*** and tries to figure out if the current configuration can work within it
+
+=== Authorizing Zones
+
+Auth string are formatted as `$TYPE:$ZONE:$CREDENTIAL`.
+
+Example with 2 PPPoE interfaces (public dynamic IPs) and 3 records in 2 Cloudflare zones. Cloudflare accepts both `token` and `global` as auth type.
+
+Records:
+
+* `vpn.homesweethome.com`
+* `photos.homesweethome.com`
+* `about.myprofessionaldomain.com`
+
+xref:docs/operator-guide.adoc#cli-reference[Via CLI]: **Token mapping is not supported**. Credentials would be exposed in `/proc/<pid>/cmdline` and `ps`. `--provider cloudflare`
+
+xref:docs/operator-guide.adoc#environment-reference[Via env (shell)]:
+[source,bash]
+----
+ROSDDNS_DNS_PROVIDER=cloudflare
+ROSDDNS_DNS_PROVIDER_CREDENTIALS=token:homesweethome.com:mYfIrStClOuDfLaReToKeN,token:myprofessionaldomain.com:aNoThErClOuDfLaReToKeN
+----
+
+xref:docs/operator-guide.adoc#routeros-container-environment[Via env (RouterOS)], assuming the env list is called `rosddns`:
+[source,shell]
+----
+/container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER value=cloudflare
+/container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER_CREDENTIALS value="token:homesweethome.com:mYfIrStClOuDfLaReToKeN,token:myprofessionaldomain.com:aNoThErClOuDfLaReToKeN"
+----
+
+xref:docs/operator-guide.adoc#configuration-file[Via TOML file]:
+[source,toml]
+----
+[provider]
+name = "cloudflare"
+credentials_file = "/run/secrets/cloudflare_zones"
+credentials = "token:homesweethome.com:mYfIrStClOuDfLaReToKeN"
+----
+
+=== Declaring interface mapping
+
+At the moment the file source cannot accept interface mapping declaration.
+
+Interface mappings differ between RouterOS and other sources because in the former they're declared on the interface itself.
+
+Interfaces:
+
+* PPPoE1: has the IP you reserve to your home-related stuff.
+* PPPoE2: has the IP you use for hosted professional services.
+
+xref:docs/operator-guide.adoc#cli-reference[Via CLI]:
+[source,shell]
+----
+rosddns \   # ...
+  --interface-mapping "PPPoE1:vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com" \  # not proxied as per Cloudflare default
+  -m 'PPPoE2:about.myprofessionaldomain.com<proxied=true;comment=work only!>'
+----
+
+xref:docs/operator-guide.adoc#environment-reference[Via env (shell)]:
+[source,bash]
+----
+ROSDDNS_INTERFACE_MAPPING='PPPoE1:vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com,PPPoE2:about.myprofessionaldomain.com<proxied=true;comment=work only!>'
+----
+
+xref:docs/operator-guide.adoc#routeros-container-environment[Via env (RouterOS)], assuming again the env list is called `rosddns`:
+[source,shell]
+----
+/container/envs/add list=rosddns key=ROSDDNS_INTERFACE_MAPPING value="PPPoE1:vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com,PPPoE2:about.myprofessionaldomain.com<proxied=true;comment=work only!>"
+----
+
+xref:docs/operator-guide.adoc#routeros-annotations[Via RouterOS annotations]: Same as above, but enclose the string within `@ddns()`.
+[source,shell]
+----
+/interface set [find name=PPPoE1] comment="home IP interface, do not route rubbish here. @ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com)"
+/interface set [find name=PPPoE2] comment="It doesn't matter what the rest of the comment says, @ddns(about.myprofessionaldomain.com<proxied=true;comment=work only!>), which is repeatable, only instruct rosddns"
+----
+
+Note: `@ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com)` could have been written as `@ddns(vpn.homesweethome.com<comment=security scans not yet run>) @ddns(photos.homesweethome.com)`
+
+
+* Polling reads RouterOS interfaces/addresses and periodically refreshes Cloudflare observations, compares them with desired state, applies the creates, updates and allowed deletions in one Cloudflare batch request per zone, and persists accepted snapshots. A failed write is not retried in the same cycle; the record is read again first.
+* Results are reported as `created`, `updated`, `deleted`, `create failed`, `update failed`, `delete failed`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates and the exact write (`Change`) printed for every create, update and deletion. An existing record of a declared name is adopted and reported as such. In `preview`, creates and updates are reported as `create (proposed, unapplied)` and `update (proposed, unapplied)`.
 * State is kept in an isolated in-memory database by default, or in an external SurrealDB database (server 3.3 or later) that survives restarts. Fresh databases are initialized; compatible databases are reopened; older schema versions are migrated only with explicit consent (`--migrate-db=<version>`); incompatible ones are rejected without modification.
+
+== Provider support
+
+
+== Run modes
+
+* loop
+* one-off
+* preview
+* preview-loop
+* strict mode
+
+== Limitations
+
+[#building]
+== Building
+
+The flake in the repository root is the supported way to build: it pins the Rust toolchain and every tool the recipes use, so a build gives the same result on every machine. Install Nix with flakes enabled, then run the commands from the repository root.
+
+[cols="2,3",options="header"]
+|===
+|Command |Result
+|`nix build .#default` |The release binary, at `result/bin/rosddns`. The build also runs the test suite.
+|`+nix run . -- --help+` |Builds the release binary and runs it with the arguments after `--`.
+|`just static` |One static binary per container architecture (x86_64, aarch64, armv7), at `result-static-<arch>/bin/rosddns` and copied to `dist/linux/<platform>/rosddns`. Use these to copy the program to another host or into a container.
+|`just images` |The `FROM scratch` container images for RouterOS, at `result-image-<arch>`; see xref:{doc-guides}/operator-guide.adoc#containers[container images and RouterOS containers].
+|===
+
+A release binary from `nix build .#default` or `cargo build --release` is linked dynamically: it starts only on a host with the same C library, and a binary built inside the development shell starts only on a host with the same Nix store. For any other host, use the static binaries of `just static`. The xref:{doc-guides}/development.adoc#static-binaries[contributor guide] explains why.
+
+For development, enter the shell with `nix develop` (or let direnv load `.envrc`), then use Cargo and the `just` recipes:
+
+[source,shell]
+----
+cargo build                 # debug build of every package
+cargo run --package rosddns --bin rosddns -- --help
+just                        # list the recipes
+just test                   # every automated test, with cargo-nextest
+just check                  # every check a change must pass
+just docs                   # the guides and the API reference
+----
+
+Without Nix, install the toolchain that `rust-toolchain.toml` names (rustup reads the file) and a C compiler (`aws-lc-sys`, the TLS cryptography, contains C code), then run `cargo build --release --locked --package rosddns`. The binary is in Cargo's target directory, under `release/rosddns`. The static binaries and the images need the flake.
 
 == Quick start
 
@@ -39,6 +167,7 @@ Append `preview` to run one read-only comparison without changing DNS or the con
 Generate the documentation with `just docs` inside `nix develop` (or run `nix develop -c just docs`), then open `README.html`.
 
 Start with xref:{doc-guides}/index.adoc[the documentation index].
+The xref:{doc-guides}/quickstart.adoc[quickstart] installs the application as a container on a RouterOS 7 router, step by step.
 The xref:{doc-guides}/operator-guide.adoc[operator guide] explains configuration, source merging, database authentication, credential and provider changes, reports and recovery with examples.
 The xref:{doc-guides}/architecture.adoc[architecture guide] follows startup and a complete cycle, including decisions, failure boundaries and storage ownership.
 The xref:{doc-guides}/provider-guide.adoc[provider guide] explains how to write your own DNS provider: the rules of the provider contract, a worked example that compiles, and the conformance suite.
