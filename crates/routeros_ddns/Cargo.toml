@@ -3,6 +3,7 @@ name = "routeros_ddns"
 version = "0.1.0"
 edition = "2024"
 description = "Core library: reconciliation cycle, storage, RouterOS client and the DNS provider contract"
+publish = false
 
 [lib]
 name = "routeros_ddns"

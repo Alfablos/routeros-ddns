@@ -1,4 +1,6 @@
 /target
+# Raw coverage profiles that cargo tarpaulin --engine llvm leaves in the package directories
+*.profraw
 
 .idea
 .direnv

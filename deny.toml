@@ -1,0 +1,108 @@
+# cargo-deny configuration: run `just deny` (or `cargo deny check`).
+#
+# cargo-deny checks the resolved dependency graph in Cargo.lock for four things:
+# security advisories, licenses, banned or duplicate crates, and crate sources.
+
+[graph]
+# Check the dependencies of every feature too, such as the live Cloudflare tests
+# and the conformance suite, and not only the default build.
+all-features = true
+
+[advisories]
+# Every advisory fails the check unless it is listed here with the reason it
+# does not affect rosddns. Remove an entry when the dependency is upgraded.
+ignore = [
+  # rsa: the Marvin timing attack recovers an RSA private key from decryption
+  # timings. rsa reaches us only through jsonwebtoken inside SurrealDB, which
+  # verifies JWTs. rosddns never signs or decrypts with an RSA key, and the
+  # embedded database authenticates no tokens. No patched version exists.
+  { id = "RUSTSEC-2023-0071", reason = "SurrealDB-internal JWT support; rosddns holds no RSA private key" },
+  # crypto-bigint 0.5: timing variability in operations meant to be constant
+  # time. Same path as rsa (jsonwebtoken ECDSA keys inside SurrealDB). The fix is
+  # in 0.7, which SurrealDB 3.3 does not use yet.
+  { id = "RUSTSEC-2026-0387", reason = "SurrealDB-internal JWT support; rosddns signs nothing" },
+  # quick-xml 0.39: two denial-of-service bugs when parsing hostile XML.
+  # quick-xml reaches us only through object_store inside SurrealDB, which parses
+  # replies from cloud object stores (S3, Azure, GCS). rosddns configures no
+  # object store, so no XML is parsed. The fix is in 0.41.
+  { id = "RUSTSEC-2026-0194", reason = "object_store inside SurrealDB; rosddns configures no object store" },
+  { id = "RUSTSEC-2026-0195", reason = "object_store inside SurrealDB; rosddns configures no object store" },
+  # Unmaintained crates inside SurrealDB, with no known vulnerability.
+  { id = "RUSTSEC-2025-0141", reason = "bincode is unmaintained; used by the SurrealDB in-memory store" },
+  { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill is unmaintained; pulled in by a SurrealDB dependency" },
+]
+
+[licenses]
+# Licenses that allow us to build and distribute the rosddns binary and images.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-1-Clause",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+# The SurrealDB crates declare no license expression in their manifests, so
+# cargo-deny reads their LICENSE file. That file is the BUSL-1.1 text with
+# SurrealDB's own parameters, which cargo-deny matches with 0.87 confidence.
+confidence-threshold = 0.85
+# SurrealDB is under the Business Source License 1.1. Its Additional Use Grant
+# allows any use except a "Database Service", which gives third parties
+# database functionality, such as creating tables or running queries. rosddns
+# keeps its own state in the database and gives no one else database access, so
+# the exception allows BUSL-1.1 for the SurrealDB crates only. On 2030-01-01
+# SurrealDB 3.3 changes to Apache-2.0.
+exceptions = [
+  { allow = ["BUSL-1.1"], crate = "surrealdb" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-catalog" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-cnf" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-collections" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-common" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-core" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-datastore" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-engine-api" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-engine-local" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-expr" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-iam" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-idx" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-keyspace-macro" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-kvs" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-kvs-any" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-kvs-mem" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-observe" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-parse-common" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-protocol" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-rpc" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-runtime" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-sql" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-strand" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-syn" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-types" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-types-derive" },
+]
+
+[licenses.private]
+# Workspace crates with `publish = false` need no license field.
+ignore = true
+
+[bans]
+# Two versions of one crate cost build time and binary size but are not a
+# defect, so they are reported and do not fail the check.
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace crates refer to each other by path.
+allow-wildcard-paths = true
+
+[sources]
+# Every dependency comes from crates.io.
+unknown-registry = "deny"
+unknown-git = "deny"

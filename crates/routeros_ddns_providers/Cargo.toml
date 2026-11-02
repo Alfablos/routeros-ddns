@@ -3,6 +3,7 @@ name = "routeros_ddns_providers"
 version = "0.1.0"
 edition = "2024"
 description = "Built-in DNS providers for routeros_ddns, one Cargo feature per provider"
+publish = false
 
 [features]
 default = []

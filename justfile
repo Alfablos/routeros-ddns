@@ -73,6 +73,23 @@ check: check-env-names e2e-guide-check
   asciidoctor --failure-level WARN README.adoc docs/*.adoc
   nix build --no-link "path:{{ justfile_directory() }}#default"
 
+# Report the security advisories of the locked dependencies (RustSec database, fetched online).
+[group('dependencies')]
+audit:
+  cargo audit
+
+# Check advisories, licenses, banned crates and sources with the rules in deny.toml.
+[group('dependencies')]
+deny:
+  cargo deny check
+
+# Measure test coverage into target/coverage/ (HTML and JSON), with the Cloudflare client included.
+[group('dependencies')]
+coverage:
+  cargo tarpaulin --workspace --engine llvm --skip-clean --target-dir target/tarpaulin \
+    --features "routeros_ddns_providers/cloudflare routeros_ddns/conformance" \
+    --exclude-files 'target/*' --out Html --out Json --output-dir target/coverage
+
 # Fail when rosddns reads an environment variable without the ROSDDNS_ prefix.
 [group('dev')]
 check-env-names:
