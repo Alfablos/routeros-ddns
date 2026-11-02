@@ -857,6 +857,83 @@ These cases show the RouterOS rows of the operator guide's transport matrix, and
 
 // e2e-guide-check: end
 
+[#router-container-checks]
+=== Manual checks of the RouterOS container
+
+The end-to-end cases run `rosddns` on a workstation. These checks run the image on the router, as the operator guide installs it (xref:operator-guide.adoc#containers[Container images and RouterOS containers]), with an external SurrealDB database. They cover only what the end-to-end cases cannot show: the empty `FROM scratch` image, the container's network path to the router, the mounted folder, the RouterOS log, and restarts of the container, the database and the router. Run them before a release that changes the image, the transport or the storage.
+
+Setup: the container of the installation steps, with a verified router certificate, the read-only `rosddns` RouterOS user and one test mapping under `E2E_DOMAIN`. An external SurrealDB 3.3 or later that the container can reach, with a dedicated namespace and database. Read the output with `/log/print where topics~"container"`. Run `just e2e-cleanup` from the workstation when you finish.
+
+[cols="1,3,3,2",options="header"]
+|===
+|Case |Steps |Expected |Not covered by the end-to-end cases because
+
+|R1
+|Import the image for the router's architecture and start the container with the environment of the installation steps and the in-memory database.
+|`/container/print` shows the container running. The log shows the first full report, with the router read and the Cloudflare read successful, and no TLS error.
+|Only the image has no certificate bundle and no C library; a workstation run always has both.
+
+|R2
+|Set `cmd="dump-config"` on the container, start it, then remove `cmd`.
+|The log shows the JSON dump with the router password and the provider credentials as `[REDACTED]`. The container stops after the dump.
+|It proves that the RouterOS log receives stdout and that the container passes arguments to the entrypoint.
+
+|R3
+|Move the router password and the provider credentials to `/config/rosddns.toml`, with `password_file` and `credentials_file` relative to it. Create one secret file with a trailing newline. Keep only `ROSDDNS_CONFIG` in the environment list.
+|The run is the same as in R1. `/container/envs/print` shows no secret. The secret with the trailing newline works.
+|The case checks relative paths in the mounted folder and files written with RouterOS tools.
+
+|R4
+|Replace `ROSDDNS_ROUTEROS_CA_CERT` with a file that holds an unrelated CA, then with a path that does not exist.
+|Each start fails with an error in the log that names the certificate or the file. The container stops; no record is written.
+|M1 and M2 run from the workstation; this checks the mounted path and the router address on the veth.
+
+|R5
+|From a LAN host, log in to the router REST API as the `rosddns` user. Then, in a RouterOS terminal, check the counters of the two firewall rules of the installation steps.
+|The LAN login fails, because the user accepts only `172.17.0.6`. The `accept` rule counts the container's requests.
+|It checks the installation steps, not the application.
+
+|R6
+|Point the container at the external database with `wss://` and `ROSDDNS_DATABASE_CA_CERT` in the mounted folder. Run once with a root user, once with a namespace user and once with a database user (`ROSDDNS_DATABASE_NAMESPACE`, `ROSDDNS_DATABASE_NAME`).
+|Each start opens the database without a warning, and each run adopts or keeps the test record.
+|The fixture uses `ws://` on the workstation; only this case checks `wss://` and the scoped logins from the container.
+
+|R7
+|Use a `ws://` endpoint once.
+|The log shows `WARNING: The database uses plain ws://.` once at startup, also with `ROSDDNS_LOG_LEVEL=off`.
+|It checks that stderr reaches the RouterOS log.
+
+|R8
+|With the external database, stop and start the container. Then, in the database, run `SELECT * FROM history` and `SELECT * FROM managed`.
+|The second start does not adopt the record again: the report shows it unchanged. `managed` holds the record and `history` holds the writes of the first run.
+|L2 restarts a process on the workstation, not the container.
+
+|R9
+|Reboot the router with `start-on-boot=yes`. If SurrealDB runs on the same router, reboot with both containers.
+|Record the result. If the database is not reachable when `rosddns` starts, the start fails with a connection error and the container stays stopped; note whether RouterOS starts it again.
+|The start order after a reboot exists only on the router. The result decides whether the operator guide must describe a start delay or a restart setting.
+
+|R10
+|While the container runs, stop the database for one minute, then start it again.
+|Record the result. A storage failure is fatal (xref:operator-guide.adoc#polling-recovery[polling and recovery]): the log shows the error and the container stops. Start the container again and check that it reopens the database and its state.
+|No end-to-end case stops the database during a run.
+
+|R11
+|Remove `/ip/dns` servers for two minutes, then restore them.
+|The Cloudflare reads fail as temporary: the records are blocked with a name-resolution error, and the container keeps running. After the restore, the next read succeeds without a restart.
+|The container resolves names through the router; a workstation does not.
+
+|R12
+|Upgrade: stop and remove the container, import the image of the next build and add the container again with the same properties.
+|The new container reopens the external database with its state. A schema change needs `ROSDDNS_MIGRATE_DB` in the environment list, as in L3.
+|It checks the documented upgrade steps on the router.
+
+|R13
+|Let the container run for 24 hours with the external database. Read `/system/resource/print` at the start and at the end.
+|The free memory of the router is stable, the log has no repeated report while nothing changes, and no HTTP 429 is logged.
+|Only a long run on the router shows this. The measurements also serve the performance review.
+|===
+
 [#static-binaries]
 == Static release binaries
 

@@ -12,7 +12,7 @@ The xref:operator-guide.adoc[operator guide] explains what the application does 
 [#overview]
 == What a provider does
 
-The library decides what the DNS records should look like. The provider reads the records that exist at the DNS service and, in a later version, writes the changes.
+The library decides what the DNS records should look like. The provider reads the records that exist at the DNS service and writes the changes the library decides.
 
 * *Static dispatch.* The library is generic over `P: Provider`; there are no trait objects. The trait methods return `Send` futures, so you can write `async fn` in your `impl` block.
 * *Construction is yours.* The trait contains only what the library calls during a cycle. Your provider has its own constructor, which parses its own credentials and checks its endpoint. Read secrets from the environment, never from command-line arguments: every local user can read a process's command line.
@@ -170,7 +170,7 @@ HomeDns tells the two cases apart by the field that the server blames in a 400 a
 include::{example}[tag=classify]
 ----
 
-`NotFound` is a signal to the library, not an error for the user. A read never returns it, because a declared name without a record is simply absent from the result. After writes are enabled, a `delete` that returns `NotFound` counts as success, and an `update` that returns it makes the library read the name again.
+`NotFound` is a signal to the library, not an error for the user. A read never returns it, because a declared name without a record is simply absent from the result. A `delete` that returns `NotFound` counts as success, and an `update` that returns it makes the library read the name again.
 
 [#strict-mode]
 == What your categories cause in strict and non-strict mode

@@ -4,7 +4,7 @@
 //! redacted configuration, then sets up logging/storage/provider clients and checks
 //! the stored provider name before constructing the controller. Zone and record reads
 //! belong to polling, not client construction. The normal run applies creates and
-//! updates at the provider.
+//! updates at the provider, and deletions under the deletion rules.
 //!
 //! `preview` (`dry-run`/`diff`) uses the same controller with an isolated copy of
 //! stored state and provider metadata, and applies nothing: it only reads. It

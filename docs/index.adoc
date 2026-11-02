@@ -7,6 +7,7 @@ These guides and Rustdoc describe the same application at different depths. A sh
 == Reading paths
 
 * xref:../README.adoc[Project overview and quick start]
+* xref:quickstart.adoc[Quickstart] — install the application as a container on a RouterOS 7 router, step by step.
 * xref:operator-guide.adoc[Operator guide] — inputs, complete source-merging examples, validation, authentication, reports, polling and troubleshooting.
 * xref:architecture.adoc[Architecture and reconciliation decisions] — why the state is separated, startup and cycle order, failure handling, persistence and provider-read responsibilities.
 * xref:provider-guide.adoc[Provider guide] — write your own DNS provider: the contract, a worked example, error categories, settings, request limits, transport and the conformance suite.
@@ -66,6 +67,26 @@ Each row now has a process explanation and a more detailed implementation contra
 |xref:provider-guide.adoc[Provider guide] with the HomeDns worked example, and xref:operator-guide.adoc#privacy[what the application reads]
 |link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`], link:generated/routeros_ddns/provider/enum.ProviderError.html[`ProviderError`] and link:generated/routeros_ddns/conformance/index.html[`conformance`]
 
+|What does the normal run write, and when does it adopt an existing record?
+|xref:operator-guide.adoc#writes[What the normal run writes], xref:operator-guide.adoc#adoption[adoption] and xref:operator-guide.adoc#write-check[the write check at startup]
+|link:generated/routeros_ddns/provider/trait.Provider.html#method.apply[`Provider::apply`], link:generated/routeros_ddns/provider/enum.Change.html[`Change`] and link:generated/routeros_ddns/ddns/state/struct.ManagedRecord.html[`ManagedRecord`]
+
+|When is a record deleted, and what is kept in the history?
+|xref:operator-guide.adoc#deletion[Deletion], xref:operator-guide.adoc#history[history] and xref:operator-guide.adoc#external-changes[records changed outside the application]
+|link:generated/routeros_ddns/ddns/state/struct.PendingDeletion.html[`PendingDeletion`] and link:generated/routeros_ddns/ddns/state/struct.HistoryEntry.html[`HistoryEntry`]
+
+|How are provider requests limited?
+|xref:operator-guide.adoc#provider-request-limits[Provider request limits, HTTP 429 and retries]
+|link:generated/routeros_ddns/provider/trait.Provider.html#method.request_budget[`Provider::request_budget`], link:generated/routeros_ddns/ddns/fn.check_request_budget.html[`check_request_budget`] and link:generated/sliding_log_limiter/struct.RateLimiter.html[`RateLimiter`]
+
+|How is an older database migrated?
+|xref:operator-guide.adoc#database-migrations[Database schema migrations]
+|link:generated/routeros_ddns/db/enum.MigrationPolicy.html[`MigrationPolicy`] and link:generated/routeros_ddns/db/fn.open.html[`db::open`]
+
+|How do I run the application in a RouterOS container?
+|xref:operator-guide.adoc#containers[Container images and RouterOS containers] and xref:development.adoc#static-binaries[static release binaries]
+|link:generated/rosddns/fn.main.html[`main`]
+
 |What does a configuration dump prove?
 |xref:operator-guide.adoc#dump-config[Dump contents, redaction and validation limits]
 |link:generated/rosddns/fn.dump_config.html[`dump_config`] and link:generated/rosddns/fn.redact_config.html[`redact_config`]
@@ -93,8 +114,8 @@ New gaps should identify the specific unanswered question, its decision source, 
 
 === Decisions that remain future work
 
-Provider writes, deletion authorization/retries, history/housekeeping, multiple writers/providers, IPv6 are outside this phase; the Cloudflare client limits, retries and honours HTTP 429 itself. Their current limits are explained in xref:operator-guide.adoc#limitations[the operator guide] and xref:architecture.adoc#current-scope[the architecture scope].
+Multiple writers, several providers in one instance and IPv6 are outside this phase. Provider writes, deletion with its retries, the history of changes with its housekeeping, and the Cloudflare request limits with retries and HTTP 429 handling are implemented; the operator guide explains them (xref:operator-guide.adoc#writes[writes], xref:operator-guide.adoc#deletion[deletion], xref:operator-guide.adoc#history[history], xref:operator-guide.adoc#provider-request-limits[request limits]). Their current limits are explained in xref:operator-guide.adoc#limitations[the operator guide] and xref:architecture.adoc#current-scope[the architecture scope].
 RouterOS HTTPS verification and explicit HTTP/TLS exceptions are implemented as described in xref:operator-guide.adoc#routeros-transport-matrix[the exact compatibility matrix]. The provider and database connections follow the same policy; see xref:operator-guide.adoc#provider-connections[provider connections] and xref:operator-guide.adoc#database-transport[the database connection].
 The xref:development.adoc#testing-strategy[testing guide] explicitly lists what the current fixtures do not prove.
 
-Decision provenance and superseded historical descriptions are explained in xref:architecture.adoc#decisions[the decision map]. The first phase was read-only; the current version also creates and updates records at the provider.
+Decision provenance and superseded historical descriptions are explained in xref:architecture.adoc#decisions[the decision map]. The first phase was read-only; the current version also creates, updates and, under the deletion rules, deletes records at the provider.

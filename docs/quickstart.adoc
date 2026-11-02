@@ -1,0 +1,240 @@
+= Quickstart: rosddns in a RouterOS container
+:toc:
+
+These steps install `rosddns` as a container on a RouterOS 7 router, so that the router updates its own DNS records at Cloudflare. They follow the operator guide section xref:operator-guide.adoc#containers[Container images and RouterOS containers], which explains each choice. Read the operator guide too before you use the application for real records: it writes DNS records (xref:operator-guide.adoc#writes[what the normal run writes]).
+
+The steps use RouterOS terminal commands, except where a step says "on a PC". Replace the values in `<...>` and the example names.
+
+[#check]
+== 0. Check the router
+
+[source]
+----
+/system/resource/print
+----
+
+* `architecture-name` selects the image:
++
+[cols="1,1,1",options="header"]
+|===
+|`architecture-name` |Nix package |Docker platform
+|`arm64` |`image-aarch64` |`linux/arm64`
+|`arm` |`image-armv7` |`linux/arm/v7`
+|`x86` (also CHR) |`image-x86_64` |`linux/amd64`
+|===
++
+The EN7562CT CPU, for example in the hEX refresh, also shows `arm`, but it is an ARMv5 CPU and the image does not run on it. Other architectures have no container support.
+* `version` must be 7.20 or later for the commands below. Older versions name some properties differently; check with `/container/add ?`.
+* `free-hdd-space`: the image is about 54 MB for ARM and 66 MB for x86_64, and the extracted container needs about the same again. The examples use an external disk, `disk1/`. Without one, remove the `disk1/` prefix to use the internal storage.
+
+[#container-mode]
+== 1. Enable container mode
+
+Skip this step if `/system/device-mode/print` shows `container: yes`.
+
+[source]
+----
+/system/device-mode/update container=yes
+----
+
+Confirm within 5 minutes with the reset or mode button, or with a cold reboot (unplug the power). An ordinary reboot cancels the change.
+
+[#veth]
+== 2. Give the container a dedicated veth
+
+The veth has its own /30 network, 172.17.0.4/30: the router is 172.17.0.5 and the container is 172.17.0.6. The router address goes on the veth itself, without a bridge, so that the firewall can identify the container by its interface.
+
+[source]
+----
+/interface/veth/add name=veth-rosddns address=172.17.0.6/30 gateway=172.17.0.5
+/ip/address/add address=172.17.0.5/30 interface=veth-rosddns
+/ip/firewall/nat/add chain=srcnat action=masquerade src-address=172.17.0.4/30
+----
+
+The container uses the router's DNS servers (`/ip/dns`), which must be set.
+
+[#firewall]
+== 3. Accept the REST API from the veth only
+
+The first rule drops the container's address on every other interface, so that nothing else can use it. The second rule accepts HTTPS from the container on its veth. `place-before=0` puts both rules before the default rule that drops traffic not coming from the LAN.
+
+[source]
+----
+/ip/firewall/filter/add chain=input action=drop src-address=172.17.0.6 in-interface=!veth-rosddns place-before=0 comment="rosddns: container address only on its veth"
+/ip/firewall/filter/add chain=input action=accept protocol=tcp dst-port=443 src-address=172.17.0.6 in-interface=veth-rosddns place-before=0 comment="rosddns: REST API"
+----
+
+The `www-ssl` service must accept the container's address. An empty `available-from` accepts every address. Otherwise add `172.17.0.6/32` to the addresses already listed. Do not replace them, or you lock yourself out. For example, with a LAN of 192.168.88.0/24:
+
+[source]
+----
+/ip/service/print where name~"www"
+/ip/service/set www-ssl available-from=192.168.88.0/24,172.17.0.6/32
+----
+
+Leave the `www` service (plain HTTP) as it is. It needs the same change, and an `input` rule for TCP 80, only if the application reads the router over plain HTTP (xref:operator-guide.adoc#routeros-transport-matrix[RouterOS flag compatibility]).
+
+[#certificate]
+== 4. Choose how the container trusts the router certificate
+
+The container reads the router at `https://172.17.0.5`, the router's address on the veth. Every router address can be reached through the veth, so an address or a name that the `www-ssl` certificate already holds also works. Check the names of the current certificate with `/certificate/print detail` (`subject-alt-name`). Then choose 4a or 4b.
+
+[#verify]
+=== 4a. Verify the certificate (recommended)
+
+Create a server certificate that holds the endpoint address, sign it with the router's CA, and give it to `www-ssl`. Replace `<router address>` with the address you use on the LAN and `<CA name>` with the name of the CA in `/certificate`.
+
+[source]
+----
+/certificate/add name=api-tls common-name=<router address> subject-alt-name=IP:<router address>,IP:172.17.0.5 key-size=prime256v1 days-valid=825 key-usage=digital-signature,key-encipherment,tls-server
+/certificate/sign api-tls ca=<CA name>
+/ip/service/set www-ssl certificate=api-tls
+----
+
+The container needs the CA certificate, not its private key. Export it as PEM to the folder that the container mounts in step 6. Without `export-passphrase`, RouterOS exports only the certificate. The result is `disk1/rosddns/router-ca.crt`.
+
+[source]
+----
+/certificate/export-certificate <CA name> type=pem file-name=disk1/rosddns/router-ca
+----
+
+[#skip-verify]
+=== 4b. Skip the verification
+
+Set `ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY=true` in step 6 and skip the CA file. The connection stays encrypted, but the application accepts any certificate, so anything that can intercept the veth traffic can read the RouterOS password. The application prints a warning at startup.
+
+[#user]
+== 5. Create a read-only user that logs in from the veth only
+
+The group has no `sensitive` policy, so the user cannot read secrets from the router configuration. `address=172.17.0.6/32` accepts logins only from the container's address, and step 3 accepts that address only on the veth.
+
+[source]
+----
+/user/group/add name=rosddns policy=read,rest-api
+/user/add name=rosddns group=rosddns address=172.17.0.6/32 password="<a long random password>"
+----
+
+[#configuration]
+== 6. Configure the application
+
+Each container environment variable is one entry of the `rosddns` list. The xref:operator-guide.adoc#environment-reference[environment reference] lists every variable.
+
+[source]
+----
+/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_ENDPOINT value=https://172.17.0.5
+/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_USER value=rosddns
+/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_PASSWORD value="<the password of the rosddns user>"
+/container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER value=cloudflare
+/container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER_CREDENTIALS value="token:example.com:<API token>"
+----
+
+The token needs Zone Read and DNS Edit access for the zone (xref:operator-guide.adoc#cloudflare-authentication[Cloudflare authentication]).
+
+Declare the records in one of two ways. Both name the interface whose IPv4 address the record gets.
+
+* In the interface comment, with a `@ddns(...)` annotation. The application reads the comments in every cycle, so you change the records on the router, without touching the container. The comment can also hold ordinary text. In this example, `home.example.com` gets a TTL of 300 seconds and `vpn.example.com` keeps the defaults:
++
+[source]
+----
+/interface/set [find name=pppoe-out1] comment="Fibre uplink @ddns(home.example.com<ttl=300>,vpn.example.com)"
+----
+* In the container environment, with `ROSDDNS_INTERFACE_MAPPING`:
++
+[source]
+----
+/container/envs/add list=rosddns key=ROSDDNS_INTERFACE_MAPPING value="pppoe-out1:home.example.com"
+----
+
+The xref:operator-guide.adoc#declarations[declaration syntax] explains the settings, such as `proxied` and `comment`.
+
+With 4a, mount the folder that holds the CA certificate and name the file:
+
+[source]
+----
+/container/mounts/add list=rosddns src=disk1/rosddns dst=/config
+/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_CA_CERT value=/config/router-ca.crt
+----
+
+With 4b, add this instead:
+
+[source]
+----
+/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY value=true
+----
+
+IMPORTANT: Every router user that can read `/container/envs` sees the passwords and the provider credentials in it. To keep them out of the router configuration, put them in a configuration file in the mounted folder instead, and set only `ROSDDNS_CONFIG=/config/rosddns.toml` (xref:operator-guide.adoc#configuration-file[configuration file]).
+
+[#image]
+== 7. Build the image and create the container
+
+On a PC, build the image from the repository root, with Nix or with Docker. Both give the same binary. The examples are for `arm64`; for another architecture, use the package or the platform of step 0.
+
+[#image-nix]
+=== 7a. With Nix
+
+[source,shell]
+----
+nix build .#image-aarch64
+----
+
+The result, `result-image-aarch64`, is the tar to upload. `just images` builds the images of all three architectures.
+
+[#image-docker]
+=== 7b. With Docker
+
+The `Dockerfile` copies a static binary that already exists from `dist/linux/<platform>/rosddns` (`amd64`, `arm64` or `armv7`). `just static` builds the binaries with Nix and copies them there; without Nix, put a downloaded release binary there. Then build the image for the router's platform and save it as a tar:
+
+[source,shell]
+----
+docker buildx build --platform linux/arm64 --tag rosddns:arm64 --load .
+docker save rosddns:arm64 --output rosddns-arm64.tar
+----
+
+[#create]
+=== 7c. Upload the image and create the container
+
+On the PC, copy the tar of 7a or 7b to the router:
+
+[source,shell]
+----
+scp result-image-aarch64 admin@<router LAN address>:disk1/rosddns.tar
+----
+
+On the router, create the container. With 4b there is no mount, so leave out `mountlists=rosddns`.
+
+[source]
+----
+/container/add file=disk1/rosddns.tar interface=veth-rosddns root-dir=disk1/rosddns-root envlists=rosddns mountlists=rosddns logging=yes start-on-boot=yes
+/container/print
+----
+
+Wait until the status changes from `extracting` to `stopped`.
+
+[#start]
+== 8. Start the container
+
+[source]
+----
+/container/start [find interface=veth-rosddns]
+/log/print follow where topics~"container"
+----
+
+The log shows the write check (xref:operator-guide.adoc#write-check[write check at startup]), then the first report: each declared record is created, or adopted if it already exists, with the address of its interface. A new container does not start by itself the first time; `start-on-boot` starts it after later reboots.
+
+If the start fails, the log shows `Error:` and the reason. The usual causes are a certificate name that does not match the endpoint, an `available-from` that does not include `172.17.0.6`, and a token without access to the zone.
+
+[#next]
+== Next steps
+
+* *Keep the state across restarts.* Without an external database, the state lives in memory and starts empty at each start of the container. See xref:operator-guide.adoc#containers[state across restarts] and xref:operator-guide.adoc#database-authentication[database selection].
+* *Update the application.* Stop and remove the container, upload the new tar and add the container again with the same properties. The configuration stays in the environment list and on the disk.
+* *Remove the application.* Stop and remove the container, then remove its environment list:
++
+[source]
+----
+/container/stop [find interface=veth-rosddns]
+/container/remove [find interface=veth-rosddns]
+/container/envs/remove [find list=rosddns]
+----
++
+The DNS records stay at Cloudflare. Keep the veth, the firewall rules, the user and the certificate if you will run the container again.

@@ -5,7 +5,7 @@ This guide describes the current application: a polling reconciler for IPv4 A re
 
 See xref:index.adoc[the documentation index] for navigation and xref:development.adoc#documentation[the contributor guide] for the documentation build. Run `just docs` inside `nix develop`: guides are rendered under `docs/`, and generated Rustdoc lives under `docs/generated/`. The links below use that local layout, not a separately hosted service.
 
-CAUTION: The normal command *writes DNS records*: it creates every declared record that does not exist and updates every record it created when the record differs from the declaration. Run <<preview>> first to see those changes without applying them. Only Cloudflare, IPv4, and one usable address per interface are supported. Read <<transport-security>> before supplying credentials: RouterOS verifies HTTPS by default, and insecure connections require explicit permission.
+CAUTION: The normal command *writes DNS records*: it creates every declared record that does not exist and updates every record it created or adopted (<<adoption>>) when the record differs from the declaration. Run <<preview>> first to see those changes without applying them. Only Cloudflare, IPv4, and one usable address per interface are supported. Read <<transport-security>> before supplying credentials: RouterOS verifies HTTPS by default, and insecure connections require explicit permission.
 
 == Running
 
@@ -33,6 +33,8 @@ The binary is `rosddns`. Resolve Cargo's build directory with `cargo metadata --
 
 [#containers]
 == Container images and RouterOS containers
+
+TIP: The xref:quickstart.adoc[quickstart] gives the same installation as numbered steps, without the explanations.
 
 The image is `FROM scratch`: it holds only the static binary, `/bin/rosddns`, which is also the entrypoint. It has no shell and no certificate bundle; the binary verifies Cloudflare with its built-in roots (<<trusted-roots>>). The process runs as user and group 65534, not as root. It polls by default (`ROSDDNS_LOOP` is `true`), so the container needs no command arguments.
 
@@ -138,6 +140,7 @@ The container then needs the CA certificate, not its private key. Export it as P
 
 . *Configure the application with container environment variables.* Each variable is one entry of the `rosddns` list (<<environment-reference>>). Declare the records with `@ddns(...)` annotations in the interface comments (<<routeros-annotations>>), or with `ROSDDNS_INTERFACE_MAPPING`.
 +
+[#routeros-container-environment]
 [source]
 ----
 /container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_ENDPOINT value=https://172.17.0.5
@@ -435,7 +438,7 @@ export ROSDDNS_DNS_PROVIDER_CREDENTIALS='global:reader@example.com:REPLACE_WITH_
 export ROSDDNS_DNS_PROVIDER_CREDENTIALS='token:example.com:REPLACE_WITH_ZONE_TOKEN,token:example.net:REPLACE_WITH_OTHER_TOKEN'
 ----
 
-Tokens need Zone Read and DNS Read access for the corresponding actual Cloudflare zone. The zone name in the mapping is not an arbitrary subdomain label. Supply coverage for every declared domain, including names later encountered through annotations. Global key and token entries cannot be combined in one value, a global key may appear once, and each normalized zone may appear once. The value is replaced as a whole when it changes; entries from different sources are never merged. Zone normalization follows DNS-name normalization. Credential values must be nonempty, without leading/trailing whitespace or extra colon components; global email is also validated. Keep placeholders out of a real run: a syntactically valid placeholder is not a working credential.
+Tokens need Zone Read and DNS Edit access for the corresponding actual Cloudflare zone. DNS Read is enough only for `preview`: the normal command writes, and its write check refuses a token that can only read (<<write-check>>). The zone name in the mapping is not an arbitrary subdomain label. Supply coverage for every declared domain, including names later encountered through annotations. Global key and token entries cannot be combined in one value, a global key may appear once, and each normalized zone may appear once. The value is replaced as a whole when it changes; entries from different sources are never merged. Zone normalization follows DNS-name normalization. Credential values must be nonempty, without leading/trailing whitespace or extra colon components; global email is also validated. Keep placeholders out of a real run: a syntactically valid placeholder is not a working credential.
 
 For token authentication, each record uses the most specific configured enclosing zone (a DNS-label boundary match, not an arbitrary string suffix). A more-specific configured token is selected rather than trying all credentials until one works. If no token covers the name, the provider observation fails and that record is blocked; the other records are still read. A token that Cloudflare rejects blocks only the records of its own zone. Global-key discovery chooses the most specific accessible enclosing zone by looking up each parent name (for example `home.example.com`, then `example.com`) with `GET /zones?name=`; it never lists the zones of the account, so the application does not see zones you did not declare. Token discovery is restricted to the selected configured zone. A token that covers `example.com` must actually expose that zone; a token for some unrelated zone cannot stand in for it.
 
@@ -456,7 +459,7 @@ It never lists the zones of your account or the records of a zone, even when the
 At RouterOS the application reads the interfaces, their comments and their IPv4 addresses, because a `@ddns(...)` annotation can be on any interface.
 
 *The cost of this choice.* Cloudflare cannot read several exact names in one request, so each cycle costs one request per name, plus the zone lookups of that cycle. Reading whole zones would cost about one request per zone, but it would hand the application every record in them. The project accepts the higher request count; do not expect a later version to list zones to save requests.
-The cost limits how many names one instance can read. The provider is read every 5 seconds, which is 60 cycles in 5 minutes. With Cloudflare's 1,200 requests per 5 minutes, one cycle can use at most 20 requests: for example 18 names in 2 zones with per-zone tokens. A larger configuration fails the startup check of <<provider-request-limits>>, and the message states the interval at which the reads would fit.
+The cost limits how many names one instance can read. Cloudflare is read every 20 seconds by default (<<polling-recovery>>), which is 15 reads in 5 minutes. With Cloudflare's 1,200 requests per 5 minutes, one read, together with the worst-case writes of the normal command, can use at most 80 requests. For example, with per-zone tokens for 2 zones, a read costs 2 zone lookups and 1 request per name, and the worst-case writes cost 1 batch request per zone: 76 names fit. A larger configuration fails the startup check of <<provider-request-limits>>, and the message states the interval at which the requests would fit.
 
 [#zones-and-instances]
 == Delegated subdomains and several instances
@@ -741,7 +744,7 @@ When the cycle adopts an existing record (<<adoption>>), the record block contai
 
 The address is always compared when a usable desired address exists. TTL, proxied and comment are compared only when supplied by some declaration after merging. Omitted fields on an existing record preserve the observed provider value conceptually; they do not request resetting it to a default. An absent/null provider comment and an empty provider comment both satisfy an explicitly empty requested comment. NoDelete is displayed as application policy and is not a provider-field difference.
 
-The `Proposed change`, `Applied change` and `Failed change` lines are printed from the exact write sent to the provider (`Change::Create` or `Change::Update`, see link:generated/routeros_ddns/ddns/struct.RecordReport.html#method.change[`RecordReport::change`] and link:generated/routeros_ddns/ddns/enum.WriteStatus.html[`WriteStatus`]). Deletions are not evaluated.
+The `Proposed change`, `Applied change` and `Failed change` lines are printed from the exact write sent to the provider (`Change::Create`, `Change::Update` or `Change::Delete`, see link:generated/routeros_ddns/ddns/struct.RecordReport.html#method.change[`RecordReport::change`] and link:generated/routeros_ddns/ddns/enum.WriteStatus.html[`WriteStatus`]).
 
 For a create, the report lists every value the new record takes from the provider instead of from a declaration, each labelled `(provider default)`, for example `ttl: 1 (provider default)` and `proxied: false (provider default)` for Cloudflare. Cloudflare has no comment default, so none is shown. These defaults are not requested settings: they are not inserted into the declarations or desired record. A proposed create in `preview` is not evidence that Cloudflare would accept the TTL; only an applied create is.
 
@@ -1021,7 +1024,7 @@ See link:generated/rosddns_config/configuration/fn.from_env.html[`configuration:
 [#cli-reference]
 == Command-line reference and compatibility aliases
 
-The canonical mapping option is `--interface-mapping`, not `--mapping`; the latter remains an alias. The table includes compatibility aliases, including the historical misspelling `--database-passord`. Prefer canonical names in new service definitions. Use `--help` for top-level syntax, `preview --help` for preview, and `dump-config --help` for configuration inspection. Ordinary CLI values override corresponding environment values; declaration and token-map exceptions are explained above.
+The canonical mapping option is `--interface-mapping`, not `--mapping`; the latter remains an alias. The table includes compatibility aliases. Prefer canonical names in new service definitions. Use `--help` for top-level syntax, `preview --help` for preview, and `dump-config --help` for configuration inspection. Ordinary CLI values override corresponding environment values; declaration and token-map exceptions are explained above.
 
 [cols="2,3,3",options="header"]
 |===
@@ -1066,14 +1069,14 @@ The `preview` subcommand has aliases `dry-run` and `diff`. They have identical b
 [#limitations]
 == Deliberate current limits and deferred work
 
-This phase implements real reads, declaration/desired/observed separation, current-state persistence, the provider check, and creates and updates at the provider (<<writes>>). It does not implement:
+This phase implements real reads, declaration/desired/observed separation, current-state persistence, the provider check, creates and updates at the provider (<<writes>>), deletion under its rules (<<deletion>>), the history of changes (<<history>>) and the warning for records changed outside the application (<<external-changes>>). It does not implement:
 
-* The warning when a managed record changed outside the application.
 * Audit logs or machine-readable reconciliation output. The history (<<history>>) is stored, not exported. The configuration JSON dump is not a report API.
 * Database reset or repair, downgrades to an older schema version, alternate storage backends, or concurrent writers to one application database. Migrations to a newer schema version run only with consent (<<database-migrations>>).
 * IPv6, multiple addresses per interface, interface failover, or built-in DNS providers other than Cloudflare. You can write your own provider with the library: see xref:provider-guide.adoc[the provider guide].
 * Several instances on the same zones (<<zones-and-instances>>).
+* Wildcard records (`*.example.com`) and names with an underscore label: a declaration with a label other than letters, digits and inner hyphens is a configuration error (<<declarations>>).
 * A build for ARMv5 CPUs, such as the EN7562CT of the hEX refresh: the embedded database needs 64-bit atomic operations, which these CPUs lack.
-* Automatic certificate provisioning or renewal, provider-specific transport permission flags, or any general production-readiness claim.
+* Automatic certificate provisioning or renewal, or any general production-readiness claim.
 
 These are explicit boundaries, not features implied by a stored field, a proposed action, or a ticket's existence. See xref:architecture.adoc#current-scope[current scope] and xref:architecture.adoc#decisions[decision rationale] for how the first-phase implementation fits the longer-term direction.
