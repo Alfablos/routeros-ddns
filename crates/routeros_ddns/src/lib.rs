@@ -32,9 +32,7 @@
 //! Generate with `just docs` inside `nix develop` to include the
 //! private helpers used by maintainers. For working links in both directions,
 //! follow the [combined documentation build](../../development.html#documentation):
-//! it copies the Cargo API output under `docs/generated/`. The
-//! [documentation index](../../index.html) maps first-phase decisions to
-//! explanations; API listings alone are not a complete account of the design.
+//! it copies the Cargo API output under `docs/generated/`.
 
 #[cfg(feature = "conformance")]
 pub mod conformance;

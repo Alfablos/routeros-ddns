@@ -1,26 +1,26 @@
 = RouterOS DDNS — Operator Guide
 :toc:
 
-This guide describes the current application: a polling reconciler for IPv4 A records on Cloudflare. It reads declarations and live observations, stores current state, and applies the creates and updates the records need. It deletes a record only when you remove its RouterOS annotation during a run and its `NoDelete` is `false` (<<deletion>>). `preview` shows the same changes without applying them.
+This guide describes the application: a polling reconciler for IPv4 A records on Cloudflare. It reads declarations and live observations, stores current state, and applies the creates and updates the records need. It deletes a record only when you remove its RouterOS annotation during a run and its `NoDelete` is `false` (<<deletion>>). `preview` shows the same changes without applying them.
 
-See xref:index.adoc[the documentation index] for navigation and xref:development.adoc#documentation[the contributor guide] for the documentation build. Run `just docs` inside `nix develop`: guides are rendered under `docs/`, and generated Rustdoc lives under `docs/generated/`. The links below use that local layout, not a separately hosted service.
+See xref:development.adoc#documentation[the contributor guide] for the documentation build. Run `just docs` inside `nix develop`: guides are rendered under `docs/`, and generated Rustdoc lives under `docs/generated/`. The links below use that local layout, not a separately hosted service.
 
 CAUTION: The normal command *writes DNS records*: it creates every declared record that does not exist and updates every record it created or adopted (<<adoption>>) when the record differs from the declaration. Run <<preview>> first to see those changes without applying them. Only Cloudflare, IPv4, and one usable address per interface are supported. Read <<transport-security>> before supplying credentials: RouterOS verifies HTTPS by default, and insecure connections require explicit permission.
 
 == Running
 
-Run these Cargo commands from the repository root; `<options>` means the configuration described below, not a literal argument.
+Run the `rosddns` binary; `<options>` means the configuration described below, not a literal argument.
 
 [source,shell]
 ----
 # Continuous polling that applies creates and updates (default)
-cargo run --package rosddns --bin rosddns -- <options>
+rosddns <options>
 
 # One reconciliation cycle, then exit
-cargo run --package rosddns --bin rosddns -- --loop=false <options>
+rosddns --loop=false <options>
 
 # Configuration inspection, not a reconciliation cycle
-cargo run --package rosddns --bin rosddns -- <options> dump-config
+rosddns <options> dump-config
 ----
 
 A startup failure prints `Error:` and the message on stderr, then one `caused by:` line for each underlying cause that the message does not already state, and exits with status 1. For example:
@@ -29,154 +29,18 @@ A startup failure prints `Error:` and the message on stderr, then one `caused by
 Error: Database error: WebSocket error: IO error: Connection refused (os error 111)
 ----
 
-The binary is `rosddns`. Resolve Cargo's build directory with `cargo metadata --format-version 1 --no-deps | jq -r '.target_directory'`; the binary is then under `debug/rosddns` or `release/rosddns`. Examples use documentation-only names, addresses and credential placeholders. Replace placeholders locally; do not paste actual secrets into shared tickets, shell transcripts or reports.
+The README section xref:../README.adoc#building[Building] explains how to build the binary, and the xref:quickstart.adoc[quickstart] installs it as a RouterOS container. Examples use documentation-only names, addresses and credential placeholders. Replace placeholders locally; do not paste actual secrets into shared tickets, shell transcripts or reports.
 
 [#containers]
 == Container images and RouterOS containers
 
-TIP: The xref:quickstart.adoc[quickstart] gives the same installation as numbered steps, without the explanations.
+TIP: The xref:quickstart.adoc[quickstart] installs the image on a router step by step.
 
 The image is `FROM scratch`: it holds only the static binary, `/bin/rosddns`, which is also the entrypoint. It has no shell and no certificate bundle; the binary verifies Cloudflare with its built-in roots (<<trusted-roots>>). The process runs as user and group 65534, not as root. It polls by default (`ROSDDNS_LOOP` is `true`), so the container needs no command arguments.
 
-=== Building the image
-
-Build the images with Nix, from the repository root:
-
-[source,shell]
-----
-just images     # or: nix build .#image-armv7 (also image-x86_64, image-aarch64)
-----
-
-Each result, `result-image-<arch>`, is an uncompressed `docker save` tar for one architecture, the format RouterOS imports. Load it elsewhere with `docker load -i result-image-<arch>`. The build is reproducible: the same revision gives the same file.
-
-Without Nix, the `Dockerfile` in the repository root builds the same image from a static binary that already exists. Put the binaries at `dist/linux/<platform>/rosddns` (`just static` does it), then run, for example:
-
-[source,shell]
-----
-docker buildx build --platform linux/arm/v7 --tag rosddns:armv7 --load .
-docker save rosddns:armv7 --output rosddns-armv7.tar
-----
-
-Choose the image from the architecture that `/system/resource/print` shows on the router (`architecture-name`):
-
-[cols="1,1,2",options="header"]
-|===
-|RouterOS architecture |Image |Dockerfile platform
-|`arm64` |`image-aarch64` |`linux/arm64`
-|`arm` |`image-armv7` |`linux/arm/v7`
-|`x86` (also CHR) |`image-x86_64` |`linux/amd64`
-|===
-
 There is no image for RouterOS devices with the EN7562CT CPU, such as the hEX refresh: their `arm` architecture is ARMv5, and the binary needs a newer CPU (<<limitations>>). Devices with other architectures, such as MIPS, have no container support.
 
-The image is about 54 MB for ARM and 66 MB for x86_64. Most routerboards need an external disk (USB or NVMe) for the image file and the container root directory. The examples below use `disk1`.
-
-=== Installing on RouterOS 7
-
-The commands use the syntax of RouterOS 7.20 and later. Older versions name some properties differently, for example `envlist` and `mounts` instead of `envlists` and `mountlists`; check with `/container/add ?`. Replace the example addresses and names.
-
-. *Enable container mode.* Run the command below, then confirm it within five minutes by pressing the reset or mode button, or with a cold reboot (unplug the power). An ordinary reboot cancels it.
-+
-[source]
-----
-/system/device-mode/update container=yes
-----
-
-. *Give the container its own veth.* The veth has a /30 network of its own, 172.17.0.4/30 in the example: the router is 172.17.0.5 and the container is 172.17.0.6. The router address goes on the veth itself, without a bridge, so the firewall can tell the container apart by its interface, and the next /30 networks stay free for other containers. The container uses the router's DNS servers (`/ip/dns`), which must be set.
-+
-[source]
-----
-/interface/veth/add name=veth-rosddns address=172.17.0.6/30 gateway=172.17.0.5
-/ip/address/add address=172.17.0.5/30 interface=veth-rosddns
-/ip/firewall/nat/add chain=srcnat action=masquerade src-address=172.17.0.4/30
-----
-
-. *Accept the container's HTTPS requests to the router.* With the default firewall, the `input` chain drops traffic that does not come from the `LAN` interface list. Accept TCP 443 from the container on its veth only, and drop the container's address on any other interface, so that nothing else can use it. `place-before=0` puts both rules before the default drop rule.
-+
-[source]
-----
-/ip/firewall/filter/add chain=input action=drop src-address=172.17.0.6 in-interface=!veth-rosddns place-before=0 comment="rosddns: container address only on its veth"
-/ip/firewall/filter/add chain=input action=accept protocol=tcp dst-port=443 src-address=172.17.0.6 in-interface=veth-rosddns place-before=0 comment="rosddns: REST API"
-----
-+
-The REST API uses the `www-ssl` service with a certificate (<<private-ca>>). The service must also accept the container's address. An empty `available-from` accepts every address; otherwise add `172.17.0.6/32` to the addresses already listed, or RouterOS closes the connection during the handshake (`tls handshake eof`). For example, with a LAN of 192.168.88.0/24:
-+
-[source]
-----
-/ip/service/print where name~"www"
-/ip/service/set www-ssl available-from=192.168.88.0/24,172.17.0.6/32
-----
-+
-The `www` service (plain HTTP) needs the same change, and an `input` rule for TCP 80, only if you choose plain HTTP to the router (`allow_http`, <<routeros-transport-matrix>>).
-
-. *Give the router a certificate for the container's endpoint.* The container reads the router at `https://172.17.0.5`, the router's address on the veth. Every router address works through the veth, so an address or a name that the `www-ssl` certificate already holds also works. Check the names of the current certificate with `/certificate/print detail` (`subject-alt-name`). Then choose one of these:
-+
---
-* *Verify the certificate (recommended).* Create a server certificate that holds the endpoint address, sign it with the router's CA, and give it to `www-ssl`. Replace `<router address>` with the address you use on the LAN and `<CA name>` with the name of the CA in `/certificate`:
-+
-[source]
-----
-/certificate/add name=api-tls common-name=<router address> subject-alt-name=IP:<router address>,IP:172.17.0.5 key-size=prime256v1 days-valid=825 key-usage=digital-signature,key-encipherment,tls-server
-/certificate/sign api-tls ca=<CA name>
-/ip/service/set www-ssl certificate=api-tls
-----
-+
-The container then needs the CA certificate, not its private key. Export it as PEM to a folder on the disk that the container mounts; without `export-passphrase`, RouterOS exports only the certificate. The result is `disk1/rosddns/router-ca.crt`:
-+
-[source]
-----
-/certificate/export-certificate <CA name> type=pem file-name=disk1/rosddns/router-ca
-----
-* *Skip the verification.* Set `ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY=true` in the next steps and skip the CA file. The connection stays encrypted, but the application accepts any certificate, so anything that can intercept the veth traffic can read the RouterOS password. The application warns once at startup (<<routeros-transport-matrix>>).
---
-
-. *Create a read-only RouterOS user for the application.* The application only reads interfaces and addresses. The group has no `sensitive` policy, so the user cannot read secrets from the router configuration. `address` accepts logins from the container's address only, which the firewall rules above allow only on its veth.
-+
-[source]
-----
-/user/group/add name=rosddns policy=read,rest-api
-/user/add name=rosddns group=rosddns address=172.17.0.6/32 password="<a long random password>"
-----
-
-. *Configure the application with container environment variables.* Each variable is one entry of the `rosddns` list (<<environment-reference>>). Declare the records with `@ddns(...)` annotations in the interface comments (<<routeros-annotations>>), or with `ROSDDNS_INTERFACE_MAPPING`.
-+
-[#routeros-container-environment]
-[source]
-----
-/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_ENDPOINT value=https://172.17.0.5
-/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_USER value=rosddns
-/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_PASSWORD value="<the password of the rosddns user>"
-/container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER value=cloudflare
-/container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER_CREDENTIALS value="token:example.com:<API token>"
-/container/envs/add list=rosddns key=ROSDDNS_INTERFACE_MAPPING value="pppoe-out1:home.example.com"
-----
-+
-With a verified certificate, mount the folder that holds the CA certificate and name the file:
-+
-[source]
-----
-/container/mounts/add list=rosddns src=disk1/rosddns dst=/config
-/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_CA_CERT value=/config/router-ca.crt
-----
-+
-Without verification, add `ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY` instead:
-+
-[source]
-----
-/container/envs/add list=rosddns key=ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY value=true
-----
-+
-IMPORTANT: Every router user that can read `/container/envs` sees the passwords and the provider credentials in it. To keep them out of the router configuration, put them in a configuration file in the mounted folder instead (<<configuration-file>>), and set only `ROSDDNS_CONFIG=/config/rosddns.toml`.
-
-. *Upload the image and create the container.* Copy the tar to the router, for example `scp result-image-armv7 admin@192.0.2.1:disk1/rosddns.tar` (use a LAN address of the router). Without a CA file, leave out `mountlists=rosddns`.
-+
-[source]
-----
-/container/add file=disk1/rosddns.tar interface=veth-rosddns root-dir=disk1/rosddns-root envlists=rosddns mountlists=rosddns logging=yes start-on-boot=yes
-/container/start [find interface=veth-rosddns]
-----
-+
-With `logging=yes`, the application's output appears in the RouterOS log (`/log/print`). A new container does not start by itself the first time; `start-on-boot` starts it after later reboots.
+The image is about 54 MB for ARM and 66 MB for x86_64. Most routerboards need an external disk (USB or NVMe) for the image file and the container root directory. The quickstart uses `disk1`.
 
 To update, stop and remove the container, upload the new tar and add the container again with the same properties. The configuration stays on the disk.
 
@@ -187,18 +51,18 @@ Without an external database, the state lives in memory and starts empty at each
 [#preview]
 == Preview without changing stored state
 
-Use `preview` to see what the current configuration and observations would produce. `dry-run` and `diff` are aliases for the same command. All three use the normal validation, source merging, provider reads and comparison code.
+Use `preview` to see what the current configuration and observations would produce. It uses the normal validation, source merging, provider reads and comparison code.
 
 [source,shell]
 ----
 # Preview once, even if the environment contains ROSDDNS_LOOP=true
-cargo run --package rosddns --bin rosddns -- <options> preview --loop=false
+rosddns <options> preview --loop=false
 
 # Keep previewing until interrupted
-cargo run --package rosddns --bin rosddns -- <options> preview --loop=true
+rosddns <options> preview --loop=true
 
 # After reviewing the preview, start the normal command
-cargo run --package rosddns --bin rosddns -- <same-options>
+rosddns <same-options>
 ----
 
 Preview runs once by default. An explicit `ROSDDNS_LOOP=true` or `--loop=true` enables polling; the CLI value wins over the environment. Put application options before the subcommand. `--loop` is the exception: it works before or after it.
@@ -532,7 +396,7 @@ Use a dedicated database for one provider/account combination and one running wr
 [#database-migrations]
 === Database schema migrations
 
-The database stores the version of its schema, the layout of its tables. Each release of the application reads and writes one schema version. When you keep an external database across an upgrade, the new release can find a database at an older version. The application then needs a *migration*: a set of steps that rewrites the tables and rows into the new layout.
+The database stores the version of its schema, the layout of its tables. Each release of the application reads and writes one schema version. `rosddns --version` shows it, for example `rosddns 0.1.0 (database schema 3)`, and the first log line of every run repeats it. When you keep an external database across an upgrade, the new release can find a database at an older version. The application then needs a *migration*: a set of steps that rewrites the tables and rows into the new layout.
 
 A migration runs only when you ask for it, and only towards the version you name. Give consent with `--migrate-db=<version>` or `ROSDDNS_MIGRATE_DB=<version>`, for example `ROSDDNS_MIGRATE_DB=3`. The CLI option takes priority over the environment variable. The value must be the application's schema version, a plain number.
 
@@ -560,17 +424,6 @@ A value that names one version authorizes exactly one migration target. `ROSDDNS
 
 A database that matches no known version exactly, for example one with an edited field or an extra table, is refused as before, with or without consent. It is never repaired or reset.
 
-[#schema-versions]
-==== Schema versions
-
-[cols="1,4",options="header"]
-|===
-|Version |What changed
-|1 |First stored schema.
-|2 |Provider settings are stored in one generic `settings` map; credential hashes are removed.
-|3 |Three new tables for provider writes: `managed` (the records the application owns), `pending_deletion` (deletions authorized in the current run) and `history` (applied and attempted writes). The step only adds the empty tables; existing rows do not change.
-|===
-
 ==== Preview a migration first
 
 <<preview>> reads an older database into its separate in-memory copy and migrates that copy without consent. The output states it, for example `Preview: the copy of the database was migrated from schema version 1 to 2; the persistent database is unchanged.` The reports that follow show the migrated state. The configured database is not modified.
@@ -589,7 +442,7 @@ Downgrades are not possible: an older release refuses a migrated database. *Back
 [#credential-changes]
 == Credential changes and provider changes
 
-Credential changes need no confirmation and keep the stored state. This includes token rotation, another person's token, added or removed zones and a changed authentication method. The provider decides access on every call, so a credential without access makes the provider read fail and blocks the affected records. The application stores no secret and no hash of a secret: the database keeps only the provider name. Hashes written by older runs disappear with the migration to schema version 2 (<<database-migrations>>).
+Credential changes need no confirmation and keep the stored state. This includes token rotation, another person's token, added or removed zones and a changed authentication method. The provider decides access on every call, so a credential without access makes the provider read fail and blocks the affected records. The application stores no secret and no hash of a secret: the database keeps only the provider name.
 
 The database records the provider name on first use and refuses a different provider. A provider change needs a new database, because stored provider settings have meaning only for the provider that wrote them. The refusal happens before any provider request. In <<preview>>, the same provider check applies to the temporary copy. Running two instances with separate databases on the same zones is not supported. See link:generated/routeros_ddns/ddns/state/struct.ProviderMetadata.html[`ProviderMetadata`], link:generated/routeros_ddns/db/struct.SurrealStore.html#method.check_provider[`SurrealStore::check_provider`], and xref:architecture.adoc#startup[startup ordering].
 
@@ -620,7 +473,7 @@ You usually start with records you created by hand. When a declared name has *ex
 
 All the changes of one cycle go to the provider in one call. Cloudflare sends one batch request per zone (`POST /zones/<zone>/dns_records/batch`) and applies a batch completely or not at all: when one change fails, none is applied. So that one refused value does not stop the updates of every other record in the zone, a batch that Cloudflare refuses (HTTP 400 or 422) is sent again *one change per request*. The refusal then stays with the record that caused it, and the other records are written in the same cycle. These extra requests count against the request limits like any other. A batch that fails for another reason (rejected credentials, denied access, HTTP 429, a 5xx or a network error) is not sent again: every change of that zone fails for the cycle.
 
-After an applied change, the application stores the record that the provider returned as the new observation, so the next cycle compares against what the provider really stored. A create also records that the application now manages the record (the `managed` table, <<schema-versions>>).
+After an applied change, the application stores the record that the provider returned as the new observation, so the next cycle compares against what the provider really stored. A create also records that the application now manages the record (the `managed` table).
 
 When a change fails, the application does not retry it in the same cycle. The record keeps its previous observation, marked stale, so nothing more is written until the record is read again; the next attempt follows the next provider read (a periodic read, or a change of the desired state). What you see depends on who can fix the failure:
 
@@ -788,12 +641,12 @@ A provider read that still fails after the client's own bounded retries (<<provi
 
 [source,shell]
 ----
-cargo run --package rosddns --bin rosddns -- <options> dump-config
-cargo run --package rosddns --bin rosddns -- <options> dump-config --path config.json
+rosddns <options> dump-config
+rosddns <options> dump-config --path config.json
 # -o is the short form of --path
 ----
 
-The command emits pretty JSON to stdout or the selected file. It runs ordinary configuration/declaration parsing, provider credential parsing, the RouterOS transport compatibility check and the provider plain-HTTP check, so those errors can still stop it. It then exits *before* loading a RouterOS CA file, database inference/validation and connection, client construction, the provider check, controller construction, or RouterOS annotation/address and provider reads. Consequently it is not a dry-run reconciliation, does not show merged annotation desired state, and is not proof that normal startup will succeed. An implicit database type may still appear as `internal-default`, and a conflicting explicit-internal/external-option combination can be dumped even though normal startup rejects it.
+The command emits pretty JSON to stdout or the selected file. It runs ordinary configuration/declaration parsing, provider credential parsing, the RouterOS transport compatibility check and the provider plain-HTTP check, so those errors can still stop it. It then exits *before* loading a RouterOS CA file, database inference/validation and connection, client construction, the provider check, controller construction, or RouterOS annotation/address and provider reads. Consequently it is not a dry-run reconciliation, does not show merged annotation desired state, and is not proof that normal startup will succeed. When no database type was chosen, the dump shows `internal-default`. A conflicting explicit-internal/external-option combination can be dumped even though normal startup rejects it.
 
 The `declarations` field lists the command-line and environment declarations as written, one string per record in the mapping syntax, sorted, under `cli` and `environment`. For example `wan:home.example.com<ttl=300;comment=>`: `ttl` and `NoDelete` come first, then the provider settings by key, and a bare key or an empty `key=` stays as written, so a clear is visible apart from an omission. Annotations are not listed, because `dump-config` does not read the router; the provider does not check these declarations here, so a setting it refuses (an unknown key, a TTL out of range) is listed and refused only at startup.
 
@@ -909,7 +762,7 @@ Unlike RouterOS and the provider, plain `ws://` needs no permission option: exis
 WARNING: The database uses plain ws://. The database password and the stored state are sent without TLS encryption; use wss://.
 ----
 
-Use `ws://` only to a database on the same host or a trusted network. The owner decided this on 2026-10-23, to be revisited when the application leaves the refactoring phase.
+Use `ws://` only to a database on the same host or a trusted network.
 ====
 
 The database trusts the same roots as RouterOS and the provider (<<trusted-roots>>). See link:generated/routeros_ddns/db/struct.ExternalDatabase.html[`ExternalDatabase`] and link:generated/routeros_ddns/transport/enum.TransportPolicy.html#method.rustls_config[`TransportPolicy::rustls_config`].
@@ -972,13 +825,6 @@ See link:generated/routeros_ddns_providers/cloudflare/struct.CloudFlareClient.ht
 
 Every environment variable the application reads starts with `ROSDDNS_`, so that generic names such as `LOOP` or `STRICT` cannot collide with other software in the same environment. Environment booleans use `true` or `false`. An invalid boolean is an error even if a CLI override would otherwise supply that setting, because environment inputs are parsed first.
 
-[#environment-renaming]
-.Renamed variables
-[NOTE]
-====
-Earlier versions read the same variables without the prefix. The old names are no longer read and have no effect, so rename them when you upgrade: `LOOP` becomes `ROSDDNS_LOOP`, `DATABASE_PASSWORD` becomes `ROSDDNS_DATABASE_PASSWORD`, and so on for every name in the table below. `ROSDDNS_CONFIG` keeps its name.
-====
-
 
 [cols="2,3,3",options="header"]
 |===
@@ -1005,7 +851,7 @@ Earlier versions read the same variables without the prefix. The old names are n
 |`ROSDDNS_SKIP_WRITE_CHECK` |Boolean |`false`; `true` skips the TXT probe at startup (<<write-check>>). The database write check always runs.
 |`ROSDDNS_HISTORY_RETENTION` |A duration in `m`, `h` or `d`, such as `30d` |`30d`. How long the history of changes is kept (<<history>>).
 |`ROSDDNS_PRIORITY_FALLBACK` |Boolean |`true`; merging still requires strict=false.
-|`ROSDDNS_DATABASE_TYPE` |`internal` or `external`; compatibility `internal-default` |Implicit internal; external hints change that default. `internal-default` preserves inference, unlike explicit `internal`.
+|`ROSDDNS_DATABASE_TYPE` |`internal` or `external` |Implicit internal; external hints change that default.
 |`ROSDDNS_DATABASE_ENDPOINT` |SurrealDB WebSocket URL, `wss://` or `ws://` |Required for external connection; no endpoint default. `ws://` prints a warning (<<database-transport>>).
 |`ROSDDNS_DATABASE_USER` |External login username |Required for external authentication.
 |`ROSDDNS_DATABASE_PASSWORD` |External login password |Required for external authentication. Never from the command line; also `password`/`password_file` in the file.
@@ -1022,61 +868,60 @@ Earlier versions read the same variables without the prefix. The old names are n
 See link:generated/rosddns_config/configuration/fn.from_env.html[`configuration::from_env`] for the recognized environment inputs.
 
 [#cli-reference]
-== Command-line reference and compatibility aliases
+== Command-line reference
 
-The canonical mapping option is `--interface-mapping`, not `--mapping`; the latter remains an alias. The table includes compatibility aliases. Prefer canonical names in new service definitions. Use `--help` for top-level syntax, `preview --help` for preview, and `dump-config --help` for configuration inspection. Ordinary CLI values override corresponding environment values; declaration and token-map exceptions are explained above.
+Most options also accept other names, listed by `rosddns --help`; the guides use only the names in this table. The short forms are `-p` for `--provider`, `-m` for `--interface-mapping`, `-v` for `--log-level`, `-h` for `--help` and `-V` for `--version`. Use `--help` for top-level syntax, `preview --help` for preview, and `dump-config --help` for configuration inspection. Ordinary CLI values override corresponding environment values; declaration and token-map exceptions are explained above.
 
 [cols="2,3,3",options="header"]
 |===
-|Canonical option |Value / default |Aliases and notes
+|Option |Value / default |Notes
 |`--config` |Path to the TOML configuration file; unset |Overrides `ROSDDNS_CONFIG`. Works before or after the subcommand. See <<configuration-file>>.
-|`--routeros-endpoint` |Server base URL; no default |`--ros-endpoint`.
-|`--routeros-user` |String; `admin` |`--routeros-username`, `--ros-user`, `--ros-username`.
+|`--routeros-endpoint` |Server base URL; no default |
+|`--routeros-user` |String; `admin` |
 |`--allow-ros-http` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. HTTP only; see <<routeros-transport-matrix>>.
 |`--skip-ros-tls-verify` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. HTTPS only, no custom CA.
 |`--ros-ca-cert` |PEM certificate path |Adds RouterOS trust roots without disabling hostname checks; HTTPS only.
-|`--ignore-annotations` |Boolean; false |`--no-annotations`; supply an explicit value, e.g. `--ignore-annotations=true`.
-|`--provider` |`cloudflare`; supply explicitly |`-p`, `--dns-provider`.
-|`--dns-endpoint` |HTTP(S) base URL |No compatibility alias.
+|`--ignore-annotations` |Boolean; false |Supply an explicit value, for example `--ignore-annotations=true`.
+|`--provider` |`cloudflare`; supply explicitly |
+|`--dns-endpoint` |HTTP(S) base URL |
 |`--allow-provider-http` |Optional boolean; false |Bare flag means true; explicit values use `=true`/`=false`. Required for an `http://` provider endpoint; see <<provider-connections>>.
 |`--skip-provider-tls-verify` |Optional boolean; false |Bare flag means true. HTTPS only; see <<provider-connections>>.
 |`--provider-ca-cert` |Path |PEM CA added to the provider trust roots. HTTPS only.
 |`--provider-rate-limit` |Repeatable `REQUESTS/DURATION`, or `off`; unset |Replaces the provider's declared limits. See <<provider-request-limits>>.
 |`--provider-read-interval` |A duration such as `20s` or `1m`; unset |How often the provider is read. See <<polling-recovery>>.
-|`--interface-mapping` |Repeatable mapping value |`-m`, `--iface-mapping`, `--mapping`, `--map`.
+|`--interface-mapping` |Repeatable mapping value |See <<declarations>>.
 |`--strict` |Boolean; true |Optional value; bare flag means true. Use `--strict=false` to disable.
 |`--skip-write-check` |Boolean; false |Optional value; bare flag means true. Skips the TXT probe at startup (<<write-check>>).
 |`--history-retention` |A duration in `m`, `h` or `d`; `30d` |How long the history of changes is kept (<<history>>).
 |`--priority-fallback` |Boolean; true |Optional value; bare flag means true.
 |`--loop` |Boolean; false for preview, true otherwise |Value required; `--loop=false` runs one cycle. Works before or after the subcommand.
-|`--log-level` |Log level; INFO |`-v`, `--verbosity`; `-v debug`, not a repeatable verbosity counter.
-|`--db-type` |`internal`, `external`; compatibility `internal-default` |`--database-type`; `internal-default` keeps implicit-default external inference rather than asserting internal storage; it is accepted but not listed in `--help`.
-|`--db-endpoint` |`ws://` or `wss://` URL |`--database-endpoint`.
-|`--db-user` |String |`--database-user`, `--db-username`, `--database-username`.
-|`--db-namespace` |String |`--database-namespace`, `--ns`.
-|`--database` |String |`--db`, `--db-name`, `--database-name`, `--dbname`.
-|`--db-auth-type` |`root`, `namespace`, `database` |`--database-auth-type`, `--database-authentication-type`.
-|`--db-ca-cert` |Path |`--database-ca-cert`. PEM CA added to the built-in roots. `wss://` only.
-|`--skip-db-tls-verify` |Boolean; false |`--skip-database-tls-verify`. Optional value with `=`; bare flag means true. `wss://` only.
+|`--log-level` |Log level; INFO |Takes a level, for example `-v debug`; it is not a repeatable verbosity counter.
+|`--db-type` |`internal`, `external` |See <<database-authentication>>.
+|`--db-endpoint` |`ws://` or `wss://` URL |
+|`--db-user` |String |
+|`--db-namespace` |String |
+|`--database` |String |
+|`--db-auth-type` |`root`, `namespace`, `database` |
+|`--db-ca-cert` |Path |PEM CA added to the built-in roots. `wss://` only.
+|`--skip-db-tls-verify` |Boolean; false |Optional value with `=`; bare flag means true. `wss://` only.
 |`--migrate-db` |Schema version number; unset |Use `--migrate-db=3`. Consent to migrate an older database; see <<database-migrations>>.
-|`--help` |Presence flag |`-h`; shows command usage.
+|`--help` |Presence flag |Shows command usage, with the other names of each option.
+|`--version` |Presence flag |Shows the program version and the database schema version.
 |===
 
-The `dump-config` subcommand accepts `--path PATH` or `-o PATH`; without it JSON goes to stdout. It has no `--output` alias. Put application options before the subcommand, as in <<dump-config>>. See link:generated/rosddns_config/configuration/cli/struct.CLIConfig.html[`CLIConfig`], link:generated/rosddns_config/configuration/cli/struct.RouterOSCliConfig.html[`RouterOSCliConfig`], and link:generated/rosddns_config/configuration/cli/struct.DBConfig.html[`DBConfig`].
+The `dump-config` subcommand accepts `--path PATH` or `-o PATH`; without it JSON goes to stdout. It does not accept `--output`. Put application options before the subcommand, as in <<dump-config>>. See link:generated/rosddns_config/configuration/cli/struct.CLIConfig.html[`CLIConfig`], link:generated/rosddns_config/configuration/cli/struct.RouterOSCliConfig.html[`RouterOSCliConfig`], and link:generated/rosddns_config/configuration/cli/struct.DBConfig.html[`DBConfig`].
 
-The `preview` subcommand has aliases `dry-run` and `diff`. They have identical behavior and accept `--loop`. See <<preview>> for examples and the database-isolation rules.
+The `preview` subcommand accepts `--loop`. See <<preview>> for examples and the database-isolation rules.
 
 [#limitations]
-== Deliberate current limits and deferred work
+== Limitations
 
-This phase implements real reads, declaration/desired/observed separation, current-state persistence, the provider check, creates and updates at the provider (<<writes>>), deletion under its rules (<<deletion>>), the history of changes (<<history>>) and the warning for records changed outside the application (<<external-changes>>). It does not implement:
+The application does not support:
 
 * Audit logs or machine-readable reconciliation output. The history (<<history>>) is stored, not exported. The configuration JSON dump is not a report API.
 * Database reset or repair, downgrades to an older schema version, alternate storage backends, or concurrent writers to one application database. Migrations to a newer schema version run only with consent (<<database-migrations>>).
 * IPv6, multiple addresses per interface, interface failover, or built-in DNS providers other than Cloudflare. You can write your own provider with the library: see xref:provider-guide.adoc[the provider guide].
 * Several instances on the same zones (<<zones-and-instances>>).
 * Wildcard records (`*.example.com`) and names with an underscore label: a declaration with a label other than letters, digits and inner hyphens is a configuration error (<<declarations>>).
-* A build for ARMv5 CPUs, such as the EN7562CT of the hEX refresh: the embedded database needs 64-bit atomic operations, which these CPUs lack.
-* Automatic certificate provisioning or renewal, or any general production-readiness claim.
-
-These are explicit boundaries, not features implied by a stored field, a proposed action, or a ticket's existence. See xref:architecture.adoc#current-scope[current scope] and xref:architecture.adoc#decisions[decision rationale] for how the first-phase implementation fits the longer-term direction.
+* ARMv5 CPUs, such as the EN7562CT of the hEX refresh: the embedded database needs 64-bit atomic operations, which these CPUs lack.
+* Automatic certificate provisioning or renewal.

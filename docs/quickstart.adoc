@@ -1,7 +1,7 @@
 = Quickstart: rosddns in a RouterOS container
 :toc:
 
-These steps install `rosddns` as a container on a RouterOS 7 router, so that the router updates its own DNS records at Cloudflare. They follow the operator guide section xref:operator-guide.adoc#containers[Container images and RouterOS containers], which explains each choice. Read the operator guide too before you use the application for real records: it writes DNS records (xref:operator-guide.adoc#writes[what the normal run writes]).
+These steps install `rosddns` as a container on a RouterOS 7 router, so that the router updates its own DNS records at Cloudflare. The operator guide section xref:operator-guide.adoc#containers[Container images and RouterOS containers] covers the image and the state across restarts. Read the operator guide too before you use the application for real records: it writes DNS records (xref:operator-guide.adoc#writes[what the normal run writes]).
 
 The steps use RouterOS terminal commands, except where a step says "on a PC". Replace the values in `<...>` and the example names.
 
@@ -24,7 +24,7 @@ The steps use RouterOS terminal commands, except where a step says "on a PC". Re
 |===
 +
 The EN7562CT CPU, for example in the hEX refresh, also shows `arm`, but it is an ARMv5 CPU and the image does not run on it. Other architectures have no container support.
-* `version` must be 7.20 or later for the commands below. Older versions name some properties differently; check with `/container/add ?`.
+* `version` must be 7.20 or later for the commands below. Older versions name some properties differently, for example `envlist` and `mounts` instead of `envlists` and `mountlists`; check with `/container/add ?`.
 * `free-hdd-space`: the image is about 54 MB for ARM and 66 MB for x86_64, and the extracted container needs about the same again. The examples use an external disk, `disk1/`. Without one, remove the `disk1/` prefix to use the internal storage.
 
 [#container-mode]
@@ -64,7 +64,7 @@ The first rule drops the container's address on every other interface, so that n
 /ip/firewall/filter/add chain=input action=accept protocol=tcp dst-port=443 src-address=172.17.0.6 in-interface=veth-rosddns place-before=0 comment="rosddns: REST API"
 ----
 
-The `www-ssl` service must accept the container's address. An empty `available-from` accepts every address. Otherwise add `172.17.0.6/32` to the addresses already listed. Do not replace them, or you lock yourself out. For example, with a LAN of 192.168.88.0/24:
+The `www-ssl` service must accept the container's address. An empty `available-from` accepts every address. Otherwise add `172.17.0.6/32` to the addresses already listed. Do not replace them, or you lock yourself out. Without the container address, RouterOS closes the connection during the handshake and the read fails with `tls handshake eof`. For example, with a LAN of 192.168.88.0/24:
 
 [source]
 ----
@@ -177,7 +177,7 @@ On a PC, build the image from the repository root, with Nix or with Docker. Both
 nix build .#image-aarch64
 ----
 
-The result, `result-image-aarch64`, is the tar to upload. `just images` builds the images of all three architectures.
+The result, `result-image-aarch64`, is the tar to upload: an uncompressed `docker save` tar, the format RouterOS imports. Load it elsewhere with `docker load -i result-image-aarch64`. The build is reproducible: the same revision gives the same file. `just images` builds the images of all three architectures.
 
 [#image-docker]
 === 7b. With Docker

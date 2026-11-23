@@ -1,17 +1,17 @@
-= Architecture and Reconciliation Decisions
+= Architecture
 :toc:
 :toclevels: 3
 
-This guide follows the data through startup and a complete reconciliation cycle. It explains why the first refactoring keeps declarations, desired state, observations and reports separate, and what each module is allowed to decide. The xref:operator-guide.adoc[operator guide] supplies command examples and operational troubleshooting; links here lead to the exact Rustdoc contracts.
+This guide follows the data through startup and a complete reconciliation cycle. It explains why declarations, desired state, observations and reports are separate values, and what each module is allowed to decide. The xref:operator-guide.adoc[operator guide] supplies command examples and operational troubleshooting; links here lead to the exact Rustdoc contracts.
 
-[#current-scope]
-== What this phase delivers
+[#scope]
+== What a cycle can change
 
-The application reads real RouterOS and Cloudflare data, writes real application state to SurrealDB, and applies DNS creates and updates at the provider (only with `CycleOptions::apply_changes`, which `rosddns` sets for the normal run and not for `preview`). It sends a DNS-provider delete only under the deletion rules (an annotation removed during the run with `NoDelete=false`; see xref:operator-guide.adoc#deletion[deletion]). A proposed update that is not applied is not a simulated successful update: unless something changes Cloudflare, the next observation still requires that same update.
+The application reads RouterOS and the DNS provider, keeps its state in SurrealDB, and creates and updates DNS records at the provider when the caller sets `CycleOptions::apply_changes`. `rosddns` sets it for the normal run, not for `preview`. A record is deleted only under the deletion rules (xref:operator-guide.adoc#deletion[deletion]). A proposed update that is not applied is not a simulated successful update: unless something changes the record at the provider, the next cycle proposes the same update again.
 
-“Read-only”, for `preview`, applies to the DNS provider, not to the database. Replacing a database snapshot legitimately inserts, updates and deletes application rows. That must not be confused with deleting DNS records. The HTTP tests therefore inspect requests to the provider rather than prohibiting all database writes.
+`preview` is read-only towards the DNS provider, not towards its database copy. Replacing a snapshot inserts, updates and deletes application rows, which is different from deleting DNS records.
 
-The first phase supports Cloudflare A records and one IPv4 address per interface. Record keys include IP version so a future extension does not have to replace record identity, but that representation does not implement IPv6 discovery. Downgrades and multiple writers remain excluded. See xref:operator-guide.adoc#limitations[the operational limitations] before interpreting a broader design note as delivered behavior.
+A record is identified by its DNS name and IP version, and each interface supplies one IPv4 address.
 
 [#state-model]
 == The three facts a cycle must not confuse
@@ -55,7 +55,7 @@ The complete field meanings, constructor/deserialization limits, observation sta
 . `dump-config`, if requested, serializes a redacted configuration and exits here. It has checked the RouterOS transport matrix and the provider HTTP permission but has not loaded a CA file, inferred database authentication, constructed clients, checked the stored provider, read annotations or built desired state.
 . The RouterOS client is constructed with the selected transport. It loads any additional CA file before opening storage or making requests. Unreadable/malformed CA files stop startup. Explicit insecure modes print a warning once to stderr. A permitted plain-HTTP provider endpoint prints its own warning once.
 . At startup, the application checks the database settings supplied through CLI flags and environment variables. It uses an in-memory database by default. If you supply any setting for an external database—even just the authentication scope—it expects you to configure an external database instead. If you explicitly select memory storage and also supply external database settings, startup fails. The xref:operator-guide.adoc#database-authentication[authentication table] explains how the application chooses an authentication scope and which names you must supply.
-. The executable turns those settings into a typed `DatabaseOptions` value (`configuration::database_options`); the library never reads CLI flags or environment variables itself. Without a subcommand, `db::open` opens isolated memory or connects to external SurrealDB, authenticates, selects the namespace/database, and initializes or validates application storage. For `preview` (also named `dry-run` or `diff`), `db::open_preview` instead copies compatible saved state and provider metadata into a separate in-memory database. It does not modify the source. The authentication scope and selected data location are different choices: root credentials may select a named namespace/database.
+. The executable turns those settings into a typed `DatabaseOptions` value (`configuration::database_options`); the library never reads CLI flags or environment variables itself. Without a subcommand, `db::open` opens isolated memory or connects to external SurrealDB, authenticates, selects the namespace/database, and initializes or validates application storage. For `preview`, `db::open_preview` instead copies compatible saved state and provider metadata into a separate in-memory database. It does not modify the source. The authentication scope and selected data location are different choices: root credentials may select a named namespace/database.
 . The provider client is constructed and its local configuration/header requirements checked. The configured provider is then checked against the database before provider observations are accepted. A database that belongs to another provider is refused. Credential changes are not checked: the provider decides access on every call.
 . `DDNSController::new` validates the current CLI/environment declarations and loads stored state. Those current inputs, including omissions, are authoritative; old persisted declarations do not become current just because they exist in the database.
 . The first poll reads current annotations and observations and produces the first complete report. Continuous mode repeats the same finite cycle; one-shot mode returns after one poll. Preview defaults to one cycle, while the normal command defaults to polling. Explicit CLI/environment loop settings override these defaults.
@@ -115,7 +115,7 @@ Read link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`D
 |Return the error instead of silently continuing with an unpersisted accepted state.
 |===
 
-Strict mode is a startup check: the first complete cycle must have no problem the user can fix (invalid declarations, uncovered names, rejected credentials, denied access), otherwise `rosddns` lists them all and exits. During a run every such problem stays confined to its records in both modes, and strict mode prints the notice that it will prevent the next start. Strict mode also rejects cross-source overlaps. It is not a switch that turns missing IPs or temporary provider failures into fatal errors, nor a way to disable syntax, duplicate or capability checks. See xref:operator-guide.adoc#strict-mode[strict mode]. The earlier design question about missing-IP strictness was settled by the first-phase requirement to keep polling unavailable mappings.
+Strict mode is a startup check: the first complete cycle must have no problem the user can fix (invalid declarations, uncovered names, rejected credentials, denied access), otherwise `rosddns` lists them all and exits. During a run every such problem stays confined to its records in both modes, and strict mode prints the notice that it will prevent the next start. Strict mode also rejects cross-source overlaps. It is not a switch that turns missing IPs or temporary provider failures into fatal errors, nor a way to disable syntax, duplicate or capability checks. See xref:operator-guide.adoc#strict-mode[strict mode].
 
 Unknown mapping fields are rejected by parsing. Known provider fields are checked against the selected provider when declarations are validated, even if the requested value is false or an empty string. `NoDelete` belongs to application policy, not the provider's list of supported settings. The precise error ownership is documented by link:generated/routeros_ddns/parser/struct.DomainParser.html[`DomainParser`] and link:generated/routeros_ddns/ddns/enum.DDNSControllerError.html[`DDNSControllerError`].
 
@@ -134,13 +134,13 @@ Stored keys with no current request can be reported unmanaged. That does not aut
 
 Within one run, a failed annotation read retains the last successful declarations as stale. Records depending on that annotation set are blocked rather than recalculated as though the declarations disappeared. A later successful empty set is different: it really supplies no annotations and allows recalculation from remaining CLI/environment fields.
 
-For example, removing annotation proxying can expose an environment proxying value while the CLI continues to supply TTL and comment. Removing the final declaration makes the key unmanaged. Neither event creates provider deletion work in this phase.
+For example, removing annotation proxying can expose an environment proxying value while the CLI continues to supply TTL and comment. Removing the final declaration makes the key unmanaged, unless the xref:operator-guide.adoc#deletion[deletion rules] apply.
 
 === Cached state is not an input source
 
 The database can preserve old observations across restarts, but it is not a fourth declaration source below Environment. If a CLI/environment declaration is omitted on restart, it is no longer eligible for fallback. Source removal must be represented by current input, not inferred from the mere age of a stored row.
 
-Unmanaged keys and their observations remain part of the current tracked snapshot for explanation; there is no implemented history or housekeeping policy that automatically prunes them. Do not describe this retained set as an audit trail of previous cycles.
+Unmanaged keys and their observations remain part of the current tracked snapshot for explanation. They are not the history of changes, which is the separate `history` table (xref:operator-guide.adoc#history[history]).
 
 These rules are jointly implemented by link:generated/routeros_ddns/ddns/struct.DDNSController.html[`DDNSController`] and the values in link:generated/routeros_ddns/ddns/state/index.html[`ddns::state`]. The xref:operator-guide.adoc#polling-recovery[operator recovery examples] describe how to distinguish these cases while running the program.
 
@@ -161,9 +161,9 @@ The `Store` interface accepts application values: load a snapshot, save a snapsh
 |`router_observation` |Last address/availability value and read error.
 |`provider_observations` |Observed records per key, including successful empty and failed/stale reads.
 |`unmanaged` |Previously managed keys no longer requested, for reporting without deletion.
-|`managed` |Records the application owns (created or adopted), by record key, with the provider identifier; one provider record can be owned only once (schema version 3).
-|`pending_deletion` |Deletions authorized in the current run and not done yet; a restart cancels them (schema version 3).
-|`history` |Applied and attempted writes, appended outside the snapshot and pruned by age (schema version 3).
+|`managed` |Records the application owns (created or adopted), by record key, with the provider identifier; one provider record can be owned only once.
+|`pending_deletion` |Deletions authorized in the current run and not done yet; a restart cancels them.
+|`history` |Applied and attempted writes, appended outside the snapshot and pruned by age.
 |===
 
 `save` atomically replaces the seven snapshot tables, excluding schema, credentials and history. This makes omissions unambiguous: rows absent from the accepted snapshot are not accidentally left active by an incomplete set of individual upserts. `load` reads a consistent snapshot. The tradeoff is rewriting the complete tracked state rather than only changed rows.
@@ -172,9 +172,9 @@ Opening storage distinguishes a fresh database from a recognized compatible one.
 
 One application writer owns one selected database. `Arc` shares connection lifetime, not write ownership. Two processes can replace each other's snapshots; the provider read/compare/update is not a multi-writer lock. Separate databases are required for separate provider/account setups, even if they share a server and namespace. Running two instances with separate databases on the same zones is not supported.
 
-Database login establishes access to that storage. A provider check protects the meaning of stored provider settings. The database records the provider name on first use and refuses a different provider with `ProviderMismatch`. No credential hash is computed, stored or compared, because a hash of a secret does not show that stored state is about the same provider objects. Schema version 1 still had `method` and `fingerprints` columns; the migration to version 2 drops them, together with any hashes from older runs.
+Database login establishes access to that storage. A provider check protects the meaning of stored provider settings. The database records the provider name on first use and refuses a different provider with `ProviderMismatch`. No credential hash is computed, stored or compared, because a hash of a secret does not show that stored state is about the same provider objects.
 
-Provider settings are stored generically (schema version 2). The provider declares its setting keys and their kinds; storage keeps one `settings` map per declaration, desired record and observed provider record, with native SurrealDB `bool`, `int` and `string` values, and the schema refuses other types. An empty string means "cleared": it is a real value, so a cleared setting cannot turn into an omission on the way through storage. Typed core fields (`ttl`, `NoDelete`, key, interface, address, blocked) keep their own columns, and provenance keeps one map for both. Because no provider can ship a migration for this database, the provider never defines the schema.
+Provider settings are stored generically. The provider declares its setting keys and their kinds; storage keeps one `settings` map per declaration, desired record and observed provider record, with native SurrealDB `bool`, `int` and `string` values, and the schema refuses other types. An empty string means "cleared": it is a real value, so a cleared setting cannot turn into an omission on the way through storage. Typed core fields (`ttl`, `NoDelete`, key, interface, address, blocked) keep their own columns, and provenance keeps one map for both. Because no provider can ship a migration for this database, the provider never defines the schema.
 
 Preview uses the same `SurrealStore` and controller, not a second comparison implementation. Startup reads the source once and copies its snapshot and provider metadata into isolated memory. A provider change is refused in preview too. Later accepted cycles affect only that copy. Fresh CLI/environment inputs and fresh annotations still replace old declarations under the normal rules.
 
@@ -187,7 +187,7 @@ For precise transaction, schema, credential and serialization contracts, read li
 
 Classification compares desired state with provider observations. Rendering decides which of those results to print. Keeping those operations separate prevents a quiet second poll from changing an unapplied update into an “unchanged” DNS result.
 
-The five outcomes are:
+The six outcomes are:
 
 * *Create*: a successful lookup found no matching record, so creation would be needed.
 * *Update*: a usable matching record differs in address or an explicitly requested provider setting. The report shows observed and requested values.
@@ -217,29 +217,17 @@ The normal cycle sends GET requests for reads and one batch request per zone for
 
 The provider client owns its request policy, not storage or the controller. Cloudflare declares its limits (`Provider::request_budget`: 1,200 per 5 minutes and 200 per second) and waits on the exact sliding-window limiter of `crates/sliding_log_limiter` before every request, honours HTTP 429 and `Retry-After`, and retries temporary failures at most 3 times; a create or batch is retried only after a 429. A 429 that our own count cannot explain is logged with the numbers, because Cloudflare counts every client of the account. A read that still fails is retried by a later reconciliation poll. RouterOS has no rate limiter. See xref:operator-guide.adoc#provider-request-limits[provider request limits].
 
-RouterOS supplies interfaces, annotations and addresses through its REST client. Multiple usable addresses for an interface are outside this phase's supported model rather than a reason to choose an arbitrary address. `TransportPolicy` selects verified HTTPS, explicit unverified HTTPS, or explicit plain HTTP; those modes cannot be combined. `ROSClient::new` rechecks the endpoint/mode pair for direct library callers and loads additional CA certificates without replacing normal trust roots. HTTPS stays HTTPS even through redirects. TLS read failures remain recoverable observations, not empty successful reads, and never trigger an insecure fallback. See xref:operator-guide.adoc#transport-security[transport and secret handling] for the compatibility matrix, private-CA setup and rotation.
+RouterOS supplies interfaces, annotations and addresses through its REST client. An interface with several usable addresses blocks its records: the application does not choose one of them arbitrarily. `TransportPolicy` selects verified HTTPS, explicit unverified HTTPS, or explicit plain HTTP; those modes cannot be combined. `ROSClient::new` rechecks the endpoint/mode pair for direct library callers and loads additional CA certificates without replacing normal trust roots. HTTPS stays HTTPS even through redirects. TLS read failures remain recoverable observations, not empty successful reads, and never trigger an insecure fallback. See xref:operator-guide.adoc#transport-security[transport and secret handling] for the compatibility matrix, private-CA setup and rotation.
 
 To write a provider, follow the xref:provider-guide.adoc[provider guide]. Detailed contracts: link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`] (with the guarantees every provider must keep), link:generated/routeros_ddns_providers/cloudflare/struct.CloudFlareClient.html[`CloudFlareClient`] and link:generated/routeros_ddns/routeros/client/struct.ROSClient.html[`ROSClient`].
 
-[#decisions]
-== Decision sources and what changed during this handoff
+[#principles]
+== Rules the design follows
 
-The first-phase scope and its implementation requirements were accepted on 2026-09-21; the table lists them. The Obsidian notes `refactoring_decisions.md`, `INTENTION.md` and `Refactoring.md` preserve discussion and earlier design questions. Later first-phase decisions take precedence over old descriptions of the live-query watcher, provider writes or graph-cleanup events.
-
-[cols="2,3,2"]
-|===
-|Decision |Current consequence |Decided
-|Storage and policy are separate |Small Store API, application-owned merge/retirement, no database policy events |2026-09-21
-|Credential continuity belongs to stored state |Superseded on 2026-10-10: the continuity check and its fingerprints are removed |2026-09-21
-|Credential changes need no confirmation |Only a provider change is refused; no credential hashes are stored |2026-10-10
-|Omission is not a request for a default |Explicit false/empty survive; comparison preserves unspecified provider settings |2026-09-21
-|Merge fields, not whole declarations |Retain sources, record suppliers and recalculate remaining values |2026-09-21
-|Unavailable mappings keep polling |Blocked records can recover, including in strict mode |2026-09-21
-|Current inputs replace historical declarations |Restart omissions cannot remain active fallback or authorize deletion |2026-09-21
-|Output suppression is separate from DNS classification |Repeated unapplied changes remain changes; debug and recovery control printing |2026-09-21
-|Verify the actual operator boundary |Real-store cycles and executable HTTP-method proof, not only disconnected helpers |2026-09-21
-|===
-
-The documentation reconciliation also corrected a configuration inconsistency: `--db-auth-type` previously had no effect without another external DB option and could silently leave the program on memory storage. It now participates in the same external-hint consistency rule as endpoint, credentials and names. Missing required credentials or an explicit-internal conflict is an error. `dump-config` still stops before that validation, as its debugging contract requires.
-
-Strict mode did not acquire additional meanings during this work. The old missing-IP question was already settled by the keep-polling requirement. Documenting the deferred deletion and rate-limit decisions did not implement them; later work did (xref:operator-guide.adoc#deletion[deletion], xref:operator-guide.adoc#provider-request-limits[request limits]). The xref:index.adoc[documentation coverage map] connects this phase's explanations to their detailed API pages and keeps the future scope explicit.
+* *Storage keeps data; the controller keeps policy.* The `Store` API is small, merging and retirement happen in Rust, and the database has no events that change data.
+* *Credentials are not stored state.* A credential change needs no confirmation and no hash of a secret is stored; only a change of provider is refused.
+* *Omitting a setting is not a request for its default.* Explicit `false` and empty values survive storage, and the comparison leaves unspecified provider settings as they are.
+* *Fields are merged, not whole declarations.* Every source's declaration is kept, each effective field records the source that supplied it, and removing a field reveals the value of the next source.
+* *An unavailable address never stops polling.* It blocks only its records, also in strict mode, and the records recover by themselves.
+* *Current inputs replace stored ones.* A declaration missing at restart is not used as a fallback and does not authorize a deletion.
+* *Printing is separate from classification.* A quiet cycle does not turn an unapplied change into an unchanged record; debug logging and recovery decide only what is printed.

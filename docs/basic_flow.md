@@ -1,9 +1,8 @@
 # Basic Flow
 
-This cross-module overview belongs with [the documentation index](index.adoc).
-The [architecture guide](architecture.adoc#cycle) explains the decisions, validation and publication rules behind this diagram; the [rendered diagram](flow.svg) is its compact visual view.
+The [architecture guide](architecture.adoc#cycle) explains the validation and publication rules behind this diagram; the [rendered diagram](flow.svg) is its compact visual view.
 
-The normal run reads the provider with HTTP GET and applies its creates and updates in one batch request per zone; `preview` only reads, and reports the same changes as unapplied. It runs one finite reconciliation cycle at startup and then repeats that same cycle while polling (`--loop`, default `true`), doing a full provider reconciliation on its own periodic cadence so manual provider drift stays detectable.
+The normal run reads the provider with HTTP GET and applies its creates, updates and deletions in one batch request per zone; `preview` only reads, and reports the same changes as unapplied. It runs one finite reconciliation cycle at startup and then repeats that same cycle while polling (`--loop`, default `true`), doing a full provider reconciliation on its own periodic cadence so manual provider drift stays detectable.
 
 ```mermaid
 ---

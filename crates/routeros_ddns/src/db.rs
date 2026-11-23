@@ -13,8 +13,8 @@
 //! provider decides access on every call. [`ProviderMetadata`] is compared only by
 //! provider name, so a retained database is not reused with a different provider.
 //!
-//! Start with the [database authentication guide](../../../operator-guide.html#database-authentication)
-//! for the selection table and complete commands. The
+//! The [database authentication guide](../../../operator-guide.html#database-authentication)
+//! gives the selection table and complete commands. The
 //! [storage walkthrough](../../../architecture.html#storage) explains why
 //! snapshots and policy are separated. The remainder of this module documents
 //! the storage contract, schema checks and serialization details those guides

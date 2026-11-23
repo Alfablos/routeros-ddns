@@ -47,7 +47,7 @@ ROSDDNS_DNS_PROVIDER=cloudflare
 ROSDDNS_DNS_PROVIDER_CREDENTIALS=token:homesweethome.com:mYfIrStClOuDfLaReToKeN,token:myprofessionaldomain.com:aNoThErClOuDfLaReToKeN
 ----
 
-xref:docs/operator-guide.adoc#routeros-container-environment[Via env (RouterOS)], assuming the env list is called `rosddns`:
+xref:docs/quickstart.adoc#configuration[Via env (RouterOS)], assuming the env list is called `rosddns`:
 [source,shell]
 ----
 /container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER value=cloudflare
@@ -88,7 +88,7 @@ xref:docs/operator-guide.adoc#environment-reference[Via env (shell)]:
 ROSDDNS_INTERFACE_MAPPING='PPPoE1:vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com,PPPoE2:about.myprofessionaldomain.com<proxied=true;comment=work only!>'
 ----
 
-xref:docs/operator-guide.adoc#routeros-container-environment[Via env (RouterOS)], assuming again the env list is called `rosddns`:
+xref:docs/quickstart.adoc#configuration[Via env (RouterOS)], assuming again the env list is called `rosddns`:
 [source,shell]
 ----
 /container/envs/add list=rosddns key=ROSDDNS_INTERFACE_MAPPING value="PPPoE1:vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com,PPPoE2:about.myprofessionaldomain.com<proxied=true;comment=work only!>"
@@ -210,16 +210,15 @@ cargo run --package rosddns --bin rosddns -- \
   --routeros-endpoint https://router.example.com \
   --routeros-user admin \
   --provider cloudflare \
-  --mapping "ether1:home.example.com<ttl=300;comment=home>"
+  --interface-mapping "ether1:home.example.com<ttl=300;comment=home>"
 ----
 
-Append `preview` to run one read-only comparison without changing DNS or the configured persistent database. `dry-run` and `diff` are aliases. Preview uses a temporary copy of saved state and provider metadata and sends only `GET` requests to Cloudflare. Use `preview --loop=false` to force one cycle if `ROSDDNS_LOOP=true` is set, or `preview --loop=true` to keep watching. See xref:{doc-guides}/operator-guide.adoc#preview[preview usage and guarantees].
+Append `preview` to run one read-only comparison without changing DNS or the configured persistent database. Preview uses a temporary copy of saved state and provider metadata and sends only `GET` requests to Cloudflare. Use `preview --loop=false` to force one cycle if `ROSDDNS_LOOP=true` is set, or `preview --loop=true` to keep watching. See xref:{doc-guides}/operator-guide.adoc#preview[preview usage and guarantees].
 
 == Documentation
 
 Generate the documentation with `just docs` inside `nix develop` (or run `nix develop -c just docs`), then open `README.html`.
 
-Start with xref:{doc-guides}/index.adoc[the documentation index].
 The xref:{doc-guides}/quickstart.adoc[quickstart] installs the application as a container on a RouterOS 7 router, step by step.
 The xref:{doc-guides}/operator-guide.adoc[operator guide] explains configuration, source merging, database authentication, credential and provider changes, reports and recovery with examples.
 The xref:{doc-guides}/architecture.adoc[architecture guide] follows startup and a complete cycle, including decisions, failure boundaries and storage ownership.
@@ -230,7 +229,6 @@ The guides introduce the process and then link to the exact API contracts; Rustd
 The xref:{doc-guides}/generated/routeros_ddns/index.html[crate documentation] contains the low-level documentation.
 
 
-* xref:docs/index.adoc[Documentation Index]
 * xref:docs/quickstart.adoc[Quickstart]: get up and running on RouterOS + Cloudflare.
 * xref:docs/architecture.adoc[Architecture]
 * xref:docs/operator-guide.adoc[Operator Guide]
