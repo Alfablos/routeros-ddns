@@ -2019,3 +2019,19 @@ fn environment_variables_without_the_rosddns_prefix_have_no_effect() {
     "new-name-secret"
   );
 }
+
+#[test]
+fn version_shows_the_program_and_the_database_schema_version() {
+  use clap::Parser;
+
+  let Err(error) = CLIConfig::try_parse_from(["ddns", "--version"]) else {
+    panic!("clap did not print the version");
+  };
+  assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
+  let expected = format!(
+    "{} (database schema {})",
+    env!("CARGO_PKG_VERSION"),
+    routeros_ddns::db::SCHEMA_VERSION
+  );
+  assert!(error.to_string().contains(&expected), "{error}");
+}

@@ -3,20 +3,33 @@ use clap::{Args, ValueEnum};
 use clap::{Parser, Subcommand};
 use indexmap::IndexMap;
 use std::fmt::{Display, Formatter};
+use std::sync::LazyLock;
+
+/// The text of `--version` and of the first log line: the program version and
+/// the database schema version this program reads and writes. An operator needs
+/// the schema version to consent to a migration (`--migrate-db=<version>`).
+pub static VERSION: LazyLock<String> = LazyLock::new(|| {
+  format!(
+    "{} (database schema {})",
+    env!("CARGO_PKG_VERSION"),
+    routeros_ddns::db::SCHEMA_VERSION
+  )
+});
 
 /// Command-line options, before environment merging. `None` means the flag was
 /// not given, so an environment value can still apply.
 #[derive(Parser)]
 #[command(
   about = "RouterOS-to-Cloudflare DNS reconciliation.",
-  long_about = None
+  long_about = None,
+  version = VERSION.as_str()
 )]
 pub struct CLIConfig {
   /// RouterOS connection and annotation options.
   #[command(flatten)]
   pub ros_config: RouterOSCliConfig,
   /// DNS provider; `cloudflare` is the only built-in provider.
-  #[arg(short, long, value_name = "PROVIDER", aliases = ["dns-provider"])]
+  #[arg(short, long, value_name = "PROVIDER", visible_aliases = ["dns-provider"])]
   pub provider: Option<String>,
   /// Override the DNS API base URL (Cloudflare v4 by default).
   #[arg(long, value_name = "URL")]
@@ -43,12 +56,12 @@ pub struct CLIConfig {
   #[arg(long, value_name = "DURATION")]
   pub history_retention: Option<String>,
   /// Log verbosity.
-  #[arg(long, short = 'v', value_name = "LEVEL", alias = "verbosity")]
+  #[arg(long, short = 'v', value_name = "LEVEL", visible_aliases = ["verbosity"])]
   pub log_level: Option<log::LevelFilter>,
 
   /// Repeatable. Mapping between interface and DNS record. ONLY RECORDS of type A are supported. INTERFACE:DNS_RECORD(S)
   /// Example: pppoe1:my.domain.com pppoe1:first.domain.com,second.domain.com
-  #[arg(long, short = 'm', value_name = "INTERFACE:DNS_RECORD(S)", aliases = ["iface-mapping", "mapping", "map"])]
+  #[arg(long, short = 'm', value_name = "INTERFACE:DNS_RECORD(S)", visible_aliases = ["iface-mapping", "mapping", "map"])]
   pub interface_mapping: Vec<String>,
   /// Refuse to start if the first cycle finds a problem you can fix, and reject the same record from different sources (default: true).
   #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true")]
@@ -163,13 +176,13 @@ pub struct DBConfig {
 #[group(multiple = true)]
 pub struct RouterOSCliConfig {
   /// RouterOS REST endpoint; HTTPS unless --allow-ros-http is given.
-  #[arg(long, value_name = "PROTOCOL://ADDRESS:PORT", aliases = ["ros-endpoint"])]
+  #[arg(long, value_name = "PROTOCOL://ADDRESS:PORT", visible_aliases = ["ros-endpoint"])]
   pub routeros_endpoint: Option<String>,
   /// RouterOS user (default: admin); the password comes only from ROSDDNS_ROUTEROS_PASSWORD.
-  #[arg(long, value_name = "STRING", aliases = ["routeros-username", "ros-user", "ros-username"])]
+  #[arg(long, value_name = "STRING", visible_aliases = ["routeros-username", "ros-user", "ros-username"])]
   pub routeros_user: Option<String>,
   /// Ignore @ddns(...) annotations in RouterOS interface comments (default: false).
-  #[arg(long, value_name = "BOOLEAN", aliases = ["no-annotations"])]
+  #[arg(long, value_name = "BOOLEAN", visible_aliases = ["no-annotations"])]
   pub ignore_annotations: Option<bool>,
   /// Permit plaintext HTTP to RouterOS (incompatible with TLS options).
   #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]

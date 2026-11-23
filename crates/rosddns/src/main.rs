@@ -116,6 +116,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     .with_level(log_level)
     .with_utc_timestamps()
     .init()?;
+  log::info!("rosddns {}", *configuration::cli::VERSION);
   let transport = configuration::ros_transport(&config)?;
   let warning = transport.warning("RouterOS");
   let router = Arc::new(ROSClient::new(

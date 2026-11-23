@@ -13,6 +13,7 @@ cloudflare = ["dep:reqwest", "dep:serde_json", "dep:sliding_log_limiter", "dep:t
 routeros_ddns = { path = "../routeros_ddns" }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = { version = "2", default-features = false, features = ["std"] }
+# `query` is needed by `RequestBuilder::query` (Cloudflare `page`/`per_page`); `json` does not enable it.
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "http2", "rustls"], optional = true }
 serde_json = { version = "1", default-features = false, optional = true }
 sliding_log_limiter = { path = "../sliding_log_limiter", optional = true }

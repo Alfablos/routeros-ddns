@@ -98,8 +98,10 @@ check-env-names:
   # Every variable name is an all-caps string literal with an underscore. The
   # configuration tests (tests.rs) use old names on purpose, to prove they are ignored.
   # SSL_CERT_FILE keeps its standard name, the one OpenSSL and other tools read.
+  # CARGO_* names are read at compile time with env!(), from Cargo, never from
+  # the operator's environment.
   wrong="$(grep -rhoE --include='*.rs' --exclude='tests.rs' '"[A-Z][A-Z0-9]*_[A-Z0-9_]+"' crates/rosddns/src \
-    | sort -u | grep -v -e '^"ROSDDNS_' -e '^"SSL_CERT_FILE"$' || true)"
+    | sort -u | grep -v -e '^"ROSDDNS_' -e '^"SSL_CERT_FILE"$' -e '^"CARGO_' || true)"
   if [ -n "$wrong" ]; then
     echo "error: environment variable names without the ROSDDNS_ prefix in crates/rosddns/src:" >&2
     echo "$wrong" >&2
