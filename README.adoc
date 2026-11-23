@@ -4,22 +4,27 @@
 
 A DDNS reconciler for RouterOS-managed interfaces and your favorite DNS Provider. It reads record declarations from RouterOS interface annotations (comments), the command line, and the environment, RouterOS interface addresses and provider records and continuously creates and updates the records so that they match in each loop cycle.
 
-== How it works
-The program reads a static source (CLI, env) or a dynamic one (RouterOS interface comments containing `@ddns(...)`) to create a desired state configuration and then discreetly reads the provider to assess the gap. Lastly, it applies the changes needed to fullfil the desired state.
 
-More specifically it:
+== Provider support
 
-*  **creates** declared records, **adopts** the single existing record of a declared name, and **updates** the records it manages.
-* by default **never deletes a record*** once its declaration is deleted from annotations, CLI or env **unless** the `NoDelete=false` option is set for the record.
-* **only supports A records**. does **not** currently support **IPv6**. Planned.
-* keeps a 30-days (or n-days with `--history-retention=n`) **history** of changes
-* allows for a **preview** of the changes before the actual run
-* provides a `strict-mode`
-* performs a complete suite of pre-flight checks aimed at minimizing authentication/authorization issues
-* prevents accidental schema migrations for the external database configuration
-* allows extensive **transport tuning** for RouterOS, DB and the provider, with custom CAs and TLS verification.
-* allows **each provider to specify their own options**
-* allows you to control the request **rate limit for your DNS provider*** and tries to figure out if the current configuration can work within it
+* Cloudflare
+
+== Features
+The program reads a static source (CLI, env) or a dynamic one (RouterOS interface comments containing `@ddns(...)`) to create a desired state configuration and then **discreetly** reads the provider to assess the gap. Lastly, it applies the changes needed to fullfil the desired state.
+
+Most notable features:
+
+* **Adopttion** of single existing records of a declared name, and **update** of managed records.
+* **Conservative policy:**, it **never deletes a record** once its declaration is deleted from annotations, CLI or env **unless** the `NoDelete=false` option is set for the record.
+* **30-days history retention** (or n-days with `--history-retention=n`) of changes.
+* **Preview mode**: preview the changes before the actual run, one-shot or in a loop.
+* **`strict-mode`**: prevents the startup with certains configuration that may be accidental (see xref:docs/operator-guide.adoc#strict-mode[Strict mode])
+* Complete suite of **pre-flight checks** aimed at minimizing authentication/authorization issues
+* Accidental schema migrations prevention for the external database configurations
+* **Transport tuning** for RouterOS, DB and the provider, with custom CAs and TLS verification.
+* **Custom options per provider**
+* **Purpose-built rate limiter for DNS providers** which tries to figure out if the current configuration can work within current limits.
+* **Privacy focused**: provider reads are **ALWAYS against specific records** to prevent the application from getting in touch with data that's out of scope. No `GET /<zone>/records`.
 
 === Authorizing Zones
 
@@ -96,14 +101,12 @@ xref:docs/operator-guide.adoc#routeros-annotations[Via RouterOS annotations]: Sa
 /interface set [find name=PPPoE2] comment="It doesn't matter what the rest of the comment says, @ddns(about.myprofessionaldomain.com<proxied=true;comment=work only!>), which is repeatable, only instruct rosddns"
 ----
 
-Note: `@ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com)` could have been written as `@ddns(vpn.homesweethome.com<comment=security scans not yet run>) @ddns(photos.homesweethome.com)`
+Note: `@ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com)` could have been written as `@ddns(vpn.homesweethome.com<comment=security scans not yet run>) @ddns(photos.homesweethome.com)` as multiple declarations per comment are allowed.
 
 
 * Polling reads RouterOS interfaces/addresses and periodically refreshes Cloudflare observations, compares them with desired state, applies the creates, updates and allowed deletions in one Cloudflare batch request per zone, and persists accepted snapshots. A failed write is not retried in the same cycle; the record is read again first.
 * Results are reported as `created`, `updated`, `deleted`, `create failed`, `update failed`, `delete failed`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates and the exact write (`Change`) printed for every create, update and deletion. An existing record of a declared name is adopted and reported as such. In `preview`, creates and updates are reported as `create (proposed, unapplied)` and `update (proposed, unapplied)`.
 * State is kept in an isolated in-memory database by default, or in an external SurrealDB database (server 3.3 or later) that survives restarts. Fresh databases are initialized; compatible databases are reopened; older schema versions are migrated only with explicit consent (`--migrate-db=<version>`); incompatible ones are rejected without modification.
-
-== Provider support
 
 
 == Run modes
@@ -115,6 +118,8 @@ Note: `@ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.ho
 * strict mode
 
 == Limitations
+
+* **only supports A records**. does **not** currently support **IPv6**. Planned.
 
 [#building]
 == Building
