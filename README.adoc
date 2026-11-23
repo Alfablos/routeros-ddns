@@ -119,37 +119,85 @@ Note: `@ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.ho
 
 == Limitations
 
-* **only supports A records**. does **not** currently support **IPv6**. Planned.
+* **only supports A records**. does **not** currently support **IPv6** (planned).
 
 [#building]
 == Building
 
-The flake in the repository root is the supported way to build: it pins the Rust toolchain and every tool the recipes use, so a build gives the same result on every machine. Install Nix with flakes enabled, then run the commands from the repository root.
+=== With Cargo
 
-[cols="2,3",options="header"]
-|===
-|Command |Result
-|`nix build .#default` |The release binary, at `result/bin/rosddns`. The build also runs the test suite.
-|`+nix run . -- --help+` |Builds the release binary and runs it with the arguments after `--`.
-|`just static` |One static binary per container architecture (x86_64, aarch64, armv7), at `result-static-<arch>/bin/rosddns` and copied to `dist/linux/<platform>/rosddns`. Use these to copy the program to another host or into a container.
-|`just images` |The `FROM scratch` container images for RouterOS, at `result-image-<arch>`; see xref:{doc-guides}/operator-guide.adoc#containers[container images and RouterOS containers].
-|===
-
-A release binary from `nix build .#default` or `cargo build --release` is linked dynamically: it starts only on a host with the same C library, and a binary built inside the development shell starts only on a host with the same Nix store. For any other host, use the static binaries of `just static`. The xref:{doc-guides}/development.adoc#static-binaries[contributor guide] explains why.
-
-For development, enter the shell with `nix develop` (or let direnv load `.envrc`), then use Cargo and the `just` recipes:
+You need Rust and a C compiler: the TLS cryptography (`aws-lc-sys`) contains some C code. With rustup there is nothing to choose, because rustup reads `rust-toolchain.toml` and installs the version the project uses (1.96.1) the first time you build.
 
 [source,shell]
 ----
-cargo build                 # debug build of every package
-cargo run --package rosddns --bin rosddns -- --help
-just                        # list the recipes
-just test                   # every automated test, with cargo-nextest
-just check                  # every check a change must pass
-just docs                   # the guides and the API reference
+cargo build --release --locked --package rosddns
+${CARGO_TARGET_DIR:-target}/release/rosddns --help
 ----
 
-Without Nix, install the toolchain that `rust-toolchain.toml` names (rustup reads the file) and a C compiler (`aws-lc-sys`, the TLS cryptography, contains C code), then run `cargo build --release --locked --package rosddns`. The binary is in Cargo's target directory, under `release/rosddns`. The static binaries and the images need the flake.
+[source,shell]
+----
+cargo run --package rosddns -- --help
+----
+
+This binary is linked against your system's C library, so it runs on your machine and on machines like it. To copy the program to a router container or to another distribution, build it statically.
+
+==== Static binaries with Cargo (musl)
+
+A static binary links musl instead of your system's C library, so it runs on any Linux host of its architecture and in an empty container. Cargo needs the musl target of Rust, a C compiler that targets musl (for `aws-lc-sys`) and `cmake`. For the same architecture as your machine, for example x86_64 with Debian's `musl-tools`:
+
+[source,shell]
+----
+rustup target add x86_64-unknown-linux-musl
+CC_x86_64_unknown_linux_musl=musl-gcc \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo build --release --locked --package rosddns --target x86_64-unknown-linux-musl
+----
+
+For a router with another architecture, add its target and name a cross compiler for it, for example `aarch64-linux-musl-gcc` for arm64:
+
+[source,shell]
+----
+rustup target add aarch64-unknown-linux-musl
+CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc \
+AR_aarch64_unknown_linux_musl=aarch64-linux-musl-ar \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo build --release --locked --package rosddns --target aarch64-unknown-linux-musl
+----
+
+The binary is at `target/<target>/release/rosddns`. For armv7 the target is `armv7-unknown-linux-musleabihf`. Check the result with `file`: it says "statically linked". The Nix packages also strip the symbols and use link-time optimisation, which halves the size; add `CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` to get the same.
+
+=== With Nix
+
+The flake pins the Rust toolchain and every tool, so the same revision gives the same binary on every machine. Enable flakes, then run the commands from the repository root.
+
+[source,shell]
+----
+nix build                     # release binary at result/bin/rosddns; the test suite runs too
+nix run . -- --help           # build and run, with the arguments after --
+nix build .#static-aarch64    # static binary for arm64 (also static-x86_64, static-armv7)
+nix build .#image-aarch64     # FROM scratch container image (also image-x86_64, image-armv7)
+----
+
+The static binaries need no C library at all, so they run in an empty container and on any Linux host of the same architecture. The images are `docker save` tars that RouterOS imports directly: the xref:{doc-guides}/quickstart.adoc[quickstart] shows how to install one on a router.
+
+To work on the code, open the development shell with `nix develop`, or let direnv load `.envrc`. It has the toolchain, `just` and every tool the checks use.
+
+=== With just
+
+Inside the development shell, `just` runs the commands we use most. Run `just` alone to list them all.
+
+[source,shell]
+----
+just build      # debug build of every package (cargo build)
+just test       # every automated test
+just check      # every check a change must pass before it is done
+just static     # static binaries for x86_64, aarch64 and armv7, also copied to dist/linux/<platform>/
+just images     # the three container images, at result-image-<arch>
+just docs       # the guides and the API reference, as HTML
+----
+
+`just static` and `just images` call Nix, so they need it even outside the shell. A static build takes about 15 minutes per architecture. The xref:{doc-guides}/development.adoc#static-binaries[contributor guide] explains why we ship static binaries and how the `Dockerfile` reuses them to build the same images without Nix.
 
 == Quick start
 
@@ -180,3 +228,12 @@ The xref:{doc-guides}/development.adoc[contributor guide] explains the testing s
 The guides introduce the process and then link to the exact API contracts; Rustdoc repeats useful context and links back.
 
 The xref:{doc-guides}/generated/routeros_ddns/index.html[crate documentation] contains the low-level documentation.
+
+
+* xref:docs/index.adoc[Documentation Index]
+* xref:docs/quickstart.adoc[Quickstart]: get up and running on RouterOS + Cloudflare.
+* xref:docs/architecture.adoc[Architecture]
+* xref:docs/operator-guide.adoc[Operator Guide]
+* xref:docs/development.adoc[Contributor Guide]
+* xref:docs/provider-guide.adoc[Provider Guide]
+
