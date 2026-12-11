@@ -17,12 +17,15 @@ use crate::provider::{
   Change, NewRecord, Provider, ProviderError, RecordChange, RecordId, RequestPlan, SettingChange,
   SettingValue, WriteCheck,
 };
+use crate::telemetry;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter, Write};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tracing::Instrument;
+use tracing::field::Empty;
 
 pub(crate) mod model;
 pub mod state;
@@ -798,7 +801,22 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       .is_none_or(|(checked, _)| *checked != names)
     {
       let list: Vec<RecordKey> = names.iter().cloned().collect();
-      match self.provider.check_credentials(&list).await {
+      let span = tracing::info_span!(
+        "rosddns.provider.credentials.check",
+        rosddns.provider.name = self.provider.name(),
+        rosddns.record.count = telemetry::count(list.len()),
+        error.type = Empty,
+        otel.status_code = Empty,
+      );
+      let checked = self
+        .provider
+        .check_credentials(&list)
+        .instrument(span.clone())
+        .await;
+      if let Err(error) = &checked {
+        telemetry::record_error(&span, telemetry::provider_error_type(error));
+      }
+      match checked {
         Ok(uncovered) => {
           let mut errors = Vec::new();
           for (key, error) in uncovered {
@@ -869,18 +887,33 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       return;
     }
     let provider = self.provider.name();
-    match self.provider.check_writes(&names).await {
+    let span = tracing::info_span!(
+      "rosddns.provider.write_check",
+      rosddns.provider.name = provider,
+      rosddns.record.count = telemetry::count(names.len()),
+      error.type = Empty,
+      otel.status_code = Empty,
+    );
+    let checked = self
+      .provider
+      .check_writes(&names)
+      .instrument(span.clone())
+      .await;
+    if let Err(error) = &checked {
+      telemetry::record_error(&span, telemetry::provider_error_type(error));
+    }
+    match checked {
       Ok(WriteCheck::Unsupported) => {
         let message = format!(
           "Provider {provider} does not support the write check; the first writes show whether writing works"
         );
-        log::warn!("{message}");
+        tracing::warn!("{message}");
         warnings.push(message);
       }
       Ok(WriteCheck::Checked(failures)) => {
         if failures.is_empty() {
           // The only sign of a passed check: the probe leaves nothing behind.
-          log::info!(
+          tracing::info!(
             "Write check passed: provider {provider} can write the zones of {} names",
             names.len()
           );
@@ -956,13 +989,57 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   /// stale records and block proposals; successful empty reads can propose creation.
   /// Formerly managed keys remain visible and are read, but never evaluated for deletion.
   /// See [observation lifecycle](../../../architecture.html#observation-lifecycle).
+  ///
+  /// Each call runs in a `rosddns.cycle` span; see [`crate::telemetry`] and the
+  /// [span tree](../../../observability.html#spans).
   pub async fn poll(&mut self, refresh_provider: bool) -> Result<CycleReport, DDNSControllerError> {
+    let span = tracing::info_span!(
+      "rosddns.cycle",
+      rosddns.cycle.provider_refresh = Empty,
+      rosddns.cycle.applying = Empty,
+      rosddns.cycle.records = Empty,
+      rosddns.cycle.errors = Empty,
+      rosddns.cycle.warnings = Empty,
+      error.type = Empty,
+      otel.status_code = Empty,
+    );
+    let result = self.cycle(refresh_provider).instrument(span.clone()).await;
+    match &result {
+      Ok(report) => {
+        span.record(
+          "rosddns.cycle.records",
+          telemetry::count(report.records.len()),
+        );
+        span.record(
+          "rosddns.cycle.errors",
+          telemetry::count(report.errors.len()),
+        );
+        span.record(
+          "rosddns.cycle.warnings",
+          telemetry::count(report.warnings.len()),
+        );
+      }
+      Err(DDNSControllerError::Storage(_)) => telemetry::record_error(&span, "storage"),
+      Err(DDNSControllerError::Validation(_)) => telemetry::record_error(&span, "validation"),
+    }
+    result
+  }
+
+  /// The cycle of [`Self::poll`], inside its span.
+  async fn cycle(&mut self, refresh_provider: bool) -> Result<CycleReport, DDNSControllerError> {
     let mut annotations = self.annotations.clone();
     let mut invalid_annotations = self.invalid_annotations.clone();
     let mut annotation_failure = None;
     let mut errors = Vec::new();
     if self.options.annotations {
-      match self.router.annotations().await {
+      let span = tracing::info_span!(
+        "rosddns.router.annotations.read",
+        error.type = Empty,
+        otel.status_code = Empty,
+      );
+      let result = self.router.annotations().instrument(span.clone()).await;
+      record_router_error(&span, &result);
+      match result {
         Ok(current) => {
           if current
             .iter()
@@ -1034,7 +1111,14 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         }
       ));
     }
-    let router = match self.router.addresses().await {
+    let span = tracing::info_span!(
+      "rosddns.router.addresses.read",
+      error.type = Empty,
+      otel.status_code = Empty,
+    );
+    let result = self.router.addresses().instrument(span.clone()).await;
+    record_router_error(&span, &result);
+    let router = match result {
       Ok(snapshot) => Observation::success(snapshot),
       Err(RouterReadError::Read(error)) => {
         Observation::failed(self.state.router.value.clone(), error)
@@ -1111,6 +1195,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       || !self.initialized
       || declarations != self.state.declarations
       || desired != self.state.desired;
+    tracing::Span::current().record("rosddns.cycle.provider_refresh", refresh_provider);
     let mut observations = self.state.provider.clone();
     observations.retain(|key, _| keys.contains(key));
     // Keys read successfully in this cycle, for the external-change check.
@@ -1146,7 +1231,18 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         }
         error.to_string()
       };
-      let (mut found, failures) = match self.provider.read(&names).await {
+      let span = tracing::info_span!(
+        "rosddns.provider.read",
+        rosddns.provider.name = self.provider.name(),
+        rosddns.record.count = telemetry::count(names.len()),
+        error.type = Empty,
+        otel.status_code = Empty,
+      );
+      let result = self.provider.read(&names).instrument(span.clone()).await;
+      if let Err(error) = &result {
+        telemetry::record_error(&span, telemetry::provider_error_type(error));
+      }
+      let (mut found, failures) = match result {
         Ok(result) => (
           result.records,
           result
@@ -1193,6 +1289,14 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         observations.insert(key.clone(), observation);
       }
     }
+    // Classification, adoption and the deletion rules run in one span; no await
+    // happens while it is entered.
+    let plan = tracing::info_span!(
+      "rosddns.plan",
+      rosddns.record.count = telemetry::count(keys.len()),
+      rosddns.change.count = Empty,
+    );
+    let planning = plan.enter();
     // Ownership and pending deletions change below: adoption, the deletion
     // rules and the writes.
     let mut state = CurrentState {
@@ -1267,6 +1371,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       }
       writable.push(index);
     }
+    plan.record("rosddns.change.count", telemetry::count(writable.len()));
+    drop(planning);
+    tracing::Span::current().record("rosddns.cycle.applying", applying);
     if applying && !writable.is_empty() {
       self
         .apply(&mut state, &mut records, &writable, &mut warnings)
@@ -1278,17 +1385,38 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     errors.extend(self.write_errors.iter().cloned());
     errors.sort_by(|a, b| (&a.key, &a.message).cmp(&(&b.key, &b.message)));
     errors.dedup();
-    self.store.save(&state).await?;
+    let span = tracing::info_span!(
+      "rosddns.store.save",
+      error.type = Empty,
+      otel.status_code = Empty,
+    );
+    let saved = self.store.save(&state).instrument(span.clone()).await;
+    if saved.is_err() {
+      telemetry::record_error(&span, "storage");
+    }
+    saved?;
     // History records what the cycle changed, after the snapshot is saved; it
     // is not part of the snapshot, so a failure here only warns.
     if applying {
       let entries = history_entries(&records);
-      if !entries.is_empty()
-        && let Err(error) = self.store.append_history(&entries).await
-      {
-        warnings.push(format!(
-          "The changes of this cycle are applied but not recorded in the history: {error}"
-        ));
+      if !entries.is_empty() {
+        let span = tracing::info_span!(
+          "rosddns.store.history.append",
+          rosddns.history.entries = telemetry::count(entries.len()),
+          error.type = Empty,
+          otel.status_code = Empty,
+        );
+        if let Err(error) = self
+          .store
+          .append_history(&entries)
+          .instrument(span.clone())
+          .await
+        {
+          telemetry::record_error(&span, "storage");
+          warnings.push(format!(
+            "The changes of this cycle are applied but not recorded in the history: {error}"
+          ));
+        }
       }
     }
     self.state = state;
@@ -1585,22 +1713,39 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       .collect();
     let handle = Arc::clone(&self.provider);
     let provider = handle.name();
-    let outcomes: Vec<Result<Option<crate::provider::ProviderRecord>, WriteFailure>> =
-      match self.provider.apply(&changes).await {
-        Ok(outcomes) if outcomes.len() == changes.len() => outcomes
-          .into_iter()
-          .map(|outcome| outcome.map_err(WriteFailure::from))
-          .collect(),
-        Ok(outcomes) => vec![
-          Err(WriteFailure::other(format!(
-            "provider {provider} returned {} outcomes for {} changes",
-            outcomes.len(),
-            changes.len()
-          )));
+    let of_kind = |wanted: fn(&Change) -> bool| {
+      telemetry::count(changes.iter().filter(|change| wanted(change)).count())
+    };
+    let span = tracing::info_span!(
+      "rosddns.provider.apply",
+      rosddns.provider.name = provider,
+      rosddns.change.count = telemetry::count(changes.len()),
+      rosddns.change.creates = of_kind(|change| matches!(change, Change::Create(_))),
+      rosddns.change.updates = of_kind(|change| matches!(change, Change::Update(..))),
+      rosddns.change.deletes = of_kind(|change| matches!(change, Change::Delete(_))),
+      error.type = Empty,
+      otel.status_code = Empty,
+    );
+    let applied = self.provider.apply(&changes).instrument(span.clone()).await;
+    if let Err(error) = &applied {
+      telemetry::record_error(&span, telemetry::provider_error_type(error));
+    }
+    let outcomes: Vec<Result<Option<crate::provider::ProviderRecord>, WriteFailure>> = match applied
+    {
+      Ok(outcomes) if outcomes.len() == changes.len() => outcomes
+        .into_iter()
+        .map(|outcome| outcome.map_err(WriteFailure::from))
+        .collect(),
+      Ok(outcomes) => vec![
+        Err(WriteFailure::other(format!(
+          "provider {provider} returned {} outcomes for {} changes",
+          outcomes.len(),
           changes.len()
-        ],
-        Err(error) => vec![Err(WriteFailure::from(error)); changes.len()],
-      };
+        )));
+        changes.len()
+      ],
+      Err(error) => vec![Err(WriteFailure::from(error)); changes.len()],
+    };
     let now = state::unix_millis(std::time::SystemTime::now());
     for (&index, outcome) in writable.iter().zip(outcomes) {
       let record = &mut records[index];
@@ -1756,6 +1901,16 @@ pub fn external_change(
     }
   }
   differences
+}
+
+/// Mark a router read span as failed: `read` when the request failed, `invalid`
+/// when the router answered with data that cannot be used.
+fn record_router_error<T>(span: &tracing::Span, result: &Result<T, RouterReadError>) {
+  match result {
+    Ok(_) => {}
+    Err(RouterReadError::Read(_)) => telemetry::record_error(span, "read"),
+    Err(RouterReadError::Invalid(_)) => telemetry::record_error(span, "invalid"),
+  }
 }
 
 /// The writes of the costliest cycle, for [`check_request_budget`]: a create

@@ -35,6 +35,12 @@
 //! `tokio::time::pause()` and `tokio::time::advance()`. All arithmetic uses integer
 //! [`Duration`]s and [`Instant`]s; no floating point is involved.
 //!
+//! # Tracing
+//!
+//! With the Cargo feature `tracing` (off by default), [`RateLimiter::acquire`] records the time
+//! it waits for a slot as one `sliding_log_limiter.wait` span, at level INFO. An admission that
+//! does not wait creates no span. Without the feature, the crate depends on Tokio only.
+//!
 //! # Timer resolution
 //!
 //! [`RateLimiter::try_acquire`] reports the exact wait, to the nanosecond.
@@ -290,6 +296,10 @@ impl RateLimiter {
   /// Panics when the future must wait and runs outside a Tokio runtime with the time driver
   /// enabled, as [`tokio::time::sleep_until`] does.
   pub async fn acquire(&self) {
+    // With the `tracing` feature, the wait for a slot is one span, created at the
+    // first wait: an admission without waiting creates no span.
+    #[cfg(feature = "tracing")]
+    let mut span: Option<tracing::Span> = None;
     loop {
       // The guard is dropped at the end of this block, before the future sleeps.
       let wake_at = {
@@ -304,15 +314,25 @@ impl RateLimiter {
           Earliest::Never => None,
         }
       };
-      match wake_at {
-        // The earliest permitted instant never moves earlier: an admission or a longer
-        // block can only move it later. Sleeping until `wake_at` therefore never misses
-        // an admission opportunity. Other tasks can take the slot first, so check again.
-        Some(wake_at) => tokio::time::sleep_until(wake_at).await,
-        // No admission is possible before the end of the representable time, and
-        // nothing can make the earliest instant earlier.
-        None => std::future::pending::<()>().await,
+      let wait = async move {
+        match wake_at {
+          // The earliest permitted instant never moves earlier: an admission or a longer
+          // block can only move it later. Sleeping until `wake_at` therefore never misses
+          // an admission opportunity. Other tasks can take the slot first, so check again.
+          Some(wake_at) => tokio::time::sleep_until(wake_at).await,
+          // No admission is possible before the end of the representable time, and
+          // nothing can make the earliest instant earlier.
+          None => std::future::pending::<()>().await,
+        }
+      };
+      #[cfg(feature = "tracing")]
+      {
+        use tracing::Instrument;
+        let span = span.get_or_insert_with(|| tracing::info_span!("sliding_log_limiter.wait"));
+        wait.instrument(span.clone()).await;
       }
+      #[cfg(not(feature = "tracing"))]
+      wait.await;
     }
   }
 

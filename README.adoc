@@ -234,4 +234,5 @@ The xref:{doc-guides}/generated/routeros_ddns/index.html[crate documentation] co
 * xref:docs/operator-guide.adoc[Operator Guide]
 * xref:docs/development.adoc[Contributor Guide]
 * xref:docs/provider-guide.adoc[Provider Guide]
+* xref:docs/observability.adoc[Observability]: logs on stdout, OTLP export, the choices behind them.
 

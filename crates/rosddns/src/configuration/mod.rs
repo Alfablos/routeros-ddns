@@ -585,7 +585,7 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
 /// reconciliation cycle can run.
 pub fn check_config(config: &Config) -> Result<()> {
   if config.get_table("routeros_authentication").is_err() {
-    log::error!("Unable to get table for routeros_authentication");
+    tracing::error!("Unable to get table for routeros_authentication");
     return Err(ConfigError::NotFound("routeros_authentication".to_string()));
   }
 

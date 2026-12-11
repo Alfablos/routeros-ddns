@@ -14,6 +14,7 @@ use crate::routeros::Error;
 use crate::routeros::address::ROSIpAddress;
 use crate::routeros::auth::ROSAuth;
 use crate::routeros::interface::ROSInterface;
+use crate::telemetry;
 use crate::transport::{TransportError, TransportPolicy};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -23,6 +24,7 @@ use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
 use std::time::Duration;
+use tracing::Instrument;
 
 /// A read-only RouterOS REST client; all requests use GET.
 ///
@@ -104,26 +106,51 @@ impl ROSClient {
 
   /// Keep the network operation GET-only; status and JSON failures remain errors
   /// rather than being misrepresented as successful empty snapshots.
+  ///
+  /// Each request has an HTTP client span (see [`crate::telemetry`]) with the
+  /// router's host and the REST path; the URL never holds credentials, which
+  /// travel in the `Authorization` header.
   async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
     let url = format!("{}{path}", self.endpoint);
-    self
-      .client
-      .get(&url)
-      .send()
-      .await
-      .and_then(reqwest::Response::error_for_status)
-      .map_err(|source| Error::HTTPClientError {
-        source,
-        url,
-        method: Method::GET,
-      })?
-      .json()
-      .await
-      .map_err(|source| Error::ROSApiError {
-        source,
-        path: path.to_owned(),
-        method: Method::GET,
+    let parsed = url::Url::parse(&url).ok();
+    let span = telemetry::http_client_span(
+      Method::GET.as_str(),
+      parsed
+        .as_ref()
+        .and_then(url::Url::host_str)
+        .unwrap_or_default(),
+      parsed.as_ref().and_then(url::Url::port_or_known_default),
+      parsed.as_ref().map_or(path, url::Url::path),
+      1,
+    );
+    async {
+      let response = self.client.get(&url).send().await;
+      if let Ok(response) = &response {
+        telemetry::record_http_status(&span, response.status().as_u16());
+      }
+      let response = response
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|source| {
+          if source.status().is_none() {
+            telemetry::record_error(&span, telemetry::transport_error_type(&source));
+          }
+          Error::HTTPClientError {
+            source,
+            url: url.clone(),
+            method: Method::GET,
+          }
+        })?;
+      response.json().await.map_err(|source| {
+        telemetry::record_error(&span, "invalid_response");
+        Error::ROSApiError {
+          source,
+          path: path.to_owned(),
+          method: Method::GET,
+        }
       })
+    }
+    .instrument(span.clone())
+    .await
   }
 }
 

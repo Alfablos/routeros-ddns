@@ -38,7 +38,13 @@ routeros_ddns_providers = { path = "../routeros_ddns_providers" }
 clap = { version = "4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "suggestions"] }
 config = { version = "0.15", default-features = false, features = ["convert-case", "preserve_order", "json"] }
 indexmap = { version = "2.14", default-features = false }
-simple_logger = { version = "5", default-features = false, features = ["colors", "timestamps"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+# stdout log lines (src/logging.rs): the fmt layer, and `log` records of other crates.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "registry", "tracing-log"] }
+# Same level colours and timestamp format as the former simple_logger output.
+colored = "3"
+time = { version = "0.3.47", default-features = false, features = ["std", "formatting", "macros"] }
+# `--log-level` keeps the values and messages of `log::LevelFilter`.
 log = "0.4.34"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1", default-features = false }
@@ -58,6 +64,10 @@ axum-server = { version = "0.8", default-features = false, features = ["tls-rust
 tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "time"] }
 # Raw requests of the live Cloudflare cost measurement (tests/cloudflare_live.rs).
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# tests/spans.rs: observe the spans of the clients through an in-memory span exporter.
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }
 
 [lints]
 workspace = true

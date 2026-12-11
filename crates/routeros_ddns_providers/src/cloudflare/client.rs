@@ -23,6 +23,7 @@ use routeros_ddns::provider::{
   RecordChange, RecordId, RequestLimit, RequestLimits, RequestPlan, SettingChange, SettingKind,
   SettingSpec, SettingValue, WriteCheck,
 };
+use routeros_ddns::telemetry;
 use routeros_ddns::transport::{TransportError, TransportPolicy};
 use routeros_ddns::validators;
 use serde::de::DeserializeOwned;
@@ -31,6 +32,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
 use std::time::Duration;
+use tracing::Instrument;
+use tracing::field::Empty;
 
 /// Cloudflare v4 HTTP client; credentials remain in sensitive authentication headers.
 pub struct CloudFlareClient {
@@ -174,16 +177,13 @@ impl CloudFlareClient {
       // A GET can always be repeated, so the gate may retry it.
       let response = self
         .gate
-        .run(true, || async {
-          let response = self
+        .run(true, |attempt| {
+          let request = self
             .inner
             .get(url.clone())
             .headers(headers.clone())
-            .query(&[("page", page), ("per_page", 50)])
-            .send()
-            .await
-            .map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
-          checked(Method::GET, &url, response).await
+            .query(&[("page", page), ("per_page", 50)]);
+          send_attempt(request, Method::GET, &url, attempt)
         })
         .await?;
       let response: CFResponse<R> = decode(response).await?;
@@ -396,6 +396,91 @@ impl CloudFlareClient {
       records.push(record_from(&zone.id, key, &record)?);
     }
     Ok(records)
+  }
+}
+
+/// Send one attempt of a request in its HTTP client span and check its status.
+///
+/// The span has the host, the port and the URL template of the request, never
+/// its query or headers (see `routeros_ddns::telemetry`).
+async fn send_attempt(
+  request: reqwest::RequestBuilder,
+  method: Method,
+  url: &Url,
+  attempt: u32,
+) -> Result<reqwest::Response> {
+  let span = telemetry::http_client_span(
+    method.as_str(),
+    url.host_str().unwrap_or_default(),
+    url.port_or_known_default(),
+    &url_template(url),
+    attempt,
+  );
+  async {
+    let response = request.send().await;
+    match &response {
+      Ok(response) => telemetry::record_http_status(&span, response.status().as_u16()),
+      Err(error) => telemetry::record_error(&span, transport_error_type(error)),
+    }
+    let response =
+      response.map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
+    checked(method, url, response).await
+  }
+  .instrument(span.clone())
+  .await
+}
+
+/// The span of one record write: `action` is `create`, `update` or `delete`.
+/// The record name and the zone are recorded when they are known; a delete
+/// knows only the record identifier, which is not recorded.
+fn write_span(action: &'static str) -> tracing::Span {
+  tracing::info_span!(
+    "rosddns.provider.write",
+    rosddns.record.action = action,
+    rosddns.record.name = Empty,
+    rosddns.record.type = "A",
+    rosddns.zone = Empty,
+    error.type = Empty,
+    otel.status_code = Empty,
+  )
+}
+
+/// Mark a write span as failed with the kind of the provider error.
+fn record_write_error<T>(span: &tracing::Span, result: &std::result::Result<T, ProviderError>) {
+  if let Err(error) = result {
+    telemetry::record_error(span, telemetry::provider_error_type(error));
+  }
+}
+
+/// The path of a Cloudflare API URL with its identifiers replaced by names, for
+/// example `/client/v4/zones/{zone_id}/dns_records/{dns_record_id}`.
+fn url_template(url: &Url) -> String {
+  let mut template = String::new();
+  let mut previous = "";
+  for segment in url.path_segments().into_iter().flatten() {
+    let part = match previous {
+      "zones" => "{zone_id}",
+      "dns_records" if segment != "batch" => "{dns_record_id}",
+      _ => segment,
+    };
+    template.push('/');
+    template.push_str(part);
+    previous = segment;
+  }
+  template
+}
+
+/// The `error.type` of a `reqwest` error without an HTTP status, as in the
+/// RouterOS client of the core library.
+fn transport_error_type(error: &reqwest::Error) -> &'static str {
+  if error.is_timeout() {
+    "timeout"
+  } else if error.is_connect() {
+    "connect"
+  } else if error.is_decode() {
+    "decode"
+  } else {
+    "_OTHER"
   }
 }
 
@@ -675,7 +760,7 @@ impl CloudFlareClient {
     let repeatable = method != Method::POST;
     let response = self
       .gate
-      .run(repeatable, || async {
+      .run(repeatable, |attempt| {
         let mut request = self
           .inner
           .request(method.clone(), url.clone())
@@ -683,11 +768,7 @@ impl CloudFlareClient {
         if let Some(body) = body {
           request = request.json(body);
         }
-        let response = request
-          .send()
-          .await
-          .map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
-        checked(method.clone(), &url, response).await
+        send_attempt(request, method.clone(), &url, attempt)
       })
       .await?;
     let response: CFSingleResponse<R> = decode(response).await?;
@@ -855,22 +936,44 @@ impl Provider for CloudFlareClient {
       }
     }
     for (configured, (headers, keys)) in groups {
-      let mut cache = BTreeMap::new();
-      for key in keys {
-        let records = match self
-          .zone_for(key.name(), configured, headers, &mut cache)
-          .await
-        {
-          Ok(zone) => self.records_for(&key, &zone, headers).await,
-          Err(error) => Err(error),
-        };
-        match records {
-          Ok(records) => result.records.extend(records),
-          Err(error) => {
-            result.failures.insert(key, error);
+      // One span per credential: a token covers one zone, the global API key
+      // every zone, so its span has no zone.
+      let zone_span = tracing::info_span!(
+        "rosddns.provider.zone.read",
+        rosddns.zone = configured,
+        rosddns.record.count = telemetry::count(keys.len()),
+      );
+      async {
+        let mut cache = BTreeMap::new();
+        for key in keys {
+          let span = tracing::info_span!(
+            "rosddns.provider.record.read",
+            rosddns.record.name = key.name(),
+            rosddns.record.type = "A",
+            rosddns.zone = Empty,
+            error.type = Empty,
+            otel.status_code = Empty,
+          );
+          let records = async {
+            let zone = self
+              .zone_for(key.name(), configured, headers, &mut cache)
+              .await?;
+            span.record("rosddns.zone", zone.name.as_str());
+            self.records_for(&key, &zone, headers).await
+          }
+          .instrument(span.clone())
+          .await;
+          match records {
+            Ok(records) => result.records.extend(records),
+            Err(error) => {
+              telemetry::record_error(&span, telemetry::provider_error_type(&error));
+              result.failures.insert(key, error);
+            }
           }
         }
       }
+      .instrument(zone_span)
+      .await;
     }
     Ok(result)
   }
@@ -880,14 +983,23 @@ impl Provider for CloudFlareClient {
   /// An omitted TTL lets Cloudflare apply its automatic TTL (1). Settings are
   /// `proxied` and `comment`; a cleared comment is left out, never sent empty.
   async fn create(&self, record: &NewRecord) -> std::result::Result<ProviderRecord, ProviderError> {
-    let body = create_body(record)?;
-    let (zone, headers) = self.zone_for_new(&record.key).await?;
-    let url = self.records_url(&zone.id, &[])?;
-    let created: CFRecordResponse = self
-      .send(Method::POST, url, &headers, Some(&body))
-      .await
-      .map_err(|error| classify_write(error, Some(&zone.name), None))?;
-    record_from(&zone.id, &record.key, &created)
+    let span = write_span("create");
+    span.record("rosddns.record.name", record.key.name());
+    let result = async {
+      let body = create_body(record)?;
+      let (zone, headers) = self.zone_for_new(&record.key).await?;
+      span.record("rosddns.zone", zone.name.as_str());
+      let url = self.records_url(&zone.id, &[])?;
+      let created: CFRecordResponse = self
+        .send(Method::POST, url, &headers, Some(&body))
+        .await
+        .map_err(|error| classify_write(error, Some(&zone.name), None))?;
+      record_from(&zone.id, &record.key, &created)
+    }
+    .instrument(span.clone())
+    .await;
+    record_write_error(&span, &result);
+    result
   }
 
   /// Change only the given fields with `PATCH /zones/{zone_id}/dns_records/{id}`.
@@ -899,29 +1011,46 @@ impl Provider for CloudFlareClient {
     id: &RecordId,
     change: &RecordChange,
   ) -> std::result::Result<ProviderRecord, ProviderError> {
-    let (zone_id, record_id) = split_id(id)?;
-    let body = Value::Object(patch_body(change)?);
-    let (zone, headers) = self.zone_access(zone_id)?;
-    let url = self.records_url(zone_id, &[record_id])?;
-    let updated: CFRecordResponse = self
-      .send(Method::PATCH, url, &headers, Some(&body))
-      .await
-      .map_err(|error| classify_write(error, Some(&zone), Some(id)))?;
-    let key = RecordKey::new(updated.name().trim_end_matches('.'), 4);
-    record_from(zone_id, &key, &updated)
+    let span = write_span("update");
+    let result = async {
+      let (zone_id, record_id) = split_id(id)?;
+      let body = Value::Object(patch_body(change)?);
+      let (zone, headers) = self.zone_access(zone_id)?;
+      span.record("rosddns.zone", zone.as_str());
+      let url = self.records_url(zone_id, &[record_id])?;
+      let updated: CFRecordResponse = self
+        .send(Method::PATCH, url, &headers, Some(&body))
+        .await
+        .map_err(|error| classify_write(error, Some(&zone), Some(id)))?;
+      let key = RecordKey::new(updated.name().trim_end_matches('.'), 4);
+      span.record("rosddns.record.name", key.name());
+      record_from(zone_id, &key, &updated)
+    }
+    .instrument(span.clone())
+    .await;
+    record_write_error(&span, &result);
+    result
   }
 
   /// Delete with `DELETE /zones/{zone_id}/dns_records/{id}`; HTTP 404 returns
   /// [`ProviderError::NotFound`], which the library treats as success.
   async fn delete(&self, id: &RecordId) -> std::result::Result<(), ProviderError> {
-    let (zone_id, record_id) = split_id(id)?;
-    let (zone, headers) = self.zone_access(zone_id)?;
-    let url = self.records_url(zone_id, &[record_id])?;
-    self
-      .send::<Value>(Method::DELETE, url, &headers, None)
-      .await
-      .map_err(|error| classify_write(error, Some(&zone), Some(id)))?;
-    Ok(())
+    let span = write_span("delete");
+    let result = async {
+      let (zone_id, record_id) = split_id(id)?;
+      let (zone, headers) = self.zone_access(zone_id)?;
+      span.record("rosddns.zone", zone.as_str());
+      let url = self.records_url(zone_id, &[record_id])?;
+      self
+        .send::<Value>(Method::DELETE, url, &headers, None)
+        .await
+        .map_err(|error| classify_write(error, Some(&zone), Some(id)))?;
+      Ok(())
+    }
+    .instrument(span.clone())
+    .await;
+    record_write_error(&span, &result);
+    result
   }
 
   /// Apply changes with one `POST /zones/{zone_id}/dns_records/batch` per zone.
@@ -1026,8 +1155,18 @@ impl Provider for CloudFlareClient {
         "posts": posts.iter().map(|(_, body)| body).collect::<Vec<_>>(),
       });
       let url = self.records_url(&zone.id, &["batch"])?;
+      let span = tracing::info_span!(
+        "rosddns.provider.batch",
+        rosddns.zone = zone.name.as_str(),
+        rosddns.change.creates = telemetry::count(posts.len()),
+        rosddns.change.updates = telemetry::count(patches.len()),
+        rosddns.change.deletes = telemetry::count(deletes.len()),
+        error.type = Empty,
+        otel.status_code = Empty,
+      );
       match self
         .send::<CFBatchResult>(Method::POST, url, &headers, Some(&body))
+        .instrument(span.clone())
         .await
       {
         Ok(result)
@@ -1050,6 +1189,7 @@ impl Provider for CloudFlareClient {
           }
         }
         Ok(_) => {
+          telemetry::record_error(&span, "invalid_response");
           for &index in &indices {
             outcomes[index] = Some(Err(ProviderError::Other(
               "Cloudflare batch result does not match the request".into(),
@@ -1062,16 +1202,23 @@ impl Provider for CloudFlareClient {
         Err(DNSClientError::BadStatusCode { status_code, .. })
           if matches!(status_code.as_u16(), 400 | 422) =>
         {
-          for &index in &indices {
-            outcomes[index] = Some(match &changes[index] {
-              Change::Create(record) => self.create(record).await.map(Some),
-              Change::Update(id, change) => self.update(id, change).await.map(Some),
-              Change::Delete(id) => self.delete(id).await.map(|()| None),
-            });
+          // The batch span ends refused; the writes sent one by one are its children.
+          telemetry::record_error(&span, status_code.as_str());
+          async {
+            for &index in &indices {
+              outcomes[index] = Some(match &changes[index] {
+                Change::Create(record) => self.create(record).await.map(Some),
+                Change::Update(id, change) => self.update(id, change).await.map(Some),
+                Change::Delete(id) => self.delete(id).await.map(|()| None),
+              });
+            }
           }
+          .instrument(span.clone())
+          .await;
         }
         Err(error) => {
           let error = classify(error, Some(&zone.name));
+          telemetry::record_error(&span, telemetry::provider_error_type(&error));
           for &index in &indices {
             outcomes[index] = Some(Err(duplicate(&error)));
           }
@@ -1218,7 +1365,18 @@ impl Provider for CloudFlareClient {
     }
     let mut failures = BTreeMap::new();
     for (zone, headers, keys) in zones.into_values() {
-      if let Err(error) = self.check_zone_writes(&zone, &headers).await {
+      let span = tracing::info_span!(
+        "rosddns.provider.zone.write_check",
+        rosddns.zone = zone.name.as_str(),
+        error.type = Empty,
+        otel.status_code = Empty,
+      );
+      let checked = self
+        .check_zone_writes(&zone, &headers)
+        .instrument(span.clone())
+        .await;
+      if let Err(error) = checked {
+        telemetry::record_error(&span, telemetry::provider_error_type(&error));
         for key in keys {
           failures.insert(key, duplicate(&error));
         }

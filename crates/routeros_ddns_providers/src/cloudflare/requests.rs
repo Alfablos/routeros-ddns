@@ -142,19 +142,20 @@ impl RequestGate {
   /// Send a request through the gate; see the module documentation.
   ///
   /// `repeatable` says whether a timeout, connection failure or 5xx may be retried.
+  /// `send` receives the attempt number, from 1, for the span of the request.
   pub(crate) async fn run<T, F, Fut>(
     &self,
     repeatable: bool,
     mut send: F,
   ) -> Result<T, DNSClientError>
   where
-    F: FnMut() -> Fut,
+    F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<T, DNSClientError>>,
   {
     let mut attempt = 1;
     loop {
       self.wait_turn().await;
-      let error = match send().await {
+      let error = match send(attempt).await {
         Ok(value) => return Ok(value),
         Err(error) => error,
       };
@@ -169,7 +170,7 @@ impl RequestGate {
       if status == Some(429)
         && let Some(warning) = self.unexplained_429()
       {
-        log::warn!("{warning}");
+        tracing::warn!("{warning}");
       }
       if let Some(wait) = retry_after {
         self.block_until(Instant::now() + wait);

@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = []
-cloudflare = ["dep:reqwest", "dep:serde_json", "dep:sliding_log_limiter", "dep:tokio", "dep:log"]
+cloudflare = ["dep:reqwest", "dep:serde_json", "dep:sliding_log_limiter", "dep:tokio", "dep:tracing"]
 
 [dependencies]
 routeros_ddns = { path = "../routeros_ddns" }
@@ -16,9 +16,9 @@ thiserror = { version = "2", default-features = false, features = ["std"] }
 # `query` is needed by `RequestBuilder::query` (Cloudflare `page`/`per_page`); `json` does not enable it.
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "http2", "rustls"], optional = true }
 serde_json = { version = "1", default-features = false, optional = true }
-sliding_log_limiter = { path = "../sliding_log_limiter", optional = true }
+sliding_log_limiter = { path = "../sliding_log_limiter", features = ["tracing"], optional = true }
 tokio = { version = "1", default-features = false, features = ["time"], optional = true }
-log = { version = "0.4.34", optional = true }
+tracing = { version = "0.1.44", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["time", "test-util", "macros", "rt"] }

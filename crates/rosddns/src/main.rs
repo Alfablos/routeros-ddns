@@ -27,18 +27,22 @@ use rosddns_config::configuration;
 use rosddns_config::configuration::cli::CLIConfig;
 use routeros_ddns::db;
 use routeros_ddns::db::Store;
-use routeros_ddns::ddns::Subdomain;
+use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::{CycleReport, DDNSController, DDNSControllerError, declarations_for};
+use routeros_ddns::ddns::{Interface, Subdomain};
 use routeros_ddns::provider::Provider;
 use routeros_ddns::routeros::ROSClient;
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
-use simple_logger::SimpleLogger;
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::time::{Duration, Instant};
+use tracing::Instrument;
+use tracing::field::Empty;
+
+mod logging;
 
 /// Delay after each completed loop attempt, not an exact wall-clock sampling period.
 const ROUTER_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -111,85 +115,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   }
 
   let log_level = LevelFilter::from_str(&config.get_string("log_level")?)?;
-  SimpleLogger::new()
-    .with_colors(true)
-    .with_level(log_level)
-    .with_utc_timestamps()
-    .init()?;
-  log::info!("rosddns {}", *configuration::cli::VERSION);
-  let transport = configuration::ros_transport(&config)?;
-  let warning = transport.warning("RouterOS");
-  let router = Arc::new(ROSClient::new(
-    configuration::ros_auth(&config)?,
-    transport,
-  )?);
-  if let Some(warning) = warning {
-    eprintln!("WARNING: {warning}");
-  }
-  if let Some(warning) = configuration::provider_transport(&config)?.warning("The DNS provider API")
-  {
-    eprintln!("WARNING: {warning}");
-  }
-  let db_config: HashMap<String, String> = config
-    .get_table("database")?
-    .into_iter()
-    .map(|(key, value)| (key, value.to_string()))
-    .collect();
+  logging::init(logging::level(log_level))?;
+  tracing::info!("rosddns {}", *configuration::cli::VERSION);
   let preview = matches!(cli.command, Some(configuration::cli::Cmd::Preview));
-  let mut db_options =
-    configuration::database_options(&configuration::parse_db_config(&db_config)?)?;
-  if let db::DatabaseOptions::External(external) = &mut db_options {
-    external.transport = external
-      .transport
-      .clone()
-      .with_root_bundle(configuration::root_bundle(&config)?);
-  }
-  if let Some(warning) = configuration::database_warning(&db_options) {
-    eprintln!("WARNING: {warning}");
-  }
-  let policy = configuration::migration_policy(&config)?;
-  let store = Arc::new(if preview {
-    db::open_preview(&db_options).await?
-  } else {
-    db::open(&db_options, policy)
-      .await
-      .map_err(database_error)?
-  });
-  if let Some(migration) = store.migration() {
-    if preview {
-      println!(
-        "Preview: the copy of the database was migrated from schema version {} to {}; the persistent database is unchanged.",
-        migration.from, migration.to
-      );
-    } else {
-      log::info!(
-        "Migrated the database from schema version {} to {}.",
-        migration.from,
-        migration.to
-      );
-    }
-  }
-  // A run that writes proves first that the database accepts a committed write.
-  if !preview {
-    store.check_writes().await.map_err(|error| {
-      format!(
-        "The database refused a test write, so this run could not save its state: {error}. Check that the database user may write."
-      )
-    })?;
-  }
-  let subdomains = source_mapping
-    .into_values()
-    .flat_map(HashMap::into_values)
-    .flatten()
-    .collect();
-  let history = Arc::clone(&store);
-  let retention = configuration::history_retention(&config)?;
-  let mut controller = prepare_controller(&config, store, router, subdomains, !preview).await?;
-  if preview {
-    println!(
-      "Preview: no DNS changes are applied; the persistent database is unchanged. Results describe current observations, not a saved execution plan."
-    );
-  }
+  let (mut controller, history, retention) = start(&config, source_mapping, preview).await?;
   let with_loop = config.get_bool("loop")?;
   let strict = config.get_bool("strict")?;
   let mut started = false;
@@ -252,14 +181,131 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   }
 }
 
+/// What startup returns: the controller, the store that keeps the history, and
+/// the history retention.
+type Started = (
+  DDNSController<db::SurrealStore, ROSClient, CloudFlareClient>,
+  Arc<db::SurrealStore>,
+  Duration,
+);
+
+/// Startup in a root span, `rosddns.startup`, with `rosddns.mode` set to `run` or
+/// `preview`. A failed startup marks the span as failed; the error text stays
+/// out of the span.
+async fn start(
+  config: &Config,
+  source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
+  preview: bool,
+) -> Result<Started, Box<dyn std::error::Error>> {
+  let span = tracing::info_span!(
+    "rosddns.startup",
+    rosddns.mode = if preview { "preview" } else { "run" },
+    error.type = Empty,
+    otel.status_code = Empty,
+  );
+  let outcome = start_steps(config, source_mapping, preview)
+    .instrument(span.clone())
+    .await;
+  if outcome.is_err() {
+    routeros_ddns::telemetry::record_error(&span, "startup");
+  }
+  outcome
+}
+
+/// The steps of [`start`]: clients, storage, the database write check and the
+/// controller. No RouterOS or provider observation is made.
+async fn start_steps(
+  config: &Config,
+  source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
+  preview: bool,
+) -> Result<Started, Box<dyn std::error::Error>> {
+  let transport = configuration::ros_transport(config)?;
+  let warning = transport.warning("RouterOS");
+  let router = Arc::new(ROSClient::new(configuration::ros_auth(config)?, transport)?);
+  if let Some(warning) = warning {
+    eprintln!("WARNING: {warning}");
+  }
+  if let Some(warning) = configuration::provider_transport(config)?.warning("The DNS provider API")
+  {
+    eprintln!("WARNING: {warning}");
+  }
+  let db_config: HashMap<String, String> = config
+    .get_table("database")?
+    .into_iter()
+    .map(|(key, value)| (key, value.to_string()))
+    .collect();
+  let mut db_options =
+    configuration::database_options(&configuration::parse_db_config(&db_config)?)?;
+  if let db::DatabaseOptions::External(external) = &mut db_options {
+    external.transport = external
+      .transport
+      .clone()
+      .with_root_bundle(configuration::root_bundle(config)?);
+  }
+  if let Some(warning) = configuration::database_warning(&db_options) {
+    eprintln!("WARNING: {warning}");
+  }
+  let policy = configuration::migration_policy(config)?;
+  let store = Arc::new(if preview {
+    db::open_preview(&db_options).await?
+  } else {
+    db::open(&db_options, policy)
+      .await
+      .map_err(database_error)?
+  });
+  if let Some(migration) = store.migration() {
+    if preview {
+      println!(
+        "Preview: the copy of the database was migrated from schema version {} to {}; the persistent database is unchanged.",
+        migration.from, migration.to
+      );
+    } else {
+      tracing::info!(
+        "Migrated the database from schema version {} to {}.",
+        migration.from,
+        migration.to
+      );
+    }
+  }
+  // A run that writes proves first that the database accepts a committed write.
+  if !preview {
+    store.check_writes().await.map_err(|error| {
+      format!(
+        "The database refused a test write, so this run could not save its state: {error}. Check that the database user may write."
+      )
+    })?;
+  }
+  let subdomains = source_mapping
+    .into_values()
+    .flat_map(HashMap::into_values)
+    .flatten()
+    .collect();
+  let history = Arc::clone(&store);
+  let retention = configuration::history_retention(config)?;
+  let controller = prepare_controller(config, store, router, subdomains, !preview).await?;
+  if preview {
+    println!(
+      "Preview: no DNS changes are applied; the persistent database is unchanged. Results describe current observations, not a saved execution plan."
+    );
+  }
+  Ok((controller, history, retention))
+}
+
 /// Remove the history entries older than `retention`. A failure is logged and
 /// the run goes on: the next pruning tries again.
+/// The pruning is a root span, `rosddns.store.history.prune`, outside the cycles.
 async fn prune_history(store: &db::SurrealStore, retention: Duration) {
   let before = std::time::SystemTime::now()
     .checked_sub(retention)
     .map_or(0, routeros_ddns::ddns::state::unix_millis);
-  if let Err(error) = store.prune_history(before).await {
-    log::warn!("Could not remove the history older than the retention: {error}");
+  let span = tracing::info_span!(
+    "rosddns.store.history.prune",
+    error.type = Empty,
+    otel.status_code = Empty,
+  );
+  if let Err(error) = store.prune_history(before).instrument(span.clone()).await {
+    routeros_ddns::telemetry::record_error(&span, "storage");
+    tracing::warn!("Could not remove the history older than the retention: {error}");
   }
 }
 
@@ -781,6 +827,53 @@ password = "database-inline-secret"
       ))
       .build()
       .unwrap()
+  }
+
+  /// A failed startup is one root span, `rosddns.startup`, marked as failed,
+  /// without the error text or the credentials of the configuration.
+  #[tokio::test]
+  async fn a_failed_startup_is_one_failed_root_span() {
+    use opentelemetry::trace::{SpanId, Status, TracerProvider as _};
+    use opentelemetry::{Key, Value};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+      .with_simple_exporter(exporter.clone())
+      .build();
+    let subscriber = tracing_subscriber::registry()
+      .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // No RouterOS endpoint: startup stops at its first step.
+    let config = startup_config(
+      "http://127.0.0.1:9",
+      "api_token",
+      json!({"example.com": "startup-span-token-never-export"}),
+    );
+    let error = start(&config, HashMap::new(), true)
+      .await
+      .err()
+      .expect("startup fails without a RouterOS endpoint");
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let [span] = &spans[..] else {
+      panic!("one span: {spans:?}");
+    };
+    assert_eq!(span.name, "rosddns.startup");
+    assert_eq!(span.parent_span_id, SpanId::INVALID);
+    let attribute = |key: &str| {
+      span
+        .attributes
+        .iter()
+        .find(|attribute| attribute.key == Key::new(key.to_string()))
+        .map(|attribute| attribute.value.clone())
+    };
+    assert_eq!(attribute("rosddns.mode"), Some(Value::from("preview")));
+    assert_eq!(attribute("error.type"), Some(Value::from("startup")));
+    assert!(matches!(span.status, Status::Error { .. }));
+    let text = format!("{:?} {:?}", span.attributes, span.status);
+    assert!(!text.contains("startup-span-token-never-export"), "{text}");
+    assert!(!text.contains(&error.to_string()), "{text}");
   }
 
   #[tokio::test]

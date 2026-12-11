@@ -30,7 +30,7 @@ async fn send_times(gate: &RequestGate, start: Instant, count: usize) -> Vec<u12
   let mut times = Vec::new();
   for _ in 0..count {
     gate
-      .run(true, || {
+      .run(true, |_| {
         times.push((Instant::now() - start).as_millis());
         async { Ok::<_, DNSClientError>(()) }
       })
@@ -79,7 +79,7 @@ async fn retry_after_delays_the_next_request_by_exactly_its_seconds() {
     let start = Instant::now();
     let mut attempts = Vec::new();
     gate
-      .run(true, || {
+      .run(true, |_| {
         attempts.push((Instant::now() - start).as_millis());
         let first = attempts.len() == 1;
         async move {
@@ -108,7 +108,7 @@ async fn temporary_failures_are_retried_three_times_with_backoff_then_returned()
   let start = Instant::now();
   let mut attempts = Vec::new();
   let error = gate
-    .run(true, || {
+    .run(true, |_| {
       attempts.push((Instant::now() - start).as_millis());
       async { Err::<(), _>(status(StatusCode::SERVICE_UNAVAILABLE, None)) }
     })
@@ -125,7 +125,7 @@ async fn temporary_failures_are_retried_three_times_with_backoff_then_returned()
   ));
   // The last 429 keeps its Retry-After in the error.
   let error = gate
-    .run(true, || async {
+    .run(true, |_| async {
       Err::<(), _>(status(StatusCode::TOO_MANY_REQUESTS, Some(7)))
     })
     .await
@@ -144,7 +144,7 @@ async fn a_request_that_may_have_been_applied_is_retried_only_after_429() {
   let gate = gate(RequestLimits::Declared);
   let attempts = AtomicU32::new(0);
   gate
-    .run(false, || {
+    .run(false, |_| {
       attempts.fetch_add(1, Ordering::SeqCst);
       async { Err::<(), _>(status(StatusCode::BAD_GATEWAY, None)) }
     })
@@ -153,7 +153,7 @@ async fn a_request_that_may_have_been_applied_is_retried_only_after_429() {
   assert_eq!(attempts.load(Ordering::SeqCst), 1);
   let attempts = AtomicU32::new(0);
   gate
-    .run(false, || {
+    .run(false, |_| {
       attempts.fetch_add(1, Ordering::SeqCst);
       async { Err::<(), _>(status(StatusCode::TOO_MANY_REQUESTS, None)) }
     })
