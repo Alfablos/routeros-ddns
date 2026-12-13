@@ -13,12 +13,12 @@ use std::sync::Arc;
 use opentelemetry::trace::{SpanId, Status, TracerProvider as _};
 use opentelemetry::{Key, Value};
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
-use parking_lot::Mutex;
 use routeros_ddns::db::SurrealStore;
 use routeros_ddns::ddns::state::{Declaration, RecordKey, RouterSnapshot, Source};
 use routeros_ddns::ddns::{
   CycleOptions, DDNSController, DDNSControllerError, RouterReadError, RouterReader, Subdomain,
 };
+use std::sync::Mutex;
 use support::{Breakage, MemoryProvider};
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -103,7 +103,7 @@ impl RouterReader for Router {
   }
 
   async fn addresses(&self) -> Result<RouterSnapshot, RouterReadError> {
-    match &*self.addresses.lock() {
+    match &*self.addresses.lock().unwrap() {
       Ok(snapshot) => Ok(snapshot.clone()),
       Err(RouterReadError::Read(error)) => Err(RouterReadError::Read(error.clone())),
       Err(RouterReadError::Invalid(error)) => Err(RouterReadError::Invalid(error.clone())),
@@ -227,7 +227,7 @@ async fn a_cycle_without_changes_has_no_write_spans() {
 #[tokio::test]
 async fn a_failed_router_read_marks_its_span_and_the_cycle_goes_on() {
   let router = Arc::new(Router::new());
-  *router.addresses.lock() = Err(RouterReadError::Read("connection refused".into()));
+  *router.addresses.lock().unwrap() = Err(RouterReadError::Read("connection refused".into()));
   let mut controller = controller(router).await;
   let capture = Capture::start();
   controller.sync().await.unwrap();
@@ -247,7 +247,7 @@ async fn a_failed_router_read_marks_its_span_and_the_cycle_goes_on() {
 #[tokio::test]
 async fn a_refused_cycle_marks_the_cycle_span_as_failed() {
   let router = Arc::new(Router::new());
-  *router.addresses.lock() = Err(RouterReadError::Invalid("not an address".into()));
+  *router.addresses.lock().unwrap() = Err(RouterReadError::Invalid("not an address".into()));
   let mut controller = controller(router).await;
   let capture = Capture::start();
   assert!(matches!(

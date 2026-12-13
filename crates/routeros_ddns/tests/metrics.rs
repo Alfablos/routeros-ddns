@@ -10,7 +10,6 @@ mod support;
 use opentelemetry::KeyValue;
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ScopeMetrics};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
-use parking_lot::{Mutex, MutexGuard};
 use routeros_ddns::db::SurrealStore;
 use routeros_ddns::ddns::state::{Declaration, RecordKey, RouterSnapshot, Source};
 use routeros_ddns::ddns::{CycleOptions, DDNSController, RouterReadError, RouterReader, Subdomain};
@@ -21,6 +20,7 @@ use routeros_ddns::provider::{
 use routeros_ddns::telemetry::metrics::{ATTRIBUTES, StoreOperation, record_store_operation};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use support::{Breakage, MemoryProvider};
 
@@ -40,7 +40,7 @@ impl Capture {
     reason = "a test is a program: it installs the meter provider it reads"
   )]
   fn start() -> Self {
-    let turn = TURN.lock();
+    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let exporter = InMemoryMetricExporter::default();
     let provider = SdkMeterProvider::builder()
       .with_periodic_exporter(exporter.clone())

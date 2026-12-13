@@ -6,11 +6,11 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use axum_server::Handle;
 use axum_server::tls_rustls::RustlsConfig;
-use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -155,7 +155,7 @@ impl TestServer {
           .await
           .unwrap_or_default();
         let request = Request::from_parts(&parts, &body);
-        collected.lock().push(request.clone());
+        collected.lock().unwrap().push(request.clone());
         let mut response = handler(request);
         // Force every request through a fresh handshake, including after a
         // certificate reload. This also keeps shutdown independent of pooling.
@@ -230,7 +230,7 @@ impl TestServer {
   }
 
   pub fn requests(&self) -> Vec<Request> {
-    self.requests.lock().clone()
+    self.requests.lock().unwrap().clone()
   }
 
   /// The next request uses the replacement certificate. Existing responses have
@@ -346,33 +346,40 @@ impl FakeCloudflare {
 
   /// Refuse every create or update that sets this comment, with Cloudflare's 400.
   pub fn refuse_comment(&self, comment: &str) {
-    self.state.lock().refused_comment = Some(comment.into());
+    self.state.lock().unwrap().refused_comment = Some(comment.into());
   }
 
   /// Store a record as if someone had created it, for example a leftover probe.
   pub fn add_record(&self, zone: &str, body: Value) {
-    self.state.lock().create(zone, &body);
+    self.state.lock().unwrap().create(zone, &body);
   }
 
   /// Refuse every write (`POST`, `PATCH`, `DELETE`) with 403, as a read-only token.
   pub fn deny_writes(&self) {
-    self.state.lock().deny_writes = true;
+    self.state.lock().unwrap().deny_writes = true;
   }
 
   /// Answer every batch request with this status, without applying it.
   pub fn fail_batches(&self, status: u16) {
-    self.state.lock().batch_status = Some(status);
+    self.state.lock().unwrap().batch_status = Some(status);
   }
 
   /// Every stored record, as Cloudflare returns it.
   pub fn records(&self) -> Vec<Value> {
-    self.state.lock().records.values().cloned().collect()
+    self
+      .state
+      .lock()
+      .unwrap()
+      .records
+      .values()
+      .cloned()
+      .collect()
   }
 
   /// A handler for [`TestServer::http`] or [`TestServer::https`].
   pub fn handler(&self) -> impl Fn(Request) -> (u16, Value) + Send + Sync + 'static {
     let state = self.state.clone();
-    move |request| state.lock().handle(&request)
+    move |request| state.lock().unwrap().handle(&request)
   }
 }
 

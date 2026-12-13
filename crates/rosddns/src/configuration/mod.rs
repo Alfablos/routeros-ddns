@@ -51,8 +51,7 @@
 //!
 use crate::configuration::cli::CLIConfig;
 use config::builder::DefaultState;
-use config::{Config, ConfigBuilder as Cbuilder, ConfigError};
-use indexmap::IndexMap;
+use config::{Config, ConfigBuilder as Cbuilder, ConfigError, Map};
 use routeros_ddns::db::{
   AuthScope, DBAuthType, DEFAULT_DATABASE, DEFAULT_NAMESPACE, DatabaseOptions, ExternalDatabase,
   MigrationPolicy,
@@ -213,7 +212,7 @@ pub fn from_cli(cli: &cli::CLIConfig) -> Result<(Config, HashMap<Interface, Vec<
   let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)
     .map_err(|error| ConfigError::Message(format!("Unable to parse CLI mappings: {error}")))?;
   let config = Config::builder()
-    .set_override("routeros_authentication", IndexMap::from(&cli.ros_config))?
+    .set_override("routeros_authentication", Map::from(&cli.ros_config))?
     .set_override_option(
       "routeros_transport.allow_http",
       cli.ros_config.allow_ros_http,

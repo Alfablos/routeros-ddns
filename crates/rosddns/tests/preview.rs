@@ -6,7 +6,6 @@
 mod support;
 
 use config::Config;
-use parking_lot::Mutex;
 use rosddns_config::configuration;
 use routeros_ddns::db::{Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
@@ -22,6 +21,7 @@ use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use support::TestServer;
 use surrealdb::Surreal;
 use surrealdb::engine::any::{self, Any};
@@ -60,7 +60,7 @@ impl Endpoint {
     let server_responses = responses.clone();
     let server = TestServer::http(move |request| {
       let url = request.url();
-      let responses = server_responses.lock().clone();
+      let responses = server_responses.lock().unwrap().clone();
       if request.method != "GET" {
         (405, json!({"error": "mutations are forbidden"}))
       } else {
@@ -391,7 +391,7 @@ async fn preview_matches_normal_annotation_removal_and_keeps_seeded_source_state
     RecordAction::Unchanged
   );
   assert_eq!(source.load().await.unwrap(), before);
-  endpoint.responses.lock().annotation.clear();
+  endpoint.responses.lock().unwrap().annotation.clear();
   let removed = preview.sync().await.unwrap();
   assert_eq!(removed, normal.sync().await.unwrap());
   let annotation = result(&removed, "annotation.example.com");
@@ -420,7 +420,7 @@ async fn preview_matches_normal_blocking_for_unavailable_addresses_and_failed_pr
   drop(seed);
   let before = source.load().await.unwrap();
   let (mut preview, mut normal, _) = pair(&endpoint, db, &before, declarations).await;
-  endpoint.responses.lock().addresses.clear();
+  endpoint.responses.lock().unwrap().addresses.clear();
   let unavailable = preview.sync().await.unwrap();
   assert_eq!(unavailable, normal.sync().await.unwrap());
   let home = result(&unavailable, "home.example.com");
@@ -430,7 +430,7 @@ async fn preview_matches_normal_blocking_for_unavailable_addresses_and_failed_pr
   assert!(home.differences().is_empty());
   assert_eq!(source.load().await.unwrap(), before);
   {
-    let mut responses = endpoint.responses.lock();
+    let mut responses = endpoint.responses.lock().unwrap();
     responses.addresses = Responses::new(Vec::new()).addresses;
     responses.provider_failure = true;
   }

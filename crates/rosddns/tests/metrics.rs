@@ -11,7 +11,6 @@ use axum::response::IntoResponse;
 use opentelemetry::KeyValue;
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ScopeMetrics};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
-use parking_lot::{Mutex, MutexGuard};
 use routeros_ddns::ddns::state::RecordKey;
 use routeros_ddns::provider::{Provider, RequestLimit, RequestLimits};
 use routeros_ddns::routeros::{ROSAuth, ROSClient};
@@ -22,6 +21,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use support::{FakeCloudflare, TestServer};
 
@@ -41,7 +41,7 @@ impl Capture {
     reason = "a test is a program: it installs the meter provider it reads"
   )]
   fn start() -> Self {
-    let turn = TURN.lock();
+    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let exporter = InMemoryMetricExporter::default();
     let provider = SdkMeterProvider::builder()
       .with_periodic_exporter(exporter.clone())

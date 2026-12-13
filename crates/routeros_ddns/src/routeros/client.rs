@@ -16,9 +16,6 @@ use crate::routeros::auth::ROSAuth;
 use crate::routeros::interface::ROSInterface;
 use crate::telemetry;
 use crate::transport::{TransportError, TransportPolicy};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client as HttpClient, Method};
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, HashMap};
@@ -33,11 +30,12 @@ use tracing::Instrument;
 #[derive(Debug)]
 pub struct ROSClient {
   endpoint: String,
+  auth: ROSAuth,
   client: HttpClient,
 }
 
 impl ROSClient {
-  /// Builds Basic authentication with a sensitive header and a 30-second timeout.
+  /// Builds a client with Basic authentication and a 30-second timeout.
   ///
   /// Validates the endpoint/transport pair and loads any additional PEM CA roots
   /// before requests. Additional roots preserve normal trust and hostname checks.
@@ -51,22 +49,17 @@ impl ROSClient {
       url::Url::parse(ros_auth.endpoint()).map_err(|_| invalid(TransportError::InvalidEndpoint))?;
     transport.validate_endpoint(&url).map_err(invalid)?;
     let endpoint = ros_auth.endpoint().trim_end_matches('/').to_owned();
-    let credentials =
-      BASE64_STANDARD.encode(format!("{}:{}", ros_auth.username(), ros_auth.password()));
-    let mut auth_header = HeaderValue::from_str(&format!("Basic {credentials}"))
-      .map_err(|error| Error::HTTPClientBuildError(error.to_string()))?;
-    auth_header.set_sensitive(true);
-    let mut headers = HeaderMap::new();
-    headers.insert(AUTHORIZATION, auth_header);
     crate::transport::install_crypto_provider();
-    let builder = HttpClient::builder()
-      .default_headers(headers)
-      .timeout(Duration::from_secs(30));
+    let builder = HttpClient::builder().timeout(Duration::from_secs(30));
     let client = apply_transport(builder, &transport)
       .map_err(invalid)?
       .build()
       .map_err(|error| Error::HTTPClientBuildError(error.to_string()))?;
-    Ok(Self { endpoint, client })
+    Ok(Self {
+      endpoint,
+      auth: ros_auth,
+      client,
+    })
   }
 
   /// Reads address rows without selecting a usable address or interpreting availability.
@@ -125,7 +118,13 @@ impl ROSClient {
     let mut status = None;
     let mut error_type = None;
     let result = async {
-      let response = self.client.get(&url).send().await;
+      let response = self
+        .client
+        .get(&url)
+        // reqwest marks this header as sensitive.
+        .basic_auth(self.auth.username(), Some(self.auth.password()))
+        .send()
+        .await;
       if let Ok(response) = &response {
         telemetry::record_http_status(&span, response.status().as_u16());
         status = Some(response.status().as_u16());

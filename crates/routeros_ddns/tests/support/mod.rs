@@ -2,13 +2,13 @@
 //!
 //! Shared test code stays per package (decided 2026-10-23).
 
-use parking_lot::Mutex;
 use routeros_ddns::ddns::state::RecordKey;
 use routeros_ddns::provider::{
   Change, ChangeOutcome, NewRecord, Provider, ProviderError, ProviderRecord, ReadResult,
   RecordChange, RecordId, SettingChange, SettingKind, SettingSpec,
 };
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 /// A deliberate bug, so that tests can prove the conformance suite notices it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +75,7 @@ impl MemoryProvider {
 
   /// Records currently stored, for tests that check cleanup.
   pub fn stored(&self) -> usize {
-    self.records.lock().len()
+    self.records.lock().unwrap().len()
   }
 
   /// The telemetry of `create`: none, unless the breakage is about telemetry.
@@ -119,13 +119,14 @@ impl Provider for MemoryProvider {
 
   async fn read(&self, names: &[RecordKey]) -> Result<ReadResult, ProviderError> {
     let reads = {
-      let mut reads = self.reads.lock();
+      let mut reads = self.reads.lock().unwrap();
       *reads += 1;
       *reads
     };
     let records = self
       .records
       .lock()
+      .unwrap()
       .values()
       .filter(|record| self.breakage == Breakage::ReadsEverything || names.contains(&record.key))
       .cloned()
@@ -145,7 +146,7 @@ impl Provider for MemoryProvider {
   async fn create(&self, record: &NewRecord) -> Result<ProviderRecord, ProviderError> {
     self.emit(record);
     let id = {
-      let mut next = self.next_id.lock();
+      let mut next = self.next_id.lock().unwrap();
       *next += 1;
       RecordId::new(format!("memory-{next}"))
     };
@@ -156,7 +157,7 @@ impl Provider for MemoryProvider {
       ttl: record.ttl.or(Some(300)),
       settings: record.settings.clone(),
     };
-    self.records.lock().insert(id, created.clone());
+    self.records.lock().unwrap().insert(id, created.clone());
     Ok(created)
   }
 
@@ -165,7 +166,7 @@ impl Provider for MemoryProvider {
     id: &RecordId,
     change: &RecordChange,
   ) -> Result<ProviderRecord, ProviderError> {
-    let mut records = self.records.lock();
+    let mut records = self.records.lock().unwrap();
     let Some(record) = records.get_mut(id) else {
       return Err(self.not_found(id));
     };
@@ -193,7 +194,7 @@ impl Provider for MemoryProvider {
   }
 
   async fn delete(&self, id: &RecordId) -> Result<(), ProviderError> {
-    match self.records.lock().remove(id) {
+    match self.records.lock().unwrap().remove(id) {
       Some(_) => Ok(()),
       None if self.breakage == Breakage::DeleteUnknownSucceeds => Ok(()),
       None => Err(self.not_found(id)),

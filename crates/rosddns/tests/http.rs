@@ -5,7 +5,6 @@
 mod support;
 
 use config::Config;
-use parking_lot::Mutex;
 use rosddns_config::configuration;
 use routeros_ddns::db::{Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
@@ -19,6 +18,7 @@ use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use support::{Request, TestServer};
 
 const ROUTER_PASSWORD: &str = "cli-router-secret-never-log";
@@ -50,7 +50,7 @@ impl Endpoint {
     let replies = responses.clone();
     let server = TestServer::http(move |request| {
       let url = request.url();
-      let replies = replies.lock();
+      let replies = replies.lock().unwrap();
       if request.method != "GET" {
         return (405, json!({"error": "mutations forbidden"}));
       }
@@ -273,7 +273,7 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   assert_eq!(result(&initial, HOME).action(), RecordAction::Unchanged);
   endpoint.assert_reads_since(0, &[HOME]);
 
-  endpoint.responses.lock().records = vec![record(HOME, "198.51.100.9")];
+  endpoint.responses.lock().unwrap().records = vec![record(HOME, "198.51.100.9")];
   let start = endpoint.server.requests().len();
   let drift = cycle(&mut controller, &store).await;
   assert_eq!(result(&drift, HOME).action(), RecordAction::Update);
@@ -283,7 +283,7 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   );
   endpoint.assert_reads_since(start, &[HOME]);
 
-  endpoint.responses.lock().provider_failure = true;
+  endpoint.responses.lock().unwrap().provider_failure = true;
   let start = endpoint.server.requests().len();
   let failed = cycle(&mut controller, &store).await;
   assert_eq!(result(&failed, HOME).action(), RecordAction::Blocked);
@@ -296,7 +296,7 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   endpoint.assert_reads_since(start, &[HOME]);
 
   {
-    let mut replies = endpoint.responses.lock();
+    let mut replies = endpoint.responses.lock().unwrap();
     replies.provider_failure = false;
     replies.records.clear();
   }
@@ -307,7 +307,7 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   assert!(result(&absent, HOME).observed().error().is_none());
   endpoint.assert_reads_since(start, &[HOME]);
 
-  endpoint.responses.lock().router_failure = true;
+  endpoint.responses.lock().unwrap().router_failure = true;
   let start = endpoint.server.requests().len();
   let router_failed = cycle(&mut controller, &store).await;
   assert_eq!(result(&router_failed, HOME).action(), RecordAction::Blocked);
@@ -325,7 +325,7 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   endpoint.assert_reads_since(start, &[HOME]);
 
   {
-    let mut replies = endpoint.responses.lock();
+    let mut replies = endpoint.responses.lock().unwrap();
     replies.router_failure = false;
     replies.records = vec![record(HOME, TARGET)];
   }
@@ -339,7 +339,7 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   assert!(store.load().await.unwrap().router().error().is_none());
   endpoint.assert_reads_since(start, &[HOME]);
 
-  endpoint.responses.lock().annotation.clear();
+  endpoint.responses.lock().unwrap().annotation.clear();
   let start = endpoint.server.requests().len();
   let removed = cycle(&mut controller, &store).await;
   assert_eq!(result(&removed, HOME).action(), RecordAction::LeftUnmanaged);

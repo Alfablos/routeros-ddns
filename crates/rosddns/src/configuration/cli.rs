@@ -1,7 +1,7 @@
 use clap::builder::PossibleValue;
 use clap::{Args, ValueEnum};
 use clap::{Parser, Subcommand};
-use indexmap::IndexMap;
+use config::Map;
 use std::fmt::{Display, Formatter};
 use std::sync::LazyLock;
 
@@ -195,9 +195,9 @@ pub struct RouterOSCliConfig {
   pub ros_ca_cert: Option<String>,
 }
 
-impl From<&RouterOSCliConfig> for IndexMap<String, String> {
+impl From<&RouterOSCliConfig> for Map<String, String> {
   fn from(value: &RouterOSCliConfig) -> Self {
-    let mut map = IndexMap::new();
+    let mut map = Map::new();
     if let Some(endpoint) = &value.routeros_endpoint {
       map.insert("routeros_endpoint".into(), endpoint.clone());
     }

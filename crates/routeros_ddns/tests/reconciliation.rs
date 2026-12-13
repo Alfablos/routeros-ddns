@@ -2,9 +2,9 @@
 //! merging, provider defaults, update differences, drift, overlap and duplicate
 //! errors, and errors confined to the affected records.
 
-use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use routeros_ddns::db::{self, DatabaseOptions, Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
@@ -51,11 +51,11 @@ struct Router {
 
 impl RouterReader for Router {
   async fn annotations(&self) -> Result<Vec<Subdomain>, RouterReadError> {
-    self.annotations.lock().read()
+    self.annotations.lock().unwrap().read()
   }
 
   async fn addresses(&self) -> Result<RouterSnapshot, RouterReadError> {
-    self.addresses.lock().read()
+    self.addresses.lock().unwrap().read()
   }
 }
 
@@ -188,7 +188,7 @@ struct Provider {
 impl Provider {
   /// The error for a refused write to `name`, after its side effect.
   fn refusal(&self, name: &str) -> Option<ProviderError> {
-    let refusal = *self.refusals.lock().get(name)?;
+    let refusal = *self.refusals.lock().unwrap().get(name)?;
     Some(match refusal {
       Refusal::InvalidSetting => ProviderError::InvalidSetting {
         key: "comment".into(),
@@ -203,7 +203,7 @@ impl Provider {
         detail: "the token cannot write".into(),
       },
       Refusal::Vanished => {
-        if let Ok(records) = self.response.lock().as_mut() {
+        if let Ok(records) = self.response.lock().unwrap().as_mut() {
           records.retain(|record| record.name != name);
         }
         ProviderError::NotFound {
@@ -233,8 +233,8 @@ impl ProviderTrait for Provider {
   }
 
   async fn read(&self, _names: &[RecordKey]) -> Result<ReadResult, ProviderError> {
-    *self.reads.lock() += 1;
-    match self.response.lock().clone() {
+    *self.reads.lock().unwrap() += 1;
+    match self.response.lock().unwrap().clone() {
       Ok(records) => Ok(ReadResult {
         records: records.iter().map(DNSRecord::to_provider_record).collect(),
         failures: BTreeMap::new(),
@@ -244,7 +244,11 @@ impl ProviderTrait for Provider {
   }
 
   async fn create(&self, record: &NewRecord) -> Result<provider::ProviderRecord, ProviderError> {
-    self.writes.lock().push(Change::Create(record.clone()));
+    self
+      .writes
+      .lock()
+      .unwrap()
+      .push(Change::Create(record.clone()));
     if let Some(error) = self.refusal(record.key.name()) {
       return Err(error);
     }
@@ -261,7 +265,7 @@ impl ProviderTrait for Provider {
         _ => None,
       },
     };
-    let mut response = self.response.lock();
+    let mut response = self.response.lock().unwrap();
     response.as_mut().unwrap().push(created.clone());
     Ok(created.to_provider_record())
   }
@@ -274,11 +278,12 @@ impl ProviderTrait for Provider {
     self
       .writes
       .lock()
+      .unwrap()
       .push(Change::Update(id.clone(), change.clone()));
     if let Some(error) = self.refusal(id.as_str()) {
       return Err(error);
     }
-    let mut response = self.response.lock();
+    let mut response = self.response.lock().unwrap();
     let Some(record) = response
       .as_mut()
       .unwrap()
@@ -307,11 +312,11 @@ impl ProviderTrait for Provider {
   }
 
   async fn delete(&self, id: &RecordId) -> Result<(), ProviderError> {
-    self.writes.lock().push(Change::Delete(id.clone()));
+    self.writes.lock().unwrap().push(Change::Delete(id.clone()));
     if let Some(error) = self.refusal(id.as_str()) {
       return Err(error);
     }
-    let mut response = self.response.lock();
+    let mut response = self.response.lock().unwrap();
     let records = response.as_mut().unwrap();
     let before = records.len();
     records.retain(|record| record.name != id.as_str());
@@ -322,10 +327,10 @@ impl ProviderTrait for Provider {
   }
 
   async fn check_writes(&self, names: &[RecordKey]) -> Result<WriteCheck, ProviderError> {
-    if !*self.supports_write_check.lock() {
+    if !*self.supports_write_check.lock().unwrap() {
       return Ok(WriteCheck::Unsupported);
     }
-    let refusals = self.refusals.lock();
+    let refusals = self.refusals.lock().unwrap();
     Ok(WriteCheck::Checked(
       names
         .iter()
@@ -386,7 +391,7 @@ impl SaveFailureStore {
   }
 
   fn reject_saves(&self, reject: bool) {
-    *self.reject.lock() = reject;
+    *self.reject.lock().unwrap() = reject;
   }
 }
 
@@ -396,7 +401,7 @@ impl Store for SaveFailureStore {
   }
 
   async fn save(&self, state: &CurrentState) -> db::Result<()> {
-    if *self.reject.lock() {
+    if *self.reject.lock().unwrap() {
       return Err(db::Error::IncompatibleSchema(
         "test store rejects saves".into(),
       ));
@@ -421,7 +426,7 @@ impl Store for SaveFailureStore {
   }
 
   async fn check_writes(&self) -> db::Result<()> {
-    if *self.reject.lock() {
+    if *self.reject.lock().unwrap() {
       return Err(db::Error::IncompatibleSchema(
         "test store rejects writes".into(),
       ));
@@ -458,19 +463,19 @@ impl Fixture {
 
   /// Every write the provider received, in order.
   fn writes(&self) -> Vec<Change> {
-    self.provider.writes.lock().clone()
+    self.provider.writes.lock().unwrap().clone()
   }
 
   fn refuse(&self, name: &'static str, refusal: Refusal) {
-    self.provider.refusals.lock().insert(name, refusal);
+    self.provider.refusals.lock().unwrap().insert(name, refusal);
   }
 
   fn accept(&self, name: &'static str) {
-    self.provider.refusals.lock().remove(name);
+    self.provider.refusals.lock().unwrap().remove(name);
   }
 
   fn address(&self, address: &str) {
-    *self.router.addresses.lock() = Reply::Value(snapshot(&[("wan", address)], &[]));
+    *self.router.addresses.lock().unwrap() = Reply::Value(snapshot(&[("wan", address)], &[]));
   }
 
   async fn controller(
@@ -489,11 +494,12 @@ impl Fixture {
   }
 
   fn annotations(&self, declarations: Vec<Declaration>) {
-    *self.router.annotations.lock() = Reply::Value(declarations.iter().map(as_written).collect());
+    *self.router.annotations.lock().unwrap() =
+      Reply::Value(declarations.iter().map(as_written).collect());
   }
 
   fn records(&self, records: Vec<DNSRecord>) {
-    *self.provider.response.lock() = Ok(records);
+    *self.provider.response.lock().unwrap() = Ok(records);
   }
 
   async fn cycle<S: Store>(
@@ -1087,7 +1093,7 @@ async fn unavailable_and_missing_addresses_recover_without_stopping_strict_mode_
     bare(HOME, Source::CLI),
     declaration(OTHER, "backup", Source::CLI, None, None, None, None),
   ];
-  *fixture.router.addresses.lock() =
+  *fixture.router.addresses.lock().unwrap() =
     Reply::Value(snapshot(&[("wan", ADDRESS), ("backup", ADDRESS)], &[]));
   fixture.records(vec![
     DNSRecord::new(HOME, ADDRESS, None, None, None),
@@ -1100,7 +1106,7 @@ async fn unavailable_and_missing_addresses_recover_without_stopping_strict_mode_
   let (initial, _) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&initial, HOME).action(), RecordAction::Unchanged);
 
-  *fixture.router.addresses.lock() = Reply::Value(snapshot(
+  *fixture.router.addresses.lock().unwrap() = Reply::Value(snapshot(
     &[("backup", ADDRESS)],
     &[("wan", "interface disabled")],
   ));
@@ -1125,7 +1131,7 @@ async fn unavailable_and_missing_addresses_recover_without_stopping_strict_mode_
   assert!(repeated.render(Some(&disabled), false).is_empty());
 
   // Only the reason changes: the action stays blocked and the target stays unusable.
-  *fixture.router.addresses.lock() = Reply::Value(snapshot(&[("backup", ADDRESS)], &[]));
+  *fixture.router.addresses.lock().unwrap() = Reply::Value(snapshot(&[("backup", ADDRESS)], &[]));
   let (missing, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&missing, HOME).action(), RecordAction::Blocked);
   assert_eq!(desired(&state, HOME).address(), None);
@@ -1141,7 +1147,7 @@ async fn unavailable_and_missing_addresses_recover_without_stopping_strict_mode_
   assert_eq!(repeated, missing);
   assert!(repeated.render(Some(&missing), false).is_empty());
 
-  *fixture.router.addresses.lock() =
+  *fixture.router.addresses.lock().unwrap() =
     Reply::Value(snapshot(&[("wan", OLD_ADDRESS), ("backup", ADDRESS)], &[]));
   let (recovered, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&recovered, HOME).action(), RecordAction::Update);
@@ -1162,7 +1168,7 @@ async fn unavailable_and_missing_addresses_recover_without_stopping_strict_mode_
 #[tokio::test]
 async fn router_failures_preserve_stale_observations_but_never_reuse_old_targets() {
   let fixture = Fixture::new().await;
-  *fixture.router.addresses.lock() = Reply::Read("router offline");
+  *fixture.router.addresses.lock().unwrap() = Reply::Read("router offline");
   let mut controller = fixture
     .controller(CycleOptions::default(), vec![bare(HOME, Source::CLI)])
     .await
@@ -1173,20 +1179,20 @@ async fn router_failures_preserve_stale_observations_but_never_reuse_old_targets
   assert!(state.router().error().is_some());
   assert_eq!(desired(&state, HOME).address(), None);
 
-  *fixture.router.addresses.lock() = Reply::Value(snapshot(&[("wan", ADDRESS)], &[]));
+  *fixture.router.addresses.lock().unwrap() = Reply::Value(snapshot(&[("wan", ADDRESS)], &[]));
   let (recovered, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&recovered, HOME).action(), RecordAction::Create);
   assert!(state.router().error().is_none());
   let successful = state.router().value().unwrap().clone();
 
-  *fixture.router.addresses.lock() = Reply::Read("router offline again");
+  *fixture.router.addresses.lock().unwrap() = Reply::Read("router offline again");
   let (failed, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&failed, HOME).action(), RecordAction::Blocked);
   assert_eq!(state.router().value(), Some(&successful));
   assert!(state.router().error().is_some());
   assert_eq!(desired(&state, HOME).address(), None);
 
-  *fixture.router.addresses.lock() = Reply::Value(snapshot(&[], &[]));
+  *fixture.router.addresses.lock().unwrap() = Reply::Value(snapshot(&[], &[]));
   let (absent, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&absent, HOME).action(), RecordAction::Blocked);
   assert!(state.router().error().is_none());
@@ -1197,7 +1203,7 @@ async fn router_failures_preserve_stale_observations_but_never_reuse_old_targets
 #[tokio::test]
 async fn provider_failures_are_not_absence_and_keep_the_last_successful_observation() {
   let fixture = Fixture::new().await;
-  *fixture.provider.response.lock() = Err("provider offline");
+  *fixture.provider.response.lock().unwrap() = Err("provider offline");
   let mut controller = fixture
     .controller(CycleOptions::default(), vec![bare(HOME, Source::CLI)])
     .await
@@ -1217,7 +1223,7 @@ async fn provider_failures_are_not_absence_and_keep_the_last_successful_observat
   let (recovered, _) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&recovered, HOME).action(), RecordAction::Unchanged);
   let successful = result(&recovered, HOME).observed().value().unwrap().clone();
-  *fixture.provider.response.lock() = Err("provider offline again");
+  *fixture.provider.response.lock().unwrap() = Err("provider offline again");
   let (failed, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&failed, HOME).action(), RecordAction::Blocked);
   assert_eq!(result(&failed, HOME).observed().value(), Some(&successful));
@@ -1235,7 +1241,7 @@ async fn provider_failures_are_not_absence_and_keep_the_last_successful_observat
 #[tokio::test]
 async fn annotation_failures_do_not_establish_or_erase_a_successful_baseline() {
   let fixture = Fixture::new().await;
-  *fixture.router.annotations.lock() = Reply::Read("annotations offline");
+  *fixture.router.annotations.lock().unwrap() = Reply::Read("annotations offline");
   let mut controller = fixture
     .controller(CycleOptions::default(), vec![bare(OTHER, Source::CLI)])
     .await
@@ -1248,7 +1254,7 @@ async fn annotation_failures_do_not_establish_or_erase_a_successful_baseline() {
   fixture.annotations(vec![bare(HOME, Source::Annotation)]);
   let (baseline, _) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&baseline, HOME).action(), RecordAction::Create);
-  *fixture.router.annotations.lock() = Reply::Read("annotations offline again");
+  *fixture.router.annotations.lock().unwrap() = Reply::Read("annotations offline again");
   let (failed, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&failed, HOME).action(), RecordAction::Blocked);
   assert!(
@@ -1290,7 +1296,7 @@ async fn invalid_declarations_block_only_their_records_and_invalid_reads_keep_th
 
   // An unreadable comment keeps the last accepted annotations as stale and
   // blocks their records, with a user error; nothing else stops.
-  *fixture.router.annotations.lock() = Reply::Invalid("unknown annotation option");
+  *fixture.router.annotations.lock().unwrap() = Reply::Invalid("unknown annotation option");
   let (report, _) = fixture.cycle(&mut controller).await;
   assert!(user_errors(&report).contains("unknown annotation option"));
   assert_eq!(result(&report, OTHER).action(), RecordAction::Blocked);
@@ -1303,13 +1309,13 @@ async fn invalid_declarations_block_only_their_records_and_invalid_reads_keep_th
 
   // An invalid address read still rejects the whole cycle: it is not about one record.
   fixture.annotations(vec![bare(OTHER, Source::Annotation)]);
-  *fixture.router.addresses.lock() = Reply::Invalid("multiple IPv4 addresses for wan");
+  *fixture.router.addresses.lock().unwrap() = Reply::Invalid("multiple IPv4 addresses for wan");
   let saved = fixture.store.load().await.unwrap();
   validation(controller.sync().await.unwrap_err());
   assert_eq!(fixture.store.load().await.unwrap(), saved);
   assert_ne!(saved, accepted);
 
-  *fixture.router.addresses.lock() = Reply::Value(snapshot(&[("wan", ADDRESS)], &[]));
+  *fixture.router.addresses.lock().unwrap() = Reply::Value(snapshot(&[("wan", ADDRESS)], &[]));
   let (recovered, state) = fixture.cycle(&mut controller).await;
   assert!(recovered.errors().is_empty());
   assert_eq!(state.declarations(), &[bare(OTHER, Source::Annotation)]);
@@ -1379,7 +1385,7 @@ async fn save_failure_keeps_previous_cycle_data() {
     None,
     None,
   )]);
-  *fixture.router.addresses.lock() = Reply::Value(snapshot(&[("wan", OLD_ADDRESS)], &[]));
+  *fixture.router.addresses.lock().unwrap() = Reply::Value(snapshot(&[("wan", OLD_ADDRESS)], &[]));
   store.reject_saves(true);
   assert!(matches!(
     controller.poll(true).await.unwrap_err(),
@@ -1388,9 +1394,9 @@ async fn save_failure_keeps_previous_cycle_data() {
   assert_eq!(fixture.store.load().await.unwrap(), accepted);
 
   store.reject_saves(false);
-  *fixture.router.annotations.lock() = Reply::Read("annotations offline");
-  *fixture.router.addresses.lock() = Reply::Read("router addresses offline");
-  *fixture.provider.response.lock() = Err("provider offline");
+  *fixture.router.annotations.lock().unwrap() = Reply::Read("annotations offline");
+  *fixture.router.addresses.lock().unwrap() = Reply::Read("router addresses offline");
+  *fixture.provider.response.lock().unwrap() = Err("provider offline");
   let stale_report = controller.poll(true).await.unwrap();
   let stale = fixture.store.load().await.unwrap();
   let stale_record = result(&stale_report, HOME);
@@ -1582,7 +1588,7 @@ async fn restart_replaces_old_cli_environment_and_annotations_using_the_same_sto
   assert_eq!(old_state.desired().len(), 4);
   drop(original);
 
-  *fixture.router.annotations.lock() = Reply::Read("no trusted annotation baseline yet");
+  *fixture.router.annotations.lock().unwrap() = Reply::Read("no trusted annotation baseline yet");
   let current = declaration(
     HOME,
     "wan",
@@ -1756,7 +1762,7 @@ async fn silent_reports_do_not_stop_polling_or_saving_router_observations() {
   assert_eq!(result(&first, HOME).action(), RecordAction::Create);
 
   // An unrelated interface changes the stored observation, not the DNS report.
-  *fixture.router.addresses.lock() =
+  *fixture.router.addresses.lock().unwrap() =
     Reply::Value(snapshot(&[("wan", ADDRESS), ("lan", "192.0.2.99")], &[]));
   let quiet = controller.poll(false).await.unwrap();
   assert!(quiet.render(Some(&first), false).is_empty());
@@ -1784,7 +1790,7 @@ async fn silent_reports_do_not_stop_polling_or_saving_router_observations() {
   );
 
   // Router address changes are read even between scheduled provider refreshes.
-  *fixture.router.addresses.lock() = Reply::Value(snapshot(&[("wan", OLD_ADDRESS)], &[]));
+  *fixture.router.addresses.lock().unwrap() = Reply::Value(snapshot(&[("wan", OLD_ADDRESS)], &[]));
   let changed = controller.poll(false).await.unwrap();
   assert_eq!(result(&changed, HOME).action(), RecordAction::Unchanged);
   assert!(changed.render(Some(&drift), false).contains(HOME));
@@ -1808,7 +1814,7 @@ async fn warnings_are_reported_once_and_recovery_is_visible_without_record_chang
     .await
     .unwrap();
   let (healthy, _) = fixture.cycle(&mut controller).await;
-  *fixture.router.annotations.lock() = Reply::Read("annotations offline");
+  *fixture.router.annotations.lock().unwrap() = Reply::Read("annotations offline");
   let (failed, _) = fixture.cycle(&mut controller).await;
   assert_eq!(failed.records(), healthy.records());
   assert!(!failed.warnings().is_empty());
@@ -1862,7 +1868,7 @@ async fn save_failure_on_first_cycle_does_not_activate_rejected_annotations() {
 
   // A failed first save must not provide annotations for a later failed read.
   store.reject_saves(false);
-  *fixture.router.annotations.lock() = Reply::Read("annotations offline");
+  *fixture.router.annotations.lock().unwrap() = Reply::Read("annotations offline");
   let (failed_read, state) = fixture.cycle(&mut controller).await;
   assert!(!failed_read.warnings().is_empty());
   assert_eq!(state.declarations(), std::slice::from_ref(&cli));
@@ -2584,15 +2590,15 @@ async fn an_address_change_reads_and_writes_the_provider_without_waiting_for_a_p
     .await
     .unwrap();
   fixture.cycle(&mut controller).await;
-  let reads = *fixture.provider.reads.lock();
+  let reads = *fixture.provider.reads.lock().unwrap();
   // No periodic read is due, and nothing changed: the provider is not read.
   controller.poll(false).await.unwrap();
-  assert_eq!(*fixture.provider.reads.lock(), reads);
+  assert_eq!(*fixture.provider.reads.lock().unwrap(), reads);
   // The router reports a new address: the provider is read and written in
   // the same cycle, even though no periodic read is due.
   fixture.address(OLD_ADDRESS);
   let report = controller.poll(false).await.unwrap();
-  assert_eq!(*fixture.provider.reads.lock(), reads + 1);
+  assert_eq!(*fixture.provider.reads.lock().unwrap(), reads + 1);
   assert_eq!(
     result(&report, HOME).write_status(),
     Some(&WriteStatus::Applied)
@@ -2637,7 +2643,7 @@ async fn a_provider_without_the_write_check_gets_a_warning_in_the_first_cycle_on
 async fn a_failed_write_check_blocks_its_names_and_a_strict_start_writes_nothing() {
   for strict in [true, false] {
     let fixture = Fixture::new().await;
-    *fixture.provider.supports_write_check.lock() = true;
+    *fixture.provider.supports_write_check.lock().unwrap() = true;
     fixture.refuse(HOME, Refusal::Denied);
     let mut options = applying();
     options.strict = strict;
@@ -2866,7 +2872,7 @@ async fn no_external_change_is_reported_in_the_first_cycle_or_after_a_failed_rea
   let (first, _) = fixture.cycle(&mut controller).await;
   assert!(first.external_changes().is_empty());
   // A failed read leaves a stale observation: the next read is not compared.
-  *fixture.provider.response.lock() = Err("controlled outage");
+  *fixture.provider.response.lock().unwrap() = Err("controlled outage");
   controller.sync().await.unwrap();
   fixture.records(vec![DNSRecord::new(
     HOME,
@@ -2923,6 +2929,7 @@ async fn an_annotation_removed_with_no_delete_false_deletes_the_record() {
       .provider
       .response
       .lock()
+      .unwrap()
       .as_ref()
       .unwrap()
       .is_empty()
@@ -2946,7 +2953,17 @@ async fn an_annotation_removed_with_the_default_no_delete_only_ends_management()
     let (report, state) = fixture.cycle(&mut controller).await;
     assert_eq!(result(&report, HOME).action(), RecordAction::LeftUnmanaged);
     assert_eq!(deletes(&fixture), 0);
-    assert_eq!(fixture.provider.response.lock().as_ref().unwrap().len(), 1);
+    assert_eq!(
+      fixture
+        .provider
+        .response
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .len(),
+      1
+    );
     assert!(state.managed().is_empty());
   }
 }
@@ -2975,8 +2992,8 @@ async fn a_removal_seen_after_a_failed_router_read_deletes_nothing() {
     let fixture = Fixture::new().await;
     let mut controller = created_by_annotation(&fixture, Some(false)).await;
     match failure {
-      "annotations" => *fixture.router.annotations.lock() = Reply::Read("router offline"),
-      _ => *fixture.router.addresses.lock() = Reply::Read("router offline"),
+      "annotations" => *fixture.router.annotations.lock().unwrap() = Reply::Read("router offline"),
+      _ => *fixture.router.addresses.lock().unwrap() = Reply::Read("router offline"),
     }
     controller.sync().await.unwrap();
     assert_eq!(deletes(&fixture), 0, "{failure}");
@@ -2993,7 +3010,17 @@ async fn a_removal_seen_after_a_failed_router_read_deletes_nothing() {
       report.warnings()
     );
     assert!(state.managed().is_empty());
-    assert_eq!(fixture.provider.response.lock().as_ref().unwrap().len(), 1);
+    assert_eq!(
+      fixture
+        .provider
+        .response
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .len(),
+      1
+    );
   }
 }
 
@@ -3060,7 +3087,7 @@ async fn a_restart_cancels_pending_deletions() {
     drop(controller);
     match case {
       "absent" => fixture.records(Vec::new()),
-      "unread" => *fixture.provider.response.lock() = Err("controlled outage"),
+      "unread" => *fixture.provider.response.lock().unwrap() = Err("controlled outage"),
       _ => {}
     }
     let deletes_before = deletes(&fixture);
@@ -3137,7 +3164,7 @@ async fn a_removal_seen_while_the_addresses_cannot_be_read_deletes_nothing() {
   let mut controller = created_by_annotation(&fixture, Some(false)).await;
   // The annotation read works and shows the removal, but the address read fails.
   fixture.annotations(Vec::new());
-  *fixture.router.addresses.lock() = Reply::Read("router offline");
+  *fixture.router.addresses.lock().unwrap() = Reply::Read("router offline");
   let report = controller.sync().await.unwrap();
   assert_eq!(deletes(&fixture), 0);
   assert!(

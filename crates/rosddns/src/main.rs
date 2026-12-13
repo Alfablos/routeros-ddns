@@ -1329,14 +1329,14 @@ password = "database-inline-secret"
   /// rejected (HTTP 401) while `rejected` is set.
   struct Rd26 {
     server: support::TestServer,
-    comment: Arc<parking_lot::Mutex<String>>,
+    comment: Arc<std::sync::Mutex<String>>,
     rejected: Arc<std::sync::atomic::AtomicBool>,
   }
 
   impl Rd26 {
     fn new(comment: &str) -> Self {
       use std::sync::atomic::Ordering;
-      let comment = Arc::new(parking_lot::Mutex::new(comment.to_string()));
+      let comment = Arc::new(std::sync::Mutex::new(comment.to_string()));
       let rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
       let (shown, refused) = (Arc::clone(&comment), Arc::clone(&rejected));
       let server = support::TestServer::http(move |request| {
@@ -1355,7 +1355,7 @@ password = "database-inline-secret"
         match url.path() {
           "/rest/interface" => (
             200,
-            json!([{".id": "*1", "name": "wan", "disabled": "false", "comment": *shown.lock()}]),
+            json!([{".id": "*1", "name": "wan", "disabled": "false", "comment": *shown.lock().unwrap()}]),
           ),
           "/rest/ip/address" => (
             200,
@@ -1479,7 +1479,7 @@ password = "database-inline-secret"
     let mut controller = fixture.controller(true, &["c.example.com"]).await;
     let first = controller.sync().await.unwrap();
     assert!(first.errors().is_empty());
-    *fixture.comment.lock() = "uplink @ddns(a.example.com<colour=red>)".into();
+    *fixture.comment.lock().unwrap() = "uplink @ddns(a.example.com<colour=red>)".into();
     let mut previous = first;
     for _ in 0..2 {
       let report = controller.sync().await.unwrap();
