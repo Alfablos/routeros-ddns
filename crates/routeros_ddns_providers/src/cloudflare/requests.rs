@@ -9,7 +9,7 @@
 //! 3. On HTTP 429 or any response with `Retry-After`, it blocks every later
 //!    request until that instant, also when the limiter is off. On HTTP 429 it
 //!    also checks whether our own count can explain the response (see
-//!    [`RequestGate::unexplained_429`]).
+//!    [`RequestGate::explain_429`]) and counts it with the answer.
 //! 4. It retries a temporary failure at most [`MAX_ATTEMPTS`] times in total.
 //!    HTTP 429 is always retried, because Cloudflare did not process the request.
 //!    A timeout, a connection failure or a 5xx is retried only for a request that
@@ -19,6 +19,7 @@
 //! Without `Retry-After`, attempt `n` waits `BACKOFF * 2^(n-1)` before the next one.
 use super::errors::DNSClientError;
 use routeros_ddns::provider::{RequestLimit, RequestLimits};
+use routeros_ddns::telemetry::metrics::{self, Explained};
 use sliding_log_limiter::RateLimiter;
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -45,6 +46,17 @@ pub(crate) fn declared_limits() -> Vec<RequestLimit> {
       per: Duration::from_secs(1),
     },
   ]
+}
+
+/// Whether our own requests explain an HTTP 429; see [`RequestGate::explain_429`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Explanation {
+  /// We had used up one of our limits.
+  OwnRequests,
+  /// Every limit still had room; holds the warning for the operator.
+  Elsewhere(String),
+  /// The limiter is off, so we have no count.
+  NoCount,
 }
 
 /// Limits, `Retry-After` blocks and retries shared by every request of one client.
@@ -97,7 +109,9 @@ impl RequestGate {
       }
     }
     if let Some(limiter) = &self.limiter {
+      let started = Instant::now();
       limiter.acquire().await;
+      metrics::record_limiter_wait(super::PROVIDER_NAME, started.elapsed());
     }
   }
 
@@ -107,29 +121,35 @@ impl RequestGate {
     *blocked = Some(blocked.map_or(until, |current| current.max(until)));
   }
 
-  /// The warning for an HTTP 429 that our own requests cannot explain, if any.
+  /// Whether our own requests explain an HTTP 429, with the warning when they do not.
   ///
   /// Our count is exact for our requests only. It counts the last window plus the
   /// request timeout, because a request admitted that long ago can still reach
   /// Cloudflare inside the window. The 429 is unexplained when every limit still
   /// had room; the message reports the limit with the longest window, the one
   /// Cloudflare counts per user account.
-  pub(crate) fn unexplained_429(&self) -> Option<String> {
-    let limiter = self.limiter.as_ref()?;
+  pub(crate) fn explain_429(&self) -> Explanation {
+    let Some(limiter) = &self.limiter else {
+      return Explanation::NoCount;
+    };
     let mut longest: Option<(RequestLimit, usize)> = None;
     for limit in limiter.limits() {
-      let sent = limiter.admitted_within(limit.per + self.timeout).ok()?;
+      let Ok(sent) = limiter.admitted_within(limit.per + self.timeout) else {
+        return Explanation::NoCount;
+      };
       if sent >= limit.requests.get() as usize {
-        return None;
+        return Explanation::OwnRequests;
       }
       if longest.is_none_or(|(current, _)| limit.per > current.per) {
         longest = Some((*limit, sent));
       }
     }
-    let (limit, sent) = longest?;
+    let Some((limit, sent)) = longest else {
+      return Explanation::NoCount;
+    };
     let allowed = limit.requests.get();
     let (window, short) = window_text(limit.per);
-    Some(format!(
+    Explanation::Elsewhere(format!(
       "Cloudflare returned HTTP 429 (too many requests), but this application sent only \
        {sent} of the {allowed} requests allowed in the last {window}. Cloudflare counts every \
        request made by the same user account. Another client may be using the Cloudflare API \
@@ -167,10 +187,16 @@ impl RequestGate {
         } => (Some(status_code.as_u16()), *retry_after),
         _ => (None, None),
       };
-      if status == Some(429)
-        && let Some(warning) = self.unexplained_429()
-      {
-        tracing::warn!("{warning}");
+      if status == Some(429) {
+        let explained = match self.explain_429() {
+          Explanation::OwnRequests => Explained::Yes,
+          Explanation::Elsewhere(warning) => {
+            tracing::warn!("{warning}");
+            Explained::No
+          }
+          Explanation::NoCount => Explained::Unknown,
+        };
+        metrics::record_throttled(super::PROVIDER_NAME, explained);
       }
       if let Some(wait) = retry_after {
         self.block_until(Instant::now() + wait);

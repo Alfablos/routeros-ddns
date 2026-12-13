@@ -17,6 +17,17 @@
 //!
 //! </div>
 //!
+//! The suite also observes the telemetry of the provider while it runs: spans,
+//! events and metrics. Build the provider with a credential made up for the test
+//! and list it in [`ConformanceConfig::forbidden_strings`], also in any encoded
+//! form the provider sends (Basic authentication uses base64). What the provider
+//! emits from a task or thread it spawns itself is not observed, and neither is an
+//! instrument it created before the run.
+//!
+//! During the run the suite is the `tracing` subscriber of the calling task and the
+//! global meter provider of the process, and it stays the meter provider
+//! afterwards. Keep it out of a test process that needs its own meter provider.
+//!
 //! Example with a user's provider, in an integration test:
 //!
 //! ```ignore
@@ -42,6 +53,10 @@ use crate::provider::{
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use tracing::Dispatch;
+use tracing::instrument::WithSubscriber;
+
+mod observer;
 
 /// Not a provider promise: the configuration itself is unusable. Nothing is written.
 pub const VALID_CONFIGURATION: &str =
@@ -71,6 +86,13 @@ pub const DELETED_ID_IS_NOT_FOUND: &str =
   "update or delete of a deleted identifier returns ProviderError::NotFound";
 /// Promise: no error message or record identifier contains a secret.
 pub const NO_SECRETS_IN_OUTPUT: &str = "no error message or record identifier contains a secret";
+/// Promise: no span, event or metric attribute contains a secret.
+pub const NO_SECRETS_IN_TELEMETRY: &str = "no span, event or metric attribute contains a secret";
+/// Promise: metrics use only the attribute keys of
+/// [`ATTRIBUTES`](crate::telemetry::metrics::ATTRIBUTES), and no value holds
+/// the name or the address of a record.
+pub const LOW_CARDINALITY_METRICS: &str =
+  "metric attributes use only the allowed keys and hold no record name or address";
 
 /// What the suite may use. Unstable until 1.0; see the [module warning](self).
 #[derive(Clone, Debug)]
@@ -84,8 +106,8 @@ pub struct ConformanceConfig {
   pub second_address: IpAddr,
   /// TTL of the created records; `None` uses the provider default.
   pub ttl: Option<u32>,
-  /// Strings that must never appear in an error message or a record identifier,
-  /// for example the token used by the test.
+  /// Strings that must never appear in an error message, a record identifier, a
+  /// span, an event or a metric attribute, for example the token used by the test.
   pub forbidden_strings: Vec<String>,
   /// Value given to the first clearable text setting the provider declares, if any.
   pub text_setting_value: String,
@@ -130,11 +152,40 @@ pub async fn check<P: Provider>(
     config,
     created: Vec::new(),
   };
-  let result = run.checks().await;
-  for id in run.created.iter().rev() {
-    let _ = provider.delete(id).await;
+  let records = config
+    .names
+    .iter()
+    .map(|key| key.name().to_string())
+    .chain([config.first_address, config.second_address].map(|address| address.to_string()))
+    .collect();
+  let dispatch = Dispatch::new(observer::Observer::new(&config.forbidden_strings, records));
+  observer::observe_metrics();
+  let result = async {
+    let result = run.checks().await;
+    for id in run.created.iter().rev() {
+      let _ = provider.delete(id).await;
+    }
+    result
   }
-  result
+  .with_subscriber(dispatch.clone())
+  .await;
+  result?;
+  let observer = dispatch
+    .downcast_ref::<observer::Observer>()
+    .expect("the dispatch holds the observer");
+  let broken = |promise, detail| ConformanceFailure {
+    provider: provider.name().to_string(),
+    promise,
+    detail,
+  };
+  if let Some(place) = observer.secret() {
+    let detail = format!("a forbidden string appeared in {place}");
+    return Err(broken(NO_SECRETS_IN_TELEMETRY, detail));
+  }
+  match observer.metric() {
+    Some(detail) => Err(broken(LOW_CARDINALITY_METRICS, detail)),
+    None => Ok(()),
+  }
 }
 
 struct Run<'a, P> {

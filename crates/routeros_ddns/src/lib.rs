@@ -21,7 +21,7 @@
 //! - [`parser`]: the declaration syntax shared by `rosddns` and annotations.
 //! - [`routeros`]: RouterOS authentication, interface/address values, and reads.
 //! - [`transport`]: the HTTPS/HTTP policy shared by RouterOS and provider clients.
-//! - [`telemetry`]: span helpers and the naming rules of the spans.
+//! - [`telemetry`]: span and metric helpers and their naming rules.
 //! - [`validators`]: DNS-name validation and normalization.
 //! - `conformance` (Cargo feature `conformance`): checks that a provider keeps
 //!   the contract.

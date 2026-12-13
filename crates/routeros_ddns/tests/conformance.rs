@@ -52,6 +52,30 @@ async fn each_broken_promise_is_reported_by_name() {
       conformance::APPLY_ONE_OUTCOME_PER_CHANGE,
     ),
     (Breakage::LeaksSecret, conformance::NO_SECRETS_IN_OUTPUT),
+    (
+      Breakage::LeaksSecretInSpan,
+      conformance::NO_SECRETS_IN_TELEMETRY,
+    ),
+    (
+      Breakage::LeaksSecretInCurrentSpan,
+      conformance::NO_SECRETS_IN_TELEMETRY,
+    ),
+    (
+      Breakage::LeaksSecretInEvent,
+      conformance::NO_SECRETS_IN_TELEMETRY,
+    ),
+    (
+      Breakage::LeaksSecretInMetric,
+      conformance::NO_SECRETS_IN_TELEMETRY,
+    ),
+    (
+      Breakage::UnknownMetricAttribute,
+      conformance::LOW_CARDINALITY_METRICS,
+    ),
+    (
+      Breakage::RecordNameInMetric,
+      conformance::LOW_CARDINALITY_METRICS,
+    ),
   ] {
     let provider = MemoryProvider::new(breakage);
     let failure = check(&provider, &config())

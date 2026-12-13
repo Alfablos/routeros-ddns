@@ -32,6 +32,7 @@ use routeros_ddns::ddns::{CycleReport, DDNSController, DDNSControllerError, decl
 use routeros_ddns::ddns::{Interface, Subdomain};
 use routeros_ddns::provider::Provider;
 use routeros_ddns::routeros::ROSClient;
+use routeros_ddns::telemetry::metrics::{StoreOperation, record_store_operation};
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use std::collections::HashMap;
 use std::io::Write;
@@ -303,7 +304,14 @@ async fn prune_history(store: &db::SurrealStore, retention: Duration) {
     error.type = Empty,
     otel.status_code = Empty,
   );
-  if let Err(error) = store.prune_history(before).instrument(span.clone()).await {
+  let started = Instant::now();
+  let pruned = store.prune_history(before).instrument(span.clone()).await;
+  record_store_operation(
+    StoreOperation::PruneHistory,
+    pruned.is_ok(),
+    started.elapsed(),
+  );
+  if let Err(error) = pruned {
     routeros_ddns::telemetry::record_error(&span, "storage");
     tracing::warn!("Could not remove the history older than the retention: {error}");
   }

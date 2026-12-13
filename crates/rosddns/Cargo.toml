@@ -64,10 +64,10 @@ axum-server = { version = "0.8", default-features = false, features = ["tls-rust
 tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "time"] }
 # Raw requests of the live Cloudflare cost measurement (tests/cloudflare_live.rs).
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-# tests/spans.rs: observe the spans of the clients through an in-memory span exporter.
+# tests/spans.rs and tests/metrics.rs: observe the clients through in-memory exporters.
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
-opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
-opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "testing"] }
 
 [lints]
 workspace = true

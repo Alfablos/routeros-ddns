@@ -107,32 +107,36 @@ impl ROSClient {
   /// Keep the network operation GET-only; status and JSON failures remain errors
   /// rather than being misrepresented as successful empty snapshots.
   ///
-  /// Each request has an HTTP client span (see [`crate::telemetry`]) with the
+  /// Each request is recorded in `http.client.request.duration` and has an HTTP
+  /// client span (see [`crate::telemetry`]) with the
   /// router's host and the REST path; the URL never holds credentials, which
   /// travel in the `Authorization` header.
   async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
     let url = format!("{}{path}", self.endpoint);
     let parsed = url::Url::parse(&url).ok();
-    let span = telemetry::http_client_span(
-      Method::GET.as_str(),
-      parsed
-        .as_ref()
-        .and_then(url::Url::host_str)
-        .unwrap_or_default(),
-      parsed.as_ref().and_then(url::Url::port_or_known_default),
-      parsed.as_ref().map_or(path, url::Url::path),
-      1,
-    );
-    async {
+    let template = parsed.as_ref().map_or(path, url::Url::path);
+    let host = parsed
+      .as_ref()
+      .and_then(url::Url::host_str)
+      .unwrap_or_default();
+    let port = parsed.as_ref().and_then(url::Url::port_or_known_default);
+    let span = telemetry::http_client_span(Method::GET.as_str(), host, port, template, 1);
+    let started = std::time::Instant::now();
+    let mut status = None;
+    let mut error_type = None;
+    let result = async {
       let response = self.client.get(&url).send().await;
       if let Ok(response) = &response {
         telemetry::record_http_status(&span, response.status().as_u16());
+        status = Some(response.status().as_u16());
       }
       let response = response
         .and_then(reqwest::Response::error_for_status)
         .map_err(|source| {
           if source.status().is_none() {
-            telemetry::record_error(&span, telemetry::transport_error_type(&source));
+            let kind = telemetry::transport_error_type(&source);
+            telemetry::record_error(&span, kind);
+            error_type = Some(kind);
           }
           Error::HTTPClientError {
             source,
@@ -142,6 +146,7 @@ impl ROSClient {
         })?;
       response.json().await.map_err(|source| {
         telemetry::record_error(&span, "invalid_response");
+        error_type = Some("invalid_response");
         Error::ROSApiError {
           source,
           path: path.to_owned(),
@@ -150,7 +155,17 @@ impl ROSClient {
       })
     }
     .instrument(span.clone())
-    .await
+    .await;
+    telemetry::metrics::record_http_request(
+      Method::GET.as_str(),
+      host,
+      port,
+      template,
+      status,
+      error_type,
+      started.elapsed(),
+    );
+    result
   }
 }
 

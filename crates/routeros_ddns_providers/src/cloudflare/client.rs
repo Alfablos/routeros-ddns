@@ -399,7 +399,8 @@ impl CloudFlareClient {
   }
 }
 
-/// Send one attempt of a request in its HTTP client span and check its status.
+/// Send one attempt of a request in its HTTP client span, check its status and
+/// record it in `http.client.request.duration`.
 ///
 /// The span has the host, the port and the URL template of the request, never
 /// its query or headers (see `routeros_ddns::telemetry`).
@@ -409,25 +410,41 @@ async fn send_attempt(
   url: &Url,
   attempt: u32,
 ) -> Result<reqwest::Response> {
-  let span = telemetry::http_client_span(
-    method.as_str(),
-    url.host_str().unwrap_or_default(),
-    url.port_or_known_default(),
-    &url_template(url),
-    attempt,
-  );
-  async {
+  let template = url_template(url);
+  let host = url.host_str().unwrap_or_default();
+  let port = url.port_or_known_default();
+  let span = telemetry::http_client_span(method.as_str(), host, port, &template, attempt);
+  let started = std::time::Instant::now();
+  let mut status = None;
+  let mut error_type = None;
+  let result = async {
     let response = request.send().await;
     match &response {
-      Ok(response) => telemetry::record_http_status(&span, response.status().as_u16()),
-      Err(error) => telemetry::record_error(&span, transport_error_type(error)),
+      Ok(response) => {
+        telemetry::record_http_status(&span, response.status().as_u16());
+        status = Some(response.status().as_u16());
+      }
+      Err(error) => {
+        telemetry::record_error(&span, transport_error_type(error));
+        error_type = Some(transport_error_type(error));
+      }
     }
     let response =
       response.map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
-    checked(method, url, response).await
+    checked(method.clone(), url, response).await
   }
   .instrument(span.clone())
-  .await
+  .await;
+  telemetry::metrics::record_http_request(
+    method.as_str(),
+    host,
+    port,
+    &template,
+    status,
+    error_type,
+    started.elapsed(),
+  );
+  result
 }
 
 /// The span of one record write: `action` is `create`, `update` or `delete`.
@@ -894,7 +911,7 @@ impl CloudFlareClient {
 
 impl Provider for CloudFlareClient {
   fn name(&self) -> &str {
-    "cloudflare"
+    super::PROVIDER_NAME
   }
 
   /// Reads the exact-name A records of each requested name.

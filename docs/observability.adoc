@@ -6,9 +6,9 @@
 [#status]
 == Status on this branch
 
-Implemented: stdout logging through the `tracing` crates, with the same output as before, and the spans of the cycle, the startup and the HTTP requests (<<spans>>). The spans are not printed and not exported yet.
+Implemented: stdout logging through the `tracing` crates, with the same output as before, the spans of the cycle, the startup and the HTTP requests (<<spans>>), and the metrics (<<metrics>>). Spans and metrics are not exported yet, so the executable drops them.
 
-Not implemented yet: OTLP export, the `OTEL_*` variables, metrics, the cycle report as a `tracing` event and the handling of `SIGTERM`. Until they are, `rosddns` ignores every `OTEL_*` variable. The sections below describe the agreed behaviour that this work implements.
+Not implemented yet: OTLP export, the `OTEL_*` variables, the process metrics, the cycle report as a `tracing` event and the handling of `SIGTERM`. Until they are, `rosddns` ignores every `OTEL_*` variable. The sections below describe the agreed behaviour that this work implements.
 
 [#stdout]
 == Log lines on stdout
@@ -37,7 +37,7 @@ Failure behaviour::
 Telemetry never slows a cycle or makes it fail. Queues have a fixed size and drop data when full. When the export fails, `rosddns` logs this once, and logs once more when the export works again. A collector that cannot be reached does not stop the start. On `SIGTERM` the cycle in progress ends, then the three signals are flushed together, off the runtime thread, within 5 seconds.
 
 Names::
-Spans and metrics use the OpenTelemetry semantic conventions where one exists, for example `http.request.method` and `http.client.request.duration`. Names of our own use the `rosddns.` prefix, for example `rosddns.cycle`, `rosddns.record.name` and `rosddns.zone`. Metric attributes never hold a DNS name, an address or an error text, so that the number of series stays small. No span, metric or log holds a credential, a header value or a URL with its query string.
+Spans and metrics use the OpenTelemetry semantic conventions where one exists, for example `http.request.method` and `http.client.request.duration`. Names of our own use the `rosddns.` prefix, for example `rosddns.cycle`, `rosddns.record.name` and `rosddns.zone`. Metric attributes never hold the name or the address of a DNS record, or an error text, so that the number of series stays small. No span, metric or log holds a credential, a header value or a URL with its query string.
 
 [#spans]
 == Spans
@@ -74,7 +74,71 @@ rosddns.cycle                           rosddns.cycle.{applying, provider_refres
 * HTTP client spans are named `<method> <url.template>` and carry `http.request.method`, `server.address`, `server.port`, `url.template`, `http.response.status_code` and, from the second attempt, `http.request.resend_count`.
 * A failed step sets the span status to error and `error.type` to a short kind, such as `401`, `timeout`, `access_denied` or `validation`. The error text is never recorded, because it can quote what a server sent.
 * The library adds no subscriber. A program that uses `routeros_ddns` gets these spans when it installs one.
-* A provider runs inside the span the library opens for each call, so it cannot change the spans above. Planned, not implemented yet: rules for provider telemetry in the provider guide, a re-export of `opentelemetry` from `routeros_ddns::telemetry` so that providers use the same version, conformance checks for secrets in spans and events, and lints against installing a global subscriber or provider. A provider built with another `opentelemetry` minor version would lose its metrics without an error.
+* A provider runs inside the span the library opens for each call, so it cannot change the spans above. <<provider-checks>> lists the checks on what a provider emits itself.
+
+[#metrics]
+== Metrics
+
+[cols="3,1,1,4"]
+|===
+|Name |Type |Unit |Attributes
+
+|`http.client.request.duration`
+|Histogram
+|`s`
+|`http.request.method`, `server.address` and `server.port` (the router or the API of the provider), `url.template`, `http.response.status_code` (absent without a response), `error.type` (failed requests). One measurement per attempt, to RouterOS and to the provider.
+
+|`rosddns.cycles`
+|Counter
+|`{cycle}`
+|`rosddns.cycle.outcome`: `completed`, `completed_with_errors` (the cycle finished with problems the user must fix) or `failed` (the cycle was rejected as a whole), the last one with `error.type` (`storage` or `validation`).
+
+|`rosddns.cycle.duration`
+|Histogram
+|`s`
+|As `rosddns.cycles`.
+
+|`rosddns.records`
+|Gauge
+|`{record}`
+|`rosddns.record.status`: `create`, `update`, `unchanged`, `blocked`, `left_unmanaged` or `delete`. The records of the last finished cycle by what that cycle found they need; a status without records is 0.
+
+|`rosddns.provider.operation.duration`
+|Histogram
+|`s`
+|`rosddns.provider.name`, `rosddns.provider.operation` (`read`, `apply`, `credentials_check` or `write_check`), `rosddns.operation.outcome`: `completed`, `completed_with_errors` (an error for at least one name or change), `unsupported` (the provider has no write check) or `failed` (the call failed as a whole), the last one with `error.type`. One measurement per call of the library to the provider, with its limiter waits and retries included.
+
+|`rosddns.provider.writes`
+|Counter
+|`{change}`
+|`rosddns.provider.name`, `rosddns.record.action` (`create`, `update` or `delete`), `rosddns.write.outcome` (`applied` or `failed`), `error.type` (failed changes).
+
+|`rosddns.provider.throttled`
+|Counter
+|`{response}`
+|`rosddns.provider.name`, `rosddns.throttled.explained`: `yes` (our own requests had used up a limit), `no` (they had not, so another client uses the account or Cloudflare lowered its limit) or `unknown` (the limiter is off, so there is no count). One per HTTP 429 response.
+
+|`rosddns.limiter.wait.duration`
+|Histogram
+|`s`
+|`rosddns.provider.name`. One measurement per request that passes the limiter, also when it does not wait. A wait for `Retry-After` is not included.
+
+|`rosddns.store.operation.duration`
+|Histogram
+|`s`
+|`rosddns.store.operation`: `load`, `save`, `append_history` or `prune_history`; `error.type` is `storage` when it failed.
+|===
+
+* `server.address` and `server.port` are the only place where a metric holds a host: a run talks to one router and to the API of its provider, so they add few time series. The names and the addresses of the DNS records never appear in a metric.
+* The core records the cycle, the records, the calls to the provider, the writes and the store, so they are the same for every provider. A provider records its requests, its limiter waits and its 429 responses with the functions of `routeros_ddns::telemetry::metrics`.
+* An instrument is looked up for each measurement. One created before the program installs its meter provider would never record anything.
+
+[#provider-checks]
+== Checks on provider telemetry
+
+* `routeros_ddns::telemetry::opentelemetry` is the version of the API that the library uses. A provider records its own metrics through it: with another version they would be lost without an error. `deny.toml` refuses a second version of the `opentelemetry` crates, and `deny-sdk.toml` refuses the SDK in any crate but `rosddns`.
+* The conformance suite fails when a forbidden string, such as the test credential, appears in a span, an event or a metric attribute. It also fails when a metric uses an attribute key outside `routeros_ddns::telemetry::metrics::ATTRIBUTES`, or an attribute value holds the name or the address of a record of the test.
+* `clippy.toml` refuses the calls that install a global subscriber, tracer provider or meter provider, and a `tracing` span entered across an `.await`.
 
 [#protocols]
 == Protocols and variables

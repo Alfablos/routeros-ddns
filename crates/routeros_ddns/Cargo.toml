@@ -21,6 +21,9 @@ serde_json = { version = "1", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
 indexmap = { version = "2.14", default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+# Metrics: the API only, without dependencies; it records nothing until a program
+# installs a meter provider.
+opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"] }
 # Attribute names of the OpenTelemetry conventions (constants only, no dependencies);
 # `url.template` is still experimental.
 opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false, features = ["semconv_experimental"] }
@@ -28,6 +31,8 @@ regex = { version = "1.13", default-features = false }
 base64 = { version = "0.23.1", default-features = true }
 serde = { version = "1.0.229", features = ["derive"] }
 ipnetwork = { version = "0.21", default-features = false }
+# The conformance suite observes the spans and events of the provider under test.
+tracing-core = { version = "0.1.36", default-features = false, features = ["std"], optional = true }
 surrealdb = { version = "3.3.4", default-features = false, features = ["kv-mem", "protocol-ws", "rustls"] }
 futures = { version = "0.3", default-features = false }
 thiserror = { version = "2", default-features = false, features = ["std"] }
@@ -41,19 +46,19 @@ test = true
 
 [features]
 # Public provider conformance suite (unstable until 1.0).
-conformance = []
+conformance = ["dep:tracing-core"]
 
 [dev-dependencies]
 # The integration tests run the conformance suite against MemoryProvider.
 routeros_ddns = { path = ".", features = ["conformance"] }
 parking_lot = { version = "0.12", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "time"] }
-# tests/spans.rs: observe the spans of a cycle through an in-memory span exporter.
+# tests/spans.rs and tests/metrics.rs: observe a cycle through in-memory exporters.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry"] }
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
-opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "testing"] }
 
 [lints]
 workspace = true

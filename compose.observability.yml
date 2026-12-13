@@ -1,0 +1,181 @@
+# Local observability stack: two rosddns instances side by side, with Grafana,
+# Loki, Tempo, Prometheus and Alloy.
+#
+# The two instances differ only in storage, so that their memory can be compared:
+# - rosddns-memory uses the embedded in-memory database;
+# - rosddns-surrealdb uses the external SurrealDB of this file.
+# Each one manages its own test record under E2E_DOMAIN, on E2E_INTERFACE, and
+# ignores RouterOS annotations. Each one gets half of the Cloudflare request
+# limits (1200/5m and 200/1s), so that together they stay within them.
+#
+# This is a local development service: SurrealDB and Grafana use publicly known
+# credentials and listen only on 127.0.0.1.
+#
+# Prerequisites:
+# - `just static` (or `nix build .#static-amd64`), so that
+#   dist/linux/amd64/rosddns holds the binary to test;
+# - the variables of the end-to-end checks in the environment (see the top of the
+#   justfile): ROSDDNS_ROUTEROS_ENDPOINT, ROSDDNS_ROUTEROS_USER,
+#   ROSDDNS_ROUTEROS_PASSWORD, ROSDDNS_DNS_PROVIDER_CREDENTIALS, E2E_INTERFACE,
+#   E2E_DOMAIN and E2E_ROUTER_CA. The CA file must be readable by user 65534.
+#
+# Usage:
+#   docker compose -f compose.observability.yml up -d --build
+#   open http://127.0.0.1:3000 (dashboard "rosddns")
+#   docker compose -f compose.observability.yml down       # keeps the data
+#   docker compose -f compose.observability.yml down -v    # deletes the data
+# Remove the two test records afterwards with `just e2e-cleanup`.
+#
+# The project name keeps these containers and volumes apart from the test
+# fixture in docker-compose.yml.
+name: rosddns-observability
+
+x-rosddns: &rosddns
+  build:
+    context: .
+    platforms: [linux/amd64]
+  image: rosddns:observability
+  restart: "no"
+  volumes:
+    - ${E2E_ROUTER_CA:?set E2E_ROUTER_CA}:/config/router-ca.crt:ro
+  depends_on:
+    alloy:
+      condition: service_started
+
+x-rosddns-env: &rosddns-env
+  ROSDDNS_ROUTEROS_ENDPOINT: ${ROSDDNS_ROUTEROS_ENDPOINT:?set ROSDDNS_ROUTEROS_ENDPOINT}
+  ROSDDNS_ROUTEROS_USER: ${ROSDDNS_ROUTEROS_USER:?set ROSDDNS_ROUTEROS_USER}
+  ROSDDNS_ROUTEROS_PASSWORD: ${ROSDDNS_ROUTEROS_PASSWORD:?set ROSDDNS_ROUTEROS_PASSWORD}
+  ROSDDNS_ROUTEROS_CA_CERT: /config/router-ca.crt
+  ROSDDNS_DNS_PROVIDER: cloudflare
+  ROSDDNS_DNS_PROVIDER_CREDENTIALS: ${ROSDDNS_DNS_PROVIDER_CREDENTIALS:?set ROSDDNS_DNS_PROVIDER_CREDENTIALS}
+  ROSDDNS_PROVIDER_RATE_LIMIT: 600/5m,100/1s
+  ROSDDNS_IGNORE_ANNOTATIONS: "true"
+  ROSDDNS_LOG_LEVEL: ${ROSDDNS_LOG_LEVEL:-info}
+  TZ: Europe/Rome
+
+services:
+  rosddns-memory:
+    <<: *rosddns
+    container_name: rosddns-memory
+    environment:
+      <<: *rosddns-env
+      ROSDDNS_INTERFACE_MAPPING: ${E2E_INTERFACE:?set E2E_INTERFACE}:obs-memory.${E2E_DOMAIN:?set E2E_DOMAIN}
+
+  rosddns-surrealdb:
+    <<: *rosddns
+    container_name: rosddns-surrealdb
+    environment:
+      <<: *rosddns-env
+      ROSDDNS_INTERFACE_MAPPING: ${E2E_INTERFACE:?set E2E_INTERFACE}:obs-surrealdb.${E2E_DOMAIN:?set E2E_DOMAIN}
+      ROSDDNS_DATABASE_ENDPOINT: ws://surrealdb:8000
+      ROSDDNS_DATABASE_AUTH_TYPE: root
+      ROSDDNS_DATABASE_USER: root
+      ROSDDNS_DATABASE_PASSWORD: password
+    depends_on:
+      alloy:
+        condition: service_started
+      surrealdb:
+        condition: service_healthy
+
+  surrealdb:
+    image: surrealdb/surrealdb:v3.3.4
+    container_name: rosddns-obs-surrealdb
+    # A fresh named volume is root-owned.
+    user: root
+    command: [start, --bind, 0.0.0.0:8000, --user, root, --pass, password, rocksdb:/data/ddns.db]
+    ports:
+      - "127.0.0.1:${OBS_SURREALDB_PORT:-8001}:8000"
+    volumes:
+      - surrealdb-data:/data
+    healthcheck:
+      test: ["CMD", "/surreal", "isready", "--endpoint", "http://127.0.0.1:8000"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+
+  # Collects the logs and the cgroup metrics (cAdvisor) of every container from
+  # the Docker daemon, and receives OTLP on 4317 (gRPC) and 4318 (HTTP) for the
+  # application's own telemetry.
+  alloy:
+    image: grafana/alloy:v1.22.0
+    container_name: rosddns-obs-alloy
+    command: [run, --server.http.listen-addr=0.0.0.0:12345, --storage.path=/var/lib/alloy/data, /etc/alloy/config.alloy]
+    # cAdvisor reads the cgroups of the other containers.
+    privileged: true
+    environment:
+      OBS_CONTAINERD_SOCK: ${OBS_CONTAINERD_SOCK:-}
+    ports:
+      - "127.0.0.1:12345:12345"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    volumes:
+      - ./observability/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - alloy-data:/var/lib/alloy/data
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /run:/run:ro
+      - /:/rootfs:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+    depends_on: [prometheus, loki, tempo]
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    container_name: rosddns-obs-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.enable-remote-write-receiver
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+
+  loki:
+    image: grafana/loki:3.7.11
+    container_name: rosddns-obs-loki
+    command: [-config.file=/etc/loki/config.yaml]
+    ports:
+      - "127.0.0.1:3100:3100"
+    volumes:
+      - ./observability/loki/config.yaml:/etc/loki/config.yaml:ro
+      - loki-data:/loki
+
+  tempo:
+    image: grafana/tempo:3.1.1
+    container_name: rosddns-obs-tempo
+    command: [-config.file=/etc/tempo/config.yaml]
+    # A fresh named volume is root-owned.
+    user: root
+    ports:
+      - "127.0.0.1:3200:3200"
+    volumes:
+      - ./observability/tempo/config.yaml:/etc/tempo/config.yaml:ro
+      - tempo-data:/var/tempo
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    container_name: rosddns-obs-grafana
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/rosddns.json
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on: [prometheus, loki, tempo]
+
+volumes:
+  surrealdb-data:
+  alloy-data:
+  prometheus-data:
+  loki-data:
+  tempo-data:
+  grafana-data:

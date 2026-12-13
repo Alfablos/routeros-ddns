@@ -29,6 +29,18 @@ pub enum Breakage {
   ApplyDropsOutcome,
   /// `NotFound` errors repeat the provider's secret.
   LeaksSecret,
+  /// A span of `create` has the secret in a field.
+  LeaksSecretInSpan,
+  /// `create` records the secret later, on the current span.
+  LeaksSecretInCurrentSpan,
+  /// `create` logs the secret.
+  LeaksSecretInEvent,
+  /// A metric of `create` has the secret in an allowed attribute.
+  LeaksSecretInMetric,
+  /// A metric of `create` has an attribute key that is not allowed.
+  UnknownMetricAttribute,
+  /// A metric of `create` has the record name in an allowed attribute.
+  RecordNameInMetric,
 }
 
 /// Secret that `Breakage::LeaksSecret` leaks into an error message.
@@ -64,6 +76,31 @@ impl MemoryProvider {
   /// Records currently stored, for tests that check cleanup.
   pub fn stored(&self) -> usize {
     self.records.lock().len()
+  }
+
+  /// The telemetry of `create`: none, unless the breakage is about telemetry.
+  fn emit(&self, record: &NewRecord) {
+    let count = |key: &'static str, value: &str| {
+      opentelemetry::global::meter("memory")
+        .u64_counter("memory.creates")
+        .build()
+        .add(1, &[opentelemetry::KeyValue::new(key, value.to_string())]);
+    };
+    match self.breakage {
+      Breakage::LeaksSecretInSpan => {
+        tracing::info_span!("memory.create", credential = MEMORY_SECRET);
+      }
+      Breakage::LeaksSecretInCurrentSpan => {
+        tracing::info_span!("memory.create", credential = tracing::field::Empty).in_scope(|| {
+          tracing::Span::current().record("credential", MEMORY_SECRET);
+        });
+      }
+      Breakage::LeaksSecretInEvent => tracing::debug!("creating with {MEMORY_SECRET}"),
+      Breakage::LeaksSecretInMetric => count("error.type", MEMORY_SECRET),
+      Breakage::UnknownMetricAttribute => count("memory.shard", "1"),
+      Breakage::RecordNameInMetric => count("error.type", record.key.name()),
+      _ => {}
+    }
   }
 
   fn not_found(&self, id: &RecordId) -> ProviderError {
@@ -106,6 +143,7 @@ impl Provider for MemoryProvider {
   }
 
   async fn create(&self, record: &NewRecord) -> Result<ProviderRecord, ProviderError> {
+    self.emit(record);
     let id = {
       let mut next = self.next_id.lock();
       *next += 1;

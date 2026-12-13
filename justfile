@@ -82,6 +82,7 @@ audit:
 [group('dependencies')]
 deny:
   cargo deny check
+  cargo deny --exclude-dev --config deny-sdk.toml check bans
 
 # Measure test coverage into target/coverage/ (HTML and JSON), with the Cloudflare client included.
 [group('dependencies')]

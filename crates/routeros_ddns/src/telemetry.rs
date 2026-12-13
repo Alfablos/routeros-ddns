@@ -1,4 +1,5 @@
-//! Span helpers shared by the library, the built-in providers and the executable.
+//! Span and metric helpers shared by the library, the built-in providers and the
+//! executable.
 //!
 //! The library creates spans with `tracing`; it installs no subscriber and
 //! exports nothing. A program that installs one (the `rosddns` executable with
@@ -14,6 +15,16 @@
 //!
 //! A failed operation sets `otel.status_code = "error"` and a short
 //! `error.type`, never the error text: error texts can quote what a server sent.
+//!
+//! [`metrics`] holds the metric helpers. A provider that records a metric of its
+//! own uses the [`opentelemetry`] crate re-exported here. With another version of
+//! that crate it would reach another global meter provider, which nobody
+//! installs, and its metrics would be lost without an error.
+
+pub mod metrics;
+
+/// The OpenTelemetry API, in the version this library records its metrics with.
+pub use opentelemetry;
 
 use crate::provider::ProviderError;
 use opentelemetry_semantic_conventions::attribute::{

@@ -36,3 +36,6 @@ docs/generated
 /dist
 /result
 /result-*
+
+# The Grafana dashboard of compose.observability.yml is versioned.
+!observability/grafana/dashboards/*.json

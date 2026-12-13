@@ -18,6 +18,9 @@ use crate::provider::{
   SettingValue, WriteCheck,
 };
 use crate::telemetry;
+use crate::telemetry::metrics::{
+  self, CycleOutcome, OperationOutcome, ProviderOperation, StoreOperation,
+};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter, Write};
@@ -736,7 +739,10 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     }
     sort_declarations(&mut declarations);
     let (desired, _, _) = merge_declarations(&declarations, &[], options, provider.as_ref());
-    let mut state = store.load().await?;
+    let started = std::time::Instant::now();
+    let loaded = store.load().await;
+    metrics::record_store_operation(StoreOperation::Load, loaded.is_ok(), started.elapsed());
+    let mut state = loaded?;
     // A pending deletion never stays authorized across a restart: cancel them
     // all; the first successful reads decide what to report.
     let restart_cancelled: BTreeSet<RecordKey> = state.pending_deletions.keys().cloned().collect();
@@ -808,11 +814,21 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         error.type = Empty,
         otel.status_code = Empty,
       );
+      let started = std::time::Instant::now();
       let checked = self
         .provider
         .check_credentials(&list)
         .instrument(span.clone())
         .await;
+      metrics::record_provider_operation(
+        self.provider.name(),
+        ProviderOperation::CredentialsCheck,
+        match &checked {
+          Ok(uncovered) => OperationOutcome::completed(!uncovered.is_empty()),
+          Err(error) => OperationOutcome::Failed(telemetry::provider_error_type(error)),
+        },
+        started.elapsed(),
+      );
       if let Err(error) = &checked {
         telemetry::record_error(&span, telemetry::provider_error_type(error));
       }
@@ -894,11 +910,22 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       error.type = Empty,
       otel.status_code = Empty,
     );
+    let started = std::time::Instant::now();
     let checked = self
       .provider
       .check_writes(&names)
       .instrument(span.clone())
       .await;
+    metrics::record_provider_operation(
+      provider,
+      ProviderOperation::WriteCheck,
+      match &checked {
+        Ok(WriteCheck::Unsupported) => OperationOutcome::Unsupported,
+        Ok(WriteCheck::Checked(failures)) => OperationOutcome::completed(!failures.is_empty()),
+        Err(error) => OperationOutcome::Failed(telemetry::provider_error_type(error)),
+      },
+      started.elapsed(),
+    );
     if let Err(error) = &checked {
       telemetry::record_error(&span, telemetry::provider_error_type(error));
     }
@@ -990,8 +1017,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   /// Formerly managed keys remain visible and are read, but never evaluated for deletion.
   /// See [observation lifecycle](../../../architecture.html#observation-lifecycle).
   ///
-  /// Each call runs in a `rosddns.cycle` span; see [`crate::telemetry`] and the
-  /// [span tree](../../../observability.html#spans).
+  /// Each call runs in a `rosddns.cycle` span and is recorded in the cycle metrics;
+  /// see [`crate::telemetry`], the [span tree](../../../observability.html#spans)
+  /// and the [metrics](../../../observability.html#metrics).
   pub async fn poll(&mut self, refresh_provider: bool) -> Result<CycleReport, DDNSControllerError> {
     let span = tracing::info_span!(
       "rosddns.cycle",
@@ -1003,9 +1031,11 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       error.type = Empty,
       otel.status_code = Empty,
     );
+    let started = std::time::Instant::now();
     let result = self.cycle(refresh_provider).instrument(span.clone()).await;
-    match &result {
+    let outcome = match &result {
       Ok(report) => {
+        metrics::record_records(&report.records);
         span.record(
           "rosddns.cycle.records",
           telemetry::count(report.records.len()),
@@ -1018,10 +1048,22 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
           "rosddns.cycle.warnings",
           telemetry::count(report.warnings.len()),
         );
+        if report.errors.is_empty() {
+          CycleOutcome::Completed
+        } else {
+          CycleOutcome::CompletedWithErrors
+        }
       }
-      Err(DDNSControllerError::Storage(_)) => telemetry::record_error(&span, "storage"),
-      Err(DDNSControllerError::Validation(_)) => telemetry::record_error(&span, "validation"),
-    }
+      Err(error) => {
+        let error_type = match error {
+          DDNSControllerError::Storage(_) => "storage",
+          DDNSControllerError::Validation(_) => "validation",
+        };
+        telemetry::record_error(&span, error_type);
+        CycleOutcome::Failed(error_type)
+      }
+    };
+    metrics::record_cycle(outcome, started.elapsed());
     result
   }
 
@@ -1238,7 +1280,17 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         error.type = Empty,
         otel.status_code = Empty,
       );
+      let started = std::time::Instant::now();
       let result = self.provider.read(&names).instrument(span.clone()).await;
+      metrics::record_provider_operation(
+        self.provider.name(),
+        ProviderOperation::Read,
+        match &result {
+          Ok(result) => OperationOutcome::completed(!result.failures.is_empty()),
+          Err(error) => OperationOutcome::Failed(telemetry::provider_error_type(error)),
+        },
+        started.elapsed(),
+      );
       if let Err(error) = &result {
         telemetry::record_error(&span, telemetry::provider_error_type(error));
       }
@@ -1390,7 +1442,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       error.type = Empty,
       otel.status_code = Empty,
     );
+    let started = std::time::Instant::now();
     let saved = self.store.save(&state).instrument(span.clone()).await;
+    metrics::record_store_operation(StoreOperation::Save, saved.is_ok(), started.elapsed());
     if saved.is_err() {
       telemetry::record_error(&span, "storage");
     }
@@ -1406,12 +1460,18 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
           error.type = Empty,
           otel.status_code = Empty,
         );
-        if let Err(error) = self
+        let started = std::time::Instant::now();
+        let appended = self
           .store
           .append_history(&entries)
           .instrument(span.clone())
-          .await
-        {
+          .await;
+        metrics::record_store_operation(
+          StoreOperation::AppendHistory,
+          appended.is_ok(),
+          started.elapsed(),
+        );
+        if let Err(error) = appended {
           telemetry::record_error(&span, "storage");
           warnings.push(format!(
             "The changes of this cycle are applied but not recorded in the history: {error}"
@@ -1726,7 +1786,14 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       error.type = Empty,
       otel.status_code = Empty,
     );
+    let started = std::time::Instant::now();
     let applied = self.provider.apply(&changes).instrument(span.clone()).await;
+    metrics::record_provider_operation(
+      provider,
+      ProviderOperation::Apply,
+      OperationOutcome::of_apply(&changes, &applied),
+      started.elapsed(),
+    );
     if let Err(error) = &applied {
       telemetry::record_error(&span, telemetry::provider_error_type(error));
     }
@@ -1747,7 +1814,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       Err(error) => vec![Err(WriteFailure::from(error)); changes.len()],
     };
     let now = state::unix_millis(std::time::SystemTime::now());
-    for (&index, outcome) in writable.iter().zip(outcomes) {
+    for ((&index, change), outcome) in writable.iter().zip(&changes).zip(outcomes) {
       let record = &mut records[index];
       let key = record.key.clone();
       if matches!(record.change, Some(Change::Delete(_))) {
@@ -1756,6 +1823,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
           Ok(_) => {}
           Err(failure) if failure.not_found => {}
           Err(failure) => {
+            metrics::record_write(provider, change, Some(failure.error_type));
             if let Some(pending) = state.pending_deletions.remove(&key) {
               state
                 .pending_deletions
@@ -1769,6 +1837,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
             continue;
           }
         }
+        metrics::record_write(provider, change, None);
         state.pending_deletions.remove(&key);
         state.managed.remove(&key);
         state.provider.remove(&key);
@@ -1786,6 +1855,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       });
       match outcome {
         Ok(written) => {
+          metrics::record_write(provider, change, None);
           if creating {
             state.managed.insert(
               key.clone(),
@@ -1799,6 +1869,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
           record.write = Some(WriteStatus::Applied);
         }
         Err(failure) => {
+          metrics::record_write(provider, change, Some(failure.error_type));
           if failure.not_found && !creating {
             // The record is gone, so ownership ends; the next read
             // decides whether a create is needed.
@@ -2011,6 +2082,8 @@ const STRICT_PREFLIGHT: &str = "Not applied: in strict mode the first cycle writ
 struct WriteFailure {
   user_fixable: bool,
   not_found: bool,
+  /// The `error.type` of the failure, for the metrics.
+  error_type: &'static str,
   text: String,
 }
 
@@ -2020,6 +2093,7 @@ impl WriteFailure {
     Self {
       user_fixable: false,
       not_found: false,
+      error_type: "other",
       text,
     }
   }
@@ -2030,6 +2104,7 @@ impl From<ProviderError> for WriteFailure {
     Self {
       user_fixable: user_fixable(&error),
       not_found: matches!(error, ProviderError::NotFound { .. }),
+      error_type: telemetry::provider_error_type(&error),
       text: error.to_string(),
     }
   }

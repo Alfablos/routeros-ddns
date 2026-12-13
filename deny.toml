@@ -1,4 +1,5 @@
-# cargo-deny configuration: run `just deny` (or `cargo deny check`).
+# cargo-deny configuration: run `just deny` (or `cargo deny check`). `just deny` also
+# runs the rule of deny-sdk.toml.
 #
 # cargo-deny checks the resolved dependency graph in Cargo.lock for four things:
 # security advisories, licenses, banned or duplicate crates, and crate sources.
@@ -98,6 +99,15 @@ ignore = true
 # Two versions of one crate cost build time and binary size but are not a
 # defect, so they are reported and do not fail the check.
 multiple-versions = "warn"
+# The OpenTelemetry crates are the exception. Each version of `opentelemetry` has its
+# own global meter provider: what a crate records through a second version is lost
+# without an error.
+deny = [
+  { crate = "opentelemetry", deny-multiple-versions = true },
+  { crate = "opentelemetry_sdk", deny-multiple-versions = true },
+  { crate = "opentelemetry-semantic-conventions", deny-multiple-versions = true },
+  { crate = "tracing-opentelemetry", deny-multiple-versions = true },
+]
 wildcards = "deny"
 # Workspace crates refer to each other by path.
 allow-wildcard-paths = true

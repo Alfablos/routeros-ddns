@@ -267,9 +267,9 @@ The suite *writes* to your service: it creates, reads, updates and deletes recor
 The suite is unstable until version 1.0: its checks and `ConformanceConfig` may change in any release. Pin the exact library version in the tests that use it.
 ====
 
-Set `ConformanceConfig::forbidden_strings` to your test credentials: the suite then fails if a secret appears in an error message or an identifier. With a clearable text setting, the suite sets it and removes it again.
+Set `ConformanceConfig::forbidden_strings` to your test credentials: the suite then fails if a secret appears in an error message, an identifier, a span, a log event or a metric attribute. Use a credential made up for the test, and add any encoded form your provider sends, such as the base64 text of Basic authentication. With a clearable text setting, the suite sets it and removes it again.
 
-The suite checks that absent names read as empty, that `read` returns only the requested names, that identifiers stay stable, that `update` changes only the requested fields, that `SettingChange::Remove` clears a setting, that `apply` returns one outcome per change, that a deleted identifier gives `NotFound`, and that no output contains a forbidden string.
+The suite checks that absent names read as empty, that `read` returns only the requested names, that identifiers stay stable, that `update` changes only the requested fields, that `SettingChange::Remove` clears a setting, that `apply` returns one outcome per change, that a deleted identifier gives `NotFound`, that no output contains a forbidden string, and that metrics use only the attribute keys of `routeros_ddns::telemetry::metrics::ATTRIBUTES`.
 It cannot check what it cannot observe: whether your provider lists a zone behind the scenes, whether your categories match who can fix each error, and whether you enforce your limits. Review those three by reading your own code against this guide.
 
 [#checklist]

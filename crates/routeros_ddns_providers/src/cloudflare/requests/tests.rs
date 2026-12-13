@@ -25,6 +25,14 @@ fn status(code: StatusCode, retry_after: Option<u64>) -> DNSClientError {
   }
 }
 
+/// The warning of a 429 our own requests do not explain.
+fn warning(gate: &RequestGate) -> String {
+  match gate.explain_429() {
+    Explanation::Elsewhere(warning) => warning,
+    other => panic!("the 429 has another explanation: {other:?}"),
+  }
+}
+
 /// Milliseconds from `start` at which each request of `count` was sent.
 async fn send_times(gate: &RequestGate, start: Instant, count: usize) -> Vec<u128> {
   let mut times = Vec::new();
@@ -171,7 +179,7 @@ async fn a_429_our_count_cannot_explain_produces_the_warning_with_the_real_numbe
   let start = Instant::now();
   send_times(&gate, start, 3).await;
   assert_eq!(
-    gate.unexplained_429().unwrap(),
+    warning(&gate),
     "Cloudflare returned HTTP 429 (too many requests), but this application sent only 3 of the \
      10 requests allowed in the last 5 minutes. Cloudflare counts every request made by the same \
      user account. Another client may be using the Cloudflare API with this account, or \
@@ -181,19 +189,9 @@ async fn a_429_our_count_cannot_explain_produces_the_warning_with_the_real_numbe
   // A request admitted up to one timeout before the window still counts: it can
   // reach Cloudflare inside the window.
   tokio::time::advance(Duration::from_secs(300 + 29)).await;
-  assert!(
-    gate
-      .unexplained_429()
-      .unwrap()
-      .contains("sent only 3 of the 10")
-  );
+  assert!(warning(&gate).contains("sent only 3 of the 10"));
   tokio::time::advance(Duration::from_secs(1)).await;
-  assert!(
-    gate
-      .unexplained_429()
-      .unwrap()
-      .contains("sent only 0 of the 10")
-  );
+  assert!(warning(&gate).contains("sent only 0 of the 10"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -203,10 +201,10 @@ async fn a_429_at_our_own_limit_or_with_the_limiter_off_produces_no_warning() {
     Duration::from_secs(60),
   )]));
   send_times(&gate, Instant::now(), 4).await;
-  assert_eq!(gate.unexplained_429(), None);
+  assert_eq!(gate.explain_429(), Explanation::OwnRequests);
   let off = super::RequestGate::new(&RequestLimits::Off, Duration::from_secs(30)).unwrap();
   assert!(off.limits().is_empty());
-  assert_eq!(off.unexplained_429(), None);
+  assert_eq!(off.explain_429(), Explanation::NoCount);
 }
 
 #[test]
