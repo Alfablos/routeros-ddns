@@ -1080,32 +1080,6 @@ e2e-l2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   expect_contains "the database keeps the record as managed" "$(db_sql l2 'SELECT VALUE key.name FROM managed;')" "$name"
   expect_contains "and the history of the first run" "$(db_sql l2 'SELECT VALUE key.name FROM history;')" "$name"
 
-# L3: an older schema refuses the start without --migrate-db; preview shows the migrated state; consent migrates. Needs the fixture.
-[group('e2e')]
-e2e-l3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
-  #!/usr/bin/env bash
-  set -euo pipefail
-  source scripts/e2e-lib.sh
-  own_declarations no-annotations
-  fresh_db l3
-  external_db l3
-  record="{{ env('E2E_INTERFACE') }}:l3.{{ env('E2E_DOMAIN') }}"
-  apply_mapping "a first run creates a current database" "$record"
-  # Version 2 is version 3 without these three tables.
-  db_sql l3 'REMOVE TABLE managed; REMOVE TABLE pending_deletion; REMOVE TABLE history; UPDATE ddns_schema:current SET version = 2;' > /dev/null
-  echo "PASS: the database now has schema version 2"
-  status=0
-  out="$(rosddns --loop false -m "$record" 2>&1)" || status=$?
-  echo "$out"
-  expect_failure "the normal start is refused" "$status"
-  expect_contains "the error names the option that migrates" "$out" "--migrate-db=3 or ROSDDNS_MIGRATE_DB=3"
-  out="$(rosddns -m "$record" preview 2>&1)"
-  expect_contains "preview runs on the migrated state" "$out" "IPv4: "
-  expect_absent "without asking for consent" "$out" "--migrate-db"
-  expect_contains "and leaves the database at version 2" "$(db_sql l3 'SELECT VALUE version FROM ddns_schema:current;')" "[2]"
-  apply_mapping "with --migrate-db=3 the start migrates" "$record" --migrate-db=3
-  expect_contains "the database is at version 3" "$(db_sql l3 'SELECT VALUE version FROM ddns_schema:current;')" "[3]"
-
 # L4: --history-retention removes older history entries at startup. Writes to Cloudflare. Needs the fixture.
 [group('e2e')]
 e2e-l4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
@@ -1237,7 +1211,7 @@ e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
   #!/usr/bin/env bash
   set -euo pipefail
   # Every record name a case writes. A new case that writes adds its names here.
-  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5 f1 f3 g1 g2 g3 g4 g5 h1 h2 h3 h4 h5 i1a i1b i2 j1 j2 j3 l1 l2 l3 l4 l5 l5b l6)
+  cases=(c1 c2a c2b c3a c3b c4 c4b c5 c5b c6 c6b d1 d2 d3 d4 d5 f1 f3 g1 g2 g3 g4 g5 h1 h2 h3 h4 h5 i1a i1b i2 j1 j2 j3 l1 l2 l4 l5 l5b l6)
   names=()
   for case in "${cases[@]}"; do
     names+=("$case.{{ env('E2E_DOMAIN') }}")

@@ -106,7 +106,7 @@ Note: `@ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.ho
 
 * Polling reads RouterOS interfaces/addresses and periodically refreshes Cloudflare observations, compares them with desired state, applies the creates, updates and allowed deletions in one Cloudflare batch request per zone, and persists accepted snapshots. A failed write is not retried in the same cycle; the record is read again first.
 * Results are reported as `created`, `updated`, `deleted`, `create failed`, `update failed`, `delete failed`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates and the exact write (`Change`) printed for every create, update and deletion. An existing record of a declared name is adopted and reported as such. In `preview`, creates and updates are reported as `create (proposed, unapplied)` and `update (proposed, unapplied)`.
-* State is kept in an isolated in-memory database by default, or in an external SurrealDB database (server 3.3 or later) that survives restarts. Fresh databases are initialized; compatible databases are reopened; older schema versions are migrated only with explicit consent (`--migrate-db=<version>`); incompatible ones are rejected without modification.
+* State is kept in an isolated in-memory database by default, or in an external SurrealDB database (server 3.3 or later) that survives restarts. Fresh databases are initialized; compatible databases are reopened; when a release changes the schema, older databases are migrated only with explicit consent (`--migrate-db=<version>`; no migration exists yet); incompatible ones are rejected without modification.
 
 
 == Run modes

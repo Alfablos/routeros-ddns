@@ -706,7 +706,7 @@ These cases show how credential problems are reported. K1 runs offline. K2 sends
 
 === L. Database
 
-These cases show what survives a restart with each database, and how a migration asks for consent. L1 uses the in-memory database. L2 to L6 need the <<local-surrealdb-fixture>> running (`docker compose up -d --wait`). Each of these cases starts from an empty database `e2e/<case>` that it creates itself, as the fixture's root user. The recipes reach the fixture through `docker compose exec`, so they need neither `curl` nor `jq`. Where a case needs a state that is hard to produce on purpose, the recipe writes it with SurrealQL. Examples are a schema at version 2 (L3), a history entry two hours old (L4), and a deletion stored but never sent, as when rosddns stops at the wrong moment (L5).
+These cases show what survives a restart with each database. The number L3 is reserved for schema migrations: the case needs a second schema version, which does not exist yet. The unit tests in `crates/routeros_ddns/src/db/migration/tests.rs` check the migration mechanism with test-only versions. L1 uses the in-memory database. L2, L4, L5 and L6 need the <<local-surrealdb-fixture>> running (`docker compose up -d --wait`). Each of these cases starts from an empty database `e2e/<case>` that it creates itself, as the fixture's root user. The recipes reach the fixture through `docker compose exec`, so they need neither `curl` nor `jq`. Where a case needs a state that is hard to produce on purpose, the recipe writes it with SurrealQL. Examples are a history entry two hours old (L4) and a deletion stored but never sent, as when rosddns stops at the wrong moment (L5).
 
 [cols="1,1,2,3,3,3",options="header"]
 |===
@@ -725,13 +725,6 @@ These cases show what survives a restart with each database, and how a migration
 |None. Two normal runs for `l2` with database `e2e/l2`.
 |The second run does not adopt the record again and reports it unchanged. The database holds `l2` in `managed` and in `history`.
 |`rosddns::storage fresh_and_compatible_reopen_preserve_distinct_snapshot_values`
-
-|L3
-|writes, SurrealDB fixture
-|`just e2e-l3`
-|None. A first run creates the schema; the recipe turns it into version 2 (removes the three version 3 tables and sets the version).
-|The normal start is refused and names `--migrate-db=3`. `preview` runs on the migrated state and leaves version 2. With `--migrate-db=3` the start migrates, and the version is 3.
-|`rosddns::bin/rosddns tests::a_refused_older_database_names_both_versions_and_the_option_that_migrates_it`, `rosddns::storage preview_copies_snapshot_and_provider_without_retaining_source_connection`
 
 |L4
 |writes, SurrealDB fixture
@@ -862,7 +855,7 @@ Setup: the container of the installation steps, with a verified router certifica
 
 |R12
 |Upgrade: stop and remove the container, import the image of the next build and add the container again with the same properties.
-|The new container reopens the external database with its state. A schema change needs `ROSDDNS_MIGRATE_DB` in the environment list, as in L3.
+|The new container reopens the external database with its state. A schema change needs `ROSDDNS_MIGRATE_DB` in the environment list; see xref:operator-guide.adoc#database-migrations[database schema migrations].
 |It checks the documented upgrade steps on the router.
 
 |R13

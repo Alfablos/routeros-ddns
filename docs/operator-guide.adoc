@@ -396,7 +396,9 @@ Use a dedicated database for one provider/account combination and one running wr
 [#database-migrations]
 === Database schema migrations
 
-The database stores the version of its schema, the layout of its tables. Each release of the application reads and writes one schema version. `rosddns --version` shows it, for example `rosddns 0.1.0 (database schema 3)`, and the first log line of every run repeats it. When you keep an external database across an upgrade, the new release can find a database at an older version. The application then needs a *migration*: a set of steps that rewrites the tables and rows into the new layout.
+The database stores the version of its schema, the layout of its tables. Each release of the application reads and writes one schema version. `rosddns --version` shows it, for example `rosddns 0.1.0 (database schema 1)`, and the first log line of every run repeats it. When you keep an external database across an upgrade, the new release can find a database at an older version. The application then needs a *migration*: a set of steps that rewrites the tables and rows into the new layout.
+
+NOTE: No migration exists yet. The current schema version is 1, the first one, so every database that the application creates opens without a migration. The examples in this section use later versions to show what a future release does.
 
 A migration runs only when you ask for it, and only towards the version you name. Give consent with `--migrate-db=<version>` or `ROSDDNS_MIGRATE_DB=<version>`, for example `ROSDDNS_MIGRATE_DB=3`. The CLI option takes priority over the environment variable. The value must be the application's schema version, a plain number.
 
@@ -904,7 +906,7 @@ Most options also accept other names, listed by `rosddns --help`; the guides use
 |`--db-auth-type` |`root`, `namespace`, `database` |
 |`--db-ca-cert` |Path |PEM CA added to the built-in roots. `wss://` only.
 |`--skip-db-tls-verify` |Boolean; false |Optional value with `=`; bare flag means true. `wss://` only.
-|`--migrate-db` |Schema version number; unset |Use `--migrate-db=3`. Consent to migrate an older database; see <<database-migrations>>.
+|`--migrate-db` |Schema version number; unset |Use `--migrate-db=2`. Consent to migrate an older database; see <<database-migrations>>.
 |`--help` |Presence flag |Shows command usage, with the other names of each option.
 |`--version` |Presence flag |Shows the program version and the database schema version.
 |===

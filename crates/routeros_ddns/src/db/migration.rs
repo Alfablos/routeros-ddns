@@ -24,15 +24,14 @@
 //!
 //! # Adding a schema version
 //!
+//! Version 1 is the only version, so no migration step exists yet.
+//!
 //! Append a [`Version`] to [`VERSIONS`] with the complete new schema and the
 //! step from the previous version, and raise
 //! [`SCHEMA_VERSION`](super::SCHEMA_VERSION). Keep every earlier version
 //! unchanged: they describe databases that already exist. The unit tests check
 //! that the versions are contiguous and that every step produces its version.
-use super::{
-  Error, Result, SCHEMA, SCHEMA_V1, SCHEMA_V2, STEP_1_TO_2, STEP_2_TO_3, SchemaMigration, TABLES,
-  TABLES_V2, take,
-};
+use super::{Error, Result, SCHEMA, SchemaMigration, TABLES, take};
 use std::collections::{BTreeMap, BTreeSet};
 use surrealdb::engine::any::{self, Any};
 use surrealdb::method::Transaction;
@@ -63,26 +62,12 @@ pub(super) struct Version {
 }
 
 /// Every schema version this application can open or migrate from, oldest first.
-pub(super) const VERSIONS: &[Version] = &[
-  Version {
-    number: 1,
-    tables: &TABLES_V2,
-    schema: SCHEMA_V1,
-    step: "",
-  },
-  Version {
-    number: 2,
-    tables: &TABLES_V2,
-    schema: SCHEMA_V2,
-    step: STEP_1_TO_2,
-  },
-  Version {
-    number: 3,
-    tables: &TABLES,
-    schema: SCHEMA,
-    step: STEP_2_TO_3,
-  },
-];
+pub(super) const VERSIONS: &[Version] = &[Version {
+  number: 1,
+  tables: &TABLES,
+  schema: SCHEMA,
+  step: "",
+}];
 
 /// What [`inspect`] found in a selected database.
 #[derive(Debug, PartialEq, Eq)]

@@ -54,9 +54,9 @@
 //! | `router_observation` | `current` holds the router address/unavailability snapshot and read error. | Replaced by each accepted snapshot, retaining a stale value when supplied by the controller. |
 //! | `provider_observations` | One lookup result per record key; its value is a list of actual provider records. | Replaced by each accepted snapshot, including retained observations for unmanaged keys. |
 //! | `unmanaged` | Keys previously managed but no longer requested. Enables reporting without treating them as desired. | Replaced by each accepted snapshot; not a deletion queue. |
-//! | `managed` | One row per record the application owns (created or adopted), with the provider identifier that links it to the provider record; a provider identifier can be owned only once. Schema version 3. | Replaced by each accepted snapshot. |
-//! | `pending_deletion` | One row per record key whose deletion was authorized in the current run and is not done yet, with failed attempts and the last error. Schema version 3. | Replaced by each accepted snapshot; a restart cancels the authorization. |
-//! | `history` | One row per applied or attempted write. Schema version 3. | Appended outside the snapshot ([`Store::append_history`]) and pruned by age ([`Store::prune_history`]). |
+//! | `managed` | One row per record the application owns (created or adopted), with the provider identifier that links it to the provider record; a provider identifier can be owned only once. | Replaced by each accepted snapshot. |
+//! | `pending_deletion` | One row per record key whose deletion was authorized in the current run and is not done yet, with failed attempts and the last error. | Replaced by each accepted snapshot; a restart cancels the authorization. |
+//! | `history` | One row per applied or attempted write. | Appended outside the snapshot ([`Store::append_history`]) and pruned by age ([`Store::prune_history`]). |
 //!
 //! A **record key** is normalized DNS name plus IP version, not a provider's
 //! assigned record ID. Provider IDs stay inside observed [`ProviderRecord`] values.
@@ -119,6 +119,8 @@
 //! restarts with the same environment, or a continuous deployment that ships a
 //! newer image, would migrate again without anyone deciding it. Consent for
 //! version 2 authorizes exactly the migration to version 2.
+//!
+//! No migration exists yet: the current schema is version 1, the first one.
 //!
 //! | Stored version | Policy | Result |
 //! | --- | --- | --- |
@@ -453,8 +455,8 @@ pub struct SurrealStore {
 /// Schema version this application reads and writes, checked alongside the
 /// actual definitions. Raising it requires a new migration step; see
 /// [Schema versions and migrations](self#schema-versions-and-migrations).
-pub const SCHEMA_VERSION: u32 = 3;
-/// Exact table set of schema version 3. Additional tables are rejected even if
+pub const SCHEMA_VERSION: u32 = 1;
+/// Exact table set of the schema. Additional tables are rejected even if
 /// empty because this store owns a dedicated database, not a subset of a shared
 /// application's schema. See the module-level table guide for each table's
 /// purpose/lifetime.
@@ -466,16 +468,6 @@ const TABLES: [&str; 10] = [
   "history",
   "managed",
   "pending_deletion",
-  "provider_observations",
-  "router_observation",
-  "unmanaged",
-];
-/// Exact table set of schema versions 1 and 2.
-const TABLES_V2: [&str; 7] = [
-  "credentials",
-  "ddns_schema",
-  "declarations",
-  "desired",
   "provider_observations",
   "router_observation",
   "unmanaged",
@@ -513,6 +505,15 @@ const TABLES_V2: [&str; 7] = [
 ///   "cleared"; it is a real value, so it cannot be lost as an omission.
 /// - `unmanaged` stores only a key and order. The separate provider-observation
 ///   table supplies any retained observed values for reporting that key.
+/// - `managed`: one row per owned record key with the provider identifier
+///   (`provider_id`, unique: one record cannot be owned twice), `origin`
+///   (`created` or `adopted`) and `since` (milliseconds since the Unix epoch).
+/// - `pending_deletion`: one row per record key whose deletion is authorized in
+///   the current run, with `provider_id`, `authorized_at`, `failed_attempts`
+///   and the optional `last_error`.
+/// - `history`: one row per applied or attempted write (`at`, `key`, `action`,
+///   `change`, `outcome`, optional `detail`), indexed by `at` for pruning. It is
+///   not part of the snapshot.
 ///
 /// `SCHEMAFULL` constrains the outer row shape. `FLEXIBLE` is limited to maps with
 /// dynamic keys and nested observation payloads; Rust types handle their internal
@@ -522,16 +523,7 @@ const TABLES_V2: [&str; 7] = [
 /// Domain normalization, IPv4 support, source precedence, and provider capability
 /// validation stay in Rust instead of being duplicated as database events.
 // Only structural constraints live here. Reconciliation and source policy stay in Rust.
-const SCHEMA: &str = concat!(schema_v2!(), schema_v3_tables!());
-
-/// Schema version 2, kept unchanged because databases with it exist; the
-/// migration to version 3 starts from these exact definitions.
-const SCHEMA_V2: &str = schema_v2!();
-
-/// The definitions of schema version 2, shared by [`SCHEMA_V2`] and [`SCHEMA`].
-macro_rules! schema_v2 {
-  () => {
-    r#"
+const SCHEMA: &str = r#"
 DEFINE TABLE ddns_schema TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD version ON ddns_schema TYPE int;
 DEFINE TABLE credentials TYPE NORMAL SCHEMAFULL;
@@ -582,25 +574,6 @@ DEFINE FIELD key ON unmanaged TYPE object;
 DEFINE FIELD key.name ON unmanaged TYPE string;
 DEFINE FIELD key.ip_version ON unmanaged TYPE int;
 DEFINE INDEX unmanaged_key ON unmanaged FIELDS key UNIQUE;
-"#
-  };
-}
-use schema_v2;
-
-/// The tables schema version 3 adds; also the whole version 2 to 3 step.
-///
-/// - `managed`: one row per owned record key with the provider identifier
-///   (`provider_id`, unique: one record cannot be owned twice), `origin`
-///   (`created` or `adopted`) and `since` (milliseconds since the Unix epoch).
-/// - `pending_deletion`: one row per record key whose deletion is authorized in
-///   the current run, with `provider_id`, `authorized_at`, `failed_attempts`
-///   and the optional `last_error`.
-/// - `history`: one row per applied or attempted write (`at`, `key`, `action`,
-///   `change`, `outcome`, optional `detail`), indexed by `at` for pruning. It is
-///   not part of the snapshot.
-macro_rules! schema_v3_tables {
-  () => {
-    r#"
 DEFINE TABLE managed TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD key ON managed TYPE object;
 DEFINE FIELD key.name ON managed TYPE string;
@@ -629,96 +602,6 @@ DEFINE FIELD change ON history TYPE string;
 DEFINE FIELD outcome ON history TYPE string;
 DEFINE FIELD detail ON history TYPE option<string>;
 DEFINE INDEX history_at ON history FIELDS at;
-"#
-  };
-}
-use schema_v3_tables;
-
-/// Version 2 to 3: the three new tables, empty. No existing row changes.
-const STEP_2_TO_3: &str = schema_v3_tables!();
-
-/// Schema version 1, kept unchanged because databases with it exist; the
-/// migration to version 2 starts from these exact definitions.
-const SCHEMA_V1: &str = r#"
-DEFINE TABLE ddns_schema TYPE NORMAL SCHEMAFULL;
-DEFINE FIELD version ON ddns_schema TYPE int;
-DEFINE TABLE credentials TYPE NORMAL SCHEMAFULL;
-DEFINE FIELD provider ON credentials TYPE string;
-DEFINE FIELD method ON credentials TYPE string;
-DEFINE FIELD fingerprints ON credentials TYPE object FLEXIBLE;
-DEFINE FIELD fingerprints.* ON credentials TYPE string;
-DEFINE TABLE declarations TYPE NORMAL SCHEMAFULL;
-DEFINE FIELD position ON declarations TYPE int;
-DEFINE FIELD key ON declarations TYPE object;
-DEFINE FIELD key.name ON declarations TYPE string;
-DEFINE FIELD key.ip_version ON declarations TYPE int;
-DEFINE FIELD interface ON declarations TYPE string;
-DEFINE FIELD source ON declarations TYPE string;
-DEFINE FIELD ttl ON declarations TYPE option<int>;
-DEFINE FIELD proxied ON declarations TYPE option<bool>;
-DEFINE FIELD comment ON declarations TYPE option<string>;
-DEFINE FIELD no_delete ON declarations TYPE option<bool>;
-DEFINE INDEX declaration_key_source ON declarations FIELDS key, source UNIQUE;
-DEFINE TABLE desired TYPE NORMAL SCHEMAFULL;
-DEFINE FIELD position ON desired TYPE int;
-DEFINE FIELD key ON desired TYPE object;
-DEFINE FIELD key.name ON desired TYPE string;
-DEFINE FIELD key.ip_version ON desired TYPE int;
-DEFINE FIELD interface ON desired TYPE string;
-DEFINE FIELD address ON desired TYPE option<string>;
-DEFINE FIELD ttl ON desired TYPE option<int>;
-DEFINE FIELD proxied ON desired TYPE option<bool>;
-DEFINE FIELD comment ON desired TYPE option<string>;
-DEFINE FIELD no_delete ON desired TYPE bool;
-DEFINE FIELD sources ON desired TYPE object FLEXIBLE;
-DEFINE FIELD sources.* ON desired TYPE string;
-DEFINE FIELD blocked ON desired TYPE option<string>;
-DEFINE INDEX desired_key ON desired FIELDS key UNIQUE;
-DEFINE TABLE router_observation TYPE NORMAL SCHEMAFULL;
-DEFINE FIELD value ON router_observation TYPE option<object> FLEXIBLE;
-DEFINE FIELD error ON router_observation TYPE option<string>;
-DEFINE TABLE provider_observations TYPE NORMAL SCHEMAFULL;
-DEFINE FIELD key ON provider_observations TYPE object;
-DEFINE FIELD key.name ON provider_observations TYPE string;
-DEFINE FIELD key.ip_version ON provider_observations TYPE int;
-DEFINE FIELD value ON provider_observations TYPE option<array>;
-DEFINE FIELD value.* ON provider_observations TYPE object FLEXIBLE;
-DEFINE FIELD error ON provider_observations TYPE option<string>;
-DEFINE INDEX provider_key ON provider_observations FIELDS key UNIQUE;
-DEFINE TABLE unmanaged TYPE NORMAL SCHEMAFULL;
-DEFINE FIELD position ON unmanaged TYPE int;
-DEFINE FIELD key ON unmanaged TYPE object;
-DEFINE FIELD key.name ON unmanaged TYPE string;
-DEFINE FIELD key.ip_version ON unmanaged TYPE int;
-DEFINE INDEX unmanaged_key ON unmanaged FIELDS key UNIQUE;
-"#;
-
-/// Version 1 to 2: `proxied` and `comment` move into a `settings` map in
-/// declarations, desired records and every stored provider observation, absent
-/// values stay absent and `comment: ""` stays (it still means "cleared"); the
-/// unused `credentials.method` and `credentials.fingerprints` disappear. In
-/// SCHEMAFULL tables a removed field's data stays until the row is written again,
-/// so each table is rewritten without the old fields.
-const STEP_1_TO_2: &str = r#"
-REMOVE FIELD fingerprints.* ON credentials;
-REMOVE FIELD fingerprints ON credentials;
-REMOVE FIELD method ON credentials;
-UPDATE credentials SET method = NONE, fingerprints = NONE;
-DEFINE FIELD settings ON declarations TYPE object FLEXIBLE;
-DEFINE FIELD settings.* ON declarations TYPE bool | int | string;
-UPDATE declarations SET settings = object::from_entries(array::filter([['proxied', proxied], ['comment', comment]], |$entry| $entry[1] != NONE));
-REMOVE FIELD proxied ON declarations;
-REMOVE FIELD comment ON declarations;
-UPDATE declarations SET proxied = NONE, comment = NONE;
-DEFINE FIELD settings ON desired TYPE object FLEXIBLE;
-DEFINE FIELD settings.* ON desired TYPE bool | int | string;
-UPDATE desired SET settings = object::from_entries(array::filter([['proxied', proxied], ['comment', comment]], |$entry| $entry[1] != NONE));
-REMOVE FIELD proxied ON desired;
-REMOVE FIELD comment ON desired;
-UPDATE desired SET proxied = NONE, comment = NONE;
-DEFINE FIELD value.*.settings ON provider_observations TYPE object FLEXIBLE;
-DEFINE FIELD value.*.settings.* ON provider_observations TYPE bool | int | string;
-UPDATE provider_observations SET value = value.map(|$record| object::extend(object::remove($record, ['proxied', 'comment']), { settings: object::from_entries(array::filter([['proxied', $record.proxied], ['comment', $record.comment]], |$entry| $entry[1] != NONE)) })) WHERE value != NONE;
 "#;
 
 /// Decode one statement result through serde.
