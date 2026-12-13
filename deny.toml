@@ -23,12 +23,6 @@ targets = [
 # does not affect rosddns. Remove an entry when the dependency is upgraded.
 # .cargo/audit.toml accepts the same advisories for `just audit`.
 ignore = [
-  # quick-xml 0.39: two denial-of-service bugs when parsing hostile XML.
-  # quick-xml reaches us only through object_store inside SurrealDB, which parses
-  # replies from cloud object stores (S3, Azure, GCS). rosddns configures no
-  # object store, so no XML is parsed. The fix is in 0.41.
-  { id = "RUSTSEC-2026-0194", reason = "object_store inside SurrealDB; rosddns configures no object store" },
-  { id = "RUSTSEC-2026-0195", reason = "object_store inside SurrealDB; rosddns configures no object store" },
   # Unmaintained crates inside SurrealDB, with no known vulnerability.
   { id = "RUSTSEC-2025-0141", reason = "bincode is unmaintained; used by the SurrealDB in-memory store" },
   # SurrealDB 4.1 still uses these two, and no version of them is maintained.
@@ -62,12 +56,13 @@ confidence-threshold = 0.85
 # allows any use except a "Database Service", which gives third parties
 # database functionality, such as creating tables or running queries. rosddns
 # keeps its own state in the database and gives no one else database access, so
-# the exception allows BUSL-1.1 for the SurrealDB crates only. On 2030-01-01
-# SurrealDB 3.3 changes to Apache-2.0.
+# the exception allows BUSL-1.1 for the SurrealDB crates only. On 2030-11-03
+# SurrealDB 4.1 changes to Apache-2.0.
 exceptions = [
   { allow = ["BUSL-1.1"], crate = "surrealdb" },
   { allow = ["BUSL-1.1"], crate = "surrealdb-catalog" },
   { allow = ["BUSL-1.1"], crate = "surrealdb-cnf" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-cbor" },
   { allow = ["BUSL-1.1"], crate = "surrealdb-collections" },
   { allow = ["BUSL-1.1"], crate = "surrealdb-common" },
   { allow = ["BUSL-1.1"], crate = "surrealdb-core" },
@@ -83,12 +78,11 @@ exceptions = [
   { allow = ["BUSL-1.1"], crate = "surrealdb-kvs-mem" },
   { allow = ["BUSL-1.1"], crate = "surrealdb-observe" },
   { allow = ["BUSL-1.1"], crate = "surrealdb-parse-common" },
-  { allow = ["BUSL-1.1"], crate = "surrealdb-protocol" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-parser-next" },
   { allow = ["BUSL-1.1"], crate = "surrealdb-rpc" },
   { allow = ["BUSL-1.1"], crate = "surrealdb-runtime" },
-  { allow = ["BUSL-1.1"], crate = "surrealdb-sql" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-stored-derive" },
   { allow = ["BUSL-1.1"], crate = "surrealdb-strand" },
-  { allow = ["BUSL-1.1"], crate = "surrealdb-syn" },
   { allow = ["BUSL-1.1"], crate = "surrealdb-types" },
   { allow = ["BUSL-1.1"], crate = "surrealdb-types-derive" },
 ]

@@ -52,7 +52,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
 anyhow = { version = "1", default-features = false, features = ["std"] }
 secrecy = "0.10"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
-surrealdb = { version = "3.3.4", default-features = false, features = ["kv-mem", "protocol-ws", "rustls"] }
+surrealdb = { version = "4.1.0", default-features = false, features = ["kv-mem", "protocol-ws", "rustls"] }
 
 [dev-dependencies]
 # Run the provider conformance suite against Cloudflare and the fake API.

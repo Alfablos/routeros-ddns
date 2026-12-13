@@ -29,7 +29,7 @@ regex = { version = "1.13", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 # The conformance suite observes the spans and events of the provider under test.
 tracing-core = { version = "0.1.36", default-features = false, features = ["std"], optional = true }
-surrealdb = { version = "3.3.4", default-features = false, features = ["kv-mem", "protocol-ws", "rustls"] }
+surrealdb = { version = "4.1.0", default-features = false, features = ["kv-mem", "protocol-ws", "rustls"] }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 secrecy = "0.10"
 

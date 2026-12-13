@@ -11,8 +11,6 @@
 ignore = [
   # Accepted in deny.toml too, with the full reason there.
   "RUSTSEC-2025-0141", # bincode: unmaintained, inside SurrealDB
-  "RUSTSEC-2026-0194", # quick-xml: object_store inside SurrealDB, no object store is configured
-  "RUSTSEC-2026-0195", # quick-xml: as above
   "RUSTSEC-2026-0542", # humantime: unmaintained, inside SurrealDB
   "RUSTSEC-2026-0543", # chrono: unmaintained, inside SurrealDB
 

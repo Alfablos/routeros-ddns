@@ -112,7 +112,7 @@ pub enum TransportError {
 ///
 /// rustls normally picks its cryptography from its enabled features. This
 /// workspace links two: our HTTP clients use aws-lc-rs, and the embedded
-/// SurrealDB 3 engine brings `ring` through its object-store dependency. With
+/// SurrealDB engine brings `ring` through its object-store dependency. With
 /// both present, rustls refuses to choose and the first TLS client panics.
 /// Our clients call this before they build their connection; a provider that
 /// builds its own rustls client should call it too. Later calls, and calls after

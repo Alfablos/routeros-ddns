@@ -7,7 +7,7 @@
 //! # How a migration runs
 //!
 //! A database at version N is migrated to the application's version M in one
-//! interactive transaction (SurrealDB 3 `begin` / `commit` / `cancel`):
+//! interactive transaction (SurrealDB `begin` / `commit` / `cancel`):
 //!
 //! 1. [`inspect`] confirms, read-only, that the database matches version N
 //!    exactly: the table set, the version marker and every table, field, index
@@ -46,6 +46,30 @@ use surrealdb::{IndexedResults, Surreal};
 /// version's schema to detect structural drift that the stored version number
 /// cannot reveal.
 type SchemaInfo = BTreeMap<String, BTreeMap<String, String>>;
+
+/// The entries of `INFO` that hold no definitions, only in SurrealDB 4: the
+/// compatibility level of the database, and the state of `MIGRATE EXISTING ROWS`,
+/// a statement that no schema version uses. A SurrealDB 3 server does not send them.
+const NOT_DEFINITIONS: [&str; 2] = ["compatibility", "migrations"];
+
+/// Read one `INFO` result. An entry of unknown shape is an error, so that a
+/// future kind of definition cannot pass the schema check unseen.
+fn schema_info(response: &mut IndexedResults, index: usize) -> Result<SchemaInfo> {
+  let info: Option<BTreeMap<String, serde_json::Value>> = take(response, index)?;
+  info
+    .ok_or_else(|| Error::IncompatibleSchema("schema introspection returned no result".into()))?
+    .into_iter()
+    .filter(|(kind, _)| !NOT_DEFINITIONS.contains(&kind.as_str()))
+    .map(
+      |(kind, definitions)| match serde_json::from_value(definitions) {
+        Ok(definitions) => Ok((kind, definitions)),
+        Err(_) => Err(Error::IncompatibleSchema(format!(
+          "unrecognized {kind} in the schema introspection"
+        ))),
+      },
+    )
+    .collect()
+}
 
 /// One schema version: its complete definitions and how to reach it.
 pub(super) struct Version {
@@ -96,15 +120,13 @@ pub(super) fn version(versions: &[Version], number: u32) -> Option<&Version> {
 /// marker, other tables or other definitions are [`Error::IncompatibleSchema`].
 ///
 /// Definitions are compared with the ones the version's schema produces in a
-/// fresh embedded database: SurrealDB 3 has no public statement formatter.
+/// fresh embedded database: SurrealDB has no public statement formatter.
 /// Sets remove ordering differences, not semantic differences. This
 /// conservative check can reject a server formatting difference or deliberate
 /// customization; it does not attempt to prove schema equivalence.
 pub(super) async fn inspect(db: &Surreal<Any>, versions: &[Version]) -> Result<Stored> {
   let mut response = db.query("INFO FOR DB;").await?.check()?;
-  let info: Option<SchemaInfo> = take(&mut response, 0)?;
-  let info = info
-    .ok_or_else(|| Error::IncompatibleSchema("database introspection returned no result".into()))?;
+  let info = schema_info(&mut response, 0)?;
   if info.iter().any(|(kind, definitions)| {
     !matches!(kind.as_str(), "tables" | "users" | "accesses") && !definitions.is_empty()
   }) {
@@ -175,9 +197,7 @@ fn info_query(version: &Version) -> String {
 fn definitions(mut response: IndexedResults, version: &Version) -> Result<BTreeSet<String>> {
   let mut definitions = BTreeSet::new();
   for index in 0..=version.tables.len() {
-    let info: Option<SchemaInfo> = take(&mut response, index)?;
-    let info = info
-      .ok_or_else(|| Error::IncompatibleSchema("schema introspection returned no result".into()))?;
+    let info = schema_info(&mut response, index)?;
     if index == 0 {
       // Only the table definitions; users and accesses are not ours.
       definitions.extend(

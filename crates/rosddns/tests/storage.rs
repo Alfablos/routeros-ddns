@@ -272,11 +272,12 @@ async fn compatible_marker_does_not_hide_structural_drift() {
     .unwrap()
     .check()
     .unwrap();
+  // Not the whole result: SurrealDB 4 also reports checks that it runs in the background.
   let before: SurrealValue = db
     .query("INFO FOR TABLE desired;")
     .await
     .unwrap()
-    .take(0)
+    .take((0, "indexes"))
     .unwrap();
   assert!(SurrealStore::open(Arc::clone(&db)).await.is_err());
   assert!(matches!(
@@ -287,7 +288,7 @@ async fn compatible_marker_does_not_hide_structural_drift() {
     .query("INFO FOR TABLE desired;")
     .await
     .unwrap()
-    .take(0)
+    .take((0, "indexes"))
     .unwrap();
   assert_eq!(after, before);
   assert_eq!(store.load().await.unwrap(), expected);

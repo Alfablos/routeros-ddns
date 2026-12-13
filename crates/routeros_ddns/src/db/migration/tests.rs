@@ -69,17 +69,21 @@ async fn version_1_database() -> Arc<Surreal<Any>> {
   db
 }
 
-/// Every definition and every row, as text, to prove that nothing changed.
+/// Every definition and every row, as text, to prove that nothing changed. Empty
+/// kinds of definition are left out: SurrealDB releases list different ones.
 async fn snapshot(db: &Surreal<Any>) -> Vec<String> {
   let mut parts = Vec::new();
   let mut response = db.query("INFO FOR DB;").await.unwrap();
-  parts.push(response.take::<Value>(0).unwrap().to_sql());
+  let mut info = schema_info(&mut response, 0).unwrap();
+  info.retain(|_, definitions| !definitions.is_empty());
+  parts.push(format!("{info:?}"));
   for table in TABLES {
     let mut response = db
       .query(format!("INFO FOR TABLE {table}; SELECT * FROM {table};"))
       .await
       .unwrap();
-    parts.push(response.take::<Value>(0).unwrap().to_sql());
+    let info = schema_info(&mut response, 0).unwrap();
+    parts.push(format!("{info:?}"));
     parts.push(response.take::<Value>(1).unwrap().to_sql());
   }
   parts

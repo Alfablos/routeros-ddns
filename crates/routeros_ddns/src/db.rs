@@ -177,11 +177,10 @@ pub const DEFAULT_NAMESPACE: &str = "ddns";
 pub const DEFAULT_DATABASE: &str = "ddns";
 /// Oldest SurrealDB server release, as `(major, minor)`, that external storage accepts.
 ///
-/// The client library accepts any 3.x server, but a 3.0 server fails this
-/// application: inside one transaction it refuses to create a record whose id
-/// was just deleted, which every snapshot save does, and the 3.3 client cannot
-/// decode its object-keyed record ids. 3.3 is the release the client library
-/// and the test fixture use.
+/// The client library accepts servers from 3.0 to any 4.x, but a 3.0 server fails
+/// this application: inside one transaction it refuses to create a record whose id
+/// was just deleted, which every snapshot save does. 3.3 is the oldest release
+/// that the application was checked against.
 pub const MINIMUM_SERVER_VERSION: (u64, u64) = (3, 3);
 
 /// Whether a server release `(major, minor)` is at least [`MINIMUM_SERVER_VERSION`].
@@ -523,6 +522,8 @@ const TABLES: [&str; 10] = [
 /// Domain normalization, IPv4 support, source precedence, and provider capability
 /// validation stay in Rust instead of being duplicated as database events.
 // Only structural constraints live here. Reconciliation and source policy stay in Rust.
+// `OVERWRITE` on `value.*`: SurrealDB 4 already defines that field when it defines the
+// array `value`. The stored definition does not contain the word.
 const SCHEMA: &str = r#"
 DEFINE TABLE ddns_schema TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD version ON ddns_schema TYPE int;
@@ -563,7 +564,7 @@ DEFINE FIELD key ON provider_observations TYPE object;
 DEFINE FIELD key.name ON provider_observations TYPE string;
 DEFINE FIELD key.ip_version ON provider_observations TYPE int;
 DEFINE FIELD value ON provider_observations TYPE option<array>;
-DEFINE FIELD value.* ON provider_observations TYPE object FLEXIBLE;
+DEFINE FIELD OVERWRITE value.* ON provider_observations TYPE object FLEXIBLE;
 DEFINE FIELD value.*.settings ON provider_observations TYPE object FLEXIBLE;
 DEFINE FIELD value.*.settings.* ON provider_observations TYPE bool | int | string;
 DEFINE FIELD error ON provider_observations TYPE option<string>;
@@ -619,7 +620,7 @@ fn take<T: DeserializeOwned>(
 
 /// Serialize a bound value, dropping `null` object entries.
 ///
-/// serde writes an absent `Option` as `null`, but SurrealDB 3 stores `null` as
+/// serde writes an absent `Option` as `null`, but SurrealDB stores `null` as
 /// a value: an `option<string>` field refuses it, and it would differ from an
 /// omitted field. Dropping the entry stores NONE, and reading it back yields
 /// `None` again, so omission keeps its meaning.
@@ -756,8 +757,7 @@ impl SurrealStore {
 ///
 /// [`Store::load`] rebuilds the application map from these rows. The database's
 /// record `id` is not read (`SELECT * OMIT id`); the explicit key is the
-/// portable application identity. Omitting the id also avoids decoding
-/// object-keyed record ids, which the 3.3 client cannot read from a 3.0 server.
+/// portable application identity.
 #[derive(Deserialize)]
 struct ProviderObservation {
   key: RecordKey,
@@ -894,7 +894,7 @@ impl Store for SurrealStore {
       )
       .await?
       .check()?;
-    // SurrealDB 3 counts `BEGIN` as statement 0, so the five SELECT results are
+    // SurrealDB counts `BEGIN` as statement 0, so the five SELECT results are
     // 1 to 5. ProviderObservation is the read adapter above, preserving both a
     // last successful value and a later read error.
     let provider: Vec<ProviderObservation> = take(&mut response, 4)?;
@@ -1053,7 +1053,7 @@ impl Store for SurrealStore {
       .query("UPDATE ddns_schema:current SET version = version RETURN AFTER;")
       .await?
       .check()?;
-    // A user without write permission gets no error from SurrealDB 3.3: the
+    // A user without write permission gets no error from SurrealDB: the
     // statement just changes nothing and returns no row.
     let rows: Vec<serde_json::Value> = take(&mut response, 0)?;
     if rows.len() == 1 {

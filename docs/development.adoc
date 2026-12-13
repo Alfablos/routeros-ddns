@@ -68,7 +68,7 @@ Keep the individual layers' responsibilities visible:
 
 |`crates/rosddns/tests/database_transport.rs`
 |The external database connection over local TLS through `db::open`: built-in roots refuse the test CA, an extra CA is trusted for DNS and IP names, a hostname mismatch is refused even with the CA, skipped verification accepts a self-signed certificate, `ws://` connects with the plain policy, and mismatched schemes or unreadable/invalid CA files fail before connecting. The fixture is an HTTPS server, not SurrealDB: a verified connection reaches it as a WebSocket upgrade request, a refused one never does. Option parsing, priorities, conflicts and the warnings are in `crates/rosddns/src/configuration/tests.rs`.
-|Sign-in and queries over TLS against a real SurrealDB server; check it manually against SurrealDB 3.3.4 started with `--web-crt`/`--web-key` and the test certificates.
+|Sign-in and queries over TLS against a real SurrealDB server; check it manually against a server started with `--web-crt`/`--web-key` and the test certificates.
 
 |`crates/rosddns/tests/http.rs`
 |Global-key/token authentication, real RouterOS and Cloudflare reads, drift, failure/recovery, missing records and declaration removal. The request policy (exact limit waits, `Retry-After`, bounded retries, the unexplained-429 warning) is checked with paused Tokio time in `crates/routeros_ddns_providers/src/cloudflare/requests/tests.rs`; `cloudflare_writes.rs` also checks a real HTTP 429 with `Retry-After` and the request estimates. `crates/rosddns/tests/cloudflare_writes.rs` runs the conformance suite against Cloudflare and the stateful fake Cloudflare API in `tests/support/` and checks the method, path and body of each write. Reports and stored snapshots exclude credentials; recorded requests must be GET-only.
@@ -113,7 +113,7 @@ See link:generated/routeros_ddns/db/trait.Store.html[`Store`], link:generated/ro
 [#database-write-check]
 === Manual check: a database user that cannot write
 
-The startup write check of the database (a committed `UPDATE ddns_schema:current SET version = version`) is tested only against the in-memory engine. `just e2e-j5` runs the check below against the local SurrealDB 3.3.4 fixture (<<local-surrealdb-fixture>>); the steps show what it does by hand. A user with the Viewer role is refused at startup, and an Editor or Owner user is not:
+The startup write check of the database (a committed `UPDATE ddns_schema:current SET version = version`) is tested only against the in-memory engine. `just e2e-j5` runs the check below against the local SurrealDB fixture (<<local-surrealdb-fixture>>); the steps show what it does by hand. A user with the Viewer role is refused at startup, and an Editor or Owner user is not:
 
 . Start the fixture and create its users: `docker compose up -d --wait`, then `sh crates/rosddns/tests/assets/setup-surrealdb.sh`. `db_user` is the Owner of database `ddns`.
 . Add an Editor and a Viewer to the same database:
@@ -138,7 +138,7 @@ cargo run --package rosddns --bin rosddns -- --loop=false \
 ----
 . Expected: with `db_user` and `editor` the start passes the database check (the cycle then reports the unreachable router and provider); with `viewer` the start is refused with `The database refused a test write, so this run could not save its state: a test write changed nothing: the database user cannot write (for example a user with the VIEWER role). Check that the database user may write.`
 
-SurrealDB 3.3.4 returns no error when a user without write permission writes: the statement changes nothing and returns no row. The check therefore requires the updated row back.
+SurrealDB returns no error when a user without write permission writes: the statement changes nothing and returns no row. The check therefore requires the updated row back.
 
 === Boundaries still requiring separate evidence
 
@@ -153,9 +153,9 @@ Run the targeted checks with `cargo test -p rosddns --test routeros_transport` a
 When changing one of those behaviors, add a case at the highest practical boundary that reproduces the failure: real HTTP decoding for a response-format bug, the storage API for persistence, or a complete cycle for merge/lifecycle behavior. Use a smaller helper-only test only when it exposes an otherwise hard-to-diagnose behavior.
 
 [#local-surrealdb-fixture]
-=== Local SurrealDB 3.3.4 fixture
+=== Local SurrealDB fixture
 
-The repository's `docker-compose.yml` starts SurrealDB 3.3.4 on `127.0.0.1:8000`, with root credentials `root` / `password`. The development shell deliberately has no `surreal` server: nixpkgs ships 3.0.0, which the application refuses. Automated tests use the embedded engine and need no server. A named volume retains state across container restarts and `docker compose down`. This is a local test service with publicly known passwords, not a production configuration.
+The repository's `docker-compose.yml` starts SurrealDB 4.1.0 on `127.0.0.1:8000`, with root credentials `root` / `password`. The development shell deliberately has no `surreal` server: nixpkgs ships 3.0.0, which the application refuses. Automated tests use the embedded engine and need no server. A named volume retains state across container restarts and `docker compose down`. This is a local test service with publicly known passwords, not a production configuration.
 
 [source,shell]
 ----
@@ -188,6 +188,15 @@ For the application, select `--db-type external --db-endpoint ws://127.0.0.1:800
 Set `SURREALDB_PORT` for both Compose and the setup script if port 8000 is occupied. For example, use `SURREALDB_PORT=18080 docker compose up -d --wait` and `SURREALDB_PORT=18080 sh crates/rosddns/tests/assets/setup-surrealdb.sh`; the application endpoint then becomes `ws://127.0.0.1:18080`.
 
 Stop the fixture with `docker compose down`. To discard all fixture data and users, use `docker compose down --volumes`; this is destructive.
+
+The application also supports SurrealDB 3.3 servers. To run the checks against one, select its release and give it a project name, and therefore a volume, of its own. Keep the three variables set for the setup script and for the recipes:
+
+[source,shell]
+----
+export SURREALDB_VERSION=v3.3.4 COMPOSE_PROJECT_NAME=rosddns-surrealdb-3 SURREALDB_PORT=18033
+docker compose up -d --wait
+just e2e-j5
+----
 
 The container runs as root to write the fresh named volume. This OS user is separate from SurrealDB's root authentication scope. See the official https://surrealdb.com/docs/running/docker[Docker instructions] and https://surrealdb.com/docs/reference/query-language/statements/define/user[scoped user definitions].
 

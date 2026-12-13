@@ -341,7 +341,7 @@ With no DB options, the application uses an isolated in-memory SurrealDB. No ext
 
 Any supplied endpoint, username, password, namespace, database name *or auth type* changes the implicit internal default to external. This is based on presence, not whether the combination is complete. Consequently `--db-auth-type root` alone selects the external path and is rejected for missing credentials; it is not ignored in memory mode. Explicit `--db-type internal --db-auth-type root` conflicts, just like explicit internal plus an endpoint or namespace.
 
-External storage requires an endpoint and username/password; there is no inferred server endpoint. The external client needs a SurrealDB server 3.3 or later, over `ws://` or `wss://`. `wss://` verifies the server against the Mozilla roots built into the binary, so it needs no system trust store and works in a minimal container; for a private CA or a self-signed certificate use the database transport options (<<database-transport>>). `ws://` sends the database password unencrypted and prints a warning at startup. Startup refuses an older server with `the database server runs SurrealDB 3.0.0; this application needs SurrealDB 3.3 or later`: a 3.0 server cannot save a snapshot twice, because inside one transaction it refuses to recreate a record that was just deleted. A database kept by a SurrealDB 2 server needs SurrealDB's own upgrade path or a fresh database. Supply a complete connection configuration rather than expecting a scoped name or auth type to manufacture credentials. Authentication scope is inferred from *explicitly supplied* names before the data-selection defaults are applied:
+External storage requires an endpoint and username/password; there is no inferred server endpoint. The external client needs a SurrealDB server 3.3 or later, 4.x included, over `ws://` or `wss://`. `wss://` verifies the server against the Mozilla roots built into the binary, so it needs no system trust store and works in a minimal container; for a private CA or a self-signed certificate use the database transport options (<<database-transport>>). `ws://` sends the database password unencrypted and prints a warning at startup. Startup refuses an older server with `the database server runs SurrealDB 3.0.0; this application needs SurrealDB 3.3 or later`: a 3.0 server cannot save a snapshot twice, because inside one transaction it refuses to recreate a record that was just deleted. A database kept by a SurrealDB 2 server needs SurrealDB's own upgrade path or a fresh database. Supply a complete connection configuration rather than expecting a scoped name or auth type to manufacture credentials. Authentication scope is inferred from *explicitly supplied* names before the data-selection defaults are applied:
 
 [cols="2,2,3",options="header"]
 |===
@@ -392,6 +392,16 @@ The exact contracts are link:generated/rosddns_config/configuration/fn.parse_db_
 A fresh application database is initialized with the schema. A recognized compatible database is reopened and reused without rebuilding it. An incompatible schema, or an unrecognized populated database, is refused before schema/data modification: there is no automatic repair, reset or overwrite. A database at an older schema version is migrated only with your consent; see <<database-migrations>>. Authentication success alone does not authorize treating arbitrary existing tables as this application's database.
 
 Use a dedicated database for one provider/account combination and one running writer. Concurrent writers are unsupported; atomic snapshot persistence does not provide multi-process ownership or conflict resolution. The provider check refuses a database that belongs to another provider, but it does not infer account identity from a token. Choose separate data locations for genuinely separate accounts. See link:generated/routeros_ddns/db/index.html[the existing detailed storage documentation] and xref:architecture.adoc#storage[storage startup and snapshot persistence].
+
+[#surrealdb-server-upgrade]
+=== Upgrade the SurrealDB server from 3 to 4
+
+rosddns works with both, so a 3.3 server can stay as it is.
+
+WARNING: The upgrade of the server's data is irreversible. After a 4.x server has opened the data, a 3.x server cannot. Take and check an export with the 3.x server first.
+
+* To start clean, let rosddns create its tables in an empty database on the new server. rosddns then starts without its saved state: it adopts existing records again, as it does with the in-memory database, and the stored history is lost.
+* To keep the state, follow the https://surrealdb.com/docs[SurrealDB documentation] for the upgrade. SurrealDB 4.0 calls the in-place upgrade experimental and refuses it until you opt in.
 
 [#database-migrations]
 === Database schema migrations
