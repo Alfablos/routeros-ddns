@@ -208,7 +208,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (container) (count_over_time({service=~\"rosddns-.*\"} |~ \"(?i)warn|error\" [5m]))",
+          "expr": "sum by (container) (count_over_time({service=\"rosddns\"} |~ \"(?i)warn|error\" [5m]))",
           "legendFormat": "{{container}}"
         }
       ]
@@ -240,7 +240,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "{service=~\"rosddns-.*\"}"
+          "expr": "{service=\"rosddns\"}"
         }
       ]
     }

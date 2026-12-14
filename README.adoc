@@ -143,33 +143,25 @@ This binary is linked against your system's C library, so it runs on your machin
 
 ==== Static binaries with Cargo (musl)
 
-A static binary links musl instead of your system's C library, so it runs on any Linux host of its architecture and in an empty container. Cargo needs the musl target of Rust, a C compiler that targets musl (for `aws-lc-sys`) and `cmake`. For the same architecture as your machine, for example x86_64 with Debian's `musl-tools`:
+A static binary links musl instead of your system's C library, so it runs on any Linux host of its architecture and in an empty container. Besides Rust you need `musl-gcc`, which compiles the C part of the TLS cryptography: install the package `musl` (Arch) or `musl-tools` (Debian). On an x86_64 PC:
 
 [source,shell]
 ----
 rustup target add x86_64-unknown-linux-musl
-CC_x86_64_unknown_linux_musl=musl-gcc \
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
-  cargo build --release --locked --package rosddns --target x86_64-unknown-linux-musl
+cargo build --release --locked --package rosddns --target x86_64-unknown-linux-musl
 ----
 
-For a router with another architecture, add its target and name a cross compiler for it, for example `aarch64-linux-musl-gcc` for arm64:
+The binary is `target/x86_64-unknown-linux-musl/release/rosddns`. With `--profile dist` instead of `--release` the binary is about half the size, in `target/x86_64-unknown-linux-musl/dist/`, but the build takes much longer. We ship that one. `just static` runs this second command and copies the result to `dist/linux/amd64/rosddns`, where the `Dockerfile` expects it.
 
-[source,shell]
-----
-rustup target add aarch64-unknown-linux-musl
-CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc \
-AR_aarch64_unknown_linux_musl=aarch64-linux-musl-ar \
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc \
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
-  cargo build --release --locked --package rosddns --target aarch64-unknown-linux-musl
-----
+For a router with an ARM CPU, use the target `aarch64-unknown-linux-musl` or `armv7-unknown-linux-musleabihf` and install its cross compiler, `aarch64-linux-musl-gcc` or `arm-linux-musleabihf-gcc`. If your distribution has neither, install `zig` and `cargo-zigbuild`, and write `cargo zigbuild` in place of `cargo build`. `just static aarch64 armv7` builds both with the cross compilers.
 
-The binary is at `target/<target>/release/rosddns`. For armv7 the target is `armv7-unknown-linux-musleabihf`. Check the result with `file`: it says "statically linked". The Nix packages also strip the symbols and use link-time optimisation, which halves the size; add `CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` to get the same.
+==== Container images with Docker
 
-=== With Nix
+`just images` builds the static binary and puts it in an empty image, saved as `dist/images/rosddns-<arch>.tar`. RouterOS imports this tar directly: the xref:{doc-guides}/quickstart.adoc[quickstart] shows how to install it on a router. It takes the same architectures as `just static`.
 
-The flake pins the Rust toolchain and every tool, so the same revision gives the same binary on every machine. Enable flakes, then run the commands from the repository root.
+=== With Nix (optional)
+
+Nothing in this project needs Nix. Use it if you want a reproducible build: the flake pins the Rust toolchain and every tool, so the same revision gives the same binary on every machine. Enable flakes, then run the commands from the repository root.
 
 [source,shell]
 ----
@@ -179,25 +171,25 @@ nix build .#static-aarch64    # static binary for arm64 (also static-x86_64, sta
 nix build .#image-aarch64     # FROM scratch container image (also image-x86_64, image-armv7)
 ----
 
-The static binaries need no C library at all, so they run in an empty container and on any Linux host of the same architecture. The images are `docker save` tars that RouterOS imports directly: the xref:{doc-guides}/quickstart.adoc[quickstart] shows how to install one on a router.
+The images are tars in the format of `docker save`, as the ones of `just images`.
 
 To work on the code, open the development shell with `nix develop`, or let direnv load `.envrc`. It has the toolchain, `just` and every tool the checks use.
 
 === With just
 
-Inside the development shell, `just` runs the commands we use most. Run `just` alone to list them all.
+`just` runs the commands we use most, with Cargo and Docker. Run it alone to list them all.
 
 [source,shell]
 ----
 just build      # debug build of every package (cargo build)
 just test       # every automated test
 just check      # every check a change must pass before it is done
-just static     # static binaries for x86_64, aarch64 and armv7, also copied to dist/linux/<platform>/
-just images     # the three container images, at result-image-<arch>
+just static     # static binary for this machine's architecture, in dist/linux/<platform>/
+just images     # container image of that binary, in dist/images/
 just docs       # the guides and the API reference, as HTML
 ----
 
-`just static` and `just images` call Nix, so they need it even outside the shell. A static build takes about 15 minutes per architecture. The xref:{doc-guides}/development.adoc#static-binaries[contributor guide] explains why we ship static binaries and how the `Dockerfile` reuses them to build the same images without Nix.
+`just check` also needs `cargo-nextest`, `cargo-hack` and `asciidoctor`. The recipes with the suffix `-nix` (`static-nix`, `images-nix`, `check-nix`) do the same work with the flake, and only they need Nix. The xref:{doc-guides}/development.adoc#static-binaries[contributor guide] explains why we ship static binaries.
 
 == Quick start
 
@@ -217,7 +209,7 @@ Append `preview` to run one read-only comparison without changing DNS or the con
 
 == Documentation
 
-Generate the documentation with `just docs` inside `nix develop` (or run `nix develop -c just docs`), then open `README.html`.
+Generate the documentation with `just docs`, which needs `asciidoctor` and `jq`, then open `README.html`.
 
 The xref:{doc-guides}/quickstart.adoc[quickstart] installs the application as a container on a RouterOS 7 router, step by step.
 The xref:{doc-guides}/operator-guide.adoc[operator guide] explains configuration, source merging, database authentication, credential and provider changes, reports and recovery with examples.

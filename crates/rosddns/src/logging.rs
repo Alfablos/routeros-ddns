@@ -10,6 +10,8 @@
 //! The operator's level applies to the crates of this workspace. Other crates
 //! (the database engine, the HTTP and TLS stacks) print only warnings and
 //! errors, and nothing when the operator's level is lower than `warn`.
+//! The same subscriber feeds the OTLP export (`telemetry`), with the events and
+//! spans of this workspace only.
 //! Crates that log through `log` instead of `tracing` reach the subscriber
 //! through `tracing-log` and follow the same rule.
 
@@ -28,6 +30,8 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
+use crate::telemetry::Telemetry;
+
 /// The crates of this workspace, which log at the operator's level.
 const OWN_TARGETS: [&str; 5] = [
   "rosddns",
@@ -36,6 +40,10 @@ const OWN_TARGETS: [&str; 5] = [
   "routeros_ddns_providers",
   "sliding_log_limiter",
 ];
+
+/// Warns at every failed export. `telemetry` logs the first failure and the
+/// recovery, so these lines would only repeat it.
+const OTLP_EXPORTER: &str = "opentelemetry-otlp";
 
 /// Millisecond UTC timestamps, as `2026-12-11T16:48:19.642Z`.
 const TIMESTAMP: &[FormatItem<'static>] = time::macros::format_description!(
@@ -57,12 +65,19 @@ pub fn level(level: log::LevelFilter) -> LevelFilter {
   }
 }
 
-/// Install the stdout subscriber with `level` for this workspace's crates.
+/// Install the subscriber: stdout with `level` for this workspace's crates, and the
+/// layers of `telemetry`.
 ///
 /// Also routes `log` records of other crates into `tracing`. Fails when a
 /// subscriber or a `log` logger is already installed.
-pub fn init(level: LevelFilter) -> Result<(), tracing_subscriber::util::TryInitError> {
-  tracing_subscriber::registry()
+pub fn init(
+  level: LevelFilter,
+  #[cfg_attr(not(feature = "otlp"), allow(unused_variables))] telemetry: &Telemetry,
+) -> Result<(), tracing_subscriber::util::TryInitError> {
+  let subscriber = tracing_subscriber::registry();
+  #[cfg(feature = "otlp")]
+  let subscriber = subscriber.with(telemetry.layer(level));
+  subscriber
     .with(
       tracing_subscriber::fmt::layer()
         .with_ansi(false)
@@ -81,11 +96,16 @@ pub fn filter(level: LevelFilter) -> Targets {
   } else {
     level
   };
-  OWN_TARGETS
-    .iter()
-    .fold(Targets::new().with_default(others), |targets, target| {
-      targets.with_target(*target, level)
-    })
+  own_targets(level)
+    .with_default(others)
+    .with_target(OTLP_EXPORTER, others.min(LevelFilter::ERROR))
+}
+
+/// `level` for this workspace's crates and nothing from any other crate.
+pub fn own_targets(level: LevelFilter) -> Targets {
+  OWN_TARGETS.iter().fold(Targets::new(), |targets, target| {
+    targets.with_target(*target, level)
+  })
 }
 
 /// The application's line format (see the module documentation).
@@ -248,6 +268,16 @@ mod tests {
         "WARN  [hyper_util::client] their warning",
       ]
     );
+  }
+
+  #[test]
+  fn the_warnings_of_the_exporter_are_left_to_our_own_report() {
+    let lines = capture(LevelFilter::DEBUG, || {
+      tracing::warn!(target: "opentelemetry-otlp", "at every attempt");
+      tracing::warn!(target: "opentelemetry_sdk", "queue full");
+    });
+    let lines: Vec<&str> = lines.iter().map(|line| without_timestamp(line)).collect();
+    assert_eq!(lines, ["WARN  [opentelemetry_sdk] queue full"]);
   }
 
   #[test]

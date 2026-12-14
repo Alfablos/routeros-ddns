@@ -63,7 +63,7 @@ loki.write "local" {
   }
 }
 
-// OTLP for the application's own telemetry, once rosddns exports it:
+// OTLP from rosddns and from the external SurrealDB, when it runs:
 // traces go to Tempo, metrics to Prometheus and logs to Loki.
 otelcol.receiver.otlp "default" {
   grpc {

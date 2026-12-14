@@ -11,10 +11,12 @@ Run the commands below from the repository root.
 cargo build
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo hack check --each-feature --exclude-no-default-features --workspace
+cargo hack check --each-feature --exclude-no-default-features --exclude-features otlp --workspace
+cargo clippy --package rosddns --all-targets --no-default-features --features cloudflare -- -D warnings
+cargo nextest run --package rosddns --bin rosddns --no-default-features --features cloudflare telemetry
 ----
 
-`just check` runs every check a change must pass before it is done: formatting, clippy with and without the live Cloudflare tests, Rustdoc with warnings as errors for public and private items, every feature alone, the test suite, the guides with warnings as errors, the Nix build, the prefix of environment variable names (`just check-env-names`) and the names in the <<end-to-end,end-to-end guide>> (`just e2e-guide-check`). It stops at the first failure.
+`just check` runs every check a change must pass before it is done: formatting, clippy with and without the live Cloudflare tests, Rustdoc with warnings as errors for public and private items, every feature alone, the build without OTLP export, the test suite, the guides with warnings as errors, the prefix of environment variable names (`just check-env-names`) and the names in the <<end-to-end,end-to-end guide>> (`just e2e-guide-check`). It stops at the first failure. If you have Nix, `just check-nix` also builds the package of the flake; run it when you change `flake.nix` or the files a build needs.
 
 Every public item must be documented. The root `Cargo.toml` sets `missing_docs = "deny"` under `[workspace.lints.rust]`, and each package inherits it with `[lints] workspace = true`, so `cargo build` fails on an undocumented public item without any `RUSTDOCFLAGS`. Integration tests and examples are crates too and need a `//!` crate comment. Document what the item is for and any rule a caller must follow (units, accepted values, failure cases); do not restate its name. On a Clap field the doc comment is the `--help` text, so write it for operators.
 
@@ -284,7 +286,7 @@ These cases show where each option comes from: the configuration file, the envir
 |—
 |`just check-env-names`
 |None; a static check of the source, not a run.
-|Every environment variable name in `crates/rosddns/src` starts with `ROSDDNS_`, so no unprefixed name is read. The one exception is `SSL_CERT_FILE`, the standard name for a root bundle (operator guide, "Trusted roots").
+|Every environment variable name in `crates/rosddns/src` starts with `ROSDDNS_`, so no unprefixed name is read. The exceptions are `SSL_CERT_FILE`, the standard name for a root bundle (operator guide, "Trusted roots"), and the standard `OTEL_*` names of OpenTelemetry.
 |`rosddns configuration::tests::environment_variables_without_the_rosddns_prefix_have_no_effect`
 
 |A6
@@ -876,23 +878,25 @@ Setup: the container of the installation steps, with a verified router certifica
 [#static-binaries]
 == Static release binaries
 
-`just static` builds a static `rosddns` for each RouterOS container architecture with the flake, and links each result as `result-static-<arch>`. Without `just`, run `nix build .#static-<arch>`. The recipe also copies each binary to `dist/linux/<platform>/rosddns`, the build context of the `Dockerfile`. `just images` builds the container images; quickstart step 7 describes both ways to build them (xref:quickstart.adoc#image[Build the image and create the container]).
+`just static ARCH...` builds static `rosddns` binaries with Cargo and copies each one to `dist/linux/<platform>/rosddns`, the build context of the `Dockerfile`. Without an argument it builds for the architecture of your machine. `just images ARCH...` then builds the container images with Docker. The xref:../README.adoc#building[README] gives the plain `cargo build` commands and what they need.
+
+`just static-nix` and `just images-nix` take the same arguments and use the flake, which pins the compilers too: the same revision gives the same file. They also link their results as `result-static-<arch>` and `result-image-<arch>`. Quickstart step 7 describes both ways to build an image (xref:quickstart.adoc#image[Build the image and create the container]).
 
 [cols="1,2,2",options="header"]
 |===
-|Flake package |Rust target |Container platform
-|`static-x86_64` |`x86_64-unknown-linux-musl` |`linux/amd64`
-|`static-aarch64` |`aarch64-unknown-linux-musl` |`linux/arm64`
-|`static-armv7` |`armv7-unknown-linux-musleabihf` |`linux/arm/v7`
+|Architecture |Rust target |Container platform
+|`x86_64` |`x86_64-unknown-linux-musl` |`linux/amd64`
+|`aarch64` |`aarch64-unknown-linux-musl` |`linux/arm64`
+|`armv7` |`armv7-unknown-linux-musleabihf` |`linux/arm/v7`
 |===
 
-Use these packages for container images and for copies to other hosts, not the output of `cargo build`. A dynamically linked binary records the path of its dynamic loader and needs the C library it was linked against. A binary built in the Nix development shell names a loader in `/nix/store`, so it starts only on a host with that store path. A binary built on another distribution names the system loader, but needs a glibc at least as new as the build host's. In an image with an older glibc, with musl (for example Alpine) or with no C library, it does not start. Check a binary with `file`: it reports the loader after "interpreter".
+Use these binaries for container images and for copies to other hosts, not the output of a plain `cargo build`. A dynamically linked binary records the path of its dynamic loader and needs the C library it was linked against. A binary built in the Nix development shell names a loader in `/nix/store`, so it starts only on a host with that store path. A binary built on another distribution names the system loader, but needs a glibc at least as new as the build host's. In an image with an older glibc, with musl (for example Alpine) or with no C library, it does not start. Check a binary with `file`: it reports the loader after "interpreter".
 
-The binaries link musl statically and have no runtime dependency, so they run from an empty `FROM scratch` image. They hold the Mozilla roots for HTTPS (operator guide, "Trusted roots"), so they need no certificate bundle either. The C compiler of each target comes from nixpkgs cross-compilation; it also builds `aws-lc-sys`, the C part of the TLS cryptography. Check a binary with `file`: it reports "statically linked" (x86_64: "static-pie linked").
+The binaries link musl statically and have no runtime dependency, so they run from an empty `FROM scratch` image. They hold the Mozilla roots for HTTPS (operator guide, "Trusted roots"), so they need no certificate bundle either. The C compiler of each target builds `aws-lc-sys`, the C part of the TLS cryptography. Check a binary with `file`: it reports "statically linked" (x86_64: "static-pie linked").
 
-Each package strips all symbols and uses fat link-time optimisation with one codegen unit, so that the binary fits routerboards with little storage. The x86_64 binary is about 65 MB (133 MB with symbols) and 27 MB compressed with gzip. Most of it is the embedded SurrealDB engine. A build takes about 15 minutes per target.
+Each build strips all symbols and uses fat link-time optimisation with one codegen unit, so that the binary fits routerboards with little storage. The x86_64 binary is about 65 MB (133 MB with symbols) and 27 MB compressed with gzip. Most of it is the embedded SurrealDB engine. A build takes about 15 minutes per target.
 
-The package tests do not run for these targets; `nix build .#default` runs them for the native build. To try an ARM binary on an x86_64 machine, run it under qemu, for example `nix shell nixpkgs#qemu-user --command qemu-arm result-static-armv7/bin/rosddns --help`.
+The tests do not run for these targets. To try an ARM binary on an x86_64 machine, run it under qemu's user mode, for example `qemu-arm dist/linux/armv7/rosddns --help`.
 
 There is no build for `armv5te` (RouterOS devices with the EN7562CT CPU, such as the hEX refresh). The embedded SurrealDB engine uses 64-bit atomics, which armv5te does not have.
 
@@ -905,17 +909,14 @@ The detailed explanations link in both directions instead of forcing readers to 
 
 === Requirements and output layout
 
-Enter the Nix development shell so the recipe has the project's Rust toolchain, `just`, Asciidoctor and `jq`.
+The recipe needs the project's Rust toolchain, `just`, Asciidoctor and `jq`. The Nix development shell (`nix develop`) has them all.
 No documentation package is added to the application's runtime dependencies.
 From the repository root:
 
 [source,shell]
 ----
-nix develop
 just docs
 ----
-
-For a noninteractive build, use `nix develop -c just docs`.
 
 Recipes that build, test or render documentation need no router, provider or database variables. A recipe that runs the application declares the variables it needs, for example `ROSDDNS_ROUTEROS_ENDPOINT`, `ROSDDNS_DNS_PROVIDER_CREDENTIALS` and `ROSDDNS_DATABASE_ENDPOINT`, and stops before running with `error: this recipe needs these variables, set in the environment: ...` when one is empty or unset.
 

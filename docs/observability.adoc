@@ -6,9 +6,9 @@
 [#status]
 == Status on this branch
 
-Implemented: stdout logging through the `tracing` crates, with the same output as before, the spans of the cycle, the startup and the HTTP requests (<<spans>>), and the metrics (<<metrics>>). Spans and metrics are not exported yet, so the executable drops them.
+Implemented: stdout logging through the `tracing` crates, the spans (<<spans>>), the metrics (<<metrics>>), the export of traces, metrics and logs with the `OTEL_*` variables (<<protocols>>), and the handling of `SIGTERM`.
 
-Not implemented yet: OTLP export, the `OTEL_*` variables, the process metrics, the cycle report as a `tracing` event and the handling of `SIGTERM`. Until they are, `rosddns` ignores every `OTEL_*` variable. The sections below describe the agreed behaviour that this work implements.
+Not implemented yet: the process metrics, and the cycle report and the startup warnings as `tracing` events. Both are still plain text on stdout and stderr, so they do not reach the OTLP logs.
 
 [#stdout]
 == Log lines on stdout
@@ -19,7 +19,7 @@ The format stays as it was: `<UTC timestamp> <LEVEL> [<target>] <message>`, for 
 * Other crates (the database engine, the HTTP, gRPC and TLS stacks, OpenTelemetry itself) print only warnings and errors, or less when the level is below `warn`. For example, `--log-level debug` no longer shows the connection messages of the HTTP client.
 * The option keeps the value parser of the `log` crate, so it accepts and refuses the same values, with the same message, as before the switch to `tracing`. That parser is the only remaining use of `log` in the workspace.
 
-The cycle report is still printed as before. It is also emitted as a `tracing` event, so that it reaches the OTLP logs.
+The OTLP logs hold the events of the crates of this workspace only, at the level of `--log-level`. The events of other crates stay on stdout: the HTTP and gRPC stacks log while they send telemetry, so exporting their events would create new ones without end.
 
 [#choices]
 == Choices
@@ -34,7 +34,7 @@ Configuration::
 Only the standard `OTEL_*` environment variables configure the export, never the configuration file or the command line. They are the one exception to the `ROSDDNS_` prefix, so that the variables work as in any other OpenTelemetry program. `dump-config` lists the ones in use, with header values shown as `[REDACTED]`.
 
 Failure behaviour::
-Telemetry never slows a cycle or makes it fail. Queues have a fixed size and drop data when full. When the export fails, `rosddns` logs this once, and logs once more when the export works again. A collector that cannot be reached does not stop the start. On `SIGTERM` the cycle in progress ends, then the three signals are flushed together, off the runtime thread, within 5 seconds.
+Telemetry never slows a cycle or makes it fail. Queues have a fixed size and drop data when full. When the export of a signal fails, `rosddns` logs this once, and logs once more when the export works again; what could not be sent is lost. A collector that cannot be reached does not stop the start, but a wrong `OTEL_*` variable does: the exporters would ignore it without a message. On `SIGTERM` or `SIGINT` the cycle in progress ends, within 4 seconds, then the three signals are flushed together, off the runtime thread, within 5 seconds. Docker kills a container 10 seconds after `SIGTERM`. A signal during startup ends the program at once.
 
 Names::
 Spans and metrics use the OpenTelemetry semantic conventions where one exists, for example `http.request.method` and `http.client.request.duration`. Names of our own use the `rosddns.` prefix, for example `rosddns.cycle`, `rosddns.record.name` and `rosddns.zone`. Metric attributes never hold the name or the address of a DNS record, or an error text, so that the number of series stays small. No span, metric or log holds a credential, a header value or a URL with its query string.
@@ -148,7 +148,7 @@ rosddns.cycle                           rosddns.cycle.{applying, provider_refres
 |Variable |Rule
 
 |`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT`
-|A signal is exported only when its endpoint or the generic one is set. The scheme must be `http` or `https`. Any other scheme, `grpcs://` included, is a startup error. `https` means TLS; `http` works but prints one warning, because headers travel in clear. For HTTP, `/v1/traces`, `/v1/metrics` or `/v1/logs` is added to the generic endpoint, not to a per-signal one.
+|A signal is exported only when its endpoint or the generic one is set. The scheme must be `http` or `https`. Any other scheme, `grpcs://` included, is a startup error. A user, a password, a query or a fragment in the URL is a startup error too: credentials belong in the headers. `https` means TLS; `http` works but prints one warning, because headers travel in clear. For HTTP, `/v1/traces`, `/v1/metrics` or `/v1/logs` is added to the generic endpoint, not to a per-signal one.
 
 |`OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_PROTOCOL`
 |`grpc`, `http/protobuf` (default) or `http/json`, in any letter case. Any other value is a startup error that names the variable. `rosddns` resolves the protocol itself and passes it to the exporter, so the default stays `http/protobuf` as the specification asks.
@@ -157,7 +157,10 @@ rosddns.cycle                           rosddns.cycle.{applying, provider_refres
 |`key=value` pairs separated by commas; values are percent-decoded, so a space is written `%20`. A per-signal variable replaces the generic one; the two are not merged. A malformed entry is a startup error that names its key, never its value.
 
 |`OTEL_EXPORTER_OTLP_TIMEOUT` and per-signal forms
-|Milliseconds, default 10000.
+|Milliseconds, default 10000. The limit of one export, with its retries.
+
+|`OTEL_EXPORTER_OTLP_COMPRESSION` and per-signal forms
+|Not supported: any value but `none` is ignored with a warning.
 
 |`OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY` and per-signal forms
 |An extra trusted CA, and a client certificate and key for mutual TLS. The trusted roots are otherwise the ones the application already uses: `SSL_CERT_FILE` if it is set, else the Mozilla roots built into the binary.
@@ -166,7 +169,7 @@ rosddns.cycle                           rosddns.cycle.{applying, provider_refres
 |`otlp` (default) or `none`. With an endpoint, all three signals are exported unless one of these variables is `none`.
 
 |`OTEL_SDK_DISABLED`
-|`true` disables all export.
+|`true` disables all export, and the other variables are then not checked. Any value but `true` and `false` is ignored with a warning, as the specification asks.
 
 |`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`
 |`service.name` is `OTEL_SERVICE_NAME` if it is not empty, else the `service.name` entry of `OTEL_RESOURCE_ATTRIBUTES`, else `rosddns`.
@@ -174,6 +177,10 @@ rosddns.cycle                           rosddns.cycle.{applying, provider_refres
 |`OTEL_METRIC_EXPORT_INTERVAL`
 |Milliseconds between metric exports, default 60000.
 |===
+
+* An empty variable counts as unset.
+* The variables of a signal that is not exported are not checked.
+* The OpenTelemetry SDK reads its own variables too, such as `OTEL_TRACES_SAMPLER` and `OTEL_BSP_SCHEDULE_DELAY`. `rosddns` does not check them.
 
 [#example]
 == Example run
@@ -191,3 +198,12 @@ rosddns
 ----
 
 For OTLP over HTTP, set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and the collector's HTTP endpoint. For a local collector without TLS, use for example `http://127.0.0.1:4318`.
+
+[#local-stack]
+== Local stack
+
+`compose.observability.yml` runs `rosddns` with Alloy, Tempo, Loki, Prometheus and Grafana. It needs only the normal `ROSDDNS_*` variables, from your shell, and follows the annotations on the router. It is a normal run, so it writes the records at Cloudflare; stop any other `rosddns` that manages the same records first. The comment at the top of the file lists the commands, including a `preview` that writes nothing.
+
+`rosddns` uses the embedded database. Add `-f compose.observability.surrealdb.yml` to use an external SurrealDB instead, which then sends its own telemetry too. The second file changes the same service, so only one `rosddns` runs at a time.
+
+In the dashboard and in Loki, `{service="rosddns"}` selects the stdout of the container. `{service_name="rosddns-memory"}` (or `rosddns-surrealdb`) selects the OTLP logs, which carry the level and the trace.

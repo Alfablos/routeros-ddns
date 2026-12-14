@@ -1,0 +1,7 @@
+# The linkers of the ARM targets. The C parts are compiled with the same compilers,
+# which cargo finds by these names. x86_64 needs no entry.
+[target.aarch64-unknown-linux-musl]
+linker = "aarch64-linux-musl-gcc"
+
+[target.armv7-unknown-linux-musleabihf]
+linker = "arm-linux-musleabihf-gcc"

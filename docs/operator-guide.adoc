@@ -3,7 +3,7 @@
 
 This guide describes the application: a polling reconciler for IPv4 A records on Cloudflare. It reads declarations and live observations, stores current state, and applies the creates and updates the records need. It deletes a record only when you remove its RouterOS annotation during a run and its `NoDelete` is `false` (<<deletion>>). `preview` shows the same changes without applying them.
 
-See xref:development.adoc#documentation[the contributor guide] for the documentation build. Run `just docs` inside `nix develop`: guides are rendered under `docs/`, and generated Rustdoc lives under `docs/generated/`. The links below use that local layout, not a separately hosted service.
+See xref:development.adoc#documentation[the contributor guide] for the documentation build. Run `just docs`: guides are rendered under `docs/`, and generated Rustdoc lives under `docs/generated/`. The links below use that local layout, not a separately hosted service.
 
 CAUTION: The normal command *writes DNS records*: it creates every declared record that does not exist and updates every record it created or adopted (<<adoption>>) when the record differs from the declaration. Run <<preview>> first to see those changes without applying them. Only Cloudflare, IPv4, and one usable address per interface are supported. Read <<transport-security>> before supplying credentials: RouterOS verifies HTTPS by default, and insecure connections require explicit permission.
 
@@ -662,6 +662,8 @@ The command emits pretty JSON to stdout or the selected file. It runs ordinary c
 
 The `declarations` field lists the command-line and environment declarations as written, one string per record in the mapping syntax, sorted, under `cli` and `environment`. For example `wan:home.example.com<ttl=300;comment=>`: `ttl` and `NoDelete` come first, then the provider settings by key, and a bare key or an empty `key=` stays as written, so a clear is visible apart from an omission. Annotations are not listed, because `dump-config` does not read the router; the provider does not check these declarations here, so a setting it refuses (an unknown key, a TTL out of range) is listed and refused only at startup.
 
+The `opentelemetry` field lists the `OTEL_*` variables in the environment, without checking them. Header values are `[REDACTED]`, and an endpoint loses its user, password, query and fragment.
+
 Redaction replaces password/token/secret/key fields and the provider `zones` credential map with `[REDACTED]`. Parsed endpoint URLs have userinfo, query and fragment removed. This protects the recognized configuration representation, not arbitrary prose, shell history, malformed endpoint strings that cannot be parsed as URLs, or secrets embedded in other non-secret fields such as paths/usernames. Review a dump before sharing it. A written dump is an inspection artifact, not a supported configuration-file input. See link:generated/rosddns_config/configuration/cli/enum.Cmd.html[`Cmd::DumpConfig`] and xref:architecture.adoc#startup[the early-exit startup boundary].
 
 [#transport-security]
@@ -843,6 +845,7 @@ Every environment variable the application reads starts with `ROSDDNS_`, so that
 |Variable |Meaning / format |Default or important rule
 |`ROSDDNS_CONFIG` |Path to the TOML configuration file |Unset: no file is read. `--config` wins. See <<configuration-file>>.
 |`SSL_CERT_FILE` |Path to a PEM bundle of trusted root certificates |Unset: the Mozilla roots built into the binary. The bundle *replaces* them for every connection; CA options still add to it (<<trusted-roots>>). The standard name, without the `ROSDDNS_` prefix.
+|`OTEL_*` |The standard OpenTelemetry variables |Unset: no telemetry is sent. They configure the export of traces, metrics and logs; see xref:observability.adoc#protocols[Observability, Protocols and variables]. A wrong value stops the start.
 |`ROSDDNS_INTERFACE_MAPPING` |Comma-separated mapping specifications |No declarations; separate lowest-priority source.
 |`ROSDDNS_ROUTEROS_ENDPOINT` |RouterOS server base URL |Required for a normal run; no default.
 |`ROSDDNS_ROUTEROS_USER` |Basic-auth username |`admin`.

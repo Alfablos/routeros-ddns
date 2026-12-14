@@ -1,6 +1,7 @@
 # RouterOS DDNS: development recipes and end-to-end checks.
 #
-# The development and documentation recipes need no configuration.
+# The development and documentation recipes need no configuration. They use cargo and
+# Docker; only the recipes of the group `nix`, with the suffix `-nix`, need Nix.
 #
 # The end-to-end recipes (group `e2e`) run rosddns against your own RouterOS and
 # Cloudflare zone; docs/development.adoc explains each case. They read these
@@ -68,9 +69,16 @@ check: check-env-names e2e-guide-check
   {{ just_executable() }} --justfile {{ justfile() }} lint
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --features routeros_ddns/conformance
-  cargo hack check --each-feature --exclude-no-default-features --workspace
+  # `otlp` needs a provider feature: the build with `cloudflare` alone covers its absence.
+  cargo hack check --each-feature --exclude-no-default-features --exclude-features otlp --workspace
+  cargo clippy --package rosddns --all-targets --no-default-features --features cloudflare -- -D warnings
+  cargo nextest run --package rosddns --bin rosddns --no-default-features --features cloudflare telemetry
   cargo nextest run --workspace
   asciidoctor --failure-level WARN README.adoc docs/*.adoc
+
+# Build the Nix package, which also runs the tests in the release profile. Needs Nix.
+[group('nix')]
+check-nix:
   nix build --no-link "path:{{ justfile_directory() }}#default"
 
 # Report the security advisories of the locked dependencies (RustSec database, fetched online).
@@ -99,10 +107,11 @@ check-env-names:
   # Every variable name is an all-caps string literal with an underscore. The
   # configuration tests (tests.rs) use old names on purpose, to prove they are ignored.
   # SSL_CERT_FILE keeps its standard name, the one OpenSSL and other tools read.
+  # OTEL_* are the standard variables of OpenTelemetry (docs/observability.adoc).
   # CARGO_* names are read at compile time with env!(), from Cargo, never from
   # the operator's environment.
   wrong="$(grep -rhoE --include='*.rs' --exclude='tests.rs' '"[A-Z][A-Z0-9]*_[A-Z0-9_]+"' crates/rosddns/src \
-    | sort -u | grep -v -e '^"ROSDDNS_' -e '^"SSL_CERT_FILE"$' -e '^"CARGO_' || true)"
+    | sort -u | grep -v -e '^"ROSDDNS_' -e '^"SSL_CERT_FILE"$' -e '^"CARGO_' -e '^"OTEL_' || true)"
   if [ -n "$wrong" ]; then
     echo "error: environment variable names without the ROSDDNS_ prefix in crates/rosddns/src:" >&2
     echo "$wrong" >&2
@@ -1220,26 +1229,54 @@ e2e-cleanup: (require "ROSDDNS_DNS_PROVIDER_CREDENTIALS")
   echo
   echo "Also remove the @ddns(...) annotation from the comment of {{ env('E2E_INTERFACE') }}."
 
-# Each build takes several minutes, because of link-time optimisation.
-# The copies in dist/ are the build context of the Dockerfile.
-# Build the static release binaries into result-static-*/ and copy them to dist/linux/<platform>/.
+# ARCHS are x86_64, aarch64 and armv7; the default is the one of this machine. Each one
+# needs its Rust target and a C compiler for musl; README.adoc says how to get them.
+# Build static release binaries with cargo into dist/linux/<platform>/.
 [group('release')]
-static:
+static *archs=arch():
+  #!/usr/bin/env bash
+  set -euo pipefail
+  declare -A target=([x86_64]=x86_64-unknown-linux-musl [aarch64]=aarch64-unknown-linux-musl [armv7]=armv7-unknown-linux-musleabihf)
+  declare -A platform=([x86_64]=amd64 [aarch64]=arm64 [armv7]=armv7)
+  for arch in {{ archs }}; do
+    cargo build --profile dist --locked --package rosddns --target "${target[$arch]}"
+    install -D -m 0755 "${CARGO_TARGET_DIR:-target}/${target[$arch]}/dist/rosddns" "dist/linux/${platform[$arch]}/rosddns"
+  done
+
+# The tars are in the format of `docker save`, which RouterOS imports.
+# Build the FROM scratch images with Docker into dist/images/rosddns-<arch>.tar, after `static`.
+[group('release')]
+images *archs=arch(): (static archs)
+  #!/usr/bin/env bash
+  set -euo pipefail
+  declare -A platform=([x86_64]=linux/amd64 [aarch64]=linux/arm64 [armv7]=linux/arm/v7)
+  mkdir -p dist/images
+  for arch in {{ archs }}; do
+    docker buildx build --platform "${platform[$arch]}" --tag "rosddns:$arch" --load .
+    docker save "rosddns:$arch" --output "dist/images/rosddns-$arch.tar"
+    echo "dist/images/rosddns-$arch.tar: $(wc -c < "dist/images/rosddns-$arch.tar") bytes"
+  done
+
+# As `static`, reproducible and with the compilers of the flake: links result-static-<arch>
+# too. Needs Nix.
+# Build static release binaries with Nix into dist/linux/<platform>/.
+[group('nix')]
+static-nix *archs=arch():
   #!/usr/bin/env bash
   set -euo pipefail
   declare -A platform=([x86_64]=amd64 [aarch64]=arm64 [armv7]=armv7)
-  for arch in x86_64 aarch64 armv7; do
+  for arch in {{ archs }}; do
     nix build "path:{{ justfile_directory() }}#static-$arch" --out-link "result-static-$arch"
     install -D -m 0755 "result-static-$arch/bin/rosddns" "dist/linux/${platform[$arch]}/rosddns"
-    echo "result-static-$arch/bin/rosddns: $(stat -L -c %s "result-static-$arch/bin/rosddns") bytes"
+    echo "dist/linux/${platform[$arch]}/rosddns: $(wc -c < "dist/linux/${platform[$arch]}/rosddns") bytes"
   done
 
-# Build the FROM scratch images with Nix into result-image-*, one docker-save tar per architecture.
-[group('release')]
-images:
+# Build the FROM scratch images with Nix, without Docker, into result-image-<arch> (tar).
+[group('nix')]
+images-nix *archs=arch():
   #!/usr/bin/env bash
   set -euo pipefail
-  for arch in x86_64 aarch64 armv7; do
+  for arch in {{ archs }}; do
     nix build "path:{{ justfile_directory() }}#image-$arch" --out-link "result-image-$arch"
     echo "result-image-$arch: $(stat -L -c %s "result-image-$arch") bytes"
   done

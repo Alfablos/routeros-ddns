@@ -15,5 +15,9 @@ multiple-versions = "allow"
 # A library records through the `opentelemetry` API and leaves the SDK and the
 # exporters to the program.
 deny = [
-  { crate = "opentelemetry_sdk", wrappers = ["rosddns"], reason = "libraries use the opentelemetry API only" },
+  # The exporter and its messages use the SDK themselves; only the executable may use them.
+  { crate = "opentelemetry_sdk", wrappers = ["rosddns", "opentelemetry-otlp", "opentelemetry-proto"], reason = "libraries use the opentelemetry API only" },
+  { crate = "opentelemetry-otlp", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
+  { crate = "opentelemetry-appender-tracing", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
+  { crate = "tracing-opentelemetry", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
 ]

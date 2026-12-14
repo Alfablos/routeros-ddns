@@ -1,99 +1,80 @@
-# Local observability stack: two rosddns instances side by side, with Grafana,
-# Loki, Tempo, Prometheus and Alloy.
+# Local observability stack: rosddns with Grafana, Loki, Tempo, Prometheus and
+# Alloy. rosddns sends its traces, metrics and logs to Alloy over OTLP.
 #
-# The two instances differ only in storage, so that their memory can be compared:
-# - rosddns-memory uses the embedded in-memory database;
-# - rosddns-surrealdb uses the external SurrealDB of this file.
-# Each one manages its own test record under E2E_DOMAIN, on E2E_INTERFACE, and
-# ignores RouterOS annotations. Each one gets half of the Cloudflare request
-# limits (1200/5m and 200/1s), so that together they stay within them.
+# rosddns reads its normal ROSDDNS_* variables from your shell, and the @ddns(...)
+# annotations on the router. This is a normal run: it WRITES the records they
+# declare at Cloudflare. Stop any other rosddns that manages the same records, or
+# use `preview` (below), which writes nothing.
 #
-# This is a local development service: SurrealDB and Grafana use publicly known
-# credentials and listen only on 127.0.0.1.
+# This is a local development service: Grafana listens only on 127.0.0.1 and asks
+# for no password.
 #
-# Prerequisites:
-# - `just static` (or `nix build .#static-amd64`), so that
-#   dist/linux/amd64/rosddns holds the binary to test;
-# - the variables of the end-to-end checks in the environment (see the top of the
-#   justfile): ROSDDNS_ROUTEROS_ENDPOINT, ROSDDNS_ROUTEROS_USER,
-#   ROSDDNS_ROUTEROS_PASSWORD, ROSDDNS_DNS_PROVIDER_CREDENTIALS, E2E_INTERFACE,
-#   E2E_DOMAIN and E2E_ROUTER_CA. The CA file must be readable by user 65534.
+# Before you start:
+# - run `just static`: it puts the binary in dist/linux/amd64/rosddns;
+# - set in your shell ROSDDNS_ROUTEROS_ENDPOINT, ROSDDNS_ROUTEROS_USER,
+#   ROSDDNS_ROUTEROS_PASSWORD and ROSDDNS_DNS_PROVIDER_CREDENTIALS;
+# - if the router certificate has a private CA, also ROSDDNS_ROUTEROS_CA_CERT: the
+#   absolute path of the CA file on this machine, readable by user 65534.
+# The other variables that rosddns gets are in its `environment` section.
 #
 # Usage:
 #   docker compose -f compose.observability.yml up -d --build
 #   open http://127.0.0.1:3000 (dashboard "rosddns")
-#   docker compose -f compose.observability.yml down       # keeps the data
-#   docker compose -f compose.observability.yml down -v    # deletes the data
-# Remove the two test records afterwards with `just e2e-cleanup`.
+#   docker compose -f compose.observability.yml down     # keeps the data
+#   docker compose -f compose.observability.yml down -v  # deletes the data
+# The same without any write at Cloudflare:
+#   docker compose -f compose.observability.yml run --rm --build rosddns preview --loop=true
+#
+# The database is the embedded one, in memory. compose.observability.surrealdb.yml
+# replaces it with an external SurrealDB.
 #
 # The project name keeps these containers and volumes apart from the test
 # fixture in docker-compose.yml.
 name: rosddns-observability
 
-x-rosddns: &rosddns
-  build:
-    context: .
-    platforms: [linux/amd64]
-  image: rosddns:observability
-  restart: "no"
-  volumes:
-    - ${E2E_ROUTER_CA:?set E2E_ROUTER_CA}:/config/router-ca.crt:ro
-  depends_on:
-    alloy:
-      condition: service_started
-
-x-rosddns-env: &rosddns-env
-  ROSDDNS_ROUTEROS_ENDPOINT: ${ROSDDNS_ROUTEROS_ENDPOINT:?set ROSDDNS_ROUTEROS_ENDPOINT}
-  ROSDDNS_ROUTEROS_USER: ${ROSDDNS_ROUTEROS_USER:?set ROSDDNS_ROUTEROS_USER}
-  ROSDDNS_ROUTEROS_PASSWORD: ${ROSDDNS_ROUTEROS_PASSWORD:?set ROSDDNS_ROUTEROS_PASSWORD}
-  ROSDDNS_ROUTEROS_CA_CERT: /config/router-ca.crt
-  ROSDDNS_DNS_PROVIDER: cloudflare
-  ROSDDNS_DNS_PROVIDER_CREDENTIALS: ${ROSDDNS_DNS_PROVIDER_CREDENTIALS:?set ROSDDNS_DNS_PROVIDER_CREDENTIALS}
-  ROSDDNS_PROVIDER_RATE_LIMIT: 600/5m,100/1s
-  ROSDDNS_IGNORE_ANNOTATIONS: "true"
-  ROSDDNS_LOG_LEVEL: ${ROSDDNS_LOG_LEVEL:-info}
-  TZ: Europe/Rome
-
 services:
-  rosddns-memory:
-    <<: *rosddns
+  rosddns:
+    build:
+      context: .
+      platforms: [linux/amd64]
+    image: rosddns:observability
     container_name: rosddns-memory
+    restart: "no"
     environment:
-      <<: *rosddns-env
-      ROSDDNS_INTERFACE_MAPPING: ${E2E_INTERFACE:?set E2E_INTERFACE}:obs-memory.${E2E_DOMAIN:?set E2E_DOMAIN}
-
-  rosddns-surrealdb:
-    <<: *rosddns
-    container_name: rosddns-surrealdb
-    environment:
-      <<: *rosddns-env
-      ROSDDNS_INTERFACE_MAPPING: ${E2E_INTERFACE:?set E2E_INTERFACE}:obs-surrealdb.${E2E_DOMAIN:?set E2E_DOMAIN}
-      ROSDDNS_DATABASE_ENDPOINT: ws://surrealdb:8000
-      ROSDDNS_DATABASE_AUTH_TYPE: root
-      ROSDDNS_DATABASE_USER: root
-      ROSDDNS_DATABASE_PASSWORD: password
+      ROSDDNS_ROUTEROS_ENDPOINT: ${ROSDDNS_ROUTEROS_ENDPOINT:?set ROSDDNS_ROUTEROS_ENDPOINT}
+      ROSDDNS_DNS_PROVIDER: ${ROSDDNS_DNS_PROVIDER:-cloudflare}
+      ROSDDNS_DNS_PROVIDER_CREDENTIALS: ${ROSDDNS_DNS_PROVIDER_CREDENTIALS:?set ROSDDNS_DNS_PROVIDER_CREDENTIALS}
+      # A name without a value comes from your shell, and stays unset if it is
+      # unset there.
+      ROSDDNS_ROUTEROS_USER:
+      ROSDDNS_ROUTEROS_PASSWORD:
+      ROSDDNS_ROUTEROS_CA_CERT:
+      ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY:
+      ROSDDNS_ROUTEROS_ALLOW_HTTP:
+      ROSDDNS_INTERFACE_MAPPING:
+      ROSDDNS_IGNORE_ANNOTATIONS:
+      ROSDDNS_STRICT:
+      ROSDDNS_LOG_LEVEL:
+      ROSDDNS_PROVIDER_RATE_LIMIT:
+      ROSDDNS_PROVIDER_READ_INTERVAL:
+      OTEL_SERVICE_NAME: rosddns-memory
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4318
+      OTEL_METRIC_EXPORT_INTERVAL: "15000"
+      TZ: Europe/Rome
+    volumes:
+      # The CA file, at the same path as on this machine, so that
+      # ROSDDNS_ROUTEROS_CA_CERT is right in both. Without it, an empty file that
+      # nothing reads.
+      - type: bind
+        source: ${ROSDDNS_ROUTEROS_CA_CERT:-/dev/null}
+        target: ${ROSDDNS_ROUTEROS_CA_CERT:-/no-router-ca}
+        read_only: true
+        bind:
+          # A missing file is an error. Docker would otherwise create a directory.
+          create_host_path: false
     depends_on:
       alloy:
         condition: service_started
-      surrealdb:
-        condition: service_healthy
-
-  surrealdb:
-    image: surrealdb/surrealdb:v3.3.4
-    container_name: rosddns-obs-surrealdb
-    # A fresh named volume is root-owned.
-    user: root
-    command: [start, --bind, 0.0.0.0:8000, --user, root, --pass, password, rocksdb:/data/ddns.db]
-    ports:
-      - "127.0.0.1:${OBS_SURREALDB_PORT:-8001}:8000"
-    volumes:
-      - surrealdb-data:/data
-    healthcheck:
-      test: ["CMD", "/surreal", "isready", "--endpoint", "http://127.0.0.1:8000"]
-      interval: 2s
-      timeout: 5s
-      retries: 15
-      start_period: 5s
 
   # Collects the logs and the cgroup metrics (cAdvisor) of every container from
   # the Docker daemon, and receives OTLP on 4317 (gRPC) and 4318 (HTTP) for the
@@ -173,7 +154,6 @@ services:
     depends_on: [prometheus, loki, tempo]
 
 volumes:
-  surrealdb-data:
   alloy-data:
   prometheus-data:
   loki-data:

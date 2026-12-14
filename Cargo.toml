@@ -5,3 +5,11 @@ members = ["crates/*"]
 [workspace.lints.rust]
 # Every public item is documented (definition of done).
 missing_docs = "deny"
+
+# The binaries we ship: `release` made smaller, for routers with little storage.
+# The build takes much longer.
+[profile.dist]
+inherits = "release"
+strip = "symbols"
+lto = "fat"
+codegen-units = 1

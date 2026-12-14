@@ -44,6 +44,8 @@ use tracing::Instrument;
 use tracing::field::Empty;
 
 mod logging;
+mod stop;
+mod telemetry;
 
 /// Delay after each completed loop attempt, not an exact wall-clock sampling period.
 const ROUTER_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -68,12 +70,18 @@ const HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 /// change-only after the first report. There is no configurable interval here.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-  match run().await {
+  let mut telemetry = None;
+  let outcome = run(&mut telemetry).await;
+  // Before the last telemetry is sent: that can take seconds.
+  if let Err(error) = &outcome {
+    eprintln!("{}", error_report(error.as_ref()));
+  }
+  if let Some(telemetry) = telemetry {
+    telemetry.shutdown().await;
+  }
+  match outcome {
     Ok(()) => ExitCode::SUCCESS,
-    Err(error) => {
-      eprintln!("{}", error_report(error.as_ref()));
-      ExitCode::FAILURE
-    }
+    Err(_) => ExitCode::FAILURE,
   }
 }
 
@@ -98,15 +106,22 @@ fn error_report(error: &(dyn std::error::Error + 'static)) -> String {
 }
 
 /// The application: startup, then the polling loop (see [`main`]).
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+///
+/// Puts the running exports in `telemetry`, so that the caller can send the last
+/// data after an error too.
+async fn run(
+  telemetry: &mut Option<telemetry::Telemetry>,
+) -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
   let (config, source_mapping) = configuration::parse(&cli).await?;
+  let environment = telemetry::Environment::read()?;
   if let Some(configuration::cli::Cmd::DumpConfig { path }) = &cli.command {
     let text = dump_config(
       config,
       source_mapping
         .values()
         .flat_map(|interfaces| interfaces.values().flatten()),
+      &environment,
     )?;
     match path {
       None => println!("{text}"),
@@ -116,14 +131,45 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   }
 
   let log_level = LevelFilter::from_str(&config.get_string("log_level")?)?;
-  logging::init(logging::level(log_level))?;
+  let telemetry = telemetry.insert(telemetry::start(
+    &environment,
+    configuration::root_bundle(&config)?,
+  )?);
+  logging::init(logging::level(log_level), telemetry)?;
+  for warning in &telemetry.warnings {
+    eprintln!("WARNING: {warning}");
+  }
   tracing::info!("rosddns {}", *configuration::cli::VERSION);
   let preview = matches!(cli.command, Some(configuration::cli::Cmd::Preview));
-  let (mut controller, history, retention) = start(&config, source_mapping, preview).await?;
+  let stop = stop::StopSignal::listen()?;
+  let started = tokio::select! {
+    started = start(&config, source_mapping, preview) => started?,
+    () = stop.received() => return Ok(()),
+  };
+  tokio::select! {
+    outcome = cycles(&config, started, preview, log_level >= LevelFilter::Debug, &stop) => outcome,
+    () = stop.overdue() => {
+      tracing::warn!(
+        "The cycle in progress did not end within {} seconds and was interrupted.",
+        stop::CYCLE_LIMIT.as_secs()
+      );
+      Ok(())
+    }
+  }
+}
+
+/// One cycle, or with `loop` cycles until `stop`. A cycle in progress ends before
+/// the function returns.
+async fn cycles(
+  config: &Config,
+  (mut controller, history, retention): Started,
+  preview: bool,
+  debug: bool,
+  stop: &stop::StopSignal,
+) -> Result<(), Box<dyn std::error::Error>> {
   let with_loop = config.get_bool("loop")?;
   let strict = config.get_bool("strict")?;
   let mut started = false;
-  let debug = log_level >= LevelFilter::Debug;
   let mut previous: Option<CycleReport> = None;
   let mut previous_error: Option<String> = None;
   // The history is pruned at startup and then hourly; preview keeps no history.
@@ -178,7 +224,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !with_loop {
       return Ok(());
     }
-    tokio::time::sleep(ROUTER_POLL_INTERVAL).await;
+    tokio::select! {
+      () = tokio::time::sleep(ROUTER_POLL_INTERVAL) => {}
+      () = stop.received() => return Ok(()),
+    }
   }
 }
 
@@ -243,6 +292,7 @@ async fn start_steps(
       .clone()
       .with_root_bundle(configuration::root_bundle(config)?);
   }
+  tracing::info!("{}", database_text(&db_options));
   if let Some(warning) = configuration::database_warning(&db_options) {
     eprintln!("WARNING: {warning}");
   }
@@ -290,6 +340,21 @@ async fn start_steps(
     );
   }
   Ok((controller, history, retention))
+}
+
+/// Where this run keeps its state, for the log.
+fn database_text(options: &db::DatabaseOptions) -> String {
+  match options {
+    db::DatabaseOptions::Memory => {
+      "Database: embedded, in memory; the state is lost when the program ends".to_string()
+    }
+    db::DatabaseOptions::External(external) => format!(
+      "Database: external SurrealDB at {}, namespace {}, database {}",
+      telemetry::redacted_endpoint(&external.endpoint),
+      external.namespace,
+      external.database
+    ),
+  }
 }
 
 /// Remove the history entries older than `retention`. A failure is logged and
@@ -414,11 +479,13 @@ mod support;
 
 /// Serializes ordinary effective configuration, after best-effort structural
 /// redaction, and the command-line and environment declarations as written.
+/// The `OTEL_*` variables follow, also redacted.
 /// Annotations and desired state are not shown: this path deliberately avoids
 /// live reads.
 fn dump_config<'a>(
   config: Config,
   declarations: impl IntoIterator<Item = &'a Subdomain>,
+  environment: &telemetry::Environment,
 ) -> anyhow::Result<String> {
   let mut value = config.try_deserialize::<serde_json::Value>()?;
   redact_config(&mut value);
@@ -438,6 +505,7 @@ fn dump_config<'a>(
       sources.insert(name.into(), texts.into());
     }
     fields.insert("declarations".into(), sources.into());
+    fields.insert("opentelemetry".into(), environment.redacted().into());
   }
   Ok(serde_json::to_string_pretty(&value)?)
 }
@@ -665,6 +733,7 @@ mod tests {
       mapping
         .values()
         .flat_map(|interfaces| interfaces.values().flatten()),
+      &Default::default(),
     )
     .unwrap();
     assert!(!output.contains("dump-token-secret"), "{output}");
@@ -713,7 +782,7 @@ password = "database-inline-secret"
     let cli = CLIConfig::parse_from(["rosddns", "--config", path.to_str().unwrap(), "dump-config"]);
     let (config, _) =
       configuration::parse_with_env(&cli, &|_| Err(std::env::VarError::NotPresent)).unwrap();
-    let output = dump_config(config, []).unwrap();
+    let output = dump_config(config, [], &Default::default()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     for secret in [
       "router-file-secret",
@@ -770,7 +839,7 @@ password = "database-inline-secret"
         ))
         .build()
         .unwrap();
-      let output = dump_config(config, []).unwrap();
+      let output = dump_config(config, [], &Default::default()).unwrap();
       for secret in [
         "global-key-secret",
         "zone-token-secret",

@@ -156,6 +156,9 @@
               name = "rosddns";
               tag = binary.version;
               copyToRoot = binary;
+              # The embedded database creates its spill directory here at startup
+              # and warns without it.
+              extraCommands = "mkdir -m 1777 tmp";
               inherit architecture;
               compressor = "none";
               config = {

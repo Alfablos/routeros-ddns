@@ -6,9 +6,19 @@ description = "Command-line DDNS updater from RouterOS to DNS providers"
 publish = false
 
 [features]
-default = ["cloudflare"]
+default = ["cloudflare", "otlp"]
 cloudflare = ["routeros_ddns_providers/cloudflare"]
 all-providers = ["cloudflare"]
+# Export of traces, metrics and logs over OTLP (src/telemetry). Without it the binary
+# holds no OpenTelemetry SDK and no exporter.
+otlp = [
+  "dep:opentelemetry",
+  "dep:opentelemetry_sdk",
+  "dep:opentelemetry-otlp",
+  "dep:opentelemetry-appender-tracing",
+  "dep:tracing-opentelemetry",
+  "dep:reqwest",
+]
 # Builds tests/cloudflare_live.rs, which writes to a real Cloudflare zone.
 live-cloudflare = ["cloudflare"]
 
@@ -48,11 +58,20 @@ log = "0.4.34"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1", default-features = false }
 url = { version = "2.5", default-features = false }
-tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "signal", "sync", "time"] }
 anyhow = { version = "1", default-features = false, features = ["std"] }
 secrecy = "0.10"
+thiserror = { version = "2", default-features = false, features = ["std"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 surrealdb = { version = "4.1.0", default-features = false, features = ["kv-mem", "protocol-ws", "rustls"] }
+# OTLP export (feature `otlp`). gRPC and HTTP with our own TLS settings; aws-lc is the
+# cryptography of the whole program.
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"], optional = true }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "internal-logs"], optional = true }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "grpc-tonic", "http-proto", "http-json", "reqwest-blocking-client", "tls-aws-lc", "internal-logs"], optional = true }
+opentelemetry-appender-tracing = { version = "0.33.1", default-features = false, optional = true }
+tracing-opentelemetry = { version = "0.34.0", default-features = false, optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"], optional = true }
 
 [dev-dependencies]
 # Run the provider conformance suite against Cloudflare and the fake API.

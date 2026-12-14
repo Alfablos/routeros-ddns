@@ -167,28 +167,36 @@ IMPORTANT: Every router user that can read `/container/envs` sees the passwords 
 [#image]
 == 7. Build the image and create the container
 
-On a PC, build the image from the repository root, with Nix or with Docker. Both give the same binary. The examples are for `arm64`; for another architecture, use the package or the platform of step 0.
-
-[#image-nix]
-=== 7a. With Nix
-
-[source,shell]
-----
-nix build .#image-aarch64
-----
-
-The result, `result-image-aarch64`, is the tar to upload: an uncompressed `docker save` tar, the format RouterOS imports. Load it elsewhere with `docker load -i result-image-aarch64`. The build is reproducible: the same revision gives the same file. `just images` builds the images of all three architectures.
+On a PC, build the image from the repository root, with Cargo and Docker or with Nix. The examples are for `arm64`; for another architecture, use `x86_64` or `armv7` instead of `aarch64`.
 
 [#image-docker]
-=== 7b. With Docker
-
-The `Dockerfile` copies a static binary that already exists from `dist/linux/<platform>/rosddns` (`amd64`, `arm64` or `armv7`). `just static` builds the binaries with Nix and copies them there; without Nix, put a downloaded release binary there. Then build the image for the router's platform and save it as a tar:
+=== 7a. With Cargo and Docker
 
 [source,shell]
 ----
-docker buildx build --platform linux/arm64 --tag rosddns:arm64 --load .
-docker save rosddns:arm64 --output rosddns-arm64.tar
+rustup target add aarch64-unknown-linux-musl
+just images aarch64
 ----
+
+The recipe needs the C compiler `aarch64-linux-musl-gcc`; the xref:../README.adoc#building[README] gives an alternative. The result, `dist/images/rosddns-aarch64.tar`, is the tar to upload, in the format RouterOS imports. Load it elsewhere with `docker load -i dist/images/rosddns-aarch64.tar`.
+
+If you have a released binary, you need only Docker: put it at `dist/linux/<platform>/rosddns` (`amd64`, `arm64` or `armv7`), then build the image and save it:
+
+[source,shell]
+----
+docker buildx build --platform linux/arm64 --tag rosddns:aarch64 --load .
+docker save rosddns:aarch64 --output rosddns-aarch64.tar
+----
+
+[#image-nix]
+=== 7b. With Nix
+
+[source,shell]
+----
+just images-nix aarch64       # or: nix build .#image-aarch64 --out-link result-image-aarch64
+----
+
+The result, `result-image-aarch64`, is a tar of the same format. It needs no Docker, and the build is reproducible: the same revision gives the same file.
 
 [#create]
 === 7c. Upload the image and create the container
@@ -197,7 +205,7 @@ On the PC, copy the tar of 7a or 7b to the router:
 
 [source,shell]
 ----
-scp result-image-aarch64 admin@<router LAN address>:disk1/rosddns.tar
+scp dist/images/rosddns-aarch64.tar admin@<router LAN address>:disk1/rosddns.tar
 ----
 
 On the router, create the container. With 4b there is no mount, so leave out `mountlists=rosddns`.

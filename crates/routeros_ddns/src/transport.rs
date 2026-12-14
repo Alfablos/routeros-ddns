@@ -43,9 +43,10 @@
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
-use std::path::PathBuf;
+use secrecy::{ExposeSecret, SecretSlice};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use url::Url;
 
@@ -106,6 +107,68 @@ pub enum TransportError {
   /// The root bundle holds no valid PEM certificate.
   #[error("the root certificate bundle must contain PEM certificates")]
   RootBundleInvalid,
+  /// The client certificate file or its key file could not be read.
+  #[error("unable to read the client certificate or its key: {0}")]
+  ClientIdentityUnreadable(String),
+  /// The client certificate and key are not PEM, or do not belong together.
+  #[error("the client certificate and its key must be a matching PEM pair")]
+  ClientIdentityInvalid,
+}
+
+/// A client certificate and its private key, both PEM, for mutual TLS
+/// ([`TransportPolicy::rustls_config_with_identity`]).
+///
+/// `Debug` shows neither.
+#[derive(Clone)]
+pub struct ClientIdentity {
+  certificate: Vec<u8>,
+  key: SecretSlice<u8>,
+}
+
+impl std::fmt::Debug for ClientIdentity {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str("ClientIdentity([REDACTED])")
+  }
+}
+
+impl ClientIdentity {
+  /// Read the two files and check that they hold a certificate and a key.
+  pub fn read(certificate: &Path, key: &Path) -> Result<Self, TransportError> {
+    let read = |path: &Path| {
+      std::fs::read(path)
+        .map_err(|error| TransportError::ClientIdentityUnreadable(error.kind().to_string()))
+    };
+    let identity = Self {
+      certificate: read(certificate)?,
+      key: read(key)?.into(),
+    };
+    identity.parse()?;
+    Ok(identity)
+  }
+
+  /// The PEM certificate chain, for a client that takes PEM.
+  pub fn certificate_pem(&self) -> &[u8] {
+    &self.certificate
+  }
+
+  /// The PEM private key, for a client that takes PEM.
+  pub fn key_pem(&self) -> &SecretSlice<u8> {
+    &self.key
+  }
+
+  fn parse(
+    &self,
+  ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TransportError> {
+    let chain: Vec<_> = CertificateDer::pem_slice_iter(&self.certificate)
+      .collect::<Result<_, _>>()
+      .map_err(|_| TransportError::ClientIdentityInvalid)?;
+    let key = PrivateKeyDer::from_pem_slice(self.key.expose_secret())
+      .map_err(|_| TransportError::ClientIdentityInvalid)?;
+    if chain.is_empty() {
+      return Err(TransportError::ClientIdentityInvalid);
+    }
+    Ok((chain, key))
+  }
 }
 
 /// Make aws-lc-rs the TLS cryptography for this process, once.
@@ -150,64 +213,89 @@ impl TransportPolicy {
   /// The rustls client configuration for this policy, or `None` for
   /// [`TransportPolicy::Http`], which uses no TLS.
   ///
-  /// [`TransportPolicy::Verified`] trusts the root bundle, or the Mozilla roots
-  /// built into the binary without one, plus the certificates of the extra CA
-  /// file; hostname checks stay.
+  /// [`TransportPolicy::Verified`] trusts [`TransportPolicy::trusted_roots`];
+  /// hostname checks stay.
   /// [`TransportPolicy::Unverified`] accepts any server certificate but still
   /// checks the handshake signatures. Installs the process cryptography first
   /// ([`install_crypto_provider`]).
   pub fn rustls_config(&self) -> Result<Option<ClientConfig>, TransportError> {
+    self.rustls_config_with_identity(None)
+  }
+
+  /// [`TransportPolicy::rustls_config`] that also presents `identity` to a
+  /// server that asks for a client certificate (mutual TLS).
+  pub fn rustls_config_with_identity(
+    &self,
+    identity: Option<&ClientIdentity>,
+  ) -> Result<Option<ClientConfig>, TransportError> {
     install_crypto_provider();
-    let builder = ClientConfig::builder();
-    let config = match self {
+    let builder = match self {
       Self::Http => return Ok(None),
-      Self::Verified { root_bundle, .. } => {
-        let mut roots = RootCertStore::empty();
-        match root_bundle {
-          Some(path) => {
-            let pem = std::fs::read(path)
-              .map_err(|error| TransportError::RootBundleUnreadable(error.kind().to_string()))?;
-            let mut added = 0;
-            for certificate in CertificateDer::pem_slice_iter(&pem) {
-              let certificate = certificate.map_err(|_| TransportError::RootBundleInvalid)?;
-              // A system bundle can hold certificates rustls cannot use as a
-              // root (an unsupported algorithm): skip them, as OpenSSL does.
-              if roots.add(certificate).is_ok() {
-                added += 1;
-              }
-            }
-            if added == 0 {
-              return Err(TransportError::RootBundleInvalid);
-            }
-          }
-          None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-        }
-        if let Some(pem) = self.ca_pem()? {
-          let mut added = 0;
-          for certificate in CertificateDer::pem_slice_iter(&pem) {
-            let certificate = certificate.map_err(|_| TransportError::CaInvalid)?;
-            roots
-              .add(certificate)
-              .map_err(|_| TransportError::CaInvalid)?;
-            added += 1;
-          }
-          if added == 0 {
-            return Err(TransportError::CaInvalid);
-          }
-        }
-        builder.with_root_certificates(roots).with_no_client_auth()
+      Self::Verified { .. } => {
+        ClientConfig::builder().with_root_certificates(self.trusted_roots()?)
       }
       Self::Unverified => {
         let provider = CryptoProvider::get_default()
           .cloned()
           .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-        builder
+        ClientConfig::builder()
           .dangerous()
           .with_custom_certificate_verifier(Arc::new(AnyServerCertificate(provider)))
-          .with_no_client_auth()
       }
     };
-    Ok(Some(config))
+    let Some(identity) = identity else {
+      return Ok(Some(builder.with_no_client_auth()));
+    };
+    let (chain, key) = identity.parse()?;
+    builder
+      .with_client_auth_cert(chain, key)
+      .map(Some)
+      .map_err(|_| TransportError::ClientIdentityInvalid)
+  }
+
+  /// The certificates [`TransportPolicy::Verified`] trusts: the root bundle, or
+  /// the Mozilla roots built into the binary without one, plus the certificates
+  /// of the extra CA file. Empty for the other policies, which verify nothing.
+  ///
+  /// For a client that takes its roots and not a rustls configuration.
+  pub fn trusted_roots(&self) -> Result<RootCertStore, TransportError> {
+    let mut roots = RootCertStore::empty();
+    let Self::Verified { root_bundle, .. } = self else {
+      return Ok(roots);
+    };
+    match root_bundle {
+      Some(path) => {
+        let pem = std::fs::read(path)
+          .map_err(|error| TransportError::RootBundleUnreadable(error.kind().to_string()))?;
+        let mut added = 0;
+        for certificate in CertificateDer::pem_slice_iter(&pem) {
+          let certificate = certificate.map_err(|_| TransportError::RootBundleInvalid)?;
+          // A system bundle can hold certificates rustls cannot use as a
+          // root (an unsupported algorithm): skip them, as OpenSSL does.
+          if roots.add(certificate).is_ok() {
+            added += 1;
+          }
+        }
+        if added == 0 {
+          return Err(TransportError::RootBundleInvalid);
+        }
+      }
+      None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    }
+    if let Some(pem) = self.ca_pem()? {
+      let mut added = 0;
+      for certificate in CertificateDer::pem_slice_iter(&pem) {
+        let certificate = certificate.map_err(|_| TransportError::CaInvalid)?;
+        roots
+          .add(certificate)
+          .map_err(|_| TransportError::CaInvalid)?;
+        added += 1;
+      }
+      if added == 0 {
+        return Err(TransportError::CaInvalid);
+      }
+    }
+    Ok(roots)
   }
 
   /// This policy with `root_bundle` as the root bundle of
