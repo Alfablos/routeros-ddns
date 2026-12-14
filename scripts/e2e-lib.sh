@@ -41,14 +41,14 @@ expect_refused() {
     echo "FAIL: $1: \`$2\` was accepted" >&2
     exit 1
   fi
-  expect_contains "$1 (exit code $status)" "$(grep '^Error' <<< "$out" || true)" "$3"
+  expect_contains "$1 (exit code $status)" "$(grep -E '(^Error| ERROR \[rosddns)' <<< "$out" || true)" "$3"
 }
 
 # expect_accepted LABEL MAPPING: `preview` with the mapping reports no error.
 expect_accepted() {
   local out status=0
   out="$(rosddns -m "$2" preview 2>&1)" || status=$?
-  if [ "$status" -ne 0 ] || grep -q '^Error' <<< "$out"; then
+  if [ "$status" -ne 0 ] || grep -qE '(^Error| ERROR \[rosddns)' <<< "$out"; then
     echo "$out" >&2
     echo "FAIL: $1: \`$2\` was refused" >&2
     exit 1
@@ -101,7 +101,7 @@ expect_failure() {
 expect_record_written() {
   if grep -qF -- "$3 IPv4: created" <<< "$2"; then
     echo "PASS: $1 (created)"
-  elif grep -qF -- "for $3 (created outside this application)" <<< "$2"; then
+  elif grep -qE -- "$3 IPv4: .*adopted=" <<< "$2"; then
     echo "PASS: $1 (adopted from an earlier run)"
   else
     echo "FAIL: $1: $3 was neither created nor adopted" >&2
@@ -163,7 +163,7 @@ log_size() {
 apply_mapping() {
   local out status=0
   out="$(rosddns --loop false "${@:3}" -m "$2" 2>&1)" || status=$?
-  if [ "$status" -ne 0 ] || grep -q "Failed change:" <<< "$out"; then
+  if [ "$status" -ne 0 ] || grep -q "write=failed" <<< "$out"; then
     echo "$out" >&2
     echo "FAIL: $1: the run with \`$2\` failed" >&2
     exit 1
@@ -171,12 +171,12 @@ apply_mapping() {
   echo "PASS: $1"
 }
 
-# observed MAPPING: the `Observed:` line that a `preview` with MAPPING prints,
-# that is, the record as Cloudflare stores it now.
+# observed MAPPING: the record line that a `preview` with MAPPING prints when a
+# provider record exists, showing id, address, ttl and settings.
 observed() {
   local out
   out="$(rosddns -m "$1" preview 2>&1)"
-  grep -m1 '^  Observed: id=' <<< "$out" || {
+  grep -m1 'observed="id=' <<< "$out" || {
     echo "$out" >&2
     echo "FAIL: no record observed for \`$1\`" >&2
     exit 1
@@ -217,8 +217,8 @@ wait_for_match() {
 # after OFFSET, or nothing when no address was available.
 desired_address() {
   tail -c "+$(($2 + 1))" "$1" \
-    | grep -A10 -F "$3 IPv4: " \
-    | sed -n 's/^  Desired[^:]*: interface="[^"]*", address=Some("\([^"]*\)").*/\1/p' \
+    | grep -F "$3 IPv4: " \
+    | sed -n 's/.* address=\([^ ]*\).*/\1/p' \
     | tail -n 1
 }
 

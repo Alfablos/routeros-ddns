@@ -351,7 +351,7 @@ e2e-c1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   out="$(rosddns --loop false 2>&1)"
   echo "$out"
   expect_record_written "the record is written" "$out" "$name"
-  expect_contains "it uses the test interface" "$out" "interface=\"{{ env('E2E_INTERFACE') }}\""
+  expect_contains "it uses the test interface" "$out" "interface={{ env('E2E_INTERFACE') }}"
 
 # C2: two @ddns(...) tags in one comment create both records. Writes to Cloudflare.
 [group('e2e')]
@@ -453,7 +453,7 @@ e2e-d1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   own_declarations no-annotations
   record="{{ env('E2E_INTERFACE') }}:d1.{{ env('E2E_DOMAIN') }}"
   apply_mapping "the record gets a comment" "$record<comment=e2e seed>"
-  expect_contains "Cloudflare stores the comment" "$(observed "$record")" 'comment="e2e seed"'
+  expect_contains "Cloudflare stores the comment" "$(observed "$record")" 'comment=\"e2e seed\"'
   apply_mapping "comment= removes it" "$record<comment=>"
   expect_absent "Cloudflare stores no comment" "$(observed "$record")" "comment="
 
@@ -466,7 +466,7 @@ e2e-d2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   own_declarations no-annotations
   record="{{ env('E2E_INTERFACE') }}:d2.{{ env('E2E_DOMAIN') }}"
   apply_mapping "the record gets a comment" "$record<comment=e2e seed>"
-  expect_contains "Cloudflare stores the comment" "$(observed "$record")" 'comment="e2e seed"'
+  expect_contains "Cloudflare stores the comment" "$(observed "$record")" 'comment=\"e2e seed\"'
   apply_mapping "a bare comment removes it" "$record<comment>"
   expect_absent "Cloudflare stores no comment" "$(observed "$record")" "comment="
 
@@ -480,7 +480,7 @@ e2e-d3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   record="{{ env('E2E_INTERFACE') }}:d3.{{ env('E2E_DOMAIN') }}"
   apply_mapping "the record gets a comment" "$record<comment=e2e seed>"
   apply_mapping "a run without comment" "$record"
-  expect_contains "Cloudflare still stores the comment" "$(observed "$record")" 'comment="e2e seed"'
+  expect_contains "Cloudflare still stores the comment" "$(observed "$record")" 'comment=\"e2e seed\"'
 
 # D4: bare `proxied` is true, omission keeps the value, `proxied=false` is false. Writes to Cloudflare.
 [group('e2e')]
@@ -506,9 +506,9 @@ e2e-d5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   own_declarations no-annotations
   record="{{ env('E2E_INTERFACE') }}:d5.{{ env('E2E_DOMAIN') }}"
   apply_mapping "the record gets TTL 300" "$record<ttl=300>"
-  expect_contains "Cloudflare stores TTL 300" "$(observed "$record")" "ttl=Some(300)"
+  expect_contains "Cloudflare stores TTL 300" "$(observed "$record")" "ttl=300"
   apply_mapping "a run without ttl" "$record"
-  expect_contains "Cloudflare still stores TTL 300" "$(observed "$record")" "ttl=Some(300)"
+  expect_contains "Cloudflare still stores TTL 300" "$(observed "$record")" "ttl=300"
 
 # E1: the same record in two sources is rejected by default.
 [group('e2e')]
@@ -533,9 +533,9 @@ e2e-e2:
   export ROSDDNS_INTERFACE_MAPPING="wan:e2.example.com<ttl=300;proxied=true>"
   out="$(rosddns --strict false -m 'wan:e2.example.com<ttl=600>' preview 2>&1)"
   expect_contains "a warning says the declarations are merged" "$out" "merging explicitly supplied fields by Annotation > CLI > Env"
-  expect_contains "ttl comes from the CLI" "$out" "Source: ttl <- CLI declaration for e2.example.com"
-  expect_contains "proxied comes from the environment" "$out" "Source: proxied <- Env declaration for e2.example.com"
-  expect_contains "the desired record combines both" "$out" "ttl=Some(600), NoDelete=true, proxied=true"
+  expect_contains "ttl comes from the CLI" "$out" "ttl<-CLI"
+  expect_contains "proxied comes from the environment" "$out" "proxied<-Env"
+  expect_contains "the desired record combines both" "$out" "ttl=600 no_delete=true settings=proxied=true"
 
 # E3: --strict=false --priority-fallback=false rejects the overlap as in E1.
 [group('e2e')]
@@ -548,7 +548,7 @@ e2e-e3:
   out="$(rosddns --strict false --priority-fallback false -m 'wan:e3.example.com<ttl=600>' preview 2>&1)"
   expect_contains "the overlap is rejected with the E1 message" "$out" "Overlapping declarations for e3.example.com IPv4: CLI on wan, Env on wan; the overlap policy rejects cross-source overlaps"
   expect_contains "the record is blocked" "$out" "e3.example.com IPv4: blocked"
-  expect_contains "its merged values are marked as not applied" "$out" "Desired (not applied while blocked):"
+  expect_contains "the blocked action is recorded" "$out" "action=blocked"
 
 # E4: the same record on two interfaces is rejected, even with --strict=false.
 [group('e2e')]
@@ -576,20 +576,20 @@ e2e-e5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
 
   step "On the router: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($name<proxied=false;comment=>)\""
   out="$(preview)"
-  echo "$out" | grep -E "Desired:|Source:"
+  echo "$out" | grep -F "$name IPv4:"
   expect_contains "all three sources: TTL from the CLI, proxied false and cleared comment from the annotation, NoDelete from the environment" \
-    "$out" "ttl=Some(600), NoDelete=false, comment=\"\", proxied=false"
-  expect_contains "the annotation selects the interface" "$out" "Source: interface <- Annotation declaration for $name"
+    "$out" 'ttl=600 no_delete=false settings="comment=\"\", proxied=false"'
+  expect_contains "the annotation selects the interface" "$out" "interface<-Annotation"
 
   step "On the router, remove proxied from the annotation: /interface set [find name=$iface] comment=\"rosddns e2e @ddns($name<comment=>)\""
   out="$(preview)"
-  expect_contains "proxied falls back to the environment's true" "$out" "comment=\"\", proxied=true"
-  expect_contains "and its source is the environment" "$out" "Source: proxied <- Env declaration for $name"
+  expect_contains "proxied falls back to the environment's true" "$out" 'settings="comment=\"\", proxied=true"'
+  expect_contains "and its source is the environment" "$out" "proxied<-Env"
 
   step "On the router, remove the annotation: /interface set [find name=$iface] comment=\"rosddns e2e\""
   out="$(preview)"
-  expect_contains "the comment falls back to the CLI" "$out" "comment=\"CLI\", proxied=true"
-  expect_contains "the CLI selects the interface" "$out" "Source: interface <- CLI declaration for $name"
+  expect_contains "the comment falls back to the CLI" "$out" 'settings="comment=\"CLI\", proxied=true"'
+  expect_contains "the CLI selects the interface" "$out" "interface<-CLI"
 
 # F1: a disabled interface blocks its record, polling goes on, and enabling it writes the record. Writes to Cloudflare.
 [group('e2e')]
@@ -610,7 +610,7 @@ e2e-f1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   offset="$(log_size "$log")"
   step "On the router, enable it again: /interface enable [find name=$iface] (wait until the PPPoE client is connected)"
   wait_for_match "the record is written once the address is back" "$log" "$offset" \
-    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)" 90
+    "$name IPv4: (created|unchanged)|$name IPv4: .*adopted=" 90
 
 # F2: the same in one-shot mode: the run ends successfully with the record blocked. Preview.
 [group('e2e')]
@@ -645,10 +645,10 @@ e2e-f3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   start_loop "$log" --log-level debug -m "$iface:$name"
   echo "rosddns is running; its output goes to $log"
   wait_for_match "the first cycle handles the record" "$log" 0 \
-    "$name IPv4: (created|unchanged|blocked)|for $name \(created outside this application\)"
+    "$name IPv4: (created|unchanged|blocked)|$name IPv4: .*adopted="
   # The case starts from a connected interface, whatever an earlier case left.
   if grep -qF "$name IPv4: blocked" "$log"; then
-    grep -m1 "^  Reason:" "$log" >&2 || true
+    grep -m1 "$name IPv4: blocked" "$log" >&2 || true
     echo "FAIL: $iface has no usable address; enable it, wait until it is connected, and run again" >&2
     exit 1
   fi
@@ -681,8 +681,8 @@ e2e-f3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
     exit 1
   fi
   echo "PASS: the router reports a new address: $new"
-  # The change prints addresses quoted: address "192.0.2.1" -> "192.0.2.9".
-  wait_for "the record is updated to it" "$log" "$offset" "address \"$old\" -> \"$new\"" 30
+  # The change prints addresses quoted inside change="...": address \"192.0.2.1\" -> \"192.0.2.9\".
+  wait_for "the record is updated to it" "$log" "$offset" "address \\\"$old\\\" -> \\\"$new\\\"" 30
 
 # F4: an interface the router does not have blocks its record but does not stop the run. Preview.
 [group('e2e')]
@@ -728,9 +728,9 @@ e2e-g2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   records create "$name" 192.0.2.1
   out="$(rosddns --loop false -m "{{ env('E2E_INTERFACE') }}:$name" 2>&1)"
   echo "$out"
-  expect_contains "the record is adopted" "$out" "for $name (created outside this application)"
-  expect_contains "and updated in the same cycle" "$out" "address \"192.0.2.1\" -> "
-  expect_contains "the update is applied" "$out" "Applied change: update"
+  expect_contains "the record is adopted" "$out" "adopted="
+  expect_contains "and updated in the same cycle" "$out" 'address \"192.0.2.1\" -> '
+  expect_contains "the update is applied" "$out" "write=applied"
 
 # G3: two A records for one name are ambiguous: the record is blocked and nothing is written. Writes nothing.
 [group('e2e')]
@@ -747,7 +747,7 @@ e2e-g3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   echo "$out"
   expect_contains "the record is blocked" "$out" "$name IPv4: blocked"
   expect_contains "because the two records are ambiguous" "$out" "2 matching provider records are ambiguous"
-  expect_absent "nothing is written" "$out" "Applied change:"
+  expect_absent "nothing is written" "$out" "write=applied"
   records delete "$name"
 
 # G4: a record changed outside rosddns during a run is reported and set back. Writes to Cloudflare.
@@ -762,14 +762,14 @@ e2e-g4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   start_loop "$log" --log-level debug -m "{{ env('E2E_INTERFACE') }}:$name"
   echo "rosddns is running; its output goes to $log"
   wait_for_match "the first cycle writes the record" "$log" 0 \
-    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)"
+    "$name IPv4: (created|unchanged)|$name IPv4: .*adopted="
   offset="$(log_size "$log")"
   echo "Changing the address at Cloudflare, outside rosddns:"
   records set-address "$name" 192.0.2.99
   # The change is seen at the next periodic read (20 seconds for Cloudflare).
-  wait_for "the change is reported on stderr" "$log" "$offset" \
-    "WARNING: $name was changed outside this application" 60
-  wait_for "and the address is set back" "$log" "$offset" "address \"192.0.2.99\" -> " 60
+  wait_for "the change is reported as a warning" "$log" "$offset" \
+    "$name was changed outside this application" 60
+  wait_for "and the address is set back" "$log" "$offset" 'address \"192.0.2.99\" -> ' 60
 
 # G5: a managed record deleted outside rosddns during a run is created again. Writes to Cloudflare.
 [group('e2e')]
@@ -783,7 +783,7 @@ e2e-g5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   start_loop "$log" --log-level debug -m "{{ env('E2E_INTERFACE') }}:$name"
   echo "rosddns is running; its output goes to $log"
   wait_for_match "the first cycle writes the record" "$log" 0 \
-    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)"
+    "$name IPv4: (created|unchanged)|$name IPv4: .*adopted="
   offset="$(log_size "$log")"
   echo "Deleting the record at Cloudflare, outside rosddns:"
   records delete "$name"
@@ -802,12 +802,12 @@ e2e-h1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   start_loop "$log" --log-level debug
   echo "rosddns is running; its output goes to $log"
   wait_for_match "the record is written" "$log" 0 \
-    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)"
+    "$name IPv4: (created|unchanged)|$name IPv4: .*adopted="
   offset="$(log_size "$log")"
   step "On the router, remove the annotation: /interface set [find name=$iface] comment=\"rosddns e2e\""
   wait_for "the record is deleted" "$log" "$offset" "$name IPv4: deleted"
   out="$(rosddns -m "$iface:$name" preview 2>&1)"
-  expect_contains "Cloudflare has no record any more" "$out" "Observed: no matching provider records."
+  expect_contains "Cloudflare has no record any more" "$out" "observed=none"
 
 # H2: with the default NoDelete, removing the annotation only ends management; the record stays. Writes to Cloudflare.
 [group('e2e')]
@@ -822,12 +822,12 @@ e2e-h2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   start_loop "$log" --log-level debug
   echo "rosddns is running; its output goes to $log"
   wait_for_match "the record is written" "$log" 0 \
-    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)"
+    "$name IPv4: (created|unchanged)|$name IPv4: .*adopted="
   offset="$(log_size "$log")"
   step "On the router, remove the annotation: /interface set [find name=$iface] comment=\"rosddns e2e\""
   wait_for "the record is left unmanaged" "$log" "$offset" "$name IPv4: left unmanaged"
   expect_absent "it is not deleted" "$(tail -c "+$((offset + 1))" "$log")" "$name IPv4: deleted"
-  expect_contains "Cloudflare still has it" "$(observed "$iface:$name")" "Observed: id="
+  expect_contains "Cloudflare still has it" "$(observed "$iface:$name")" 'observed="id='
 
 # H3: NoDelete=false, the annotation removed while the router cannot be read: nothing is deleted. Writes to Cloudflare.
 [group('e2e')]
@@ -849,7 +849,7 @@ e2e-h3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_ROU
   start_loop "$log" --log-level debug
   echo "rosddns is running; its output goes to $log"
   wait_for_match "the record is written" "$log" 0 \
-    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)"
+    "$name IPv4: (created|unchanged)|$name IPv4: .*adopted="
   offset="$(log_size "$log")"
   step "On the router, disable the rosddns user for a moment: /user disable [find name=$user]"
   wait_for "the router read fails" "$log" "$offset" "Annotation read failed"
@@ -858,7 +858,7 @@ e2e-h3: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_ROU
   wait_for "the disappearance is not trusted" "$log" "$offset" \
     "The annotation for $name disappeared while RouterOS could not be observed. Its DNS record will not be deleted"
   expect_absent "the record is not deleted" "$(tail -c "+$((offset + 1))" "$log")" "$name IPv4: deleted"
-  expect_contains "Cloudflare still has it" "$(observed "$iface:$name")" "Observed: id="
+  expect_contains "Cloudflare still has it" "$(observed "$iface:$name")" 'observed="id='
 
 # H4: NoDelete=false, the annotation removed while rosddns was stopped: the next start deletes nothing. Writes to Cloudflare.
 [group('e2e')]
@@ -875,7 +875,7 @@ e2e-h4: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   out="$(rosddns --loop false 2>&1)"
   echo "$out"
   expect_absent "the next start deletes nothing" "$out" "IPv4: deleted"
-  expect_contains "Cloudflare still has the record" "$(observed "$iface:$name")" "Observed: id="
+  expect_contains "Cloudflare still has the record" "$(observed "$iface:$name")" 'observed="id='
 
 # H5: NoDelete=false, but the command line still declares the name: removing the annotation deletes nothing. Writes to Cloudflare.
 [group('e2e')]
@@ -891,12 +891,12 @@ e2e-h5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   start_loop "$log" --log-level debug --strict false -m "$iface:$name"
   echo "rosddns is running; its output goes to $log"
   wait_for_match "the record is written" "$log" 0 \
-    "$name IPv4: (created|unchanged)|for $name \(created outside this application\)"
+    "$name IPv4: (created|unchanged)|$name IPv4: .*adopted="
   offset="$(log_size "$log")"
   step "On the router, remove the annotation: /interface set [find name=$iface] comment=\"rosddns e2e\""
-  wait_for "the command line now selects the interface" "$log" "$offset" "Source: interface <- CLI declaration for $name"
+  wait_for "the command line now selects the interface" "$log" "$offset" "interface<-CLI"
   expect_absent "the record is not deleted" "$(tail -c "+$((offset + 1))" "$log")" "$name IPv4: deleted"
-  expect_contains "Cloudflare still has it" "$(observed "$iface:$name")" "Observed: id="
+  expect_contains "Cloudflare still has it" "$(observed "$iface:$name")" 'observed="id='
 
 # I1: preview proposes a create and an adoption and writes nothing. Changes only the records it prepares.
 [group('e2e')]
@@ -911,12 +911,12 @@ e2e-i1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   out="$(rosddns -m "$iface:$new" -m "$iface:$existing" preview 2>&1)"
   echo "$out"
   expect_contains "the missing record is a proposed create" "$out" "$new IPv4: create (proposed, unapplied)"
-  expect_contains "the existing record would be adopted" "$out" "Would adopt existing record"
+  expect_contains "the existing record would be adopted" "$out" "adopted="
   expect_contains "its update is only proposed" "$out" "$existing IPv4: update (proposed, unapplied)"
-  expect_absent "nothing is applied" "$out" "Applied change:"
+  expect_absent "nothing is applied" "$out" "write=applied"
   out="$(rosddns -m "$iface:$new" preview 2>&1)"
-  expect_contains "Cloudflare still has no record for the create" "$out" "Observed: no matching provider records."
-  expect_contains "the existing record keeps its address" "$(observed "$iface:$existing")" 'address="192.0.2.1"'
+  expect_contains "Cloudflare still has no record for the create" "$out" "observed=none"
+  expect_contains "the existing record keeps its address" "$(observed "$iface:$existing")" "address=192.0.2.1"
   records delete "$existing"
 
 # I2: `preview --loop true` keeps polling, and still writes nothing. Preview.
@@ -934,7 +934,7 @@ e2e-i2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   wait_for "the first cycle proposes the create" "$log" 0 "$name IPv4: create (proposed, unapplied)"
   offset="$(log_size "$log")"
   wait_for "a later cycle proposes it again: preview keeps polling" "$log" "$offset" "$name IPv4: create (proposed, unapplied)"
-  expect_absent "nothing is applied" "$(cat "$log")" "Applied change:"
+  expect_absent "nothing is applied" "$(cat "$log")" "write=applied"
 
 # J1: the normal start runs the write check: it creates and deletes a TXT probe in the zone. Writes to Cloudflare.
 [group('e2e')]
@@ -964,7 +964,7 @@ e2e-j2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   expect_contains "because the zone cannot be written" "$out" "Cannot write $name at provider cloudflare"
   expect_absent "nothing is written" "$out" "IPv4: created"
   expect_contains "Cloudflare still has no record" "$(rosddns -m "{{ env('E2E_INTERFACE') }}:$name" preview 2>&1)" \
-    "Observed: no matching provider records."
+    "observed=none"
 
 # J3: --skip-write-check skips the probe. Writes to Cloudflare.
 [group('e2e')]
@@ -1069,7 +1069,7 @@ e2e-l1: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   apply_mapping "the first run writes the record" "$record"
   out="$(rosddns --loop false -m "$record" 2>&1)"
   echo "$out"
-  expect_contains "the second run adopts it again: it remembers nothing" "$out" "for $name (created outside this application)"
+  expect_contains "the second run adopts it again: it remembers nothing" "$out" "adopted="
 
 # L2: with the external database a restart keeps the state and the history. Writes to Cloudflare. Needs the fixture.
 [group('e2e')]
@@ -1084,7 +1084,7 @@ e2e-l2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   apply_mapping "the first run writes the record" "$record"
   out="$(rosddns --loop false -m "$record" 2>&1)"
   echo "$out"
-  expect_absent "the second run does not adopt it again" "$out" "for $name (created outside this application)"
+  expect_absent "the second run does not adopt it again" "$out" "adopted="
   expect_contains "it already manages the record" "$out" "$name IPv4: unchanged"
   expect_contains "the database keeps the record as managed" "$(db_sql l2 'SELECT VALUE key.name FROM managed;')" "$name"
   expect_contains "and the history of the first run" "$(db_sql l2 'SELECT VALUE key.name FROM history;')" "$name"
@@ -1126,7 +1126,7 @@ e2e-l5: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   echo "$out"
   expect_contains "the restart cancels it" "$out" "Previous deletion of $name did not complete before shutdown. The record still exists."
   expect_absent "nothing is deleted" "$out" "IPv4: deleted"
-  expect_contains "Cloudflare still has the record" "$(observed "$iface:$name")" "Observed: id="
+  expect_contains "Cloudflare still has the record" "$(observed "$iface:$name")" 'observed="id='
   expect_contains "no pending deletion is left" "$(db_sql l5 'SELECT VALUE key.name FROM pending_deletion;')" "[]"
 
 # L6: preview with a managed record whose annotation is removed proposes the deletion and stores nothing. Needs the fixture.
@@ -1151,7 +1151,7 @@ e2e-l6: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   wait_for "the deletion is only proposed" "$log" "$offset" "$name IPv4: delete (proposed, unapplied)"
   kill "$LOOP_PID"
   expect_contains "the database stores no pending deletion" "$(db_sql l6 'SELECT VALUE key.name FROM pending_deletion;')" "[]"
-  expect_contains "Cloudflare still has the record" "$(ROSDDNS_IGNORE_ANNOTATIONS=true observed "$iface:$name")" "Observed: id="
+  expect_contains "Cloudflare still has the record" "$(ROSDDNS_IGNORE_ANNOTATIONS=true observed "$iface:$name")" 'observed="id='
 
 # M1: HTTPS to your router verified with its private CA (--ros-ca-cert). Preview.
 [group('e2e')]
@@ -1182,7 +1182,7 @@ e2e-m2: (require "ROSDDNS_DNS_PROVIDER" "ROSDDNS_ROUTEROS_ENDPOINT" "ROSDDNS_DNS
   expect_contains "because of the certificate" "$out" "certificate"
   out="$(rosddns --skip-ros-tls-verify -m "$record" preview 2>&1)"
   echo "$out"
-  expect_contains "skipping verification is warned about" "$out" "WARNING: RouterOS TLS certificate verification is disabled"
+  expect_contains "skipping verification is warned about" "$out" "RouterOS TLS certificate verification is disabled"
   expect_absent "and the router is read" "$out" "Router address read failed"
 
 # M4: SSL_CERT_FILE replaces the built-in roots: with only the router's CA in it, the router is read and Cloudflare is refused. Preview.

@@ -6,9 +6,7 @@
 [#status]
 == Status on this branch
 
-Implemented: stdout logging through the `tracing` crates, the spans (<<spans>>), the metrics (<<metrics>>), the export of traces, metrics and logs with the `OTEL_*` variables (<<protocols>>), and the handling of `SIGTERM`.
-
-Not implemented yet: the process metrics, and the cycle report and the startup warnings as `tracing` events. Both are still plain text on stdout and stderr, so they do not reach the OTLP logs.
+Implemented: stdout logging through the `tracing` crates (including structured cycle report events and startup warnings), the spans (<<spans>>), the application and process metrics (<<metrics>>), the export of traces, metrics and logs with the `OTEL_*` variables (<<protocols>>), and the handling of `SIGTERM`.
 
 [#stdout]
 == Log lines on stdout

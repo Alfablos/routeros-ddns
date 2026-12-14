@@ -16,6 +16,7 @@ otlp = [
   "dep:opentelemetry_sdk",
   "dep:opentelemetry-otlp",
   "dep:opentelemetry-appender-tracing",
+  "dep:opentelemetry-instrumentation-process",
   "dep:tracing-opentelemetry",
   "dep:reqwest",
 ]
@@ -70,6 +71,7 @@ opentelemetry = { version = "0.33.1", default-features = false, features = ["tra
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "internal-logs"], optional = true }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "grpc-tonic", "http-proto", "http-json", "reqwest-blocking-client", "tls-aws-lc", "internal-logs"], optional = true }
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false, optional = true }
+opentelemetry-instrumentation-process = { version = "0.3.0", optional = true }
 tracing-opentelemetry = { version = "0.34.0", default-features = false, optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"], optional = true }
 

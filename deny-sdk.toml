@@ -19,5 +19,6 @@ deny = [
   { crate = "opentelemetry_sdk", wrappers = ["rosddns", "opentelemetry-otlp", "opentelemetry-proto"], reason = "libraries use the opentelemetry API only" },
   { crate = "opentelemetry-otlp", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
   { crate = "opentelemetry-appender-tracing", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
+  { crate = "opentelemetry-instrumentation-process", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
   { crate = "tracing-opentelemetry", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
 ]

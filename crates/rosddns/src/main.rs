@@ -14,7 +14,7 @@
 //! RouterOS transport conflicts and a provider `http://` endpoint without
 //! `--allow-provider-http` fail during configuration parsing in either strict
 //! mode. Client construction loads additional CA roots before opening storage;
-//! HTTP/unverified-TLS warnings go to stderr once, regardless of the log filter.
+//! HTTP/unverified-TLS warnings are logged once through `tracing`.
 //!
 //! See [startup](../../architecture.html#startup),
 //! [dump-config limitations](../../operator-guide.html#dump-config) and
@@ -35,7 +35,6 @@ use routeros_ddns::routeros::ROSClient;
 use routeros_ddns::telemetry::metrics::{StoreOperation, record_store_operation};
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use std::collections::HashMap;
-use std::io::Write;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -44,6 +43,7 @@ use tracing::Instrument;
 use tracing::field::Empty;
 
 mod logging;
+mod report;
 mod stop;
 mod telemetry;
 
@@ -137,7 +137,7 @@ async fn run(
   )?);
   logging::init(logging::level(log_level), telemetry)?;
   for warning in &telemetry.warnings {
-    eprintln!("WARNING: {warning}");
+    tracing::warn!("{warning}");
   }
   tracing::info!("rosddns {}", *configuration::cli::VERSION);
   let preview = matches!(cli.command, Some(configuration::cli::Cmd::Preview));
@@ -186,19 +186,22 @@ async fn cycles(
     if !preview && pruning.due(now) {
       prune_history(history.as_ref(), retention).await;
     }
-    match controller.poll(refresh_provider).await {
+    let outcome = controller
+      .poll_with(refresh_provider, |result| match result {
+        Ok(report) => report::emit(report, previous.as_ref(), debug),
+        Err(error @ DDNSControllerError::Validation(_)) if with_loop => {
+          let message = error.to_string();
+          if debug || previous_error.as_ref() != Some(&message) {
+            tracing::error!(
+              "Reconciliation blocked by invalid configuration: {message}. No partial desired state was accepted; polling continues."
+            );
+          }
+        }
+        Err(_) => {}
+      })
+      .await;
+    match outcome {
       Ok(report) => {
-        // Printed in every cycle that finds one, whatever the log level: two
-        // writers on one record must not go unnoticed.
-        for change in report.external_changes() {
-          eprintln!("{change}");
-        }
-        let output = report.render(previous.as_ref(), debug);
-        if !output.is_empty() {
-          let mut stdout = std::io::stdout().lock();
-          stdout.write_all(output.as_bytes())?;
-          stdout.flush()?;
-        }
         // Strict mode is a startup check: the first complete cycle must have no
         // problem the user can fix. Later problems only block their records.
         if !started && strict && !report.errors().is_empty() {
@@ -209,13 +212,7 @@ async fn cycles(
         previous_error = None;
       }
       Err(error @ DDNSControllerError::Validation(_)) if with_loop => {
-        let message = error.to_string();
-        if debug || previous_error.as_ref() != Some(&message) {
-          eprintln!(
-            "Reconciliation blocked by invalid configuration: {message}. No partial desired state was accepted; polling continues."
-          );
-        }
-        previous_error = Some(message);
+        previous_error = Some(error.to_string());
         // A recovery must be visible, even when the last valid report is identical.
         previous = None;
       }
@@ -273,11 +270,11 @@ async fn start_steps(
   let warning = transport.warning("RouterOS");
   let router = Arc::new(ROSClient::new(configuration::ros_auth(config)?, transport)?);
   if let Some(warning) = warning {
-    eprintln!("WARNING: {warning}");
+    tracing::warn!("{warning}");
   }
   if let Some(warning) = configuration::provider_transport(config)?.warning("The DNS provider API")
   {
-    eprintln!("WARNING: {warning}");
+    tracing::warn!("{warning}");
   }
   let db_config: HashMap<String, String> = config
     .get_table("database")?
@@ -294,7 +291,7 @@ async fn start_steps(
   }
   tracing::info!("{}", database_text(&db_options));
   if let Some(warning) = configuration::database_warning(&db_options) {
-    eprintln!("WARNING: {warning}");
+    tracing::warn!("{warning}");
   }
   let policy = configuration::migration_policy(config)?;
   let store = Arc::new(if preview {
@@ -306,9 +303,10 @@ async fn start_steps(
   });
   if let Some(migration) = store.migration() {
     if preview {
-      println!(
+      tracing::info!(
         "Preview: the copy of the database was migrated from schema version {} to {}; the persistent database is unchanged.",
-        migration.from, migration.to
+        migration.from,
+        migration.to
       );
     } else {
       tracing::info!(
@@ -335,7 +333,7 @@ async fn start_steps(
   let retention = configuration::history_retention(config)?;
   let controller = prepare_controller(config, store, router, subdomains, !preview).await?;
   if preview {
-    println!(
+    tracing::info!(
       "Preview: no DNS changes are applied; the persistent database is unchanged. Results describe current observations, not a saved execution plan."
     );
   }

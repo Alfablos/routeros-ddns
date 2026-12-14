@@ -11,7 +11,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use support::{Certificate, Request, TestServer};
 
-const PROVIDER_WARNING: &str = "WARNING: The DNS provider API uses plain HTTP";
+const PROVIDER_WARNING: &str = "The DNS provider API uses plain HTTP";
 const PROVIDER_SECRET: &str = "provider-secret-key";
 const ROUTER_SECRET: &str = "router-secret";
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -181,7 +181,7 @@ fn assert_permitted_http_warns_once(args: &[&str], env: &[(&str, &str)]) {
     .collect();
   let child = rosddns(&server, &server.base(), args, &env);
   let output = run_cycles(&server, child, 2);
-  let stderr = String::from_utf8_lossy(&output.stderr);
+  let stdout = String::from_utf8_lossy(&output.stdout);
   let provider_reads = server
     .requests()
     .iter()
@@ -189,9 +189,9 @@ fn assert_permitted_http_warns_once(args: &[&str], env: &[(&str, &str)]) {
     .count();
   assert!(provider_reads >= 2, "only {provider_reads} provider reads");
   assert_eq!(
-    stderr.matches(PROVIDER_WARNING).count(),
+    stdout.matches(PROVIDER_WARNING).count(),
     1,
-    "stderr: {stderr}"
+    "stdout: {stdout}"
   );
   assert!(
     server
@@ -286,7 +286,9 @@ fn https_provider_endpoint_needs_no_permission_and_prints_no_warning() {
   let provider = TestServer::https(Certificate::Valid, fixture);
   let child = rosddns(&router, &provider.base(), &[], &[]);
   let output = run_cycles(&router, child, 1);
+  let stdout = String::from_utf8_lossy(&output.stdout);
   let stderr = String::from_utf8_lossy(&output.stderr);
+  assert!(!stdout.contains(PROVIDER_WARNING), "stdout: {stdout}");
   assert!(!stderr.contains(PROVIDER_WARNING), "stderr: {stderr}");
   assert!(
     !stderr.contains("--allow-provider-http"),
@@ -295,8 +297,7 @@ fn https_provider_endpoint_needs_no_permission_and_prints_no_warning() {
   assert_no_secrets(&output);
 }
 
-const UNVERIFIED_WARNING: &str =
-  "WARNING: The DNS provider API TLS certificate verification is disabled";
+const UNVERIFIED_WARNING: &str = "The DNS provider API TLS certificate verification is disabled";
 
 /// Skipped provider verification works over HTTPS and warns once, not every cycle.
 #[test]
@@ -310,13 +311,13 @@ fn skipped_provider_tls_verification_warns_once_while_polling_continues() {
     &[("ROSDDNS_PROVIDER_SKIP_TLS_VERIFY", "true")],
   );
   let output = run_cycles(&router, child, 2);
-  let stderr = String::from_utf8_lossy(&output.stderr);
+  let stdout = String::from_utf8_lossy(&output.stdout);
   assert_eq!(
-    stderr.matches(UNVERIFIED_WARNING).count(),
+    stdout.matches(UNVERIFIED_WARNING).count(),
     1,
-    "stderr: {stderr}"
+    "stdout: {stdout}"
   );
-  assert!(!stderr.contains(PROVIDER_WARNING));
+  assert!(!stdout.contains(PROVIDER_WARNING));
   assert!(
     provider
       .requests()

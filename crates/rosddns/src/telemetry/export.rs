@@ -60,7 +60,7 @@ pub fn start(
   let settings = Settings::new(environment)?;
   let runtime = tokio::runtime::Handle::current();
   // The blocking HTTP client must be neither built nor dropped on a runtime thread.
-  let telemetry = std::thread::spawn(move || {
+  let mut telemetry = std::thread::spawn(move || {
     let _context = runtime.enter();
     build(settings, root_bundle)
   })
@@ -69,6 +69,12 @@ pub fn start(
   if let Some(provider) = &telemetry.metrics {
     #[allow(clippy::disallowed_methods)] // This is the executable, which installs it.
     opentelemetry::global::set_meter_provider(provider.clone());
+    // Must run after set_meter_provider: the crate binds its meter on first use.
+    if let Err(error) = opentelemetry_instrumentation_process::init() {
+      telemetry.warnings.push(format!(
+        "Process metrics could not be initialised: {error}. Application metrics are still exported."
+      ));
+    }
   }
   Ok(telemetry)
 }

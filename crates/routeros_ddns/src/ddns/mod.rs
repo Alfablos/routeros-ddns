@@ -380,6 +380,17 @@ impl RecordReport {
   pub fn declarations(&self) -> &[Declaration] {
     &self.declarations
   }
+
+  /// Short outcome text for this record, combining its classification and write
+  /// status (for example `created`, `update failed`, or `create (proposed, unapplied)`).
+  pub fn action_summary(&self) -> String {
+    action_text(self)
+  }
+
+  /// One-line description of [`Self::change`], when the record has a change.
+  pub fn change_summary(&self) -> Option<String> {
+    self.change.as_ref().map(|change| change_text(self, change))
+  }
 }
 
 /// Deterministically ordered record classifications and deduplicated cycle warnings.
@@ -451,6 +462,16 @@ impl CycleReport {
   /// that finds them, because the change repeats while two writers disagree.
   pub fn external_changes(&self) -> &[String] {
     &self.external_changes
+  }
+
+  /// Whether strict mode was active for this cycle.
+  pub fn is_strict(&self) -> bool {
+    self.strict
+  }
+
+  /// Whether this cycle applied changes at the provider (`false` in `preview`).
+  pub fn is_applying(&self) -> bool {
+    self.applying
   }
 
   /// Select output by semantic state, without changing reconciliation classifications.
@@ -1021,6 +1042,22 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   /// see [`crate::telemetry`], the [span tree](../../../observability.html#spans)
   /// and the [metrics](../../../observability.html#metrics).
   pub async fn poll(&mut self, refresh_provider: bool) -> Result<CycleReport, DDNSControllerError> {
+    self.poll_with(refresh_provider, |_| {}).await
+  }
+
+  /// Runs one cycle like [`Self::poll`], then invokes `observe` inside the
+  /// `rosddns.cycle` span before the span closes.
+  ///
+  /// Callers that emit `tracing` events from the report use this method so that
+  /// those log events carry the cycle's trace and span identifiers.
+  pub async fn poll_with<F>(
+    &mut self,
+    refresh_provider: bool,
+    observe: F,
+  ) -> Result<CycleReport, DDNSControllerError>
+  where
+    F: FnOnce(&Result<CycleReport, DDNSControllerError>),
+  {
     let span = tracing::info_span!(
       "rosddns.cycle",
       rosddns.cycle.provider_refresh = Empty,
@@ -1064,6 +1101,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       }
     };
     metrics::record_cycle(outcome, started.elapsed());
+    span.in_scope(|| observe(&result));
     result
   }
 

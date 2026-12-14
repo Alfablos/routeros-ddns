@@ -167,7 +167,11 @@ impl Visit for Fields {
       "log.target" => self.log_target = Some(value.to_string()),
       name if name.starts_with("log.") => {}
       name => {
-        let _ = write!(self.others, " {name}={value}");
+        if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c == '"') {
+          let _ = write!(self.others, " {name}={value:?}");
+        } else {
+          let _ = write!(self.others, " {name}={value}");
+        }
       }
     }
   }
