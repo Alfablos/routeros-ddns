@@ -345,7 +345,7 @@ mod tests {
         .with_ansi(false)
         .event_format(LineFormat)
         .with_writer(move || writer.clone())
-        .with_filter(filter(LevelFilter::INFO)),
+        .with_filter(filter(LevelFilter::INFO, &[])),
     );
     tracing::subscriber::with_default(subscriber, emit);
     let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();

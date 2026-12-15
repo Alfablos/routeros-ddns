@@ -135,7 +135,11 @@ impl Telemetry {
   ///
   /// Other crates are left out. The HTTP and gRPC stacks log while they send
   /// telemetry, so exporting their events would create new ones without end.
-  pub fn layer<S>(&self, level: LevelFilter) -> impl Layer<S> + use<S>
+  pub fn layer<S>(
+    &self,
+    level: LevelFilter,
+    extra: &[(String, LevelFilter)],
+  ) -> impl Layer<S> + use<S>
   where
     S: Subscriber + for<'a> LookupSpan<'a> + Send + Sync,
   {
@@ -145,7 +149,7 @@ impl Telemetry {
         .with_filter(logging::own_targets(LevelFilter::INFO))
     });
     let logs = self.logs.as_ref().map(|provider| {
-      OpenTelemetryTracingBridge::new(provider).with_filter(logging::own_targets(level))
+      OpenTelemetryTracingBridge::new(provider).with_filter(logging::otlp_log_targets(level, extra))
     });
     Layer::and_then(traces, logs)
   }

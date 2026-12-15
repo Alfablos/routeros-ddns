@@ -65,40 +65,106 @@ pub fn level(level: log::LevelFilter) -> LevelFilter {
   }
 }
 
-/// Install the subscriber: stdout with `level` for this workspace's crates, and the
-/// layers of `telemetry`.
+/// Crates on the OTLP export path. Exporting their events to OTLP logs would
+/// generate new events while sending telemetry, creating a feedback loop.
+const OTLP_LOOP_PREFIXES: [&str; 8] = [
+  "opentelemetry",
+  "tonic",
+  "hyper",
+  "h2",
+  "tower",
+  "reqwest",
+  "rustls",
+  "tokio_rustls",
+];
+
+/// Whether `target` belongs to a crate on the OTLP export path and must stay
+/// out of OTLP log export.
+pub fn is_otlp_loop_target(target: &str) -> bool {
+  OTLP_LOOP_PREFIXES.iter().any(|prefix| {
+    target == *prefix
+      || target.strip_prefix(prefix).is_some_and(|rest| {
+        rest.starts_with("::") || rest.starts_with('_') || rest.starts_with('-')
+      })
+  })
+}
+
+/// Parse `ROSDDNS_EXTRA_LOG_TARGETS`: comma-separated `target` or `target=level`
+/// entries. An entry without `=level` uses `default_level`.
+pub fn parse_extra_targets(
+  raw: &str,
+  default_level: LevelFilter,
+) -> Result<Vec<(String, LevelFilter)>, String> {
+  let mut parsed = Vec::new();
+  for entry in raw.split(',') {
+    let entry = entry.trim();
+    if entry.is_empty() {
+      continue;
+    }
+    let (target, level_filter) = match entry.split_once('=') {
+      Some((target, level_text)) => {
+        let target = target.trim();
+        let level_text = level_text.trim();
+        let parsed_level = <log::LevelFilter as std::str::FromStr>::from_str(level_text)
+          .map_err(|_| {
+            format!(
+              "Invalid ROSDDNS_EXTRA_LOG_TARGETS entry `{entry}`: unknown log level `{level_text}` (expected off, error, warn, info, debug or trace)"
+            )
+          })?;
+        (target, level(parsed_level))
+      }
+      None => (entry, default_level),
+    };
+    if target.is_empty() || target.chars().any(char::is_whitespace) {
+      return Err(format!(
+        "Invalid ROSDDNS_EXTRA_LOG_TARGETS entry `{entry}`: target must be a non-empty crate or module path without spaces"
+      ));
+    }
+    parsed.push((target.to_string(), level_filter));
+  }
+  Ok(parsed)
+}
+
+/// Install the subscriber: stdout with `level` for this workspace's crates
+/// (plus any `extra` targets), and the layers of `telemetry`.
 ///
 /// Also routes `log` records of other crates into `tracing`. Fails when a
 /// subscriber or a `log` logger is already installed.
 pub fn init(
   level: LevelFilter,
+  extra: &[(String, LevelFilter)],
   #[cfg_attr(not(feature = "otlp"), allow(unused_variables))] telemetry: &Telemetry,
 ) -> Result<(), tracing_subscriber::util::TryInitError> {
   let subscriber = tracing_subscriber::registry();
   #[cfg(feature = "otlp")]
-  let subscriber = subscriber.with(telemetry.layer(level));
+  let subscriber = subscriber.with(telemetry.layer(level, extra));
   subscriber
     .with(
       tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .event_format(LineFormat)
         .with_writer(std::io::stdout)
-        .with_filter(filter(level)),
+        .with_filter(filter(level, extra)),
     )
     .try_init()
 }
 
-/// `level` for this workspace's crates; for any other crate the lower of
-/// `level` and `warn`.
-pub fn filter(level: LevelFilter) -> Targets {
+/// `level` for this workspace's crates, explicit levels for `extra` targets,
+/// and for any other crate the lower of `level` and `warn`.
+pub fn filter(level: LevelFilter, extra: &[(String, LevelFilter)]) -> Targets {
   let others = if level > LevelFilter::WARN {
     LevelFilter::WARN
   } else {
     level
   };
-  own_targets(level)
+  let targets = own_targets(level)
     .with_default(others)
-    .with_target(OTLP_EXPORTER, others.min(LevelFilter::ERROR))
+    .with_target(OTLP_EXPORTER, others.min(LevelFilter::ERROR));
+  extra
+    .iter()
+    .fold(targets, |targets, (target, target_level)| {
+      targets.with_target(target.as_str(), *target_level)
+    })
 }
 
 /// `level` for this workspace's crates and nothing from any other crate.
@@ -106,6 +172,18 @@ pub fn own_targets(level: LevelFilter) -> Targets {
   OWN_TARGETS.iter().fold(Targets::new(), |targets, target| {
     targets.with_target(*target, level)
   })
+}
+
+/// Targets exported to OTLP logs: this workspace's crates at `level`, plus any
+/// `extra` target that is not on the OTLP export path.
+#[cfg_attr(not(feature = "otlp"), allow(dead_code))]
+pub fn otlp_log_targets(level: LevelFilter, extra: &[(String, LevelFilter)]) -> Targets {
+  extra
+    .iter()
+    .filter(|(target, _)| !is_otlp_loop_target(target))
+    .fold(own_targets(level), |targets, (target, target_level)| {
+      targets.with_target(target.as_str(), *target_level)
+    })
 }
 
 /// The application's line format (see the module documentation).
@@ -210,6 +288,14 @@ mod tests {
 
   /// Run `emit` under the stdout layer with `level`; return the printed lines.
   fn capture(level: LevelFilter, emit: impl FnOnce()) -> Vec<String> {
+    capture_with_extra(level, &[], emit)
+  }
+
+  fn capture_with_extra(
+    level: LevelFilter,
+    extra: &[(String, LevelFilter)],
+    emit: impl FnOnce(),
+  ) -> Vec<String> {
     colored::control::set_override(false);
     let buffer = Buffer::default();
     let writer = buffer.clone();
@@ -218,7 +304,7 @@ mod tests {
         .with_ansi(false)
         .event_format(LineFormat)
         .with_writer(move || writer.clone())
-        .with_filter(filter(level)),
+        .with_filter(filter(level, extra)),
     );
     tracing::subscriber::with_default(subscriber, emit);
     let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
@@ -305,5 +391,48 @@ mod tests {
     });
     let lines: Vec<&str> = lines.iter().map(|line| without_timestamp(line)).collect();
     assert_eq!(lines, ["INFO  [rosddns] read zone=example.com"]);
+  }
+
+  #[test]
+  fn extra_log_targets_parse_and_filter_stdout_and_otlp_safely() {
+    let extra = parse_extra_targets(
+      "surrealdb=debug, surrealdb_kvs , hyper=trace, opentelemetry_sdk=debug",
+      LevelFilter::INFO,
+    )
+    .unwrap();
+    assert_eq!(
+      extra,
+      vec![
+        ("surrealdb".to_string(), LevelFilter::DEBUG),
+        ("surrealdb_kvs".to_string(), LevelFilter::INFO),
+        ("hyper".to_string(), LevelFilter::TRACE),
+        ("opentelemetry_sdk".to_string(), LevelFilter::DEBUG),
+      ]
+    );
+
+    let lines = capture_with_extra(LevelFilter::INFO, &extra, || {
+      tracing::debug!(target: "surrealdb::core", "db detail");
+      tracing::info!(target: "surrealdb_kvs::mem", "kvs info");
+      tracing::info!(target: "other_crate", "still filtered");
+    });
+    let lines: Vec<&str> = lines.iter().map(|line| without_timestamp(line)).collect();
+    assert_eq!(
+      lines,
+      [
+        "DEBUG [surrealdb::core] db detail",
+        "INFO  [surrealdb_kvs::mem] kvs info",
+      ]
+    );
+
+    // OTLP log export accepts surrealdb targets and blocks export-path crates.
+    let otlp = otlp_log_targets(LevelFilter::INFO, &extra);
+    assert!(otlp.would_enable("surrealdb::core", &Level::DEBUG));
+    assert!(otlp.would_enable("surrealdb_kvs::mem", &Level::INFO));
+    assert!(!otlp.would_enable("hyper::client", &Level::ERROR));
+    assert!(!otlp.would_enable("opentelemetry_sdk", &Level::ERROR));
+
+    assert!(parse_extra_targets("surrealdb=loud", LevelFilter::INFO).is_err());
+    assert!(parse_extra_targets("=debug", LevelFilter::INFO).is_err());
+    assert!(parse_extra_targets("bad target=debug", LevelFilter::INFO).is_err());
   }
 }

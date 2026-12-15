@@ -131,11 +131,16 @@ async fn run(
   }
 
   let log_level = LevelFilter::from_str(&config.get_string("log_level")?)?;
+  let extra_targets = match config.get_string("extra_log_targets") {
+    Ok(raw) => logging::parse_extra_targets(&raw, logging::level(log_level))?,
+    Err(config::ConfigError::NotFound(_)) => Vec::new(),
+    Err(error) => return Err(error.into()),
+  };
   let telemetry = telemetry.insert(telemetry::start(
     &environment,
     configuration::root_bundle(&config)?,
   )?);
-  logging::init(logging::level(log_level), telemetry)?;
+  logging::init(logging::level(log_level), &extra_targets, telemetry)?;
   for warning in &telemetry.warnings {
     tracing::warn!("{warning}");
   }

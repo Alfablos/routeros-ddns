@@ -55,6 +55,7 @@ services:
       ROSDDNS_IGNORE_ANNOTATIONS:
       ROSDDNS_STRICT:
       ROSDDNS_LOG_LEVEL:
+      ROSDDNS_EXTRA_LOG_TARGETS:
       ROSDDNS_PROVIDER_RATE_LIMIT:
       ROSDDNS_PROVIDER_READ_INTERVAL:
       OTEL_SERVICE_NAME: rosddns-memory
@@ -82,7 +83,13 @@ services:
   alloy:
     image: grafana/alloy:v1.22.0
     container_name: rosddns-obs-alloy
-    command: [run, --server.http.listen-addr=0.0.0.0:12345, --storage.path=/var/lib/alloy/data, /etc/alloy/config.alloy]
+    command:
+      [
+        run,
+        --server.http.listen-addr=0.0.0.0:12345,
+        --storage.path=/var/lib/alloy/data,
+        /etc/alloy/config.alloy,
+      ]
     # cAdvisor reads the cgroups of the other containers.
     privileged: true
     environment:
@@ -146,7 +153,7 @@ services:
       GF_AUTH_DISABLE_LOGIN_FORM: "true"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/rosddns.json
     ports:
-      - "127.0.0.1:3000:3000"
+      - "3000:3000"
     volumes:
       - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./observability/grafana/dashboards:/etc/grafana/dashboards:ro

@@ -338,6 +338,18 @@ fn from_env_with(
     )?
     .set_override_option("log_level", env("ROSDDNS_LOG_LEVEL").ok())?
     .set_override_option(
+      "extra_log_targets",
+      match env("ROSDDNS_EXTRA_LOG_TARGETS") {
+        Ok(value) if !value.trim().is_empty() => Some(value),
+        Ok(_) | Err(std::env::VarError::NotPresent) => None,
+        Err(_) => {
+          return Err(ConfigError::Message(
+            "ROSDDNS_EXTRA_LOG_TARGETS is not valid Unicode".into(),
+          ));
+        }
+      },
+    )?
+    .set_override_option(
       "routeros_authentication.routeros_endpoint",
       env("ROSDDNS_ROUTEROS_ENDPOINT").ok(),
     )?
