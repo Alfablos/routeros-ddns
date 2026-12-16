@@ -1475,18 +1475,23 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     errors.extend(self.write_errors.iter().cloned());
     errors.sort_by(|a, b| (&a.key, &a.message).cmp(&(&b.key, &b.message)));
     errors.dedup();
-    let span = tracing::info_span!(
-      "rosddns.store.save",
-      error.type = Empty,
-      otel.status_code = Empty,
-    );
-    let started = std::time::Instant::now();
-    let saved = self.store.save(&state).instrument(span.clone()).await;
-    metrics::record_store_operation(StoreOperation::Save, saved.is_ok(), started.elapsed());
-    if saved.is_err() {
-      telemetry::record_error(&span, "storage");
+    // Skip rewriting the snapshot when nothing changed after the first cycle:
+    // otherwise polling every 5 seconds turns into ~121,000 full delete+insert
+    // transactions per week on SurrealDB.
+    if !self.initialized || state != self.state {
+      let span = tracing::info_span!(
+        "rosddns.store.save",
+        error.type = Empty,
+        otel.status_code = Empty,
+      );
+      let started = std::time::Instant::now();
+      let saved = self.store.save(&state).instrument(span.clone()).await;
+      metrics::record_store_operation(StoreOperation::Save, saved.is_ok(), started.elapsed());
+      if saved.is_err() {
+        telemetry::record_error(&span, "storage");
+      }
+      saved?;
     }
-    saved?;
     // History records what the cycle changed, after the snapshot is saved; it
     // is not part of the snapshot, so a failure here only warns.
     if applying {

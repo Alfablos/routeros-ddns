@@ -11,13 +11,15 @@ Implemented: stdout logging through the `tracing` crates (including structured c
 [#stdout]
 == Log lines on stdout
 
-The format stays as it was: `<UTC timestamp> <LEVEL> [<target>] <message>`, for example `2026-12-11T16:48:19.642Z INFO  [rosddns] rosddns 0.1.0 (database schema 3)`. The level is coloured when stdout is a terminal; `CLICOLOR`, `CLICOLOR_FORCE` and `NO_COLOR` work as usual. Spans are not printed.
+The format stays as it was: `<UTC timestamp> <LEVEL> [<target>] <message>`, for example `2026-12-11T16:48:19.642Z INFO  [rosddns] rosddns 0.1.0 (database schema 1)`. Structured fields follow the message as `key=value` (quoted when a value is empty or contains whitespace or quotes). The level is coloured when stdout is a terminal; `CLICOLOR`, `CLICOLOR_FORCE` and `NO_COLOR` work as usual. Spans are not printed.
 
 * `--log-level` (or `ROSDDNS_LOG_LEVEL`) applies to the crates of this workspace. It accepts `off`, `error`, `warn`, `info` (default), `debug` and `trace`, in any letter case.
+* Cycle reports emit one structured `tracing` event per changed record (or every record on the first cycle and at `debug`/`trace`), with target `rosddns::report`: `ERROR` for failed writes and user errors, `WARN` for blocked records, warnings and external changes, and `INFO` otherwise. Record events carry the structured fields `record`, `action`, `observed`, and when applicable `write`, `interface`, `address`, `ttl`, `no_delete`, `settings`, `sources`, `adopted`, `change`, `reason` and `error`. Events run inside the `rosddns.cycle` span so OTLP logs carry the cycle's trace and span identifiers. Startup warnings and `preview` notices also go through `tracing`.
 * Other crates (the database engine, the HTTP, gRPC and TLS stacks, OpenTelemetry itself) print only warnings and errors, or less when the level is below `warn`. For example, `--log-level debug` no longer shows the connection messages of the HTTP client.
+* `ROSDDNS_EXTRA_LOG_TARGETS` enables additional non-workspace targets on demand, as a comma-separated list of `target` or `target=level` entries (for example `surrealdb=trace,surrealdb_core=trace`). An entry without `=level` uses `--log-level`; an invalid entry or level stops startup.
 * The option keeps the value parser of the `log` crate, so it accepts and refuses the same values, with the same message, as before the switch to `tracing`. That parser is the only remaining use of `log` in the workspace.
 
-The OTLP logs hold the events of the crates of this workspace only, at the level of `--log-level`. The events of other crates stay on stdout: the HTTP and gRPC stacks log while they send telemetry, so exporting their events would create new ones without end.
+The OTLP logs hold the events of the crates of this workspace at the level of `--log-level`, plus any target requested through `ROSDDNS_EXTRA_LOG_TARGETS` except crates on the OTLP export path (`opentelemetry*`, `tonic`, `hyper`, `h2`, `tower`, `reqwest`, `rustls`, `tokio_rustls`). Exporting those crates would generate new events while sending telemetry, creating a feedback loop. OTLP traces always stay limited to the crates of this workspace.
 
 [#choices]
 == Choices
@@ -64,7 +66,7 @@ rosddns.cycle                           rosddns.cycle.{applying, provider_refres
 │   └── rosddns.provider.batch          rosddns.zone, rosddns.change.{creates, updates, deletes}
 │       ├── sliding_log_limiter.wait    only when the limiter makes the request wait
 │       └── POST /client/v4/zones/{zone_id}/dns_records/batch
-├── rosddns.store.save
+├── rosddns.store.save                  first cycle or when the snapshot changed
 └── rosddns.store.history.append        rosddns.history.entries
 ----
 
@@ -130,6 +132,50 @@ rosddns.cycle                           rosddns.cycle.{applying, provider_refres
 * `server.address` and `server.port` are the only place where a metric holds a host: a run talks to one router and to the API of its provider, so they add few time series. The names and the addresses of the DNS records never appear in a metric.
 * The core records the cycle, the records, the calls to the provider, the writes and the store, so they are the same for every provider. A provider records its requests, its limiter waits and its 429 responses with the functions of `routeros_ddns::telemetry::metrics`.
 * An instrument is looked up for each measurement. One created before the program installs its meter provider would never record anything.
+
+=== Process metrics (Linux)
+
+When metrics export is enabled on Linux, `rosddns` also exports process metrics from `/proc/self` through `opentelemetry-instrumentation-process`. Off Linux this is a no-op; if initialisation fails, `rosddns` logs a warning and continues exporting application metrics.
+
+[cols="3,1,1,3"]
+|===
+|OTel name |Type |Unit |Attributes / notes
+
+|`process.memory.usage`
+|Gauge
+|`By`
+|Resident physical memory (RSS). Translated to `process_memory_usage_bytes` in Prometheus.
+
+|`process.memory.virtual`
+|Gauge
+|`By`
+|Committed virtual memory (`vsize`). Translated to `process_memory_virtual_bytes`.
+
+|`process.cpu.time`
+|Counter
+|`s`
+|`cpu.mode` (`user`, `system`). Translated to `process_cpu_time_seconds_total`.
+
+|`process.disk.io`
+|Counter
+|`By`
+|`disk.io.direction` (`read`, `write`). Translated to `process_disk_io_bytes_total`.
+
+|`process.thread.count`
+|Gauge
+|`{thread}`
+|Active threads of the process (`process_thread_count`).
+
+|`process.unix.file_descriptor.count`
+|Gauge
+|`{file_descriptor}`
+|Open file descriptors (`process_unix_file_descriptor_count`).
+
+|`process.context_switches`
+|Gauge
+|`{context_switch}`
+|`process.context_switch_type` (`voluntary`, `involuntary`). Translated to `process_context_switches`.
+|===
 
 [#provider-checks]
 == Checks on provider telemetry
@@ -204,4 +250,51 @@ For OTLP over HTTP, set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and the coll
 
 `rosddns` uses the embedded database. Add `-f compose.observability.surrealdb.yml` to use an external SurrealDB instead, which then sends its own telemetry too. The second file changes the same service, so only one `rosddns` runs at a time.
 
-In the dashboard and in Loki, `{service="rosddns"}` selects the stdout of the container. `{service_name="rosddns-memory"}` (or `rosddns-surrealdb`) selects the OTLP logs, which carry the level and the trace.
+In the dashboard and in Loki, `{service="rosddns"}` selects the stdout of the container. `{service_name="rosddns-embedded-db"}` (or `rosddns-external-db`) selects the OTLP logs, which carry the level and the trace.
+
+[#queries]
+== Example queries (Prometheus and Loki)
+
+When an OpenTelemetry collector (such as Alloy's `otelcol.exporter.prometheus`) translates OTLP metrics to Prometheus:
+
+* `service.name` (`OTEL_SERVICE_NAME`) becomes the `job` label (for example `job="rosddns-embedded-db"`).
+* Other resource attributes (such as `service.version`) are exposed on the `target_info` series rather than copied onto every metric.
+* Dots become underscores, units are appended (`_seconds`, `_bytes`) and counters get `_total`.
+
+.PromQL examples (replace `rosddns-embedded-db` with your `OTEL_SERVICE_NAME`)
+[source,promql]
+----
+# All metrics exported by one rosddns instance
+{job="rosddns-embedded-db"}
+
+# Resident memory (RSS) of the rosddns process
+process_memory_usage_bytes{job="rosddns-embedded-db"}
+
+# Current DNS record counts by status (create, update, unchanged, blocked, left_unmanaged, delete)
+rosddns_records{job="rosddns-embedded-db"}
+
+# Failed writes at the DNS provider over the last hour
+increase(rosddns_provider_writes_total{job="rosddns-embedded-db", rosddns_write_outcome="failed"}[1h])
+
+# Actual database snapshot saves since startup (stays flat when nothing changes)
+rosddns_store_operation_duration_seconds_count{job="rosddns-embedded-db", rosddns_store_operation="save"}
+
+# p95 HTTP client latency by target host (RouterOS and provider API)
+histogram_quantile(0.95, sum by (le, server_address) (rate(http_client_request_duration_seconds_bucket{job="rosddns-embedded-db"}[5m])))
+----
+
+.LogQL examples
+[source,logql]
+----
+# OTLP logs of one instance (with structured fields and trace_id)
+{service_name="rosddns-embedded-db"}
+
+# Warnings and errors only
+{service_name="rosddns-embedded-db"} | detected_level =~ "warn|error"
+
+# Events for a specific DNS record
+{service_name="rosddns-embedded-db"} | record="home.example.com"
+
+# Raw container stdout collected from Docker
+{service="rosddns"}
+----

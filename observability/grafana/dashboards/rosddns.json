@@ -50,7 +50,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "container_memory_rss{name=~\"rosddns-memory|rosddns-surrealdb|rosddns-obs-surrealdb\"}",
+          "expr": "container_memory_rss{name=~\"rosddns-embedded-db|rosddns-external-db|surrealdb\"}",
           "legendFormat": "{{name}}"
         }
       ]
@@ -92,7 +92,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "container_memory_usage_bytes{name=~\"rosddns-memory|rosddns-surrealdb|rosddns-obs-surrealdb\"}",
+          "expr": "container_memory_usage_bytes{name=~\"rosddns-embedded-db|rosddns-external-db|surrealdb\"}",
           "legendFormat": "{{name}}"
         }
       ]
@@ -134,7 +134,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "deriv(container_memory_rss{name=~\"rosddns-memory|rosddns-surrealdb|rosddns-obs-surrealdb\"}[1h]) * 3600",
+          "expr": "deriv(container_memory_rss{name=~\"rosddns-embedded-db|rosddns-external-db|surrealdb\"}[1h]) * 3600",
           "legendFormat": "{{name}}"
         }
       ]
@@ -176,7 +176,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "rate(container_cpu_usage_seconds_total{name=~\"rosddns-memory|rosddns-surrealdb|rosddns-obs-surrealdb\"}[5m])",
+          "expr": "rate(container_cpu_usage_seconds_total{name=~\"rosddns-embedded-db|rosddns-external-db|surrealdb\"}[5m])",
           "legendFormat": "{{name}}"
         }
       ]

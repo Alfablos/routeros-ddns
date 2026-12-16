@@ -38,8 +38,8 @@ services:
       context: .
       platforms: [linux/amd64]
     image: rosddns:observability
-    container_name: rosddns-memory
-    restart: "no"
+    container_name: rosddns-embedded-db
+    restart: no
     environment:
       ROSDDNS_ROUTEROS_ENDPOINT: ${ROSDDNS_ROUTEROS_ENDPOINT:?set ROSDDNS_ROUTEROS_ENDPOINT}
       ROSDDNS_DNS_PROVIDER: ${ROSDDNS_DNS_PROVIDER:-cloudflare}
@@ -58,7 +58,7 @@ services:
       ROSDDNS_EXTRA_LOG_TARGETS:
       ROSDDNS_PROVIDER_RATE_LIMIT:
       ROSDDNS_PROVIDER_READ_INTERVAL:
-      OTEL_SERVICE_NAME: rosddns-memory
+      OTEL_SERVICE_NAME: rosddns-embedded-db
       OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4318
       OTEL_METRIC_EXPORT_INTERVAL: "15000"
       TZ: Europe/Rome
@@ -92,6 +92,7 @@ services:
       ]
     # cAdvisor reads the cgroups of the other containers.
     privileged: true
+    restart: no
     environment:
       OBS_CONTAINERD_SOCK: ${OBS_CONTAINERD_SOCK:-}
     ports:
@@ -111,6 +112,7 @@ services:
   prometheus:
     image: prom/prometheus:v3.16.0
     container_name: rosddns-obs-prometheus
+    restart: no
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -125,6 +127,7 @@ services:
   loki:
     image: grafana/loki:3.7.11
     container_name: rosddns-obs-loki
+    restart: no
     command: [-config.file=/etc/loki/config.yaml]
     ports:
       - "127.0.0.1:3100:3100"
@@ -135,6 +138,7 @@ services:
   tempo:
     image: grafana/tempo:3.1.1
     container_name: rosddns-obs-tempo
+    restart: no
     command: [-config.file=/etc/tempo/config.yaml]
     # A fresh named volume is root-owned.
     user: root
@@ -147,6 +151,7 @@ services:
   grafana:
     image: grafana/grafana:13.3.2
     container_name: rosddns-obs-grafana
+    restart: no
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin

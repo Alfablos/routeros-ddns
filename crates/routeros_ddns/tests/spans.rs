@@ -213,6 +213,7 @@ async fn a_cycle_without_changes_has_no_write_spans() {
     "rosddns.provider.read",
     "rosddns.provider.apply",
     "rosddns.provider.write_check",
+    "rosddns.store.save",
     "rosddns.store.history.append",
   ] {
     assert!(!names.contains(&absent), "{absent} in {names:?}");

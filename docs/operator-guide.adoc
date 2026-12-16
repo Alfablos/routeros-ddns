@@ -861,6 +861,7 @@ Every environment variable the application reads starts with `ROSDDNS_`, so that
 |`ROSDDNS_PROVIDER_CA_CERT` |Path to a PEM CA file for the provider |Unset; HTTPS only; added to the trusted roots.
 |`ROSDDNS_DNS_PROVIDER_CREDENTIALS` |Provider-defined; Cloudflare: comma-separated `global:EMAIL:KEY` or `token:ZONE:TOKEN` entries |Required here or in the file. Never from the command line; parsed by the selected provider.
 |`ROSDDNS_LOG_LEVEL` |`off`, `error`, `warn`, `info`, `debug`, `trace` |INFO; debug/trace prints full reports each cycle.
+|`ROSDDNS_EXTRA_LOG_TARGETS` |Comma-separated `target` or `target=level` entries |Unset: non-workspace crates stay at `warn` on stdout and are excluded from OTLP logs. See xref:observability.adoc#stdout[Observability, Log lines on stdout].
 |`ROSDDNS_LOOP` |Boolean |`true`; false means one cycle.
 |`ROSDDNS_STRICT` |Boolean |`true`; refuses to start when the first cycle finds a problem you can fix, and rejects cross-source overlap (<<strict-mode>>).
 |`ROSDDNS_SKIP_WRITE_CHECK` |Boolean |`false`; `true` skips the TXT probe at startup (<<write-check>>). The database write check always runs.
