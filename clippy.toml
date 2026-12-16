@@ -9,6 +9,7 @@ disallowed-methods = [
   { path = "opentelemetry::global::set_tracer_provider", reason = "only the executable installs OpenTelemetry providers" },
   { path = "tracing::subscriber::set_global_default", reason = "only the executable installs the tracing subscriber" },
   { path = "tracing::dispatcher::set_global_default", reason = "only the executable installs the tracing subscriber" },
+  { path = "reqwest::RequestBuilder::send", reason = "send provider requests through `routeros_ddns_providers::http::send_attempt` so TLS, rate limits, spans and metrics apply" },
 ]
 
 # A span entered across an `.await` stays entered while other tasks run, so their

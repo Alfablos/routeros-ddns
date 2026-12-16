@@ -11,3 +11,5 @@
 
 #[cfg(feature = "cloudflare")]
 pub mod cloudflare;
+#[cfg(feature = "cloudflare")]
+pub(crate) mod http;

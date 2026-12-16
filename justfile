@@ -79,7 +79,7 @@ check: check-env-names e2e-guide-check
 # Build the Nix package, which also runs the tests in the release profile. Needs Nix.
 [group('nix')]
 check-nix:
-  nix build --no-link "path:{{ justfile_directory() }}#default"
+  nix build --no-link ".#default"
 
 # Report the security advisories of the locked dependencies (RustSec database, fetched online).
 [group('dependencies')]
@@ -92,12 +92,15 @@ deny:
   cargo deny check
   cargo deny --exclude-dev --config deny-sdk.toml check bans
 
-# Measure test coverage into target/coverage/ (HTML and JSON), with the Cloudflare client included.
+# Measure test coverage into $CARGO_TARGET_DIR/coverage/ (HTML and JSON), with the Cloudflare client included.
 [group('dependencies')]
 coverage:
-  cargo tarpaulin --workspace --engine llvm --skip-clean --target-dir target/tarpaulin \
+  #!/usr/bin/env bash
+  set -euo pipefail
+  target_dir="${CARGO_TARGET_DIR:-target}"
+  cargo tarpaulin --workspace --engine llvm --skip-clean --target-dir "$target_dir/tarpaulin" \
     --features "routeros_ddns_providers/cloudflare routeros_ddns/conformance" \
-    --exclude-files 'target/*' --out Html --out Json --output-dir target/coverage
+    --exclude-files "$target_dir/*" --out Html --out Json --output-dir "$target_dir/coverage"
 
 # Fail when rosddns reads an environment variable without the ROSDDNS_ prefix.
 [group('dev')]
@@ -1266,7 +1269,7 @@ static-nix *archs=arch():
   set -euo pipefail
   declare -A platform=([x86_64]=amd64 [aarch64]=arm64 [armv7]=armv7)
   for arch in {{ archs }}; do
-    nix build "path:{{ justfile_directory() }}#static-$arch" --out-link "result-static-$arch"
+    nix build ".#static-$arch" --out-link "result-static-$arch"
     install -D -m 0755 "result-static-$arch/bin/rosddns" "dist/linux/${platform[$arch]}/rosddns"
     echo "dist/linux/${platform[$arch]}/rosddns: $(wc -c < "dist/linux/${platform[$arch]}/rosddns") bytes"
   done
@@ -1277,7 +1280,7 @@ images-nix *archs=arch():
   #!/usr/bin/env bash
   set -euo pipefail
   for arch in {{ archs }}; do
-    nix build "path:{{ justfile_directory() }}#image-$arch" --out-link "result-image-$arch"
+    nix build ".#image-$arch" --out-link "result-image-$arch"
     echo "result-image-$arch: $(stat -L -c %s "result-image-$arch") bytes"
   done
 

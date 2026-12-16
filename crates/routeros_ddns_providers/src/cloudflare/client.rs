@@ -13,8 +13,10 @@
 use super::api::{CFBatchResult, CFRecordResponse, CFResponse, CFSingleResponse, CFZone};
 use super::auth::CloudflareAuth;
 use super::errors::{DNSClientError, DNSProviderError, Result};
-use super::requests::{RequestGate, retry_after};
-use super::{CLOUDFLARE_BASEURL, CLOUDFLARE_DEFAULT_TTL};
+use super::{
+  CLOUDFLARE_BASEURL, CLOUDFLARE_DEFAULT_TTL, PROVIDER_DISPLAY, PROVIDER_NAME, declared_limits,
+};
+use crate::http::{self, ClientBuildError, RequestGate, retry_after};
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Method, Url};
 use routeros_ddns::ddns::state::RecordKey;
@@ -106,24 +108,26 @@ impl CloudFlareClient {
     let zones_url = Url::parse(&base)
       .and_then(|url| url.join("zones"))
       .map_err(|_| Self::build_error("Invalid dns.endpoint base path"))?;
-    routeros_ddns::transport::install_crypto_provider();
-    let builder = Client::builder()
-      .redirect(reqwest::redirect::Policy::none())
-      .timeout(REQUEST_TIMEOUT);
-    let inner = apply_transport(builder, &transport)
-      .map_err(|error| Self::build_error(&error.to_string()))?
-      .build()
-      .map_err(|error| DNSProviderError::ClientBuildError {
+    let inner = http::build_client(&transport, REQUEST_TIMEOUT).map_err(|error| match error {
+      ClientBuildError::Transport(error) => Self::build_error(&error.to_string()),
+      ClientBuildError::Http(error) => DNSProviderError::ClientBuildError {
         provider: "cloudflare".into(),
-        error: DNSClientError::HTTPClientError(error.without_url()),
-      })?;
+        error: DNSClientError::HTTPClientError(error),
+      },
+    })?;
     Ok(Self {
       inner,
       auth,
       zones_url,
       zone_names: Mutex::new(BTreeMap::new()),
-      gate: RequestGate::new(&RequestLimits::Declared, REQUEST_TIMEOUT)
-        .map_err(|error| Self::build_error(&error))?,
+      gate: RequestGate::new(
+        PROVIDER_NAME,
+        PROVIDER_DISPLAY,
+        declared_limits(),
+        &RequestLimits::Declared,
+        REQUEST_TIMEOUT,
+      )
+      .map_err(|error| Self::build_error(&error))?,
     })
   }
 
@@ -147,8 +151,14 @@ impl CloudFlareClient {
     mut self,
     limits: RequestLimits,
   ) -> std::result::Result<Self, DNSProviderError> {
-    self.gate =
-      RequestGate::new(&limits, REQUEST_TIMEOUT).map_err(|error| Self::build_error(&error))?;
+    self.gate = RequestGate::new(
+      PROVIDER_NAME,
+      PROVIDER_DISPLAY,
+      declared_limits(),
+      &limits,
+      REQUEST_TIMEOUT,
+    )
+    .map_err(|error| Self::build_error(&error))?;
     Ok(self)
   }
 
@@ -231,25 +241,6 @@ impl CloudFlareClient {
       page += 1;
     }
   }
-}
-
-/// Apply a transport policy to a `reqwest` client builder.
-///
-/// Same rules as the RouterOS client in the core library; the duplication is
-/// accepted so that no public `reqwest` helper ties the core API to `reqwest`
-/// versions.
-fn apply_transport(
-  builder: reqwest::ClientBuilder,
-  transport: &TransportPolicy,
-) -> std::result::Result<reqwest::ClientBuilder, TransportError> {
-  let builder = builder.https_only(!matches!(transport, TransportPolicy::Http));
-  let tls = match transport.rustls_config()? {
-    Some(tls) => tls,
-    None => TransportPolicy::default()
-      .rustls_config()?
-      .expect("the default policy verifies TLS"),
-  };
-  Ok(builder.tls_backend_preconfigured(tls))
 }
 
 /// The longest record comment Cloudflare accepts on every plan: the Free-plan
@@ -399,11 +390,8 @@ impl CloudFlareClient {
   }
 }
 
-/// Send one attempt of a request in its HTTP client span, check its status and
-/// record it in `http.client.request.duration`.
-///
-/// The span has the host, the port and the URL template of the request, never
-/// its query or headers (see `routeros_ddns::telemetry`).
+/// Send one attempt of a Cloudflare request through the shared HTTP layer and
+/// turn non-success statuses into [`DNSClientError::BadStatusCode`].
 async fn send_attempt(
   request: reqwest::RequestBuilder,
   method: Method,
@@ -411,40 +399,10 @@ async fn send_attempt(
   attempt: u32,
 ) -> Result<reqwest::Response> {
   let template = url_template(url);
-  let host = url.host_str().unwrap_or_default();
-  let port = url.port_or_known_default();
-  let span = telemetry::http_client_span(method.as_str(), host, port, &template, attempt);
-  let started = std::time::Instant::now();
-  let mut status = None;
-  let mut error_type = None;
-  let result = async {
-    let response = request.send().await;
-    match &response {
-      Ok(response) => {
-        telemetry::record_http_status(&span, response.status().as_u16());
-        status = Some(response.status().as_u16());
-      }
-      Err(error) => {
-        telemetry::record_error(&span, transport_error_type(error));
-        error_type = Some(transport_error_type(error));
-      }
-    }
-    let response =
-      response.map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
-    checked(method.clone(), url, response).await
-  }
-  .instrument(span.clone())
-  .await;
-  telemetry::metrics::record_http_request(
-    method.as_str(),
-    host,
-    port,
-    &template,
-    status,
-    error_type,
-    started.elapsed(),
-  );
-  result
+  let response = http::send_attempt(request, &method, url, &template, attempt)
+    .await
+    .map_err(DNSClientError::HTTPClientError)?;
+  checked(method, url, response).await
 }
 
 /// The span of one record write: `action` is `create`, `update` or `delete`.
@@ -485,20 +443,6 @@ fn url_template(url: &Url) -> String {
     previous = segment;
   }
   template
-}
-
-/// The `error.type` of a `reqwest` error without an HTTP status, as in the
-/// RouterOS client of the core library.
-fn transport_error_type(error: &reqwest::Error) -> &'static str {
-  if error.is_timeout() {
-    "timeout"
-  } else if error.is_connect() {
-    "connect"
-  } else if error.is_decode() {
-    "decode"
-  } else {
-    "_OTHER"
-  }
 }
 
 /// Turn an unsuccessful status into [`DNSClientError::BadStatusCode`], with any
@@ -1370,17 +1314,22 @@ impl Provider for CloudFlareClient {
     &self,
     names: &[RecordKey],
   ) -> std::result::Result<WriteCheck, ProviderError> {
+    let mut failures = BTreeMap::new();
     let mut zones: BTreeMap<String, (CFZone, HeaderMap, Vec<RecordKey>)> = BTreeMap::new();
     for key in names {
-      if let Ok((zone, headers)) = self.zone_for_new(key).await {
-        zones
-          .entry(zone.id.clone())
-          .or_insert_with(|| (zone, headers, Vec::new()))
-          .2
-          .push(key.clone());
+      match self.zone_for_new(key).await {
+        Ok((zone, headers)) => {
+          zones
+            .entry(zone.id.clone())
+            .or_insert_with(|| (zone, headers, Vec::new()))
+            .2
+            .push(key.clone());
+        }
+        Err(error) => {
+          failures.insert(key.clone(), error);
+        }
       }
     }
-    let mut failures = BTreeMap::new();
     for (zone, headers, keys) in zones.into_values() {
       let span = tracing::info_span!(
         "rosddns.provider.zone.write_check",

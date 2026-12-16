@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // Live test makes raw reqwest calls to inspect API headers.
+
 //! Live checks against a real Cloudflare zone dedicated to tests. Every test
 //! writes to the zone, so this file is built only with the
 //! `live-cloudflare` feature: a normal `cargo test` or `cargo nextest run` skips it.

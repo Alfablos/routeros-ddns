@@ -153,3 +153,23 @@ fn with_causes(error: &reqwest::Error) -> String {
   }
   text
 }
+
+impl crate::http::RequestFailure for DNSClientError {
+  fn status_code(&self) -> Option<u16> {
+    match self {
+      Self::BadStatusCode { status_code, .. } => Some(status_code.as_u16()),
+      _ => None,
+    }
+  }
+
+  fn retry_after(&self) -> Option<std::time::Duration> {
+    match self {
+      Self::BadStatusCode { retry_after, .. } => *retry_after,
+      _ => None,
+    }
+  }
+
+  fn is_transport(&self) -> bool {
+    matches!(self, Self::HTTPClientError(_))
+  }
+}

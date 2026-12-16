@@ -34,10 +34,8 @@ pub(super) fn split_credentials(mapping: &str) -> Result<(&str, &str), DNSProvid
 }
 
 fn sensitive_header(value: &str) -> Result<HeaderValue, DNSProviderError> {
-  let mut header = HeaderValue::from_str(value)
-    .map_err(|_| invalid_auth("Credentials contain invalid HTTP header characters"))?;
-  header.set_sensitive(true);
-  Ok(header)
+  crate::http::sensitive_header(value)
+    .map_err(|_| invalid_auth("Credentials contain invalid HTTP header characters"))
 }
 
 /// Cloudflare credentials, parsed from one opaque value with [`str::parse`].

@@ -222,13 +222,14 @@ desired_address() {
     | tail -n 1
 }
 
-# case_log NAME: an empty log file for a loop case, target/e2e/NAME.log. It stays
-# after the recipe, so you can read it after a failure. Not under TMPDIR, which
-# the Nix shell removes when it exits.
+# case_log NAME: an empty log file for a loop case, $CARGO_TARGET_DIR/e2e/NAME.log
+# (default target/e2e/NAME.log). It stays after the recipe, so you can read it
+# after a failure. Not under TMPDIR, which the Nix shell removes when it exits.
 case_log() {
-  mkdir -p target/e2e
-  : > "target/e2e/$1.log"
-  echo "target/e2e/$1.log"
+  local dir="${CARGO_TARGET_DIR:-target}/e2e"
+  mkdir -p "$dir"
+  : > "$dir/$1.log"
+  echo "$dir/$1.log"
 }
 
 # own_declarations [no-annotations]: the case uses only the declarations it

@@ -118,6 +118,7 @@ impl ROSClient {
     let mut status = None;
     let mut error_type = None;
     let result = async {
+      #[allow(clippy::disallowed_methods)] // RouterOS client owns its own HTTP span and metrics.
       let response = self
         .client
         .get(&url)

@@ -446,7 +446,7 @@ fn cloudflare_declares_its_limits_and_estimates_lookups_and_batches() {
     .unwrap();
   assert_eq!(custom.request_budget(), [limit(600, 300)]);
   let off = token_client(&server)
-    .with_request_limits(RequestLimits::Off)
+    .with_request_limits(routeros_ddns::provider::RequestLimits::Off)
     .unwrap();
   assert!(off.request_budget().is_empty());
 }
@@ -682,6 +682,32 @@ async fn a_token_that_cannot_write_fails_the_names_of_its_zone() {
   assert_eq!(
     write_lines(&server),
     ["POST /client/v4/zones/zone-test/dns_records"]
+  );
+}
+
+#[tokio::test]
+async fn a_write_check_reports_a_failure_when_zone_lookup_fails() {
+  use routeros_ddns::provider::WriteCheck;
+  // Closed local port: Cloudflare is unreachable during zone lookup.
+  let provider = CloudFlareClient::new(
+    "token:test.example:write-test-token".parse().unwrap(),
+    Some("http://127.0.0.1:1/client/v4"),
+    TransportPolicy::Http,
+  )
+  .unwrap()
+  .with_request_limits(routeros_ddns::provider::RequestLimits::Off)
+  .unwrap();
+  let key = RecordKey::new("a.test.example", 4);
+  let WriteCheck::Checked(failures) = provider
+    .check_writes(std::slice::from_ref(&key))
+    .await
+    .unwrap()
+  else {
+    panic!("Cloudflare supports the write check");
+  };
+  assert!(
+    matches!(failures.get(&key), Some(ProviderError::Temporary { .. })),
+    "expected Temporary failure when Cloudflare is unreachable, got: {failures:?}"
   );
 }
 
