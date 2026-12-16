@@ -20,7 +20,7 @@ cargo nextest run --package rosddns --bin rosddns --no-default-features --featur
 
 Every public item must be documented. The root `Cargo.toml` sets `missing_docs = "deny"` under `[workspace.lints.rust]`, and each package inherits it with `[lints] workspace = true`, so `cargo build` fails on an undocumented public item without any `RUSTDOCFLAGS`. Integration tests and examples are crates too and need a `//!` crate comment. Document what the item is for and any rule a caller must follow (units, accepted values, failure cases); do not restate its name. On a Clap field the doc comment is the `--help` text, so write it for operators.
 
-The workspace has three application packages. `routeros_ddns` is the core library: reconciliation cycle, storage, RouterOS client and the provider contract; it reads no CLI flags or environment variables. `routeros_ddns_providers` holds the built-in providers, one Cargo feature per provider (`cloudflare`). `rosddns` is the executable with command-line and environment parsing; its features forward to the providers package (`default = ["cloudflare"]`, plus `all-providers`), and it refuses to build without a provider. `cargo hack` checks every feature alone and all together; `--exclude-no-default-features` skips the provider-less build of `rosddns`, which fails on purpose.
+The workspace has three application packages plus one standalone utility crate. `routeros_ddns` is the core library: reconciliation cycle, storage, RouterOS client and the provider contract; it reads no CLI flags or environment variables. `routeros_ddns_providers` holds the built-in providers, one Cargo feature per provider (`cloudflare`), and the shared HTTP layer (`http`). `rosddns` is the executable with command-line and environment parsing; its features forward to the providers package (`default = ["cloudflare", "otlp"]`, plus `all-providers`), and it refuses to build without a provider. `sliding_log_limiter` is the reusable rate limiter, dependency-free by default with an optional `tracing` feature. `cargo hack` checks every feature alone and all together; `--exclude-no-default-features` skips the provider-less build of `rosddns`, which fails on purpose.
 
 The core library's reconciliation tests live in `crates/routeros_ddns/tests/`, together with `conformance.rs`, which runs the public conformance suite (Cargo feature `conformance`, unstable until 1.0) against the in-memory reference provider `MemoryProvider` in `tests/support/`. Each deliberate bug of `MemoryProvider` must make the suite fail with the promise it breaks. The provider guide's worked example, `crates/routeros_ddns/examples/custom_provider.rs`, is built with `test = true`, so `cargo test` also runs the suite against it; the guide includes its code with tagged `include::` regions, so the guide shows only code that compiles and keeps the contract. The core enables the feature for its own tests with a dev-dependency on itself. The tests that need configuration parsing or the Cloudflare client live in `crates/rosddns/tests/`, together with the shared HTTP fixture in `tests/support/`; shared test code stays in each package.
 
@@ -73,7 +73,7 @@ Keep the individual layers' responsibilities visible:
 |Sign-in and queries over TLS against a real SurrealDB server; check it manually against a server started with `--web-crt`/`--web-key` and the test certificates.
 
 |`crates/rosddns/tests/http.rs`
-|Global-key/token authentication, real RouterOS and Cloudflare reads, drift, failure/recovery, missing records and declaration removal. The request policy (exact limit waits, `Retry-After`, bounded retries, the unexplained-429 warning) is checked with paused Tokio time in `crates/routeros_ddns_providers/src/cloudflare/requests/tests.rs`; `cloudflare_writes.rs` also checks a real HTTP 429 with `Retry-After` and the request estimates. `crates/rosddns/tests/cloudflare_writes.rs` runs the conformance suite against Cloudflare and the stateful fake Cloudflare API in `tests/support/` and checks the method, path and body of each write. Reports and stored snapshots exclude credentials; recorded requests must be GET-only.
+|Global-key/token authentication, real RouterOS and Cloudflare reads, drift, failure/recovery, missing records and declaration removal. The shared HTTP request policy (exact limit waits, `Retry-After`, bounded retries, the unexplained-429 warning, HTTP client spans and metrics) is checked with paused Tokio time in `crates/routeros_ddns_providers/src/http/tests.rs`; `cloudflare_writes.rs` also checks a real HTTP 429 with `Retry-After` and the request estimates. `crates/rosddns/tests/cloudflare_writes.rs` runs the conformance suite against Cloudflare and the stateful fake Cloudflare API in `tests/support/` and checks the method, path and body of each write. Reports and stored snapshots exclude credentials; recorded requests must be GET-only.
 |Process exit/logging behavior, Cloudflare permissions, every pagination/error payload, or an external server's authentication setup.
 
 |Startup tests in `crates/rosddns/src/main.rs`
@@ -201,6 +201,40 @@ just e2e-j5
 ----
 
 The container runs as root to write the fresh named volume. This OS user is separate from SurrealDB's root authentication scope. See the official https://surrealdb.com/docs/running/docker[Docker instructions] and https://surrealdb.com/docs/reference/query-language/statements/define/user[scoped user definitions].
+
+[#local-observability-stack]
+=== Local observability stack
+
+`compose.observability.yml` runs `rosddns` alongside Grafana Alloy, Tempo, Loki, Prometheus and Grafana (listening on `127.0.0.1:3000` with a pre-provisioned `rosddns` dashboard). It uses the static Linux amd64 binary built by `just static` (or `just static-nix x86_64`) and reads your normal `ROSDDNS_*` variables from the shell.
+
+CAUTION: The default command runs `rosddns` in normal mode, so it *writes* the records declared on your router at Cloudflare. Stop any other `rosddns` managing the same records first, or run `preview` instead so nothing is written.
+
+[source,shell]
+----
+# Build the static binary expected by the Dockerfile
+just static
+
+# Start with the embedded in-memory database (container: rosddns-embedded-db)
+docker compose -f compose.observability.yml up -d --build
+
+# Or run read-only preview without writing to Cloudflare
+docker compose -f compose.observability.yml run --rm --build rosddns preview --loop=true
+
+# Stop and keep telemetry data (add -v to wipe Prometheus/Loki/Tempo volumes)
+docker compose -f compose.observability.yml down
+----
+
+To compare the embedded database against an external SurrealDB 4.1.0 server, add the overlay `compose.observability.surrealdb.yml` to every command. It replaces the `rosddns` service with `rosddns-external-db` and starts a `surrealdb` container that also exports its own OTLP traces and metrics to Alloy, so the two variants never run at the same time on the same records:
+
+[source,shell]
+----
+docker compose -f compose.observability.yml -f compose.observability.surrealdb.yml up -d --build
+docker compose -f compose.observability.yml -f compose.observability.surrealdb.yml down
+----
+
+On hosts where Docker's containerd socket is not at the default path (for example `/run/docker/containerd/containerd.sock`), export `OBS_CONTAINERD_SOCK=/run/docker/containerd/containerd.sock` before starting the stack so cAdvisor attaches the `name` label to container memory metrics (`container_memory_rss`).
+
+See xref:observability.adoc#local-stack[Observability, Local stack] and xref:observability.adoc#queries[Example queries] for PromQL and LogQL queries against this stack.
 
 [#end-to-end]
 == End-to-end checks
@@ -498,7 +532,7 @@ These cases show the overlap rules of the operator guide's "Strict mode, fallbac
 
 === F. Interface addresses
 
-These cases change the state of your test interface (`E2E_INTERFACE`) on the router: disabling it removes its address, and reconnecting a PPPoE client usually brings a new one. F1 and F3 run in loop mode with `--log-level debug` and stop the process when they end, also on Ctrl+C. The loop cases (C4, F1 and F3) keep their output in `target/e2e/<case>.log` after they end, so a failure can be read afterwards. A loop case refuses to start while another `rosddns --loop true` runs, because that process would also write to the test records and the checks would see its writes as external changes. Waits are up to 90 seconds, because a PPPoE client needs a few seconds to connect again.
+These cases change the state of your test interface (`E2E_INTERFACE`) on the router: disabling it removes its address, and reconnecting a PPPoE client usually brings a new one. F1 and F3 run in loop mode with `--log-level debug` and stop the process when they end, also on Ctrl+C. The loop cases (C4, F1 and F3) keep their output in `${CARGO_TARGET_DIR:-target}/e2e/<case>.log` after they end, so a failure can be read afterwards. A loop case refuses to start while another `rosddns --loop true` runs, because that process would also write to the test records and the checks would see its writes as external changes. Waits are up to 90 seconds, because a PPPoE client needs a few seconds to connect again.
 
 [cols="1,1,2,3,3,3",options="header"]
 |===
@@ -870,9 +904,9 @@ Setup: the container of the installation steps, with a verified router certifica
 |It checks the documented upgrade steps on the router.
 
 |R13
-|Let the container run for 24 hours with the external database. Read `/system/resource/print` at the start and at the end.
-|The free memory of the router is stable, the log has no repeated report while nothing changes, and no HTTP 429 is logged.
-|Only a long run on the router shows this.
+|Let the container run for 24 hours with the external database and OTLP metrics enabled (or with the <<local-observability-stack,local observability stack>>). Read the container's own memory usage (`process.memory.usage` / `process_memory_usage_bytes`, or cAdvisor `container_memory_rss` for the container) over the 24-hour window rather than `/system/resource/print` free memory, which fluctuates with other RouterOS activity.
+|The container's resident memory stays stable (no linear upward drift), `rosddns_store_operation_duration_seconds_count{rosddns_store_operation="save"}` stays flat while nothing changes, the log has no repeated report, and no HTTP 429 is logged.
+|Only a long run shows memory growth or periodic-read drift.
 |===
 
 [#static-binaries]
@@ -931,6 +965,7 @@ docs/
   operator-guide.html
   architecture.html
   provider-guide.html
+  observability.html
   development.html
   flow.svg
   basic_flow.md
@@ -943,6 +978,7 @@ docs/
       parser/...
       provider/...
       routeros/...
+      telemetry/...
       transport/...
       validators/...
     routeros_ddns_providers/  the built-in providers

@@ -242,6 +242,21 @@ The library offers link:generated/routeros_ddns/transport/enum.TransportPolicy.h
 
 Disable redirects, or keep HTTPS through them, so that a redirect cannot downgrade the connection. Never fall back to an insecure mode after a TLS failure: report the read as failed.
 
+[#telemetry]
+== Telemetry rules for providers
+
+The core library opens the outer spans (`rosddns.provider.read`, `rosddns.provider.apply`, `rosddns.provider.credentials.check`, `rosddns.provider.write_check`) and records the outer metrics (operation duration and write counts) around every call to your provider. Your provider runs inside those spans, so any HTTP spans or events you emit attach to the right cycle automatically. Follow these rules so your provider does not break or leak telemetry:
+
+* *Never install a subscriber or a global OpenTelemetry provider.* Only the executable (`rosddns`, or a library caller's `main`) installs the `tracing` subscriber, tracer provider and meter provider. Calling `tracing::subscriber::set_global_default`, `opentelemetry::global::set_tracer_provider` or `opentelemetry::global::set_meter_provider` from a provider breaks the host program's telemetry; `clippy.toml` forbids them across the workspace's library and provider crates.
+* *Use `.instrument(...)`, never `span.enter()` across an `.await`.* Entering a `tracing` span returns a guard tied to the current OS thread. If a task yields while holding that guard, another task resumed on the same thread inherits the wrong span, corrupting the trace tree. Attach spans to futures with `tracing::Instrument::instrument` (or `#[tracing::instrument]`) instead; `clippy.toml` forbids holding `Entered` or `EnteredSpan` across an `.await`.
+* *Do not use the `rosddns.` prefix for your own spans or attributes.* That namespace is reserved for the core library and the executable.
+* *Use the shared HTTP client span and metric helpers.* Wrap each HTTP attempt with link:generated/routeros_ddns/telemetry/fn.http_client_span.html[`routeros_ddns::telemetry::http_client_span`] (using a low-cardinality path template such as `/zones/{zone_id}/records`, never a query string), record the status or error with `record_http_status` / `record_error`, and record HTTP durations, limiter waits and HTTP 429 counts with link:generated/routeros_ddns/telemetry/metrics/index.html[`routeros_ddns::telemetry::metrics`]. Built-in providers in `routeros_ddns_providers` get all of this automatically through `routeros_ddns_providers::http`, which also enforces `TransportPolicy`, sensitive headers, rate limiting, retries and `Retry-After` (`clippy.toml` forbids calling `reqwest::RequestBuilder::send` outside that layer).
+* *Use the `opentelemetry` version re-exported by `routeros_ddns`.* If your provider records metrics directly, import link:generated/routeros_ddns/telemetry/opentelemetry/index.html[`routeros_ddns::telemetry::opentelemetry`] rather than adding a separate `opentelemetry` dependency. Each minor version of the `opentelemetry` crate has its own global meter provider, so a different minor version silently drops every metric it records without a compiler warning or runtime error.
+* *Keep credentials in a type whose `Debug` redacts them.* Wrap tokens, API keys and passwords in a wrapper type (such as `secrecy::SecretString` or a custom `Debug` implementation that prints `[REDACTED]`). That prevents `#[tracing::instrument]`, debug formatting or error chains from leaking a credential into a span, log event or metric attribute.
+* *Keep metric attributes low-cardinality.* Never put a DNS record name, an IP address or free-form error text in a metric attribute; the conformance suite rejects attribute keys outside `routeros_ddns::telemetry::metrics::ATTRIBUTES` and fails if any record name, address or forbidden string appears in spans, logs or metrics (<<conformance>>).
+
+See xref:observability.adoc#spans[Observability] for the complete span tree, metric catalogue and provider checks.
+
 [#conformance]
 == Running the conformance suite
 
@@ -281,4 +296,5 @@ It cannot check what it cannot observe: whether your provider lists a zone behin
 * `RecordId`, setting keys and `name()` are stable, and no output contains a secret.
 * The constructor applies `TransportPolicy` before any request.
 * Declared limits are enforced, and HTTP 429 and `Retry-After` are honoured also with the limiter off.
+* Telemetry rules are followed: no global subscriber or provider installed, `.instrument()` instead of `enter()` across `.await`, credentials redacted in `Debug`, and `routeros_ddns::telemetry` used for HTTP spans and metrics.
 * The conformance suite passes against a test zone.

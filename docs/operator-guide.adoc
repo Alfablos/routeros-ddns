@@ -676,11 +676,11 @@ HTTPS verifies the certificate's trust, validity period and hostname by default.
 [#trusted-roots]
 === Trusted roots
 
-Every verified connection, to RouterOS, to the DNS provider and to an external database, trusts the same roots, on every operating system:
+Every verified connection, to RouterOS, to the DNS provider, to an external database and to an OTLP collector, trusts the same roots, on every operating system:
 
 * the certificates of the PEM bundle named by `SSL_CERT_FILE`, when it is set;
 * otherwise the Mozilla roots built into the binary;
-* in both cases, plus the certificates of the connection's own CA option (`--ros-ca-cert`, `--provider-ca-cert`, `--db-ca-cert`).
+* in both cases, plus the certificates of the connection's own CA option (`--ros-ca-cert`, `--provider-ca-cert`, `--db-ca-cert` or `OTEL_EXPORTER_OTLP_CERTIFICATE`).
 
 The application never reads the operating system's certificate store. The trusted roots are therefore the same on every host, and the binary verifies public servers such as Cloudflare even in an empty container image (`FROM scratch`) with no certificate bundle at all.
 
@@ -833,6 +833,44 @@ There is no option to accept such a configuration: declare fewer records, read l
 The normal command adds the worst-case writes to this check: every declared name written in the same cycle (for Cloudflare, one batch request per zone). Whether a cycle writes depends on the addresses and records it finds, so only the worst case can be checked before the first cycle; in exchange, no cycle is refused at run time because of its writes. The writes count as if they repeated at the read interval, because a write the provider keeps refusing is attempted again after every read. The message then starts with `one cycle that reads <n> records and applies <m> changes`. `preview` checks the reads alone.
 
 See link:generated/routeros_ddns_providers/cloudflare/struct.CloudFlareClient.html#method.with_request_limits[`CloudFlareClient::with_request_limits`] and link:generated/routeros_ddns/provider/trait.Provider.html#method.request_budget[`Provider::request_budget`].
+
+[#telemetry]
+== Telemetry and observability
+
+`rosddns` writes structured log lines to stdout and, when built with the default `otlp` Cargo feature, exports OpenTelemetry traces, metrics (including Linux `/proc/self` process metrics) and logs over OTLP to any OpenTelemetry collector.
+
+=== Configuration
+
+OTLP export is configured *only* through the standard `OTEL_*` environment variables, never through the TOML configuration file or command-line flags. These variables are a documented exception to the `ROSDDNS_` prefix so that standard OpenTelemetry deployment tooling works unchanged.
+
+A signal (traces, metrics or logs) is exported only when its endpoint or the generic `OTEL_EXPORTER_OTLP_ENDPOINT` is set, and its exporter is not set to `none`. When no OTLP endpoint is configured, no telemetry is sent and no collector connection is opened.
+
+[cols="2,4",options="header"]
+|===
+|Variable |Purpose
+|`OTEL_EXPORTER_OTLP_ENDPOINT` (and per-signal forms) |Collector URL (`http://` or `https://`). Required to enable export; credentials belong in headers, not in the URL.
+|`OTEL_EXPORTER_OTLP_PROTOCOL` (and per-signal forms) |`http/protobuf` (default), `http/json` or `grpc`, case-insensitive.
+|`OTEL_EXPORTER_OTLP_HEADERS` (and per-signal forms) |Comma-separated `key=value` pairs (percent-decoded, e.g. `Authorization=Basic%20...`). Per-signal headers replace generic headers rather than merging.
+|`OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY` |Extra trusted CA (added to <<trusted-roots>>) and optional client certificate/key for mutual TLS.
+|`OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER` |`otlp` (default) or `none` to turn off individual signals.
+|`OTEL_SDK_DISABLED` |`true` disables all OTLP export and skips validation of other `OTEL_*` variables.
+|`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` |Sets `service.name` (default `rosddns`).
+|`OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_EXPORTER_OTLP_TIMEOUT` |Export interval (default `60000` ms) and per-export timeout (default `10000` ms).
+|===
+
+`dump-config` lists the `OTEL_*` variables present in the environment with header values shown as `[REDACTED]` and endpoint URLs stripped of userinfo, query and fragment.
+
+Stdout logging and OTLP log filtering are controlled by `--log-level` / `ROSDDNS_LOG_LEVEL` (which applies to workspace crates) and `ROSDDNS_EXTRA_LOG_TARGETS` (optional comma-separated `target` or `target=level` entries to enable logs from non-workspace crates such as `surrealdb=trace`; crates on the OTLP export path are still excluded from OTLP logs to avoid feedback loops).
+
+=== Startup warnings and failure behaviour
+
+* *Plain `http://` endpoint:* Allowed, and prints one warning at startup because OTLP headers (including authentication tokens) travel without TLS encryption.
+* *Binary built without `otlp`:* If `rosddns` was compiled without the `otlp` feature and finds an OTLP endpoint variable set, it prints one warning at startup and runs normally without exporting telemetry.
+* *Unsupported or ignored values:* `OTEL_EXPORTER_OTLP_COMPRESSION` other than `none`, and `OTEL_SDK_DISABLED` other than `true` or `false`, are ignored with a startup warning.
+* *Malformed `OTEL_*` variables stop startup:* An invalid protocol, an unsupported URL scheme (including `grpcs://`), credentials or a query string in the endpoint URL, or a malformed header stops startup before any client is built. A malformed header error names the header key, never its value.
+* *Collector outages do not affect reconciliation:* An unreachable collector does not prevent startup, and telemetry never slows or fails a reconciliation cycle. Bounded queues drop data when full; export failures are logged once when they begin and once when export recovers.
+
+See xref:observability.adoc[Observability] for the complete span tree, application and process metrics, structured log fields, full variable rules and example Prometheus/Loki queries.
 
 [#environment-reference]
 == Environment reference

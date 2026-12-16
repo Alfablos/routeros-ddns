@@ -222,6 +222,24 @@ RouterOS supplies interfaces, annotations and addresses through its REST client.
 
 To write a provider, follow the xref:provider-guide.adoc[provider guide]. Detailed contracts: link:generated/routeros_ddns/provider/trait.Provider.html[`Provider`] (with the guarantees every provider must keep), link:generated/routeros_ddns_providers/cloudflare/struct.CloudFlareClient.html[`CloudFlareClient`] and link:generated/routeros_ddns/routeros/client/struct.ROSClient.html[`ROSClient`].
 
+[#telemetry]
+== Telemetry: crate boundaries and failure rules
+
+Observability is split across crates so that library callers pay no SDK cost and providers cannot interfere with the host process:
+
+* *Libraries (`routeros_ddns`, `routeros_ddns_providers`).* Emit spans and log events through `tracing`, and record metrics through the `opentelemetry` API crate only. The API crate is a no-op until an executable installs a provider; neither library depends on `opentelemetry_sdk`, an exporter or `tracing-subscriber` (`deny-sdk.toml` enforces this boundary). `routeros_ddns::telemetry` provides the shared HTTP client span helper, metric recorders and the re-exported `opentelemetry` crate so every provider uses the same API minor version.
+* *Rate limiter (`sliding_log_limiter`).* Stays dependency-free by default; an optional `tracing` feature adds one span around the wait for a slot.
+* *Executable (`rosddns`).* Installs the `tracing` subscriber (stdout formatting and optional OTLP log bridge), the OTLP trace and metric exporters, and Linux `/proc/self` process metrics. All OpenTelemetry SDK and exporter crates sit behind the default Cargo feature `otlp`; building with `--no-default-features --features cloudflare` compiles them out completely.
+
+Telemetry follows strict isolation rules so it can never disrupt reconciliation:
+
+* *No impact on cycles.* Exporters run behind bounded queues and drop data when full rather than blocking a reconciliation cycle. An unreachable collector does not stop startup and does not fail cycles.
+* *Rate-limited export diagnostics.* When exporting a signal fails, `rosddns` logs the failure once and logs again once export recovers; data that could not be sent is discarded.
+* *Fail fast on misconfiguration.* Invalid `OTEL_*` environment variables (for example an unknown protocol, an unsupported URL scheme or a malformed header) stop startup before any client is built, rather than being silently ignored by an exporter.
+* *Orderly shutdown on `SIGTERM` and `SIGINT`.* The cycle in progress is allowed to finish (up to 4 seconds), and then traces, metrics and logs are flushed together off the `current_thread` Tokio runtime via `spawn_blocking` within a 5-second deadline, leaving margin before Docker's 10-second `SIGKILL`.
+
+See xref:observability.adoc[Observability] for the span tree, metric definitions, structured log format and `OTEL_*` variable rules.
+
 [#principles]
 == Rules the design follows
 
@@ -232,3 +250,4 @@ To write a provider, follow the xref:provider-guide.adoc[provider guide]. Detail
 * *An unavailable address never stops polling.* It blocks only its records, also in strict mode, and the records recover by themselves.
 * *Current inputs replace stored ones.* A declaration missing at restart is not used as a fallback and does not authorize a deletion.
 * *Printing is separate from classification.* A quiet cycle does not turn an unapplied change into an unchanged record; debug logging and recovery decide only what is printed.
+* *Telemetry never blocks or fails reconciliation.* Libraries emit spans and metrics without an SDK, bounded queues drop data when full, and an unreachable collector never stops startup or a cycle.
