@@ -51,6 +51,10 @@
               "cargo"
               "rustc"
             ];
+            targets = [
+              "x86_64-unknown-linux-gnu"
+              "x86_64-unknown-linux-musl"
+            ];
           };
     in
     {
@@ -194,80 +198,99 @@
 
       devShells = forAllSystems (
         { pkgs, rustToolchain, ... }: # ... ignores the other arguments the function is called with (craneLib)
+        let
+          muslCc = pkgs.pkgsCross.musl64.stdenv.cc;
+          muslGcc = pkgs.writeShellScriptBin "musl-gcc" ''
+            exec ${muslCc}/bin/${muslCc.targetPrefix}gcc "$@"
+          '';
+        in
         {
-          default = pkgs.mkShell {
-            packages =
-              with pkgs;
-              [
-                mold
-                llvmPackages.bintools
-                pkg-config
+          default = pkgs.mkShell (
+            {
+              packages =
+                with pkgs;
+                [
+                  mold
+                  llvmPackages.bintools
+                  pkg-config
+                  cmake
 
-                rustToolchain
-                bacon
-                just
-                pre-commit
-                # No `surrealdb` here: nixpkgs ships server 3.0.0, which the
-                # application refuses (it needs 3.3 or later, see
-                # routeros_ddns::db::MINIMUM_SERVER_VERSION). Tests use the embedded
-                # engine; a server comes from the docker-compose.yml fixture.
-                mermaid-cli
-                asciidoctor
+                  rustToolchain
+                  bacon
+                  just
+                  pre-commit
+                  # No `surrealdb` here: nixpkgs ships server 3.0.0, which the
+                  # application refuses (it needs 3.3 or later, see
+                  # routeros_ddns::db::MINIMUM_SERVER_VERSION). Tests use the embedded
+                  # engine; a server comes from the docker-compose.yml fixture.
+                  mermaid-cli
+                  asciidoctor
 
-                cargo-watch
-                cargo-expand
-                cargo-audit
-                cargo-nextest
-                cargo-tarpaulin
-                cargo-criterion
-                cargo-sort
-                cargo-deny
-                cargo-hack
+                  cargo-watch
+                  cargo-expand
+                  cargo-audit
+                  cargo-nextest
+                  cargo-tarpaulin
+                  cargo-criterion
+                  cargo-sort
+                  cargo-deny
+                  cargo-hack
 
-                nodejs # IDEs and Agents
-                python313 # IDEs and Agents
-                git
-              ]
-              ++ (pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ]);
+                  nodejs # IDEs and Agents
+                  python313 # IDEs and Agents
+                  git
+                ]
+                ++ (pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                  pkgs.mold
+                  muslGcc
+                ]);
 
-            RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
-            RUSTFLAGS = if pkgs.stdenv.hostPlatform.isLinux then "-C link-arg=-fuse-ld=mold" else "";
+              RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
 
-            shellHook = ''
-              echo
+              shellHook = ''
+                echo
 
-              alias v=nvim
-              alias vim=nvim
-              alias fmt="cargo fmt --all"
-              alias lint="cargo clippy --all-targets --all-features -- -D warnings"
-              alias check="cargo check --all-targets --all-features"
+                alias v=nvim
+                alias vim=nvim
+                alias fmt="cargo fmt --all"
+                alias lint="cargo clippy --all-targets --all-features -- -D warnings"
+                alias check="cargo check --all-targets --all-features"
 
-              echo "Development aliases:"
-              echo "  fmt: Format all code"
-              echo "  lint: Run clippy with deny warnings"
-              echo "  check: Run cargo check"
+                echo "Development aliases:"
+                echo "  fmt: Format all code"
+                echo "  lint: Run clippy with deny warnings"
+                echo "  check: Run cargo check"
 
-              alias test="cargo nextest run"
-              alias coverage="cargo tarpaulin --out html"
-              alias bench="cargo criterion"
+                alias test="cargo nextest run"
+                alias coverage="cargo tarpaulin --out html"
+                alias bench="cargo criterion"
 
-              echo "Testing aliases:"
-              echo "  test: Run tests with nextest"
-              echo "  coverage: Generate coverage report"
-              echo "  bench: Run benchmarks"
+                echo "Testing aliases:"
+                echo "  test: Run tests with nextest"
+                echo "  coverage: Generate coverage report"
+                echo "  bench: Run benchmarks"
 
-              alias audit="cargo audit"
-              alias deny="cargo deny check"
-              alias sort-deps="cargo sort"
+                alias audit="cargo audit"
+                alias deny="cargo deny check"
+                alias sort-deps="cargo sort"
 
-              echo "Security aliases:"
-              echo "  audit: Check for security vulnerabilities"
-              echo "  deny: Check licenses and dependencies"
-              echo "  sort-deps: Sort Cargo.toml dependencies"
+                echo "Security aliases:"
+                echo "  audit: Check for security vulnerabilities"
+                echo "  deny: Check licenses and dependencies"
+                echo "  sort-deps: Sort Cargo.toml dependencies"
 
-              echo
-            '';
-          };
+                echo
+              '';
+            }
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" =
+                "-C link-arg=-fuse-ld=mold";
+              CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "${muslCc}/bin/${muslCc.targetPrefix}cc";
+              CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = "-C target-feature=+crt-static";
+              CC_x86_64_unknown_linux_musl = "${muslCc}/bin/${muslCc.targetPrefix}cc";
+              AR_x86_64_unknown_linux_musl = "${muslCc}/bin/${muslCc.targetPrefix}ar";
+            }
+          );
         }
       );
     };
