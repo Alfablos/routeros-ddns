@@ -1,23 +1,17 @@
 = Observability
 :toc:
 
-`rosddns` prints log lines on stdout. Built with the Cargo feature `otlp`, it also exports traces, metrics and logs with OTLP, the OpenTelemetry protocol, to a collector of your choice. This page records the choices behind both, the protocols and variables it supports, and an example run.
-
-[#status]
-== Status on this branch
-
-Implemented: stdout logging through the `tracing` crates (including structured cycle report events and startup warnings), the spans (<<spans>>), the application and process metrics (<<metrics>>), the export of traces, metrics and logs with the `OTEL_*` variables (<<protocols>>), and the handling of `SIGTERM`.
+`rosddns` writes structured log lines on stdout through `tracing` (including cycle report events and startup warnings). Built with the default Cargo feature `otlp`, it also exports spans (<<spans>>), application and Linux process metrics (<<metrics>>), and logs over OTLP, the OpenTelemetry protocol, configured via standard `OTEL_*` environment variables (<<protocols>>), flushing them on `SIGTERM` or `SIGINT`. This page records the design choices behind both, the protocols and variables it supports, and example runs and queries.
 
 [#stdout]
 == Log lines on stdout
 
-The format stays as it was: `<UTC timestamp> <LEVEL> [<target>] <message>`, for example `2026-12-11T16:48:19.642Z INFO  [rosddns] rosddns 0.1.0 (database schema 1)`. Structured fields follow the message as `key=value` (quoted when a value is empty or contains whitespace or quotes). The level is coloured when stdout is a terminal; `CLICOLOR`, `CLICOLOR_FORCE` and `NO_COLOR` work as usual. Spans are not printed.
+Each line has the format `<UTC timestamp> <LEVEL> [<target>] <message>`, for example `2026-12-11T16:48:19.642Z INFO  [rosddns] rosddns 0.1.0 (database schema 1)`. Structured fields follow the message as `key=value` (quoted when a value is empty or contains whitespace or quotes). The level is coloured when stdout is a terminal; `CLICOLOR`, `CLICOLOR_FORCE` and `NO_COLOR` work as usual. Spans are not printed.
 
 * `--log-level` (or `ROSDDNS_LOG_LEVEL`) applies to the crates of this workspace. It accepts `off`, `error`, `warn`, `info` (default), `debug` and `trace`, in any letter case.
 * Cycle reports emit one structured `tracing` event per changed record (or every record on the first cycle and at `debug`/`trace`), with target `rosddns::report`: `ERROR` for failed writes and user errors, `WARN` for blocked records, warnings and external changes, and `INFO` otherwise. Record events carry the structured fields `record`, `action`, `observed`, and when applicable `write`, `interface`, `address`, `ttl`, `no_delete`, `settings`, `sources`, `adopted`, `change`, `reason` and `error`. Events run inside the `rosddns.cycle` span so OTLP logs carry the cycle's trace and span identifiers. Startup warnings and `preview` notices also go through `tracing`.
-* Other crates (the database engine, the HTTP, gRPC and TLS stacks, OpenTelemetry itself) print only warnings and errors, or less when the level is below `warn`. For example, `--log-level debug` no longer shows the connection messages of the HTTP client.
+* Other crates (the database engine, the HTTP, gRPC and TLS stacks, OpenTelemetry itself) print only warnings and errors, or less when the level is below `warn`. For example, `--log-level debug` does not show the connection messages of the HTTP client.
 * `ROSDDNS_EXTRA_LOG_TARGETS` enables additional non-workspace targets on demand, as a comma-separated list of `target` or `target=level` entries (for example `surrealdb=trace,surrealdb_core=trace`). An entry without `=level` uses `--log-level`; an invalid entry or level stops startup.
-* The option keeps the value parser of the `log` crate, so it accepts and refuses the same values, with the same message, as before the switch to `tracing`. That parser is the only remaining use of `log` in the workspace.
 
 The OTLP logs hold the events of the crates of this workspace at the level of `--log-level`, plus any target requested through `ROSDDNS_EXTRA_LOG_TARGETS` except crates on the OTLP export path (`opentelemetry*`, `tonic`, `hyper`, `h2`, `tower`, `reqwest`, `rustls`, `tokio_rustls`). Exporting those crates would generate new events while sending telemetry, creating a feedback loop. OTLP traces always stay limited to the crates of this workspace.
 
@@ -25,7 +19,7 @@ The OTLP logs hold the events of the crates of this workspace at the level of `-
 == Choices
 
 Crate boundaries::
-The libraries (`routeros_ddns`, `routeros_ddns_providers`) create spans and log events with `tracing`, and record metrics with the OpenTelemetry API crate only. That crate does nothing until a program installs a provider. Only the executable depends on the OpenTelemetry SDK, the exporters and `tracing-subscriber`. `sliding_log_limiter` gets an optional `tracing` feature and stays free of dependencies by default.
+The libraries (`routeros_ddns`, `routeros_ddns_providers`) create spans and log events with `tracing`, and record metrics with the OpenTelemetry API crate only. That crate does nothing until a program installs a provider. Only the executable depends on the OpenTelemetry SDK, the exporters and `tracing-subscriber`. `sliding_log_limiter` has an optional `tracing` feature and stays free of dependencies by default.
 
 Cargo feature::
 `otlp` is a default feature of `rosddns`. Each DNS provider is a Cargo feature of its own as well; release builds enable every provider. A build with `--no-default-features --features cloudflare` contains no OpenTelemetry SDK or exporter. If such a build finds an OTLP endpoint variable, it prints one warning and runs. The feature adds about 2.8 MB to the static musl binary and about 2 to 4 MB of resident memory.

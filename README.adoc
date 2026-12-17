@@ -16,7 +16,7 @@ Most notable features:
 
 * **Adopttion** of single existing records of a declared name, and **update** of managed records.
 * **Conservative policy:**, it **never deletes a record** once its declaration is deleted from annotations, CLI or env **unless** the `NoDelete=false` option is set for the record.
-* **30-days history retention** (or n-days with `--history-retention=n`) of changes.
+* **30-day history retention** of changes (configurable with a duration such as `--history-retention=30d`, `12h`, or `90m`).
 * **Preview mode**: preview the changes before the actual run, one-shot or in a loop.
 * **`strict-mode`**: prevents the startup with certains configuration that may be accidental (see xref:docs/operator-guide.adoc#strict-mode[Strict mode])
 * Complete suite of **pre-flight checks** aimed at minimizing authentication/authorization issues
@@ -60,7 +60,7 @@ xref:docs/operator-guide.adoc#configuration-file[Via TOML file]:
 [provider]
 name = "cloudflare"
 credentials_file = "/run/secrets/cloudflare_zones"
-credentials = "token:homesweethome.com:mYfIrStClOuDfLaReToKeN"
+# or: credentials = "token:homesweethome.com:mYfIrStClOuDfLaReToKeN"
 ----
 
 === Declaring interface mapping
@@ -211,20 +211,12 @@ Append `preview` to run one read-only comparison without changing DNS or the con
 
 Generate the documentation with `just docs`, which needs `asciidoctor` and `jq`, then open `README.html`.
 
-The xref:{doc-guides}/quickstart.adoc[quickstart] installs the application as a container on a RouterOS 7 router, step by step.
-The xref:{doc-guides}/operator-guide.adoc[operator guide] explains configuration, source merging, database authentication, credential and provider changes, reports and recovery with examples.
-The xref:{doc-guides}/architecture.adoc[architecture guide] follows startup and a complete cycle, including decisions, failure boundaries and storage ownership.
-The xref:{doc-guides}/provider-guide.adoc[provider guide] explains how to write your own DNS provider: the rules of the provider contract, a worked example that compiles, and the conformance suite.
-The xref:{doc-guides}/development.adoc[contributor guide] explains the testing strategy and builds the guides and Rustdoc as one linked documentation set.
-The guides introduce the process and then link to the exact API contracts; Rustdoc repeats useful context and links back.
+* xref:{doc-guides}/quickstart.adoc[Quickstart]: installs the application as a container on a RouterOS 7 router, step by step.
+* xref:{doc-guides}/operator-guide.adoc[Operator Guide]: explains configuration, source merging, database authentication, credential and provider changes, reports and recovery with examples.
+* xref:{doc-guides}/architecture.adoc[Architecture]: follows startup and a complete cycle, including decisions, failure boundaries and storage ownership.
+* xref:{doc-guides}/provider-guide.adoc[Provider Guide]: explains how to write your own DNS provider: the rules of the provider contract, a worked example that compiles, and the conformance suite.
+* xref:{doc-guides}/observability.adoc[Observability]: stdout logs, OTLP export, spans, metrics, and example queries.
+* xref:{doc-guides}/development.adoc[Contributor Guide]: explains the testing strategy and builds the guides and Rustdoc as one linked documentation set.
 
-The xref:{doc-guides}/generated/routeros_ddns/index.html[crate documentation] contains the low-level documentation.
-
-
-* xref:docs/quickstart.adoc[Quickstart]: get up and running on RouterOS + Cloudflare.
-* xref:docs/architecture.adoc[Architecture]
-* xref:docs/operator-guide.adoc[Operator Guide]
-* xref:docs/development.adoc[Contributor Guide]
-* xref:docs/provider-guide.adoc[Provider Guide]
-* xref:docs/observability.adoc[Observability]: logs on stdout, OTLP export, the choices behind them.
+The guides introduce the process and then link to the exact API contracts; Rustdoc repeats useful context and links back. The xref:{doc-guides}/generated/routeros_ddns/index.html[crate documentation] contains the low-level API reference.
 
