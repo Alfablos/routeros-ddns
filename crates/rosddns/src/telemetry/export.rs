@@ -19,7 +19,7 @@ use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::logs::{LogBatch, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
-use opentelemetry_sdk::metrics::{SdkMeterProvider, Temporality};
+use opentelemetry_sdk::metrics::{Aggregation, Instrument, SdkMeterProvider, Stream, Temporality};
 use opentelemetry_sdk::resource::{EnvResourceDetector, TelemetryResourceDetector};
 use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -36,6 +36,39 @@ use crate::logging;
 
 /// The longest the program waits at its end for the last telemetry.
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+
+/// Metric name and instrumentation scope of the `/proc/self/io` counter in
+/// `opentelemetry-instrumentation-process`.
+const PROCESS_DISK_IO: &str = "process.disk.io";
+const PROCESS_METER_SCOPE: &str = "opentelemetry-instrumentation-process";
+
+/// Whether `/proc/self/io` can be read on this host.
+///
+/// Kernels built without `CONFIG_TASK_IO_ACCOUNTING` (such as MikroTik RouterOS)
+/// do not expose `/proc/self/io`, and restricted containers may deny access.
+#[cfg(target_os = "linux")]
+fn process_io_available() -> bool {
+  std::fs::File::open("/proc/self/io").is_ok()
+}
+
+/// Off Linux, `opentelemetry-instrumentation-process` is a no-op.
+#[cfg(not(target_os = "linux"))]
+fn process_io_available() -> bool {
+  true
+}
+
+/// Drop `process.disk.io` through an SDK view so its callback is never
+/// registered on kernels that do not expose `/proc/self/io`.
+fn drop_process_disk_io(instrument: &Instrument) -> Option<Stream> {
+  if instrument.name() == PROCESS_DISK_IO && instrument.scope().name() == PROCESS_METER_SCOPE {
+    Stream::builder()
+      .with_aggregation(Aggregation::Drop)
+      .build()
+      .ok()
+  } else {
+    None
+  }
+}
 
 /// The running exports. [`Telemetry::shutdown`] sends what is still queued.
 pub struct Telemetry {
@@ -115,10 +148,13 @@ fn build(settings: Settings, root_bundle: Option<PathBuf>) -> Result<Telemetry, 
         .build()
     }),
     metrics: metrics.map(|exporter| {
-      SdkMeterProvider::builder()
+      let mut builder = SdkMeterProvider::builder()
         .with_resource(resource.clone())
-        .with_periodic_exporter(Reported::new(Signal::Metrics, exporter))
-        .build()
+        .with_periodic_exporter(Reported::new(Signal::Metrics, exporter));
+      if !process_io_available() {
+        builder = builder.with_view(drop_process_disk_io);
+      }
+      builder.build()
     }),
     logs: logs.map(|exporter| {
       SdkLoggerProvider::builder()
@@ -558,5 +594,59 @@ mod tests {
       assert_eq!(hint(error), "", "{error}");
     }
     assert!(hint("HTTP export failed: network error").contains("endpoint"));
+  }
+
+  #[test]
+  fn drop_process_disk_io_skips_the_callback_and_keeps_other_metrics() {
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::metrics::InMemoryMetricExporter;
+
+    let exporter = InMemoryMetricExporter::default();
+    let provider = SdkMeterProvider::builder()
+      .with_periodic_exporter(exporter.clone())
+      .with_view(drop_process_disk_io)
+      .build();
+    let meter = provider.meter(PROCESS_METER_SCOPE);
+
+    let disk_io_ran = Arc::new(AtomicBool::new(false));
+    let disk_io_flag = Arc::clone(&disk_io_ran);
+    let _disk_io = meter
+      .u64_observable_counter(PROCESS_DISK_IO)
+      .with_callback(move |instrument| {
+        disk_io_flag.store(true, Ordering::SeqCst);
+        instrument.observe(1, &[]);
+      })
+      .build();
+
+    let _memory = meter
+      .u64_observable_gauge("process.memory.usage")
+      .with_callback(|instrument| {
+        instrument.observe(42, &[]);
+      })
+      .build();
+
+    provider.force_flush().unwrap();
+    let exported = exporter.get_finished_metrics().unwrap();
+    let names: Vec<_> = exported
+      .iter()
+      .flat_map(|resource| resource.scope_metrics())
+      .flat_map(|scope| scope.metrics())
+      .map(|metric| metric.name().to_string())
+      .collect();
+
+    assert!(
+      !disk_io_ran.load(Ordering::SeqCst),
+      "dropped process.disk.io callback must not run"
+    );
+    assert!(
+      !names.iter().any(|name| name == PROCESS_DISK_IO),
+      "process.disk.io must not be exported: {names:?}"
+    );
+    assert!(
+      names.iter().any(|name| name == "process.memory.usage"),
+      "other process metrics must still be exported: {names:?}"
+    );
+
+    provider.shutdown().unwrap();
   }
 }
