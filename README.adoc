@@ -193,6 +193,8 @@ Tested setups:
 Running as a RouterOS container requires the `container.npk` extra package, `/system/device-mode/update container=yes`, and external storage (USB, microSD, or NVMe formatted as `ext4`) on boards with small internal flash.
 Watch out for mixed-architecture families (`CRS5xx`, `CRS3xx`, `hEX S`, `Chateau`): check `/system/resource/print` (`architecture-name`) on your router before choosing an image.
 
+NOTE: When OTLP metrics export is enabled on RouterOS (whose kernel does not expose `/proc/self/io`), `rosddns` drops `process.disk.io` via an OpenTelemetry SDK view so it never logs repeated collection warnings. The SDK logs one startup `ERROR` line (`InstrumentCreationFailed` for `process.disk.io`), which is expected and safe to ignore; see xref:{doc-guides}/observability.adoc#process-metrics[Process metrics (Linux)].
+
 [#building]
 == Building
 
