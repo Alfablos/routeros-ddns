@@ -1,0 +1,1018 @@
+= Contributor Guide
+:toc:
+
+This guide explains how to verify the reconciler, why the tests use their current boundaries, and how to build the guides and API reference as one linked documentation set.
+Run the commands below from the repository root.
+
+== Build and automated checks
+
+[source,shell]
+----
+cargo build
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo hack check --each-feature --exclude-no-default-features --exclude-features otlp --workspace
+cargo clippy --package rosddns --all-targets --no-default-features --features cloudflare -- -D warnings
+cargo nextest run --package rosddns --bin rosddns --no-default-features --features cloudflare telemetry
+----
+
+`just check` runs every check a change must pass before it is done: formatting, clippy with and without the live Cloudflare tests, Rustdoc with warnings as errors for public and private items, every feature alone, the build without OTLP export, the test suite, the guides with warnings as errors, the prefix of environment variable names (`just check-env-names`) and the names in the <<end-to-end,end-to-end guide>> (`just e2e-guide-check`). It stops at the first failure. If you have Nix, `just check-nix` also builds the package of the flake; run it when you change `flake.nix` or the files a build needs.
+
+Every public item must be documented. The root `Cargo.toml` sets `missing_docs = "deny"` under `[workspace.lints.rust]`, and each package inherits it with `[lints] workspace = true`, so `cargo build` fails on an undocumented public item without any `RUSTDOCFLAGS`. Integration tests and examples are crates too and need a `//!` crate comment. Document what the item is for and any rule a caller must follow (units, accepted values, failure cases); do not restate its name. On a Clap field the doc comment is the `--help` text, so write it for operators.
+
+The workspace has three application packages plus one standalone utility crate. `routeros_ddns` is the core library: reconciliation cycle, storage, RouterOS client and the provider contract; it reads no CLI flags or environment variables. `routeros_ddns_providers` holds the built-in providers, one Cargo feature per provider (`cloudflare`), and the shared HTTP layer (`http`). `rosddns` is the executable with command-line and environment parsing; its features forward to the providers package (`default = ["cloudflare", "otlp"]`, plus `all-providers`), and it refuses to build without a provider. `sliding_log_limiter` is the reusable rate limiter, dependency-free by default with an optional `tracing` feature. `cargo hack` checks every feature alone and all together; `--exclude-no-default-features` skips the provider-less build of `rosddns`, which fails on purpose.
+
+The core library's reconciliation tests live in `crates/routeros_ddns/tests/`, together with `conformance.rs`, which runs the public conformance suite (Cargo feature `conformance`, unstable until 1.0) against the in-memory reference provider `MemoryProvider` in `tests/support/`. Each deliberate bug of `MemoryProvider` must make the suite fail with the promise it breaks. The provider guide's worked example, `crates/routeros_ddns/examples/custom_provider.rs`, is built with `test = true`, so `cargo test` also runs the suite against it; the guide includes its code with tagged `include::` regions, so the guide shows only code that compiles and keeps the contract. The core enables the feature for its own tests with a dev-dependency on itself. The tests that need configuration parsing or the Cloudflare client live in `crates/rosddns/tests/`, together with the shared HTTP fixture in `tests/support/`; shared test code stays in each package.
+
+These automated tests need no live credentials or external services.
+Each test owns its data and controls its readers; a passing run must not depend on the operator's exported credentials or another test's database.
+Configuration tests construct CLI structs and call the real assembly with a local environment lookup; config-dump tests call serialization/redaction directly.
+The storage tests cover persistence and database reuse; reconciliation tests exercise finite cycles and report selection; HTTP tests call the real clients directly. Startup tests call the same preparation function as `main`. None of these tests launches the executable.
+
+
+[#testing-strategy]
+== What the tests prove, and why
+
+The primary application boundary is a complete finite reconciliation cycle using a real isolated in-memory SurrealDB and controlled RouterOS/provider readers.
+A test supplies declarations and observations, runs the cycle, and checks both the returned report and state loaded through the storage API.
+This catches failures that a mocked storage call would conceal: omitted settings becoming defaults during serialization, lower-priority declarations disappearing, stale reads becoming successful absence, or a report claiming a state that was never saved.
+
+Keep the individual layers' responsibilities visible:
+
+[cols="1,3,3"]
+|===
+|Boundary |What to assert |What it cannot prove alone
+
+|`crates/rosddns/src/configuration/tests.rs` and the test module in `crates/rosddns/src/main.rs`
+|CLI/environment precedence, explicit values versus omission, source declarations, provider authentication/conflicts, DB mode/scope inference, invalid inputs and config-dump redaction.
+|Clap argument parsing, remote credential permissions or database connectivity.
+
+|`crates/routeros_ddns/tests/reconciliation.rs`
+|Source merge/provenance, omission and explicit values, validation rejection, failed saves, drift, failure/recovery, restart baselines, retirement, startup/debug/change-only reports, quiet order-only input changes, visible blocked-reason/recovery/retirement changes, and continued polling and storage updates when output is silent.
+|Whether the concrete HTTP client uses only GET, or whether a real RouterOS response is decoded correctly.
+
+|`crates/rosddns/tests/storage.rs`
+|Round trips, atomic replacement, fresh/compatible/incompatible/newer opening, consent left set on a current database, retained-state reopening and the provider check through `Store`; preview copies state and provider metadata without changing the source; every provider setting kind, an omission, a cleared value and per-key provenance round-trip with native SurrealDB types. Migration chains are checked by unit tests in `crates/routeros_ddns/src/db/migration/tests.rs` with test-only schema versions.
+|Whether the executable constructs the right clients or explains results correctly.
+
+|`crates/rosddns/tests/preview.rs`
+|Matching normal/preview reports through real RouterOS and Cloudflare clients; create/update/unchanged/blocked/left-unmanaged outcomes, settings omission, repeated reads, annotation removal, source isolation and GET-only provider traffic; the exact `Change::Create`/`Change::Update` values and the `Proposed change` line.
+|Clap parsing, process exit/polling behavior or an external server's authentication setup.
+
+|`crates/rosddns/tests/routeros_transport.rs`
+|Real RouterOS client requests over local TLS: private-CA trust, hostname/IP matching, expired/self-signed/unrelated certificates, explicit exceptions, no HTTP downgrade, and stale observation/recovery across certificate changes.
+|The certificates or network configuration of a deployed router.
+
+|`crates/rosddns/tests/cloudflare_live.rs` (only with `--features live-cloudflare`)
+|Against a real Cloudflare zone dedicated to tests: the conformance suite; a refused batch (TTL 2) that applies nothing, followed by the client's one-change-per-request fallback, which creates the valid record and shows Cloudflare's own error message; the write check (the `_rosddns-write-check.<zone>` TXT probe is created and deleted, and a leftover probe is only deleted); a full write cycle through `DDNSController` with an in-memory store and a scripted RouterOS reader (create, address update, adoption of a record created outside the controller, a change made outside the application that is reported and set back, deletion of the `NoDelete=false` record and release of the adopted one), printing every report and the history; and a print-out of the `Ratelimit` headers of reads and batches. It writes only to `rd-live-*` names and the probe name, refuses to start when one of them already has a record, deletes what it creates also after a failure, and needs `RD_LIVE_ZONE` and `RD_LIVE_CREDENTIALS` (a token limited to the zone with Zone Read and DNS Edit). Run it on purpose with `cargo nextest run -p rosddns --features live-cloudflare --test cloudflare_live --no-capture`.
+
+|Whether one batch request costs one request or one per change against the 1,200 per 5 minutes limit.
+
+|`crates/rosddns/tests/database_transport.rs`
+|The external database connection over local TLS through `db::open`: built-in roots refuse the test CA, an extra CA is trusted for DNS and IP names, a hostname mismatch is refused even with the CA, skipped verification accepts a self-signed certificate, `ws://` connects with the plain policy, and mismatched schemes or unreadable/invalid CA files fail before connecting. The fixture is an HTTPS server, not SurrealDB: a verified connection reaches it as a WebSocket upgrade request, a refused one never does. Option parsing, priorities, conflicts and the warnings are in `crates/rosddns/src/configuration/tests.rs`.
+|Sign-in and queries over TLS against a real SurrealDB server; check it manually against a server started with `--web-crt`/`--web-key` and the test certificates.
+
+|`crates/rosddns/tests/http.rs`
+|Global-key/token authentication, real RouterOS and Cloudflare reads, drift, failure/recovery, missing records and declaration removal. The shared HTTP request policy (exact limit waits, `Retry-After`, bounded retries, the unexplained-429 warning, HTTP client spans and metrics) is checked with paused Tokio time in `crates/routeros_ddns_providers/src/http/tests.rs`; `cloudflare_writes.rs` also checks a real HTTP 429 with `Retry-After` and the request estimates. `crates/rosddns/tests/cloudflare_writes.rs` runs the conformance suite against Cloudflare and the stateful fake Cloudflare API in `tests/support/` and checks the method, path and body of each write. Reports and stored snapshots exclude credentials; recorded requests must be GET-only.
+|Process exit/logging behavior, Cloudflare permissions, every pagination/error payload, or an external server's authentication setup.
+
+|Startup tests in `crates/rosddns/src/main.rs`
+|Invalid provider credentials and a provider change leave retained state and the `credentials` row unchanged and make no network requests. Rotated credentials are accepted without confirmation and preserve old observations when the first provider read after restart fails.
+|External database connection/authentication or process scheduling.
+|===
+
+The distinction between a controlled reader and a controlled HTTP endpoint matters. A reader returning a canned record can prove how the controller reacts, but cannot prove that the real provider implementation does not send a POST. The HTTP and preview tests record requests from the real clients, including when a record is missing, differs, or is no longer managed. They use real isolated SurrealDB stores and do not spawn the binary.
+
+For restart tests, keep the same test database connection/state and construct a new controller. Creating a new empty in-memory database only proves fresh startup, not reopening. A normal production in-memory run remains stateless across process restarts; test retention does not change that promise.
+
+The save-failure tests use a small wrapper around the real in-memory store to reject a selected save.
+After a successful cycle with an annotation TTL of 300, they read a changed TTL of 600 and changed DNS records, then make saving fail.
+The database must keep the previous data. When the next cycle cannot read comments or DNS records, the same controller must retain TTL 300 and the previously saved observations as stale.
+A separate test rejects the first save of a run, then fails the next comment read. The rejected annotations must stay inactive while an independent CLI declaration still works.
+These checks protect the controller's behavior after a storage error; the storage tests separately check transaction rollback.
+Run both save-failure cases with `cargo test -p routeros_ddns --test reconciliation save_failure_`.
+
+The change-only report tests protect what the operator sees between cycles.
+`reordered_declarations_and_provider_records_keep_reports_equal_and_quiet` reverses the annotations and the two provider records for one name, then restarts on the same store with reversed CLI/environment inputs. The reports and saved declarations must stay equal, normal output must stay empty, and the two records must stay one blocked, ambiguous result.
+The unavailable-address and live-removal tests check that a changed blocked reason, the recovered action and the left-unmanaged explanation reach the output, and that an identical next cycle prints nothing.
+These checks look for names, addresses, reasons and the typed action's text, not line positions or complete sentences.
+
+Test consumer-visible behavior, not SQL text, private field layout, internal forwarding/call order, or exact human-readable wording. For example, an invalid cycle should leave the last accepted snapshot unchanged; a missing provider record should produce a create proposal without any provider mutation; a changed requested comment should produce the right field difference. These survive ordinary internal refactoring and catch plausible operator-visible regressions.
+
+The database-authentication tests construct CLI structs, assembles them with controlled environment values, and validates the resulting database configuration: a scope from either source must not silently choose memory, and explicit memory plus an external hint must fail.
+Configuration tests supply values through the same lookup used by the production loader and Cloudflare credential parser. They do not call `set_var`/`remove_var`, spawn the executable, or use the operator's environment.
+The config-dump test checks that ordinary settings survive while global keys, zone tokens, passwords and URL credentials disappear; it does not pin human-readable replacement text.
+
+Run just these tests with `cargo test -p rosddns --lib configuration::tests` and `cargo test -p rosddns --bin rosddns`.
+Configuration checks are direct Rust calls.
+
+Run preview's direct HTTP and storage regressions with `cargo test -p rosddns --test preview --test storage`. The configuration suite also checks preview's one-cycle default and explicit CLI/environment loop overrides.
+
+Finite-cycle tests pass refresh requests explicitly and do not wait for the five-second polling interval. Each fixture owns its database and loopback server, so tests can run together.
+
+See link:generated/routeros_ddns/db/trait.Store.html[`Store`], link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`] and the xref:architecture.adoc#cycle[cycle walkthrough] for the contracts the tests protect.
+
+[#database-write-check]
+=== Manual check: a database user that cannot write
+
+The startup write check of the database (a committed `UPDATE ddns_schema:current SET version = version`) is tested only against the in-memory engine. `just e2e-j5` runs the check below against the local SurrealDB fixture (<<local-surrealdb-fixture>>); the steps show what it does by hand. A user with the Viewer role is refused at startup, and an Editor or Owner user is not:
+
+. Start the fixture and create its users: `docker compose up -d --wait`, then `sh crates/rosddns/tests/assets/setup-surrealdb.sh`. `db_user` is the Owner of database `ddns`.
+. Add an Editor and a Viewer to the same database:
++
+----
+docker compose exec -T surrealdb /surreal sql --endpoint http://127.0.0.1:8000 \
+  --user root --pass password --ns ddns --db ddns <<'SQL'
+DEFINE USER OVERWRITE editor ON DATABASE PASSWORD 'password' ROLES EDITOR;
+DEFINE USER OVERWRITE viewer ON DATABASE PASSWORD 'password' ROLES VIEWER;
+SQL
+----
+. Run the normal command once with `db_user` (it also initializes the schema), then the same command with `ROSDDNS_DATABASE_USER=editor` and with `ROSDDNS_DATABASE_USER=viewer`. The router and provider endpoints point to closed local ports, so nothing outside the machine is contacted:
++
+----
+ROSDDNS_DATABASE_TYPE=external ROSDDNS_DATABASE_ENDPOINT=ws://127.0.0.1:8000 \
+ROSDDNS_DATABASE_NAMESPACE=ddns ROSDDNS_DATABASE_NAME=ddns ROSDDNS_DATABASE_AUTH_TYPE=database \
+ROSDDNS_DATABASE_USER=db_user ROSDDNS_DATABASE_PASSWORD=password \
+ROSDDNS_ROUTEROS_PASSWORD=unused ROSDDNS_DNS_PROVIDER_CREDENTIALS='token:example.com:unused' \
+cargo run --package rosddns --bin rosddns -- --loop=false \
+  --routeros-endpoint https://127.0.0.1:3 --provider cloudflare \
+  --dns-endpoint https://127.0.0.1:2/ --interface-mapping 'wan:home.example.com'
+----
+. Expected: with `db_user` and `editor` the start passes the database check (the cycle then reports the unreachable router and provider); with `viewer` the start is refused with `The database refused a test write, so this run could not save its state: a test write changed nothing: the database user cannot write (for example a user with the VIEWER role). Check that the database user may write.`
+
+SurrealDB returns no error when a user without write permission writes: the statement changes nothing and returns no row. The check therefore requires the updated row back.
+
+=== Boundaries still requiring separate evidence
+
+The fixtures do not establish live Cloudflare account permissions, external database user provisioning or the correctness of a deployed router's certificate setup. The existing HTTP cases do not exhaustively cover every multi-page/malformed Cloudflare response or concrete RouterOS multi-address payload. Do not infer those proofs from a green suite.
+
+RouterOS TLS regression tests use the real `ROSClient` against a shared Axum/axum-server fixture in `crates/rosddns/tests/support/mod.rs`. The HTTP, startup and preview tests use the same fixture instead of parsing HTTP bytes. Each server binds an ephemeral loopback port, signals readiness and shuts down independently of the test's async runtime. TLS fixtures use HTTP/1 with connection closure so certificate changes cause a new handshake rather than reusing an existing HTTP/2 connection.
+
+The PEM certificates and test-only server keys are in `crates/rosddns/tests/assets/`. link:../crates/rosddns/tests/assets/generate.sh[`generate.sh`] records how to regenerate them with OpenSSL; generation is not part of the test run. Valid certificates have a fixed long validity window, while the expired fixture is already expired. No fixture CA is installed in the machine's trust store. Never use these public test keys for a real service.
+
+Run the targeted checks with `cargo test -p rosddns --test routeros_transport` and `cargo test -p rosddns --lib configuration::tests`. The configuration tests cover the complete transport matrix in both strict modes, merged-source conflicts, explicit false overrides and bare flags immediately before `preview`.
+
+When changing one of those behaviors, add a case at the highest practical boundary that reproduces the failure: real HTTP decoding for a response-format bug, the storage API for persistence, or a complete cycle for merge/lifecycle behavior. Use a smaller helper-only test only when it exposes an otherwise hard-to-diagnose behavior.
+
+[#local-surrealdb-fixture]
+=== Local SurrealDB fixture
+
+The repository's `docker-compose.yml` starts SurrealDB 4.1.0 on `127.0.0.1:8000`, with root credentials `root` / `password`. The development shell deliberately has no `surreal` server: nixpkgs ships 3.0.0, which the application refuses. Automated tests use the embedded engine and need no server. A named volume retains state across container restarts and `docker compose down`. This is a local test service with publicly known passwords, not a production configuration.
+
+[source,shell]
+----
+docker compose up -d --wait
+sh crates/rosddns/tests/assets/setup-surrealdb.sh
+----
+
+The setup script needs `curl` and `jq`. It creates the default namespace `ddns` and database `ddns`, plus these users:
+
+[cols="1,1,1"]
+|===
+|Authentication scope |Username |Password
+|`root` |`root` |`password`
+|`namespace` |`ns_user` |`password`
+|`database` |`db_user` |`password`
+|===
+
+The scoped users have `OWNER` rights within their scope so the application can create its schema. The script creates no application tables or records. It can run again without resetting users, passwords or application state.
+
+Use `ROSDDNS_DATABASE_NAMESPACE` and `ROSDDNS_DATABASE_NAME` to test other locations. Names can contain letters, digits, underscores and hyphens:
+
+[source,shell]
+----
+ROSDDNS_DATABASE_NAMESPACE=fixture-ns ROSDDNS_DATABASE_NAME=fixture-db \
+  sh crates/rosddns/tests/assets/setup-surrealdb.sh
+----
+
+For the application, select `--db-type external --db-endpoint ws://127.0.0.1:8000`, the desired `--db-auth-type`, the matching `--db-user`, and `ROSDDNS_DATABASE_PASSWORD` in the environment. Supply `--db-namespace` for namespace authentication, and both `--db-namespace` and `--database` for database authentication. Root authentication uses `ddns` / `ddns` when those names are omitted; pass both explicitly to select another location.
+
+Set `SURREALDB_PORT` for both Compose and the setup script if port 8000 is occupied. For example, use `SURREALDB_PORT=18080 docker compose up -d --wait` and `SURREALDB_PORT=18080 sh crates/rosddns/tests/assets/setup-surrealdb.sh`; the application endpoint then becomes `ws://127.0.0.1:18080`.
+
+Stop the fixture with `docker compose down`. To discard all fixture data and users, use `docker compose down --volumes`; this is destructive.
+
+The application also supports SurrealDB 3.3 servers. To run the checks against one, select its release and give it a project name, and therefore a volume, of its own. Keep the three variables set for the setup script and for the recipes:
+
+[source,shell]
+----
+export SURREALDB_VERSION=v3.3.4 COMPOSE_PROJECT_NAME=rosddns-surrealdb-3 SURREALDB_PORT=18033
+docker compose up -d --wait
+just e2e-j5
+----
+
+The container runs as root to write the fresh named volume. This OS user is separate from SurrealDB's root authentication scope. See the official https://surrealdb.com/docs/running/docker[Docker instructions] and https://surrealdb.com/docs/reference/query-language/statements/define/user[scoped user definitions].
+
+[#local-observability-stack]
+=== Local observability stack
+
+`compose.observability.yml` runs `rosddns` alongside Grafana Alloy, Tempo, Loki, Prometheus and Grafana (publishing port `3000`, reachable locally at `http://127.0.0.1:3000` with a pre-provisioned `rosddns` dashboard). It uses the static Linux amd64 binary built by `just static` (or `just static-nix x86_64`) and reads your normal `ROSDDNS_*` variables from the shell.
+
+CAUTION: The default command runs `rosddns` in normal mode, so it *writes* the records declared on your router at Cloudflare. Stop any other `rosddns` managing the same records first, or run `preview` instead so nothing is written.
+
+[source,shell]
+----
+# Build the static binary expected by the Dockerfile
+just static
+
+# Start with the embedded in-memory database (container: rosddns-embedded-db)
+docker compose -f compose.observability.yml up -d --build
+
+# Or run read-only preview without writing to Cloudflare
+docker compose -f compose.observability.yml run --rm --build rosddns preview --loop=true
+
+# Stop and keep telemetry data (add -v to wipe Prometheus/Loki/Tempo volumes)
+docker compose -f compose.observability.yml down
+----
+
+To compare the embedded database against an external SurrealDB 4.1.0 server, add the overlay `compose.observability.surrealdb.yml` to every command. It reconfigures the same `rosddns` service (setting `container_name` and `OTEL_SERVICE_NAME` to `rosddns-external-db`) and starts a `surrealdb` container that also exports its own OTLP traces and metrics to Alloy, so the two variants never run at the same time on the same records:
+
+[source,shell]
+----
+docker compose -f compose.observability.yml -f compose.observability.surrealdb.yml up -d --build
+docker compose -f compose.observability.yml -f compose.observability.surrealdb.yml down
+----
+
+On hosts where Docker's containerd socket is not at the default path (for example `/run/docker/containerd/containerd.sock`), export `OBS_CONTAINERD_SOCK=/run/docker/containerd/containerd.sock` before starting the stack so cAdvisor attaches the `name` label to container memory metrics (`container_memory_rss`).
+
+See xref:observability.adoc#local-stack[Observability, Local stack] and xref:observability.adoc#queries[Example queries] for PromQL and LogQL queries against this stack.
+
+[#end-to-end]
+== End-to-end checks
+
+The automated tests run against local fixtures. The end-to-end checks run the real executable against your own RouterOS and a Cloudflare zone, so they show what the fixtures cannot: the router's real responses, real provider permissions and the output an operator reads. Each case is a just recipe; `just --list` shows them in the `e2e` group. They are manual: `just test` and `just check` never run them, so run them before a release and after a change to the behavior a case covers.
+
+=== Test setup
+
+* *Router:* a spare interface with exactly one IPv4 address, for example a PPPoE client that no other service uses. The application blocks an interface with several IPv4 addresses. Annotations for the cases go in the comment of that interface. Disabling the interface covers the unavailable-address cases; reconnecting a PPPoE client usually brings a new address and covers the address-change case. The router must accept HTTPS from the machine that runs the recipes: if `/ip service` limits `www-ssl` with `available-from`, include that machine's address. Otherwise RouterOS closes the connection during the handshake, and the read fails with `tls handshake eof`, whatever the password and TLS options.
+* *Provider:* a Cloudflare zone and an API token for it. Every test record is named `<case>.<E2E_DOMAIN>`, for example `c1.rosddnstest.example.com` in the zone `example.com`. Nothing must be created at Cloudflare first: these are ordinary records of the zone. The write check at startup creates and deletes `_rosddns-write-check.<zone>`.
+* *Database:* in memory, unless the case says it needs the <<local-surrealdb-fixture>>.
+
+The recipes read their variables from the environment, never from the justfile. The comment at the top of the justfile lists them. Put them in `.envrc.local` in the repository root: git ignores it, and `.envrc` loads it. Run `direnv allow` after changing it.
+
+[source,shell]
+----
+# .envrc.local (never commit it)
+export ROSDDNS_ROUTEROS_ENDPOINT=https://192.168.88.1
+export ROSDDNS_ROUTEROS_USER=rosddns
+export ROSDDNS_ROUTEROS_PASSWORD='...'
+export ROSDDNS_DNS_PROVIDER_CREDENTIALS='token:example.com:...'
+export E2E_INTERFACE=pppoe-out3
+export E2E_DOMAIN=rosddnstest.example.com
+export E2E_READONLY_CREDENTIALS='token:example.com:...'   # only Zone.DNS:Read, for J2
+export E2E_ROUTER_CA=/path/to/router-ca.pem   # the CA of the router certificate, for M1
+----
+
+A recipe stops before it runs anything when a variable it needs is not set, and names the variable. Recipes write non-secret values into the command with `env('NAME')`, which `just` evaluates only when that recipe runs. Do not use `env()` in a top-level justfile variable: a missing variable would then stop every recipe, `just test` included. `env()` reads only the process environment, so an `export` line in the justfile does not satisfy it. Recipes never write a secret into a command, where `ps` could show it; they check it with the private `require` recipe, and `rosddns` reads it from the environment.
+
+Each case is independent of the others: it uses only the declarations it gives itself. It drops `ROSDDNS_INTERFACE_MAPPING` from your environment, and the cases that do not test annotations (groups D and F) also ignore every annotation on the router. So a comment that an earlier case left on the test interface, for example C5's typo, cannot block or change them. A case that needs the interface connected (F3) checks it first and says so when it is not.
+
+The cases marked *writes* change records under `E2E_DOMAIN`. When you finish, run `just e2e-cleanup`: it reads every record name a case writes through the application's Cloudflare client (`crates/rosddns/examples/e2e_records.rs`) and deletes the records it finds for exactly those names, nothing else in the zone. It prints `deleted`, `no record` or the reason a name could not be read, and exits with an error when something is left. A new case that writes adds its record names to the list in that recipe. The application itself deletes a record only in the deletion cases.
+
+=== How a case is written
+
+Each case states its mode, the recipe, the manual steps if any, the expected result and the automated tests that cover the same behavior. The mode is one of:
+
+* *preview*: the case runs `preview` and writes nothing at the provider.
+* *writes*: the case runs the normal command and changes records under `E2E_DOMAIN`.
+* *manual change*: during the run you change something by hand, on the router or in the Cloudflare dashboard, as the steps say.
+
+Write each recipe as `` `just <recipe>` `` and each automated test exactly as `cargo nextest list --workspace --all-features --message-format oneline` prints it: the binary id, a space and the test name, for example `` `rosddns::preview a_normal_cycle_sends_one_batch_and_preview_only_reads` ``. `just e2e-guide-check` fails when a recipe or test named between the markers below does not exist, so a renamed recipe or test cannot leave this guide out of date silently. `just check` runs it.
+
+// e2e-guide-check: begin
+
+=== A. Configuration sources
+
+These cases show where each option comes from: the configuration file, the environment or the command line (CLI > environment > file). They run `dump-config` or `preview`, change nothing and need no manual step. Each recipe checks its own result and prints one `PASS` line per check; the first `FAIL` stops it with exit code 1. A1 dumps your own configuration (`ROSDDNS_DNS_PROVIDER`, `ROSDDNS_ROUTEROS_ENDPOINT`, `ROSDDNS_DNS_PROVIDER_CREDENTIALS`, `E2E_DOMAIN` and, if set, `ROSDDNS_ROUTEROS_PASSWORD`) and contacts nothing. A6 logs in to your router without its password. A2 to A4 remove every `ROSDDNS_*` variable and set example values, so they run on any machine and contact nothing: precedence does not depend on the router. The helpers the recipes share are in `scripts/e2e-lib.sh`.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|A1
+|preview
+|`just e2e-a1`
+|The recipe adds `ROSDDNS_INTERFACE_MAPPING=e2e:a1.<E2E_DOMAIN><ttl=300;comment=>` and runs `dump-config` with no command-line option. Read the dump: it is your configuration.
+|The declaration is listed under `declarations.environment` as written, and `cli` is empty. The router password and the provider credentials show `[REDACTED]`, and none of their secret values appears in the output.
+|`rosddns::bin/rosddns tests::configuration_dump_lists_command_line_and_environment_declarations`, `rosddns::bin/rosddns tests::configuration_dump_removes_credentials_without_erasing_ordinary_settings`
+
+|A2
+|preview
+|`just e2e-a2`
+|None. The environment sets the router endpoint, `ROSDDNS_LOG_LEVEL=warn`, `ROSDDNS_PROVIDER_READ_INTERVAL=5m` and `ROSDDNS_STRICT=true`; the command line sets other values for all four.
+|The dump shows the command-line values: the CLI endpoint, `DEBUG`, `30s` and `"strict": false`. A log level from the command line is shown in capitals, one from the environment or the file as written.
+|`rosddns configuration::tests::omitted_cli_values_preserve_environment_and_explicit_values_override_it`, `rosddns configuration::tests::explicit_booleans_override_environment_in_both_directions`
+
+|A3
+|preview
+|`just e2e-a3`
+|None. The recipe writes a temporary configuration file with the router endpoint, the provider, `log_level`, `history_retention` and `read_interval`, then sets `ROSDDNS_CONFIG`, `ROSDDNS_LOG_LEVEL` and `ROSDDNS_PROVIDER_READ_INTERVAL`, and passes `--provider-read-interval`.
+|`history_retention` and the endpoint come from the file, the log level from the environment, the read interval from the command line.
+|`rosddns configuration::tests::file_values_apply_below_the_environment_and_the_command_line`
+
+|A4
+|preview
+|`just e2e-a4`
+|None. The recipe runs `dump-config` with `ROSDDNS_IGNORE_ANNOTATIONS=true`, then again with `--ignore-annotations=false`.
+|`"annotations_support": false` with the environment alone, `true` with the explicit `false` on the command line.
+|`rosddns configuration::tests::explicit_booleans_override_environment_in_both_directions`
+
+|A5
+|—
+|`just check-env-names`
+|None; a static check of the source, not a run.
+|Every environment variable name in `crates/rosddns/src` starts with `ROSDDNS_`, so no unprefixed name is read. The exceptions are `SSL_CERT_FILE`, the standard name for a root bundle (operator guide, "Trusted roots"), and the standard `OTEL_*` names of OpenTelemetry.
+|`rosddns configuration::tests::environment_variables_without_the_rosddns_prefix_have_no_effect`
+
+|A6
+|preview
+|`just e2e-a6`
+|None. The recipe runs `preview` with an external database and no `ROSDDNS_DATABASE_PASSWORD`, then against your router with your endpoint, user and TLS settings but without `ROSDDNS_ROUTEROS_PASSWORD`. The user must have a password. The provider and the database are closed local ports.
+|The first run exits with an error that names `ROSDDNS_DATABASE_PASSWORD` and the file keys. The second run starts and your router answers `401 Unauthorized`: a missing RouterOS password is an empty password, not a configuration error, because a RouterOS user can have none.
+|`rosddns configuration::tests::a_missing_external_database_login_names_where_to_set_it`
+|===
+
+=== B. Declaration parsing
+
+These cases show the mapping syntax of the operator guide's "Declaring records" section with inputs that work and inputs that fail. They need no manual step and use none of your variables. Each recipe calls `offline_env` from `scripts/e2e-lib.sh`, which clears every `ROSDDNS_*` variable and points the router and the provider at closed local ports. Parsing and validation do not depend on the router, so the cases run on any machine and contact nothing; the failed reads are warnings. A rejected input is checked with `preview`, because the provider checks settings at startup: `dump-config` lists a declaration without asking the provider.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|B1
+|preview
+|`just e2e-b1`
+|None. The recipe dumps `wan:a.example.com,b.example.com<ttl=300>`.
+|Both records use `wan`; only `b.example.com` has `ttl=300`.
+|`routeros_ddns::reconciliation repeated_interface_domains_keep_independent_omitted_and_matching_settings`
+
+|B2
+|preview
+|`just e2e-b2`
+|None. The recipe declares `HOME.example.com.` and `home.example.com` in one source.
+|The start stops with a duplicate-record error for `home.example.com`: the names are equal after trimming, lowercasing and removing the trailing dot.
+|`routeros_ddns::reconciliation normalized_duplicate_source_keys_and_competing_interfaces_are_errors`, `rosddns configuration::tests::a_normalized_duplicate_shows_both_declarations_as_written`
+
+|B3
+|preview
+|`just e2e-b3`
+|None. The recipe runs each of the nine rejected inputs of the operator guide.
+|Each start stops with its own reason: missing interface, malformed specification (empty record, unclosed block), duplicate record, repeated field, a boolean other than `true` or `false`, a TTL that is not an unsigned number, an unknown setting (`nodelete`), and `proxied=`, which cannot be cleared.
+|`rosddns configuration::tests::invalid_mappings_fail_in_the_declaring_source`, `rosddns::cloudflare_writes an_empty_comment_is_never_sent_and_unknown_settings_are_refused`, `routeros_ddns::reconciliation unsupported_explicit_false_and_empty_are_rejected_but_policy_is_not_a_capability`
+
+|B4
+|preview
+|`just e2e-b4`
+|None. The recipe declares TTL 1, 60 and 86400.
+|No error.
+|`rosddns::cloudflare_reads cloudflare_ttl_rules_are_checked_by_the_provider`
+
+|B5
+|preview
+|`just e2e-b5`
+|None. The recipe declares TTL 0, 30, 59 and 86401.
+|Each start stops with `Cloudflare accepts 1 (automatic) or 60 to 86400 seconds, not <ttl>`, before any request to the provider.
+|`rosddns::cloudflare_reads cloudflare_ttl_rules_are_checked_by_the_provider`
+
+|B6
+|preview
+|`just e2e-b6`
+|None. The recipe declares a comment of 100 characters, one of 101 and one with a line break.
+|100 characters are accepted. 101 characters stop the start with `at most 100 characters`, and the line break with `does not accept a line break`.
+|`rosddns::cloudflare_writes a_comment_over_the_free_plan_limit_or_with_a_line_break_is_refused`
+
+|B7
+|preview
+|`just e2e-b7`
+|None. The recipe declares `wan:home.example.com<>`.
+|No error, and the dump shows the empty block as written.
+|`rosddns configuration::tests::declarations_keep_source_and_omission_until_runtime_merging`
+|===
+
+=== C. RouterOS annotations
+
+These cases put `@ddns(...)` annotations in the comment of your test interface (`E2E_INTERFACE`) and run the normal command against your router and your Cloudflare zone. They need a token that can edit DNS records. The recipes never write to the router: at each manual step a recipe prints the RouterOS command to paste, then waits for Enter. Every record is named `<case>.<E2E_DOMAIN>`.
+
+The default database is in memory, so a new run does not remember an earlier one: a record that an earlier run of the case created is adopted, and the recipe accepts that as written. C4 runs in loop mode with `--log-level debug`, so every cycle prints every record, and the recipe stops the process when it ends. Afterwards, remove the annotation from the interface comment and run `just e2e-cleanup`.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|C1
+|writes, manual change
+|`just e2e-c1`
+|Set the comment `rosddns e2e @ddns(c1.<E2E_DOMAIN>)`; the recipe then runs one cycle.
+|The record is created (or adopted from an earlier run) with the interface's address.
+|`routeros_ddns::reconciliation a_new_declaration_is_created_once_stored_and_owned`
+
+|C2
+|writes, manual change
+|`just e2e-c2`
+|Set a comment with two tags: `@ddns(c2a.<E2E_DOMAIN>)` and `@ddns(c2b.<E2E_DOMAIN><ttl=300>)`.
+|Both records are written.
+|`routeros_ddns::reconciliation repeated_interface_domains_keep_independent_omitted_and_matching_settings`
+
+|C3
+|preview, manual change
+|`just e2e-c3`
+|Set the comment `@ddns(c3a.<E2E_DOMAIN>)`; the recipe previews with `--ignore-annotations=true` and the mapping `c3b.<E2E_DOMAIN>`.
+|Only `c3b` appears in the report; the annotation is not read.
+|`routeros_ddns::reconciliation typed_options_built_in_rust_run_a_cycle_without_configuration_parsing`
+
+|C4
+|writes, manual change
+|`just e2e-c4`
+|Set `@ddns(c4.<E2E_DOMAIN>)`; the recipe starts a loop with the mapping `c4b.<E2E_DOMAIN>`. When asked, change the comment to `@ddns(c4.<E2E_DOMAIN><proxid=true>)`, then back.
+|After the typo, `c4` is blocked and the error with "In strict mode, this error will prevent the next start." is printed, while `c4b` stays unchanged. After the fix, `c4` recovers without a restart.
+|`rosddns::bin/rosddns tests::an_error_after_a_strict_start_is_confined_and_printed_every_cycle_with_the_notice`
+
+|C5
+|writes, manual change
+|`just e2e-c5`
+|Set `@ddns(c5.<E2E_DOMAIN><proxid=true>)`; the recipe runs one cycle with the mapping `c5b.<E2E_DOMAIN>`.
+|The strict start is refused with the typo in the list of problems, and no record is written, not even `c5b`.
+|`rosddns::bin/rosddns tests::a_strict_start_lists_every_problem_of_the_first_cycle`, `routeros_ddns::reconciliation a_strict_first_cycle_with_a_user_error_writes_nothing`
+
+|C6
+|writes, manual change
+|`just e2e-c6`
+|Set `@ddns(c6.<E2E_DOMAIN><proxid=true>)`; the recipe runs one cycle with `--strict false` and the mapping `c6b.<E2E_DOMAIN>`.
+|The run starts; `c6` is blocked and `c6b` is written.
+|`routeros_ddns::reconciliation invalid_declarations_block_only_their_records_and_invalid_reads_keep_the_accepted_state`
+|===
+
+=== D. Record settings at the provider
+
+These cases show the difference between clearing a setting and leaving it out, on real records of your zone. They need no manual step. Each recipe first gives the record a value with the application itself (for example `comment=e2e seed`), then runs the declaration under test. Then it previews the record, so the check reads the record exactly as Cloudflare stores it: the record event's `observed=` field. A value written by the application and a value written in the dashboard are the same for the comparison, which reads only what Cloudflare stores. The records use the address of `E2E_INTERFACE`, which must be public for `proxied`. Each run is a new process with an in-memory database, so it adopts the record and then updates it in the same cycle.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|D1
+|writes
+|`just e2e-d1`
+|None. `d1` gets `comment=e2e seed`, then the declaration `comment=`.
+|Cloudflare stores the comment after the first run and no comment after the second.
+|`rosddns::cloudflare_writes an_empty_comment_is_never_sent_and_unknown_settings_are_refused`, `routeros_ddns::reconciliation explicit_false_and_empty_override_lower_values_until_fields_disappear`
+
+|D2
+|writes
+|`just e2e-d2`
+|None. Like D1, with a bare `comment`.
+|The comment is removed.
+|`rosddns::cloudflare_writes cloudflare_declares_proxied_and_a_clearable_comment_and_refuses_other_keys`
+
+|D3
+|writes
+|`just e2e-d3`
+|None. `d3` gets `comment=e2e seed`, then a declaration without `comment`.
+|The comment is kept.
+|`rosddns::storage every_setting_kind_an_omission_a_cleared_value_and_per_key_provenance_round_trip`, `routeros_ddns::reconciliation repeated_interface_domains_keep_independent_omitted_and_matching_settings`
+
+|D4
+|writes
+|`just e2e-d4`
+|None. `d4` is declared with a bare `proxied`, then without `proxied`, then with `proxied=false`.
+|`proxied=true`, still `true`, then `false`.
+|`rosddns::cloudflare_writes cloudflare_declares_proxied_and_a_clearable_comment_and_refuses_other_keys`
+
+|D5
+|writes
+|`just e2e-d5`
+|None. `d5` gets `ttl=300`, then a declaration without `ttl`.
+|Cloudflare keeps TTL 300.
+|`routeros_ddns::reconciliation creates_use_provider_defaults_without_turning_them_into_desired_fields`
+|===
+
+=== E. Merging and strict mode
+
+These cases show the overlap rules of the operator guide's "Strict mode, fallback, and unavailable addresses" section. The rules do not depend on which sources overlap, so E1 to E4 use the environment and the command line with `offline_env`, and run on any machine with no manual step. E5 reproduces the guide's three-source worked example with a real annotation. It previews against your router and zone and asks for three comment changes. It writes nothing.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|E1
+|preview
+|`just e2e-e1`
+|None. `e1.example.com` is declared in the environment and on the command line, with the defaults.
+|The strict start is refused: "the overlap policy rejects cross-source overlaps".
+|`rosddns configuration::tests::only_non_strict_priority_fallback_merges_cross_source_overlaps`
+
+|E2
+|preview
+|`just e2e-e2`
+|None. The same overlap with `--strict false`.
+|A warning says the declarations are merged; TTL comes from the CLI and `proxied` from the environment, and the `sources=` field names each field's source (`ttl<-CLI`, `proxied<-Env`).
+|`routeros_ddns::reconciliation merges_each_explicit_field_and_persists_its_source`
+
+|E3
+|preview
+|`just e2e-e3`
+|None. The same overlap with `--strict false --priority-fallback false`.
+|The record is blocked with the E1 message (`action=blocked`). The run does not stop, because it is not strict.
+|`rosddns configuration::tests::only_non_strict_priority_fallback_merges_cross_source_overlaps`
+
+|E4
+|preview
+|`just e2e-e4`
+|None. `e4.example.com` is on `lan` in the environment and on `wan` on the command line, with `--strict false`.
+|The record is blocked: "Competing interfaces ... CLI on wan, Env on lan". No warning claims a merge.
+|`routeros_ddns::reconciliation normalized_duplicate_source_keys_and_competing_interfaces_are_errors`
+
+|E5
+|preview, manual change
+|`just e2e-e5`
+|The environment and the command line hold the guide's declarations for `e5.<E2E_DOMAIN>`. Set the annotation `@ddns(e5...<proxied=false;comment=>)`, then `@ddns(e5...<comment=>)`, then remove it.
+|First TTL 600 from the CLI, `proxied=false` and a cleared comment from the annotation, NoDelete false from the environment. Then `proxied` falls back to the environment's `true`. Without the annotation, the comment falls back to `CLI` and the CLI selects the interface.
+|`routeros_ddns::reconciliation explicit_false_and_empty_override_lower_values_until_fields_disappear`, `routeros_ddns::reconciliation live_removal_restores_lower_fields_then_leaves_the_last_record_unmanaged`
+|===
+
+=== F. Interface addresses
+
+These cases change the state of your test interface (`E2E_INTERFACE`) on the router: disabling it removes its address, and reconnecting a PPPoE client usually brings a new one. F1 and F3 run in loop mode with `--log-level debug` and stop the process when they end, also on Ctrl+C. The loop cases (C4, F1 and F3) keep their output in `${CARGO_TARGET_DIR:-target}/e2e/<case>.log` after they end, so a failure can be read afterwards. A loop case refuses to start while another `rosddns --loop true` runs, because that process would also write to the test records and the checks would see its writes as external changes. Waits are up to 90 seconds, because a PPPoE client needs a few seconds to connect again.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|F1
+|writes, manual change
+|`just e2e-f1`
+|Disable the interface; the recipe starts a loop for `f1.<E2E_DOMAIN>`. When asked, enable it again.
+|The record is blocked with "Interface <name> is disabled", later cycles still report it, and once the address is back the record is written without a restart.
+|`routeros_ddns::reconciliation unavailable_and_missing_addresses_recover_without_stopping_strict_mode_peers`
+
+|F2
+|preview, manual change
+|`just e2e-f2`
+|Disable the interface; the recipe runs one preview; then enable it again.
+|The record is blocked and the run ends with exit code 0: a successful exit does not mean every record is ready.
+|`rosddns::preview preview_matches_normal_blocking_for_unavailable_addresses_and_failed_provider_reads`
+
+|F3
+|writes, manual change
+|`just e2e-f3`
+|The recipe starts a loop for `f3.<E2E_DOMAIN>` and notes the address. When asked, reconnect the PPPoE client.
+|The router reports a new address, and the record is updated to it (`address "<old>" -> "<new>"`) within 30 seconds of the new address, without waiting for a periodic read. If the provider gives the same address again, the recipe says so: reconnect again.
+|`routeros_ddns::reconciliation an_address_change_updates_only_the_address`
+
+|F4
+|preview
+|`just e2e-f4`
+|None. The recipe previews a record on `rosddns-e2e-no-such-interface`.
+|The record is blocked with "Interface … is missing or has no available IPv4 address", and the run ends with exit code 0.
+|`routeros_ddns::reconciliation unavailable_and_missing_addresses_recover_without_stopping_strict_mode_peers`
+|===
+
+=== G. What the normal run writes
+
+These cases need records that rosddns did not write: a record "created by hand", two records for one name, a record someone else changes or deletes during a run. The recipes make them with `records` from `scripts/e2e-lib.sh`, which runs `crates/rosddns/examples/e2e_records.rs`. That is the application's Cloudflare client with three commands: `delete`, `create` and `set-address`, for the given names only. So no step happens in the dashboard. Each case first deletes its own record, so it starts from a known state. G4 and G5 run a loop and wait up to 60 seconds, because rosddns sees a change at the provider only at its next periodic read (20 seconds for Cloudflare).
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|G1
+|writes
+|`just e2e-g1`
+|None. `g1` is deleted, then one cycle runs.
+|`g1 … IPv4: created`.
+|`routeros_ddns::reconciliation a_new_declaration_is_created_once_stored_and_owned`
+
+|G2
+|writes
+|`just e2e-g2`
+|None. `g2` is created outside rosddns with address `192.0.2.1`, then one cycle runs.
+|The record event carries `adopted=` and, in the same cycle, an applied update (`write=applied`) from `192.0.2.1` to the interface address.
+|`routeros_ddns::reconciliation a_single_existing_record_is_adopted_and_updated_in_the_same_cycle`
+
+|G3
+|writes
+|`just e2e-g3`
+|None. `g3` gets two A records (`192.0.2.1` and `192.0.2.2`), then one cycle runs with `--strict false`; the recipe deletes both afterwards.
+|The record is blocked: "2 matching provider records are ambiguous", and no change is applied.
+|`routeros_ddns::reconciliation several_matching_records_are_never_adopted`
+
+|G4
+|writes
+|`just e2e-g4`
+|None. The recipe starts a loop for `g4`, then sets its address to `192.0.2.99` outside rosddns.
+|A `WARN` log line on stdout reports `g4… was changed outside this application`, and the address is set back.
+|`routeros_ddns::reconciliation external_change_compares_id_address_ttl_and_declared_settings`
+
+|G5
+|writes
+|`just e2e-g5`
+|None. The recipe starts a loop for `g5`, then deletes the record outside rosddns.
+|After the next read, `g5 … IPv4: created`.
+|`routeros_ddns::reconciliation an_update_of_a_vanished_record_ends_ownership_and_the_next_cycle_creates_it`
+|===
+
+Cases that depend on provider answers you cannot cause on purpose stay covered by the automated tests only: the batch sent again one change per request after HTTP 400 or 422 (`rosddns::cloudflare_writes a_batch_refused_for_one_value_is_sent_again_one_change_at_a_time`), HTTP 429 and its retries (`rosddns::cloudflare_writes a_429_with_retry_after_is_waited_out_and_retried_also_with_the_limiter_off`), `null` lists in a batch result, and a 5xx during a write.
+
+=== H. Deletion
+
+These cases show the rules of the operator guide's "Deletion" section on real records. Each case writes its record from an annotation on your test interface, then removes the annotation in a way the case describes. H1, H2, H3 and H5 run a loop with `--log-level debug`. After each case the recipe checks Cloudflare with a preview: the record is gone (H1) or still there (the others).
+
+H4 uses the default in-memory database. The second run therefore remembers nothing of the first, and it shows only that a start never deletes. The restart with an external database, where a pending deletion is cancelled, is covered by the automated test listed in the table.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|H1
+|writes, manual change
+|`just e2e-h1`
+|Set `@ddns(h1.<E2E_DOMAIN><NoDelete=false>)`; when the record is written, remove the annotation.
+|`h1 … IPv4: deleted`, and Cloudflare has no record any more.
+|`routeros_ddns::reconciliation an_annotation_removed_with_no_delete_false_deletes_the_record`
+
+|H2
+|writes, manual change
+|`just e2e-h2`
+|Set `@ddns(h2.<E2E_DOMAIN>)` (default NoDelete); then remove it.
+|`h2 … IPv4: left unmanaged`; the record stays at Cloudflare.
+|`routeros_ddns::reconciliation an_annotation_removed_with_the_default_no_delete_only_ends_management`
+
+|H3
+|writes, manual change
+|`just e2e-h3`
+|Set `@ddns(h3.<E2E_DOMAIN><NoDelete=false>)`. Then disable the RouterOS user of rosddns (`/user disable`), remove the annotation and enable the user again. The case refuses `admin`, which would lock you out. Disabling the `www-ssl` service does not work here: RouterOS keeps the connection rosddns already has open.
+|"The annotation for h3… disappeared while RouterOS could not be observed. Its DNS record will not be deleted…"; the record stays.
+|`routeros_ddns::reconciliation a_removal_seen_after_a_failed_router_read_deletes_nothing`
+
+|H4
+|writes, manual change
+|`just e2e-h4`
+|Set `@ddns(h4.<E2E_DOMAIN><NoDelete=false>)`; one run writes it. With rosddns stopped, remove the annotation; a second run starts.
+|The second run deletes nothing; the record stays.
+|`routeros_ddns::reconciliation a_declaration_omitted_at_restart_never_deletes`, `routeros_ddns::reconciliation a_restart_cancels_pending_deletions`
+
+|H5
+|writes, manual change
+|`just e2e-h5`
+|Set `@ddns(h5.<E2E_DOMAIN><NoDelete=false>)`; the loop also declares `h5` on the command line, with `--strict false`. Then remove the annotation.
+|The command line selects the interface from then on, and the record is not deleted.
+|`routeros_ddns::reconciliation a_record_still_required_by_another_declaration_is_not_deleted`
+|===
+
+=== I. Preview
+
+These cases show that `preview` proposes changes and writes none, at the provider or in the database. I1 prepares its records with `records` and checks them at Cloudflare afterwards. A deletion cannot be proposed here: with the default in-memory database a preview manages no record, so it has nothing it could delete. The proposed deletion is case L6, with the external database.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|I1
+|preview
+|`just e2e-i1`
+|None. `i1a` has no record and `i1b` has one made outside rosddns (`192.0.2.1`); one preview runs for both.
+|`i1a … create (proposed, unapplied)`, `i1b … update (proposed, unapplied)` with `adopted=`, and no `write=applied`. Afterwards Cloudflare still has no `i1a` (`observed=none`) and `i1b` keeps `192.0.2.1`.
+|`rosddns::preview a_normal_cycle_sends_one_batch_and_preview_only_reads`, `routeros_ddns::reconciliation without_apply_changes_an_adoption_is_only_reported`
+
+|I2
+|preview
+|`just e2e-i2`
+|None. The recipe runs `preview` in a loop for `i2`, which has no record.
+|The create is proposed in one cycle and again in a later one, and never applied.
+|`rosddns configuration::tests::preview_runs_once_unless_looping_is_explicitly_requested`
+|===
+
+=== J. Startup checks
+
+These cases show the checks the normal command runs before the first write, so that credentials or a database user that cannot write are found at startup. J1 and J3 rely on the line `Write check passed: provider … can write the zones of N names`, which the application logs at the info level when the TXT probe was created and deleted. J2 needs a second Cloudflare token with only `Zone.DNS:Read` in `E2E_READONLY_CREDENTIALS`. J4 runs offline. J5 needs the <<local-surrealdb-fixture>> running (`docker compose up -d --wait`): it defines its own users in namespace `e2e`, database `j5`, and contacts nothing else.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|J1
+|writes
+|`just e2e-j1`
+|None. One normal cycle for `j1`.
+|"Write check passed: provider cloudflare can write the zones of 1 names".
+|`rosddns::cloudflare_writes the_write_check_creates_and_deletes_one_txt_probe_per_zone`
+
+|J2
+|writes
+|`just e2e-j2`
+|None. `j2` is deleted, then one cycle runs with the read-only token.
+|The strict start is refused with "Cannot write j2… at provider cloudflare", nothing is created, and Cloudflare still has no `j2`.
+|`routeros_ddns::reconciliation a_failed_write_check_blocks_its_names_and_a_strict_start_writes_nothing`
+
+|J3
+|writes
+|`just e2e-j3`
+|None. One cycle with `--skip-write-check`.
+|No "Write check passed" line; the record is still written.
+|`rosddns::cloudflare_writes the_write_check_creates_and_deletes_one_txt_probe_per_zone`
+
+|J4
+|preview
+|`just e2e-j4`
+|None. A preview with `--provider-rate-limit 1/1h`, offline.
+|The start is refused: "The periodic provider reads exceed the request budget".
+|`routeros_ddns::reconciliation startup_checks_the_budget_with_every_declared_name_written`
+
+|J5
+|SurrealDB fixture
+|`just e2e-j5`
+|Start the fixture first. The recipe defines an owner, an editor and a viewer, then starts rosddns as each of them.
+|The owner and the editor pass the database check; the viewer is refused with "The database refused a test write". This replaces the manual procedure in <<database-write-check>>.
+|None: the embedded engine used by the tests gives a viewer no error, so only a SurrealDB server shows it.
+|===
+
+=== K. Provider credentials
+
+These cases show how credential problems are reported. K1 runs offline. K2 sends one read to Cloudflare with a random, well-formed token that no account has, and checks that the token does not appear in the output. The global API key has no manual case: it gives access to the whole Cloudflare account, so the checks do not ask for it. The automated test `rosddns::cloudflare_reads global_key_looks_zones_up_by_name_and_never_lists_them` covers it.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|K1
+|preview
+|`just e2e-k1`
+|None. A preview of `k1.example.net` with credentials for `example.com` only, offline.
+|The strict start is refused: "no Cloudflare credentials are configured for a zone containing k1.example.net".
+|`rosddns::cloudflare_reads a_rejected_token_fails_only_the_names_of_its_zone`
+
+|K2
+|preview
+|`just e2e-k2`
+|None. A preview of `k2` with a random 40-character token for your zone.
+|The strict start is refused with "access denied for zone <zone>" and Cloudflare's reason "9109 Invalid access token", and the token does not appear. Cloudflare answers an unknown token with 403, and rosddns classifies by status code.
+|`rosddns::cloudflare_reads a_rejected_token_fails_only_the_names_of_its_zone`, `rosddns::bin/rosddns tests::a_rejected_token_blocks_only_its_zone_and_recovers_without_restart`
+|===
+
+=== L. Database
+
+These cases show what survives a restart with each database. The number L3 is reserved for schema migrations: the case needs a second schema version, which does not exist yet. The unit tests in `crates/routeros_ddns/src/db/migration/tests.rs` check the migration mechanism with test-only versions. L1 uses the in-memory database. L2, L4, L5 and L6 need the <<local-surrealdb-fixture>> running (`docker compose up -d --wait`). Each of these cases starts from an empty database `e2e/<case>` that it creates itself, as the fixture's root user. The recipes reach the fixture through `docker compose exec`, so they need neither `curl` nor `jq`. Where a case needs a state that is hard to produce on purpose, the recipe writes it with SurrealQL. Examples are a history entry two hours old (L4) and a deletion stored but never sent, as when rosddns stops at the wrong moment (L5).
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|L1
+|writes
+|`just e2e-l1`
+|None. Two normal runs for `l1` with the in-memory database.
+|The second run adopts the record again: a new process remembers nothing.
+|`routeros_ddns::reconciliation a_single_existing_record_is_adopted_and_updated_in_the_same_cycle`
+
+|L2
+|writes, SurrealDB fixture
+|`just e2e-l2`
+|None. Two normal runs for `l2` with database `e2e/l2`.
+|The second run does not adopt the record again and reports it unchanged. The database holds `l2` in `managed` and in `history`.
+|`rosddns::storage fresh_and_compatible_reopen_preserve_distinct_snapshot_values`
+
+|L4
+|writes, SurrealDB fixture
+|`just e2e-l4`
+|None. After a first run, the recipe adds a history entry two hours old; a second run uses `--history-retention 90m`.
+|The old entry is removed at startup, and the recent entries stay.
+|`rosddns::storage history_is_appended_outside_the_snapshot_read_in_order_and_pruned_by_age`, `rosddns::bin/rosddns tests::pruning_removes_only_the_entries_older_than_the_retention`
+
+|L5
+|writes, SurrealDB fixture
+|`just e2e-l5`
+|None. A first run manages `l5`; the recipe stores a pending deletion for it; a second run declares only `l5b`.
+|"Previous deletion of l5… did not complete before shutdown. The record still exists." Nothing is deleted, Cloudflare still has `l5`, and no pending deletion is left.
+|`routeros_ddns::reconciliation a_restart_cancels_pending_deletions`
+
+|L6
+|preview, manual change, SurrealDB fixture
+|`just e2e-l6`
+|Set `@ddns(l6.<E2E_DOMAIN><NoDelete=false>)`; a normal run manages it. The recipe then runs `preview` in a loop; when asked, remove the annotation.
+|`l6 … IPv4: delete (proposed, unapplied)`; the database stores no pending deletion, and Cloudflare still has the record.
+|`rosddns::preview preview_matches_normal_annotation_removal_and_keeps_seeded_source_state`
+|===
+
+=== M. RouterOS transport
+
+These cases show the RouterOS rows of the operator guide's transport matrix, and the trusted-root rule, against your router. They are previews and write nothing. Each recipe removes the TLS variables of your environment (`ROSDDNS_ROUTEROS_SKIP_TLS_VERIFY`, `ROSDDNS_ROUTEROS_CA_CERT`, `ROSDDNS_ROUTEROS_ALLOW_HTTP` and, except M4, `SSL_CERT_FILE`) and sets only the options of its case. M1 needs the CA that signed the router certificate in `E2E_ROUTER_CA`. The certificate must name the address of `ROSDDNS_ROUTEROS_ENDPOINT`, because the hostname check stays on. M2 expects a router certificate that the public roots do not trust, as a RouterOS certificate usually is. M3 runs offline.
+
+[cols="1,1,2,3,3,3",options="header"]
+|===
+|Case |Mode |Recipe |Steps |Expected |Automated tests
+
+|M1
+|preview
+|`just e2e-m1`
+|None. A preview with `--ros-ca-cert $E2E_ROUTER_CA`.
+|The router is read, with verification on: no warning and no read failure.
+|`rosddns::routeros_transport explicitly_trusted_ca_allows_matching_dns_and_ip_names`
+
+|M2
+|preview
+|`just e2e-m2`
+|None. A preview without TLS options, then one with `--skip-ros-tls-verify`.
+|The first read fails, and the error names the certificate. The second reads the router and logs a `WARN` line on stdout containing "RouterOS TLS certificate verification is disabled".
+|`rosddns::routeros_transport default_client_rejects_untrusted_certificate_before_authentication`, `rosddns::routeros_transport explicit_unverified_mode_allows_invalid_certificates_without_changing_to_http`
+
+|M3
+|preview
+|`just e2e-m3`
+|None. `--allow-ros-http` together with `--ros-ca-cert`, offline.
+|The start is refused, and the error names only the two options given.
+|`rosddns configuration::tests::routeros_transport_conflicts_across_cli_and_environment_are_fatal`
+
+|M4
+|preview
+|`just e2e-m4`
+|None. A preview with `SSL_CERT_FILE=$E2E_ROUTER_CA` and no CA option.
+|The router is read, trusted through the bundle alone, and the Cloudflare read fails with `UnknownIssuer`: the bundle replaced the built-in roots instead of adding to them.
+|`rosddns::routeros_transport a_root_bundle_replaces_the_built_in_roots_and_a_ca_file_adds_to_it`, `rosddns configuration::tests::ssl_cert_file_is_the_root_bundle_of_every_verified_connection`
+|===
+
+// e2e-guide-check: end
+
+[#router-container-checks]
+=== Manual checks of the RouterOS container
+
+The end-to-end cases run `rosddns` on a workstation. These checks run the image on the router, as the quickstart installs it (xref:quickstart.adoc[quickstart]), with an external SurrealDB database. They cover only what the end-to-end cases cannot show: the empty `FROM scratch` image, the container's network path to the router, the mounted folder, the RouterOS log, and restarts of the container, the database and the router. Run them before a release that changes the image, the transport or the storage.
+
+Setup: the container of the installation steps, with a verified router certificate, the read-only `rosddns` RouterOS user and one test mapping under `E2E_DOMAIN`. An external SurrealDB 3.3 or later that the container can reach, with a dedicated namespace and database. Read the output with `/log/print where topics~"container"`. Run `just e2e-cleanup` from the workstation when you finish.
+
+[cols="1,3,3,2",options="header"]
+|===
+|Case |Steps |Expected |Not covered by the end-to-end cases because
+
+|R1
+|Import the image for the router's architecture and start the container with the environment of the installation steps and the in-memory database.
+|`/container/print` shows the container running. The log shows the first full report, with the router read and the Cloudflare read successful, and no TLS error.
+|Only the image has no certificate bundle and no C library; a workstation run always has both.
+
+|R2
+|Set `cmd="dump-config"` on the container, start it, then remove `cmd`.
+|The log shows the JSON dump with the router password and the provider credentials as `[REDACTED]`. The container stops after the dump.
+|It proves that the RouterOS log receives stdout and that the container passes arguments to the entrypoint.
+
+|R3
+|Move the router password and the provider credentials to `/config/rosddns.toml`, with `password_file` and `credentials_file` relative to it. Create one secret file with a trailing newline. Keep only `ROSDDNS_CONFIG` in the environment list.
+|The run is the same as in R1. `/container/envs/print` shows no secret. The secret with the trailing newline works.
+|The case checks relative paths in the mounted folder and files written with RouterOS tools.
+
+|R4
+|Replace `ROSDDNS_ROUTEROS_CA_CERT` with a file that holds an unrelated CA, then with a path that does not exist.
+|Each start fails with an error in the log that names the certificate or the file. The container stops; no record is written.
+|M1 and M2 run from the workstation; this checks the mounted path and the router address on the veth.
+
+|R5
+|From a LAN host, log in to the router REST API as the `rosddns` user. Then, in a RouterOS terminal, check the counters of the two firewall rules of the installation steps.
+|The LAN login fails, because the user accepts only `172.17.0.6`. The `accept` rule counts the container's requests.
+|It checks the installation steps, not the application.
+
+|R6
+|Point the container at the external database with `wss://` and `ROSDDNS_DATABASE_CA_CERT` in the mounted folder. Run once with a root user, once with a namespace user and once with a database user (`ROSDDNS_DATABASE_NAMESPACE`, `ROSDDNS_DATABASE_NAME`).
+|Each start opens the database without a warning, and each run adopts or keeps the test record.
+|The fixture uses `ws://` on the workstation; only this case checks `wss://` and the scoped logins from the container.
+
+|R7
+|Use a `ws://` endpoint once.
+|At the default `info` log level, the log shows a `WARN` line containing `The database uses plain ws://.` once at startup.
+|It checks that startup `WARN` log lines on stdout reach the RouterOS log.
+
+|R8
+|With the external database, stop and start the container. Then, in the database, run `SELECT * FROM history` and `SELECT * FROM managed`.
+|The second start does not adopt the record again: the report shows it unchanged. `managed` holds the record and `history` holds the writes of the first run.
+|L2 restarts a process on the workstation, not the container.
+
+|R9
+|Reboot the router with `start-on-boot=yes`. If SurrealDB runs on the same router, reboot with both containers.
+|Record the result. If the database is not reachable when `rosddns` starts, the start fails with a connection error and the container stays stopped; note whether RouterOS starts it again.
+|The start order after a reboot exists only on the router.
+
+|R10
+|While the container runs, stop the database for one minute, then start it again.
+|Record the result. A storage failure is fatal (xref:operator-guide.adoc#polling-recovery[polling and recovery]): the log shows the error and the container stops. Start the container again and check that it reopens the database and its state.
+|No end-to-end case stops the database during a run.
+
+|R11
+|Remove `/ip/dns` servers for two minutes, then restore them.
+|The Cloudflare reads fail as temporary: the records are blocked with a name-resolution error, and the container keeps running. After the restore, the next read succeeds without a restart.
+|The container resolves names through the router; a workstation does not.
+
+|R12
+|Upgrade: stop and remove the container, import the image of the next build and add the container again with the same properties.
+|The new container reopens the external database with its state. A schema change needs `ROSDDNS_MIGRATE_DB` in the environment list; see xref:operator-guide.adoc#database-migrations[database schema migrations].
+|It checks the documented upgrade steps on the router.
+
+|R13
+|Let the container run for 24 hours with the external database and OTLP metrics enabled (or with the <<local-observability-stack,local observability stack>>). Read the container's own memory usage (`process.memory.usage` / `process_memory_usage_bytes`, or cAdvisor `container_memory_rss` for the container) over the 24-hour window rather than `/system/resource/print` free memory, which fluctuates with other RouterOS activity.
+|The container's resident memory stays stable (no linear upward drift), `rosddns_store_operation_duration_seconds_count{rosddns_store_operation="save"}` stays flat while nothing changes, the log has no repeated report, and no HTTP 429 is logged.
+|Only a long run shows memory growth or periodic-read drift.
+|===
+
+[#static-binaries]
+== Static release binaries
+
+`just static ARCH...` builds static `rosddns` binaries with Cargo and copies each one to `dist/linux/<platform>/rosddns`, the build context of the `Dockerfile`. Without an argument it builds for the architecture of your machine. `just images ARCH...` then builds the container images with Docker. The xref:../README.adoc#building[README] gives the plain `cargo build` commands and what they need.
+
+`just static-nix` and `just images-nix` take the same arguments and use the flake, which pins the compilers too: the same revision gives the same file. They also link their results as `result-static-<arch>` and `result-image-<arch>`. Quickstart step 7 describes both ways to build an image (xref:quickstart.adoc#image[Build the image and create the container]).
+
+[cols="1,2,2",options="header"]
+|===
+|Architecture |Rust target |Container platform
+|`x86_64` |`x86_64-unknown-linux-musl` |`linux/amd64`
+|`aarch64` |`aarch64-unknown-linux-musl` |`linux/arm64`
+|`armv7` |`armv7-unknown-linux-musleabihf` |`linux/arm/v7`
+|===
+
+Use these binaries for container images and for copies to other hosts, not the output of a plain `cargo build`. A dynamically linked binary records the path of its dynamic loader and needs the C library it was linked against. A binary built in the Nix development shell names a loader in `/nix/store`, so it starts only on a host with that store path. A binary built on another distribution names the system loader, but needs a glibc at least as new as the build host's. In an image with an older glibc, with musl (for example Alpine) or with no C library, it does not start. Check a binary with `file`: it reports the loader after "interpreter".
+
+The binaries link musl statically and have no runtime dependency, so they run from an empty `FROM scratch` image. They hold the Mozilla roots for HTTPS (operator guide, "Trusted roots"), so they need no certificate bundle either. The C compiler of each target builds `aws-lc-sys`, the C part of the TLS cryptography. Check a binary with `file`: it reports "statically linked" (x86_64: "static-pie linked").
+
+Each build strips all symbols and uses fat link-time optimisation with one codegen unit, so that the binary fits routerboards with little storage. The x86_64 binary is about 65 MB (133 MB with symbols) and 27 MB compressed with gzip. Most of it is the embedded SurrealDB engine. A build takes about 15 minutes per target.
+
+The tests do not run for these targets. To try an ARM binary on an x86_64 machine, run it under qemu's user mode, for example `qemu-arm dist/linux/armv7/rosddns --help`.
+
+There is no build for `armv5te` (RouterOS devices with the EN7562CT CPU, such as the hEX refresh). The embedded SurrealDB engine uses 64-bit atomics, which armv5te does not have.
+
+[#documentation]
+== Build guides and Rustdoc together
+
+The guides introduce the process, decision tables and runnable examples; Rustdoc supplies the exact API, validation, representation and error contracts.
+Short summaries deliberately appear on both sides so an API page makes sense without reconstructing the whole guide.
+The detailed explanations link in both directions instead of forcing readers to choose one documentation system.
+
+=== Requirements and output layout
+
+The recipe needs the project's Rust toolchain, `just`, Asciidoctor and `jq`. The Nix development shell (`nix develop`) has them all.
+No documentation package is added to the application's runtime dependencies.
+From the repository root:
+
+[source,shell]
+----
+just docs
+----
+
+Recipes that build, test or render documentation need no router, provider or database variables. A recipe that runs the application declares the variables it needs, for example `ROSDDNS_ROUTEROS_ENDPOINT`, `ROSDDNS_DNS_PROVIDER_CREDENTIALS` and `ROSDDNS_DATABASE_ENDPOINT`, and stops before running with `error: this recipe needs these variables, set in the environment: ...` when one is empty or unset.
+
+The recipe builds Rustdoc including private items and the `conformance` feature (so the provider guide can link to the conformance suite), copies Cargo's documentation output into `docs/generated/`, and renders `README.adoc` and the guides beside their sources.
+Open `README.html` in a browser. The linked tree is:
+
+[source,text]
+----
+README.html
+docs/
+  quickstart.html
+  operator-guide.html
+  architecture.html
+  provider-guide.html
+  observability.html
+  development.html
+  flow.svg
+  basic_flow.md
+  generated/
+    routeros_ddns/            the core library
+      index.html
+      conformance/...
+      db/...
+      ddns/...
+      parser/...
+      provider/...
+      routeros/...
+      telemetry/...
+      transport/...
+      validators/...
+    routeros_ddns_providers/  the built-in providers
+    rosddns/                  the executable
+      index.html
+    rosddns_config/           the configuration code of the executable
+    sliding_log_limiter/
+----
+
+Cargo's configured target directory can be outside the checkout. The recipe resolves it through `cargo metadata`; published links use `docs/generated/`, not a hardcoded `target/doc` or developer home directory.
+Rebuilding replaces `docs/generated/`; it is generated output, not a place to maintain source documentation.
+
+For an HTTP preview, run `python3 -m http.server --bind 127.0.0.1 8000` from the repository root and open `http://127.0.0.1:8000/README.html`. Stop the server when finished.
+This serves the checkout locally; it is not a deployment or hosting configuration.
+
+[#rustdoc]
+=== API-only builds and private helpers
+
+`cargo doc --no-deps --document-private-items --open` is still useful while editing an API comment. `--document-private-items` includes the merge/report helpers, parser and database serialization adapters that maintainers need to understand.
+Backlinks to guides use the `docs/generated/` layout produced by `just docs`; an API-only Cargo build neither copies that output nor renders AsciiDoc.
+
+The crate landing page links into the implementation modules. Examples of useful detailed entry points are link:generated/rosddns_config/configuration/fn.parse_db_config.html[database option selection], link:generated/routeros_ddns/ddns/fn.merge_declarations.html[source merging], link:generated/routeros_ddns/ddns/struct.CycleReport.html#method.render[report rendering], and link:generated/routeros_ddns/db/struct.SurrealStore.html[storage].
+The executable has its own link:generated/rosddns/index.html[Rustdoc page] for startup, polling, dump redaction and output recovery.
+
+=== Authoring and verification rules
+
+* Give each explanation one home. The operator guide says what happens, why the choice matters, how to configure it and how to recognize a failure, so that an operator never has to read an implementation function. The architecture guide connects the modules and explains why they work as they do. Rustdoc repeats the rule in one or two sentences, then specifies arguments, fields, validation, state transitions, errors and limits. This guide explains how the tests verify those contracts. When behavior changes, update the guide and the Rustdoc in the same change.
+* Give cross-document destinations explicit AsciiDoc anchors. Use `xref:` between guide source files so Asciidoctor produces HTML links.
+* Guide API links start at `generated/routeros_ddns/` or `generated/rosddns/`. The README uses `xref:{doc-guides}/generated/routeros_ddns/index.html`. Rustdoc links back out of `generated/` to the guide HTML using the number of parent directories appropriate to that module.
+* Use Rustdoc intra-doc links for Rust symbols where possible. Public Rustdoc cannot directly link private implementation items through an intra-doc link; the combined private-item output can still be linked explicitly from guides.
+* Check rendered links and fragments, not merely whether an `.adoc` source file exists. Exercise guide -> function/type -> guide navigation in a browser.
+* `docs/provider-guide.adoc` includes code from `crates/routeros_ddns/examples/custom_provider.rs` through `// tag::NAME[]` regions. Change a tag in both files; Asciidoctor reports a missing tag as a warning, so `--failure-level WARN` catches it. Viewers that do not process includes (for example a Git forge's preview) show no code there; read the rendered HTML.
+* Keep user-facing Clap help separate from internal API prose. Derive macros interpret doc comments as help metadata; flattened argument groups must not replace the parent command description. Smoke-run `rosddns --help` after changing those docs.
+
+When changing the sequence diagram, edit the Mermaid block in `docs/basic_flow.md`, run `just diagrams` to regenerate `docs/flow.svg` with the Mermaid CLI pinned by `flake.lock`, then inspect the rendered image. A second run without a source change produces the same file, so a diff of `flow.svg` shows only what the source changed. It summarizes the flow; the xref:architecture.adoc#cycle[cycle explanation] owns the detailed error and publication rules.
+
+Generated HTML and Cargo output are build artifacts, not another set of documentation to edit or commit. A normal source change belongs in AsciiDoc, Mermaid or Rustdoc; rebuild the linked view afterward.

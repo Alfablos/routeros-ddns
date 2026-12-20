@@ -1,10 +1,296 @@
+[[routeros-ddns]]
 = RouterOS DDNS
+:doc-guides: docs
 
-A tool for seamlessly syncing your RouterOS interfaces' IP address with A/AAAA records in your DNS provider via simple annotations (comments). It can be launched as a one-shot sync or as a service running anywhere, including your MikroTik routerboard if it supports containers.
+A DDNS reconciler for RouterOS-managed interfaces and your favorite DNS Provider. It reads record declarations from RouterOS interface annotations (comments), the command line, and the environment, RouterOS interface addresses and provider records and continuously creates and updates the records so that they match in each loop cycle.
 
-> [!WARNING]
-> The project is undergoing heavy refactoring and is **not** production-ready.
+== Provider support
+
+* Cloudflare
+
+== Features
+The program reads a static source (CLI, env) or a dynamic one (RouterOS interface comments containing `@ddns(...)`) to create a desired state configuration and then **discreetly** reads the provider to assess the gap. Lastly, it applies the changes needed to fullfil the desired state.
+
+Most notable features:
+
+* **Adopttion** of single existing records of a declared name, and **update** of managed records.
+* **Conservative policy:**, it **never deletes a record** once its declaration is deleted from annotations, CLI or env **unless** the `NoDelete=false` option is set for the record.
+* **30-day history retention** of changes (configurable with a duration such as `--history-retention=30d`, `12h`, or `90m`).
+* **Preview mode**: preview the changes before the actual run, one-shot or in a loop.
+* **`strict-mode`**: prevents the startup with certains configuration that may be accidental (see xref:docs/operator-guide.adoc#strict-mode[Strict mode])
+* Complete suite of **pre-flight checks** aimed at minimizing authentication/authorization issues
+* Accidental schema migrations prevention for the external database configurations
+* **Transport tuning** for RouterOS, DB and the provider, with custom CAs and TLS verification.
+* **Custom options per provider**
+* **Purpose-built rate limiter for DNS providers** which tries to figure out if the current configuration can work within current limits.
+* **Privacy focused**: provider reads are **ALWAYS against specific records** to prevent the application from getting in touch with data that's out of scope. No `GET /<zone>/records`.
+
+=== Authorizing Zones
+
+Auth string are formatted as `$TYPE:$ZONE:$CREDENTIAL`.
+
+Example with 2 PPPoE interfaces (public dynamic IPs) and 3 records in 2 Cloudflare zones. Cloudflare accepts both `token` and `global` as auth type.
+
+Records:
+
+* `vpn.homesweethome.com`
+* `photos.homesweethome.com`
+* `about.myprofessionaldomain.com`
+
+xref:docs/operator-guide.adoc#cli-reference[Via CLI]: **Token mapping is not supported**. Credentials would be exposed in `/proc/<pid>/cmdline` and `ps`. `--provider cloudflare`
+
+xref:docs/operator-guide.adoc#environment-reference[Via env (shell)]:
+[source,bash]
+----
+ROSDDNS_DNS_PROVIDER=cloudflare
+ROSDDNS_DNS_PROVIDER_CREDENTIALS=token:homesweethome.com:mYfIrStClOuDfLaReToKeN,token:myprofessionaldomain.com:aNoThErClOuDfLaReToKeN
+----
+
+xref:docs/quickstart.adoc#configuration[Via env (RouterOS)], assuming the env list is called `rosddns`:
+[source,shell]
+----
+/container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER value=cloudflare
+/container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER_CREDENTIALS value="token:homesweethome.com:mYfIrStClOuDfLaReToKeN,token:myprofessionaldomain.com:aNoThErClOuDfLaReToKeN"
+----
+
+xref:docs/operator-guide.adoc#configuration-file[Via TOML file]:
+[source,toml]
+----
+[provider]
+name = "cloudflare"
+credentials_file = "/run/secrets/cloudflare_zones"
+# or: credentials = "token:homesweethome.com:mYfIrStClOuDfLaReToKeN"
+----
+
+=== Declaring interface mapping
+
+At the moment the file source cannot accept interface mapping declaration.
+
+Interface mappings differ between RouterOS and other sources because in the former they're declared on the interface itself.
+
+Interfaces:
+
+* PPPoE1: has the IP you reserve to your home-related stuff.
+* PPPoE2: has the IP you use for hosted professional services.
+
+xref:docs/operator-guide.adoc#cli-reference[Via CLI]:
+[source,shell]
+----
+rosddns \   # ...
+  --interface-mapping "PPPoE1:vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com" \  # not proxied as per Cloudflare default
+  -m 'PPPoE2:about.myprofessionaldomain.com<proxied=true;comment=work only!>'
+----
+
+xref:docs/operator-guide.adoc#environment-reference[Via env (shell)]:
+[source,bash]
+----
+ROSDDNS_INTERFACE_MAPPING='PPPoE1:vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com,PPPoE2:about.myprofessionaldomain.com<proxied=true;comment=work only!>'
+----
+
+xref:docs/quickstart.adoc#configuration[Via env (RouterOS)], assuming again the env list is called `rosddns`:
+[source,shell]
+----
+/container/envs/add list=rosddns key=ROSDDNS_INTERFACE_MAPPING value="PPPoE1:vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com,PPPoE2:about.myprofessionaldomain.com<proxied=true;comment=work only!>"
+----
+
+xref:docs/operator-guide.adoc#routeros-annotations[Via RouterOS annotations]: Same as above, but enclose the string within `@ddns()`.
+[source,shell]
+----
+/interface set [find name=PPPoE1] comment="home IP interface, do not route rubbish here. @ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com)"
+/interface set [find name=PPPoE2] comment="It doesn't matter what the rest of the comment says, @ddns(about.myprofessionaldomain.com<proxied=true;comment=work only!>), which is repeatable, only instruct rosddns"
+----
+
+Note: `@ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com)` could have been written as `@ddns(vpn.homesweethome.com<comment=security scans not yet run>) @ddns(photos.homesweethome.com)` as multiple declarations per comment are allowed.
 
 
+* Polling reads RouterOS interfaces/addresses and periodically refreshes Cloudflare observations, compares them with desired state, applies the creates, updates and allowed deletions in one Cloudflare batch request per zone, and persists accepted snapshots. A failed write is not retried in the same cycle; the record is read again first.
+* Results are reported as `created`, `updated`, `deleted`, `create failed`, `update failed`, `delete failed`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates and the exact write (`Change`) printed for every create, update and deletion. An existing record of a declared name is adopted and reported as such. In `preview`, creates and updates are reported as `create (proposed, unapplied)` and `update (proposed, unapplied)`.
+* State is kept in an isolated in-memory database by default, or in an external SurrealDB database (server 3.3 or later) that survives restarts. Fresh databases are initialized; compatible databases are reopened; when a release changes the schema, older databases are migrated only with explicit consent (`--migrate-db=<version>`; no migration exists yet); incompatible ones are rejected without modification.
 
+
+== Run modes
+
+* loop
+* one-off
+* preview
+* preview-loop
+* strict mode
+
+== Limitations
+
+* **only supports A records**. does **not** currently support **IPv6** (planned).
+
+[#compatibility]
+== Supported architectures and RouterOS models
+
+`rosddns` can run either directly on a Linux host or as a container on RouterOS 7.
+Pre-configured static `musl` container builds cover `arm64`, `arm` (ARMv7), and `x86_64`.
+
+Tested setups:
+
+* **CCR2116-12G-4S+** (RouterOS container, embedded database): tested with both `armv7` and `arm64` images.
+* **x86_64** (Linux/Docker, external SurrealDB): tested with the `x86_64` build.
+
+[cols="2,1,1,3,4",options="header"]
+|===
+|RouterOS architecture |RouterOS 7 containers |`rosddns` build |Target / container platform |Representative MikroTik models
+
+|`arm64` (`aarch64`)
+|Yes
+|Yes
+|`aarch64-unknown-linux-musl` (`linux/arm64`)
+|RB5009, hAP ax^2^, hAP ax^3^, CCR2004, CCR2116, CCR2216, Chateau 5G ax / LTE6 ax, CRS520
+
+|`arm` (ARMv7, 32-bit)
+|Yes
+|Yes
+|`armv7-unknown-linux-musleabihf` (`linux/arm/v7`)
+|hAP ac^2^, hAP ac^3^, RB4011, L009, Chateau LTE12, most CRS3xx (e.g. CRS326-24G-2S+, CRS328, CRS317)
+
+|`arm` (ARMv5te, EN7562CT)
+|Yes (`arm32v5` only; ARMv7 binaries crash with `SIGILL`)
+|No (embedded SurrealDB requires 64-bit atomics)
+|—
+|hEX refresh (`E50UG`), hEX S 2025 (`E60iUGS`)
+
+|`x86` / `x86_64`
+|Yes
+|Yes
+|`x86_64-unknown-linux-musl` (`linux/amd64`)
+|CHR (Cloud Hosted Router), bare-metal `x86_64`
+
+|`mipsbe`
+|No
+|No
+|—
+|CRS504, CRS510, CRS518, some CRS3xx (CRS354, CRS326-24S+2Q+), hAP ac lite, RB2011, CRS1xx/2xx
+
+|`mmips`
+|No
+|No
+|—
+|hEX (`RB750Gr3`), classic hEX S (`RB760iGS`)
+
+|`smips`
+|No
+|No
+|—
+|hAP lite (`RB941-2nD`), hAP mini
+
+|`tile`
+|No
+|No
+|—
+|CCR1009, CCR1036, CCR1072
+
+|`ppc`
+|No
+|No
+|—
+|RB1100AHx2, RB800 (legacy)
+|===
+
+Running as a RouterOS container requires the `container.npk` extra package, `/system/device-mode/update container=yes`, and external storage (USB, microSD, or NVMe formatted as `ext4`) on boards with small internal flash.
+Watch out for mixed-architecture families (`CRS5xx`, `CRS3xx`, `hEX S`, `Chateau`): check `/system/resource/print` (`architecture-name`) on your router before choosing an image.
+
+NOTE: When OTLP metrics export is enabled on RouterOS (whose kernel does not expose `/proc/self/io`), `rosddns` drops `process.disk.io` via an OpenTelemetry SDK view so it never logs repeated collection warnings. The SDK logs one startup `ERROR` line (`InstrumentCreationFailed` for `process.disk.io`), which is expected and safe to ignore; see xref:{doc-guides}/observability.adoc#process-metrics[Process metrics (Linux)].
+
+[#building]
+== Building
+
+=== With Cargo
+
+You need Rust and a C compiler: the TLS cryptography (`aws-lc-sys`) contains some C code. With rustup there is nothing to choose, because rustup reads `rust-toolchain.toml` and installs the version the project uses (1.96.1) the first time you build.
+
+[source,shell]
+----
+cargo build --release --locked --package rosddns
+${CARGO_TARGET_DIR:-target}/release/rosddns --help
+----
+
+[source,shell]
+----
+cargo run --package rosddns -- --help
+----
+
+This binary is linked against your system's C library, so it runs on your machine and on machines like it. To copy the program to a router container or to another distribution, build it statically.
+
+==== Static binaries with Cargo (musl)
+
+A static binary links musl instead of your system's C library, so it runs on any Linux host of its architecture and in an empty container. Besides Rust you need `musl-gcc`, which compiles the C part of the TLS cryptography: install the package `musl` (Arch) or `musl-tools` (Debian). On an x86_64 PC:
+
+[source,shell]
+----
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --locked --package rosddns --target x86_64-unknown-linux-musl
+----
+
+The binary is `target/x86_64-unknown-linux-musl/release/rosddns`. With `--profile dist` instead of `--release` the binary is about half the size, in `target/x86_64-unknown-linux-musl/dist/`, but the build takes much longer. We ship that one. `just static` runs this second command and copies the result to `dist/linux/amd64/rosddns`, where the `Dockerfile` expects it.
+
+For a router with an ARM CPU, use the target `aarch64-unknown-linux-musl` or `armv7-unknown-linux-musleabihf` and install its cross compiler, `aarch64-linux-musl-gcc` or `arm-linux-musleabihf-gcc`. If your distribution has neither, install `zig` and `cargo-zigbuild`, and write `cargo zigbuild` in place of `cargo build`. `just static aarch64 armv7` builds both with the cross compilers.
+
+==== Container images with Docker
+
+`just images` builds the static binary and puts it in an empty image, saved as `dist/images/rosddns-<arch>.tar`. RouterOS imports this tar directly: the xref:{doc-guides}/quickstart.adoc[quickstart] shows how to install it on a router. It takes the same architectures as `just static`.
+
+=== With Nix (optional)
+
+Nothing in this project needs Nix. Use it if you want a reproducible build: the flake pins the Rust toolchain and every tool, so the same revision gives the same binary on every machine. Enable flakes, then run the commands from the repository root.
+
+[source,shell]
+----
+nix build                     # release binary at result/bin/rosddns; the test suite runs too
+nix run . -- --help           # build and run, with the arguments after --
+nix build .#static-aarch64    # static binary for arm64 (also static-x86_64, static-armv7)
+nix build .#image-aarch64     # FROM scratch container image (also image-x86_64, image-armv7)
+----
+
+The images are tars in the format of `docker save`, as the ones of `just images`.
+
+To work on the code, open the development shell with `nix develop`, or let direnv load `.envrc`. It has the toolchain, `just` and every tool the checks use.
+
+=== With just
+
+`just` runs the commands we use most, with Cargo and Docker. Run it alone to list them all.
+
+[source,shell]
+----
+just build      # debug build of every package (cargo build)
+just test       # every automated test
+just check      # every check a change must pass before it is done
+just static     # static binary for this machine's architecture, in dist/linux/<platform>/
+just images     # container image of that binary, in dist/images/
+just docs       # the guides and the API reference, as HTML
+----
+
+`just check` also needs `cargo-nextest`, `cargo-hack` and `asciidoctor`. The recipes with the suffix `-nix` (`static-nix`, `images-nix`, `check-nix`) do the same work with the flake, and only they need Nix. The xref:{doc-guides}/development.adoc#static-binaries[contributor guide] explains why we ship static binaries.
+
+== Quick start
+
+[source,shell]
+----
+# Secrets come from the environment or a configuration file (--config), never from command-line flags.
+export ROSDDNS_ROUTEROS_PASSWORD='secret'
+export ROSDDNS_DNS_PROVIDER_CREDENTIALS='global:you@example.com:your-api-key'
+cargo run --package rosddns --bin rosddns -- \
+  --routeros-endpoint https://router.example.com \
+  --routeros-user admin \
+  --provider cloudflare \
+  --interface-mapping "ether1:home.example.com<ttl=300;comment=home>"
+----
+
+Append `preview` to run one read-only comparison without changing DNS or the configured persistent database. Preview uses a temporary copy of saved state and provider metadata and sends only `GET` requests to Cloudflare. Use `preview --loop=false` to force one cycle if `ROSDDNS_LOOP=true` is set, or `preview --loop=true` to keep watching. See xref:{doc-guides}/operator-guide.adoc#preview[preview usage and guarantees].
+
+== Documentation
+
+Generate the documentation with `just docs`, which needs `asciidoctor` and `jq`, then open `README.html`.
+
+* xref:{doc-guides}/quickstart.adoc[Quickstart]: installs the application as a container on a RouterOS 7 router, step by step.
+* xref:{doc-guides}/operator-guide.adoc[Operator Guide]: explains configuration, source merging, database authentication, credential and provider changes, reports and recovery with examples.
+* xref:{doc-guides}/architecture.adoc[Architecture]: follows startup and a complete cycle, including decisions, failure boundaries and storage ownership.
+* xref:{doc-guides}/provider-guide.adoc[Provider Guide]: explains how to write your own DNS provider: the rules of the provider contract, a worked example that compiles, and the conformance suite.
+* xref:{doc-guides}/observability.adoc[Observability]: stdout logs, OTLP export, spans, metrics, and example queries.
+* xref:{doc-guides}/development.adoc[Contributor Guide]: explains the testing strategy and builds the guides and Rustdoc as one linked documentation set.
+
+The guides introduce the process and then link to the exact API contracts; Rustdoc repeats useful context and links back. The xref:{doc-guides}/generated/routeros_ddns/index.html[crate documentation] contains the low-level API reference.
 

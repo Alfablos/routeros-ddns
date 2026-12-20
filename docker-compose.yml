@@ -1,0 +1,30 @@
+# Local test service only: all users have publicly known credentials.
+services:
+  surrealdb:
+    # SURREALDB_VERSION selects another server release; use a volume of its own for it
+    # (COMPOSE_PROJECT_NAME), because a release may not open the files of another.
+    image: surrealdb/surrealdb:${SURREALDB_VERSION:-v4.1.0}
+    # A fresh named volume is root-owned.
+    user: root
+    command:
+      - start
+      - --bind
+      - 0.0.0.0:8000
+      - --user
+      - root
+      - --pass
+      - password
+      - surrealkv:/data/ddns
+    ports:
+      - "127.0.0.1:${SURREALDB_PORT:-8000}:8000"
+    volumes:
+      - surrealdb-data:/data
+    healthcheck:
+      test: ["CMD", "/surreal", "isready", "--endpoint", "http://127.0.0.1:8000"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+
+volumes:
+  surrealdb-data:

@@ -1,0 +1,1421 @@
+//! Cloudflare reads with per-read zone lookup, and writes (create, update, delete, batch).
+//!
+//! Authentication is either one global email/API-key header set or normalized
+//! zone-to-bearer-token mappings, never both. Token selection uses the longest
+//! label-boundary suffix covering each requested name; there is no credential
+//! fallback when that token lacks access or its zone cannot be discovered.
+//! Zone discovery is deferred until reads so temporary visibility failures become
+//! observations that polling can retry, not construction-time cached absence.
+//!
+//! See [provider-read lifecycle](../../../../../../architecture.html#provider-reads)
+//! and [transport limits](../../../../../../operator-guide.html#transport-security).
+
+use super::api::{CFBatchResult, CFRecordResponse, CFResponse, CFSingleResponse, CFZone};
+use super::auth::CloudflareAuth;
+use super::errors::{DNSClientError, DNSProviderError, Result};
+use super::{
+  CLOUDFLARE_BASEURL, CLOUDFLARE_DEFAULT_TTL, PROVIDER_DISPLAY, PROVIDER_NAME, declared_limits,
+};
+use crate::http::{self, ClientBuildError, RequestGate, retry_after};
+use reqwest::header::HeaderMap;
+use reqwest::{Client, Method, Url};
+use routeros_ddns::ddns::state::RecordKey;
+use routeros_ddns::provider::{
+  Change, ChangeOutcome, NewRecord, Provider, ProviderError, ProviderRecord, ReadResult,
+  RecordChange, RecordId, RequestLimit, RequestLimits, RequestPlan, SettingChange, SettingKind,
+  SettingSpec, SettingValue, WriteCheck,
+};
+use routeros_ddns::telemetry;
+use routeros_ddns::transport::{TransportError, TransportPolicy};
+use routeros_ddns::validators;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+use std::sync::Mutex;
+use std::time::Duration;
+use tracing::Instrument;
+use tracing::field::Empty;
+
+/// Cloudflare v4 HTTP client; credentials remain in sensitive authentication headers.
+pub struct CloudFlareClient {
+  inner: Client,
+  auth: CloudflareAuth,
+  zones_url: Url,
+  /// Zone names by zone identifier, learned from zone lookups; chooses the token
+  /// for updates and deletes, which know only the zone identifier.
+  zone_names: Mutex<BTreeMap<String, String>>,
+  /// Request limits, `Retry-After` blocks and retries for every request.
+  gate: RequestGate,
+}
+
+/// Each request's timeout. The 429 check also counts requests admitted this long
+/// before a window, because they can still reach Cloudflare inside it.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl CloudFlareClient {
+  /// Build the client locally, without network discovery.
+  ///
+  /// `endpoint` defaults to Cloudflare's API base; a custom HTTP(S) base URL with a
+  /// host is accepted for controlled fixtures, and its path is preserved. URL
+  /// credentials, query and fragment are rejected. Endpoint validation is not a
+  /// host allowlist: a custom endpoint receives the credentials.
+  ///
+  /// `transport` is checked against the endpoint before anything else (see
+  /// [`TransportPolicy`]): an extra CA is added to the normal roots, unverified TLS
+  /// keeps HTTPS, and plain HTTP needs [`TransportPolicy::Http`].
+  ///
+  /// <div class="warning">
+  ///
+  /// An `http://` endpoint sends the credentials without encryption, and
+  /// [`TransportPolicy::Unverified`] lets anyone on the path impersonate Cloudflare.
+  /// `rosddns` selects them only with `--allow-provider-http` or
+  /// `--skip-provider-tls-verify`, and prints a warning.
+  ///
+  /// </div>
+  ///
+  /// Redirects are disabled and each request has a 30-second timeout. Requests
+  /// respect Cloudflare's documented limits, `Retry-After` and a bounded retry
+  /// policy; see [`Self::with_request_limits`] to change the limits.
+  pub fn new(
+    auth: CloudflareAuth,
+    endpoint: Option<&str>,
+    transport: TransportPolicy,
+  ) -> std::result::Result<Self, DNSProviderError> {
+    let endpoint = Url::parse(endpoint.unwrap_or(CLOUDFLARE_BASEURL))
+      .map_err(|_| Self::build_error("Invalid dns.endpoint URL"))?;
+    if !matches!(endpoint.scheme(), "https" | "http")
+      || endpoint.host_str().is_none()
+      || !endpoint.username().is_empty()
+      || endpoint.password().is_some()
+      || endpoint.query().is_some()
+      || endpoint.fragment().is_some()
+    {
+      return Err(Self::build_error(
+        "dns.endpoint must be an HTTP(S) base URL without credentials, query, or fragment",
+      ));
+    }
+    // Refuse a forbidden transport before this client can send credentials.
+    transport
+      .validate_endpoint(&endpoint)
+      .map_err(|error| match error {
+        TransportError::HttpNotPermitted => Self::build_error(
+          "The DNS provider endpoint uses http://, which sends provider credentials without TLS encryption; plain HTTP requires an explicit permission",
+        ),
+        error => Self::build_error(&error.to_string()),
+      })?;
+    let base = format!("{}/", endpoint.as_str().trim_end_matches('/'));
+    let zones_url = Url::parse(&base)
+      .and_then(|url| url.join("zones"))
+      .map_err(|_| Self::build_error("Invalid dns.endpoint base path"))?;
+    let inner = http::build_client(&transport, REQUEST_TIMEOUT).map_err(|error| match error {
+      ClientBuildError::Transport(error) => Self::build_error(&error.to_string()),
+      ClientBuildError::Http(error) => DNSProviderError::ClientBuildError {
+        provider: "cloudflare".into(),
+        error: DNSClientError::HTTPClientError(error),
+      },
+    })?;
+    Ok(Self {
+      inner,
+      auth,
+      zones_url,
+      zone_names: Mutex::new(BTreeMap::new()),
+      gate: RequestGate::new(
+        PROVIDER_NAME,
+        PROVIDER_DISPLAY,
+        declared_limits(),
+        &RequestLimits::Declared,
+        REQUEST_TIMEOUT,
+      )
+      .map_err(|error| Self::build_error(&error))?,
+    })
+  }
+
+  /// Replace the request limits, which default to Cloudflare's documented ones:
+  /// 1,200 requests per 5 minutes per user or token and 200 per second per IP.
+  ///
+  /// Every request waits until it fits every limit in any sliding window, exactly;
+  /// a limit only delays requests, it never fails them. [`RequestLimits::Off`]
+  /// sends requests as fast as the cycle asks.
+  ///
+  /// <div class="warning">
+  ///
+  /// Whatever the choice, the client always honours HTTP 429 and `Retry-After`,
+  /// and retries a temporary failure at most 3 times in total. Cloudflare counts
+  /// the requests of every client of the same account, and this client sees only
+  /// its own: when other tools use the account, choose a lower limit. An HTTP 429
+  /// that our own count cannot explain is logged as a warning that says so.
+  ///
+  /// </div>
+  pub fn with_request_limits(
+    mut self,
+    limits: RequestLimits,
+  ) -> std::result::Result<Self, DNSProviderError> {
+    self.gate = RequestGate::new(
+      PROVIDER_NAME,
+      PROVIDER_DISPLAY,
+      declared_limits(),
+      &limits,
+      REQUEST_TIMEOUT,
+    )
+    .map_err(|error| Self::build_error(&error))?;
+    Ok(self)
+  }
+
+  /// Keep configuration diagnostics static so malformed secret-bearing input is
+  /// not echoed through a URL parser's error text.
+  fn build_error(message: &str) -> DNSProviderError {
+    DNSProviderError::ClientBuildError {
+      provider: "cloudflare".into(),
+      error: DNSClientError::ParseError(message.into()),
+    }
+  }
+
+  /// Collect every page or fail the whole read; partial pages cannot prove absence.
+  ///
+  /// Sends GET with page/per_page=50. Requires successful HTTP status, valid JSON,
+  /// success=true, no API errors, a result list and pagination metadata. Returned
+  /// page numbers and total-page counts must agree across the read; an empty
+  /// zero-page result is allowed. Network errors omit URLs, JSON errors omit bodies,
+  /// and API diagnostics expose numeric codes only, not echoed credential text.
+  async fn paginate<R: DeserializeOwned>(&self, url: Url, headers: &HeaderMap) -> Result<Vec<R>> {
+    let mut page = 1;
+    let mut total_pages = None;
+    let mut results = Vec::new();
+    loop {
+      // There is intentionally no general-purpose request method or mutation body.
+      // A GET can always be repeated, so the gate may retry it.
+      let response = self
+        .gate
+        .run(true, |attempt| {
+          let request = self
+            .inner
+            .get(url.clone())
+            .headers(headers.clone())
+            .query(&[("page", page), ("per_page", 50)]);
+          send_attempt(request, Method::GET, &url, attempt)
+        })
+        .await?;
+      let response: CFResponse<R> = decode(response).await?;
+      if !response.success || !response.errors.is_empty() {
+        // Error bodies can echo submitted credentials. Numeric API codes are safe to report.
+        let mut errors: Vec<String> = response
+          .errors
+          .iter()
+          .map(
+            |error| match error.get("code").and_then(serde_json::Value::as_u64) {
+              Some(code) => format!("Cloudflare API error {code}"),
+              None => "Cloudflare reported an error without a numeric code".into(),
+            },
+          )
+          .collect();
+        if errors.is_empty() {
+          errors.push("Cloudflare reported success=false without error details".into());
+        }
+        return Err(DNSClientError::ErrorsInResponse {
+          method: Method::GET,
+          url: url.to_string(),
+          errors,
+        });
+      }
+      let result = response.result.ok_or_else(|| {
+        DNSClientError::UnexpectedResponse("Cloudflare response has no result list".into())
+      })?;
+      let info = response.result_info.ok_or_else(|| {
+        DNSClientError::UnexpectedResponse("Cloudflare response has no pagination metadata".into())
+      })?;
+      if info.page != page
+        || (info.total_pages == 0 && !result.is_empty())
+        || (info.total_pages > 0 && info.total_pages < page)
+        || total_pages.is_some_and(|total| total != info.total_pages)
+      {
+        return Err(DNSClientError::UnexpectedResponse(
+          "Cloudflare returned inconsistent pagination metadata".into(),
+        ));
+      }
+      results.extend(result);
+      total_pages = Some(info.total_pages);
+      if page >= info.total_pages {
+        return Ok(results);
+      }
+      page += 1;
+    }
+  }
+}
+
+/// The longest record comment Cloudflare accepts on every plan: the Free-plan
+/// limit, in characters (paid plans allow 500).
+const COMMENT_LIMIT: usize = 100;
+
+/// First label of the write-check TXT record, `_rosddns-write-check.<zone>`.
+const WRITE_CHECK_LABEL: &str = "_rosddns-write-check";
+
+/// Text of the write-check TXT record.
+const WRITE_CHECK_CONTENT: &str = "rosddns write check; safe to delete";
+
+/// Settings Cloudflare accepts besides name, address and TTL.
+const SETTINGS: &[SettingSpec] = &[
+  SettingSpec {
+    key: "proxied",
+    kind: SettingKind::Bool,
+    create_default: Some(SettingValue::Bool(false)),
+  },
+  SettingSpec {
+    key: "comment",
+    kind: SettingKind::Text { clearable: true },
+    create_default: None,
+  },
+];
+
+impl CloudFlareClient {
+  /// Look up one zone by its exact name; `None` when these credentials see no such zone.
+  ///
+  /// Uses `GET /zones?name=<zone>`. It never lists the account's zones (privacy rule
+  /// of the provider contract), so a global API key costs one request per candidate.
+  async fn zone_by_name(
+    &self,
+    zone: &str,
+    headers: &HeaderMap,
+  ) -> std::result::Result<Option<CFZone>, ProviderError> {
+    let mut url = self.zones_url.clone();
+    url.query_pairs_mut().append_pair("name", zone);
+    let zones: Vec<CFZone> = self
+      .paginate(url, headers)
+      .await
+      .map_err(|error| classify(error, Some(zone)))?;
+    let mut matching = Vec::new();
+    for mut candidate in zones {
+      candidate.name = validators::domains::normalize_domain(&candidate.name)
+        .map_err(|_| ProviderError::Other("Cloudflare returned an invalid zone name".into()))?;
+      if candidate.id.is_empty() {
+        return Err(ProviderError::Other(
+          "Cloudflare returned an empty zone ID".into(),
+        ));
+      }
+      if candidate.name == zone {
+        matching.push(candidate);
+      }
+    }
+    match matching.len() {
+      0 => Ok(None),
+      1 => {
+        let zone = matching.pop().expect("one match");
+        self
+          .zone_names
+          .lock()
+          .unwrap()
+          .insert(zone.id.clone(), zone.name.clone());
+        Ok(Some(zone))
+      }
+      _ => Err(ProviderError::Other(
+        format!("Ambiguous Cloudflare zone {zone}").into(),
+      )),
+    }
+  }
+
+  /// Find the zone that contains `name`, trying the longest candidate first.
+  ///
+  /// With a token the zone is the configured one. With a global API key each
+  /// parent name with at least two labels is looked up by name until one exists;
+  /// `cache` keeps the answers of this read, so names in one zone share lookups.
+  async fn zone_for(
+    &self,
+    name: &str,
+    configured: Option<&str>,
+    headers: &HeaderMap,
+    cache: &mut BTreeMap<String, Option<CFZone>>,
+  ) -> std::result::Result<CFZone, ProviderError> {
+    let candidates: Vec<String> = match configured {
+      Some(zone) => vec![zone.to_string()],
+      None => {
+        let labels: Vec<&str> = name.split('.').collect();
+        (0..labels.len().saturating_sub(1))
+          .map(|start| labels[start..].join("."))
+          .collect()
+      }
+    };
+    for candidate in candidates {
+      if !cache.contains_key(&candidate) {
+        let zone = self.zone_by_name(&candidate, headers).await?;
+        cache.insert(candidate.clone(), zone);
+      }
+      if let Some(Some(zone)) = cache.get(&candidate) {
+        return Ok(CFZone {
+          id: zone.id.clone(),
+          name: zone.name.clone(),
+        });
+      }
+    }
+    Err(ProviderError::AccessDenied {
+      zone: configured.map(str::to_string),
+      detail: format!("no Cloudflare zone visible to these credentials contains {name}"),
+    })
+  }
+
+  /// Read the exact-name A records of one name in one zone.
+  async fn records_for(
+    &self,
+    key: &RecordKey,
+    zone: &CFZone,
+    headers: &HeaderMap,
+  ) -> std::result::Result<Vec<ProviderRecord>, ProviderError> {
+    let mut url = self.zones_url.clone();
+    url
+      .path_segments_mut()
+      .map_err(|_| ProviderError::Other("Invalid Cloudflare zones URL".into()))?
+      .push(&zone.id)
+      .push("dns_records");
+    url
+      .query_pairs_mut()
+      .append_pair("name.exact", key.name())
+      .append_pair("type", "A")
+      .append_pair("match", "all");
+    let found: Vec<CFRecordResponse> = self
+      .paginate(url, headers)
+      .await
+      .map_err(|error| classify(error, Some(&zone.name)))?;
+    let mut records = Vec::new();
+    for record in found {
+      if record.r#type() != "A"
+        || !record
+          .name()
+          .trim_end_matches('.')
+          .eq_ignore_ascii_case(key.name())
+      {
+        continue;
+      }
+      records.push(record_from(&zone.id, key, &record)?);
+    }
+    Ok(records)
+  }
+}
+
+/// Send one attempt of a Cloudflare request through the shared HTTP layer and
+/// turn non-success statuses into [`DNSClientError::BadStatusCode`].
+async fn send_attempt(
+  request: reqwest::RequestBuilder,
+  method: Method,
+  url: &Url,
+  attempt: u32,
+) -> Result<reqwest::Response> {
+  let template = url_template(url);
+  let response = http::send_attempt(request, &method, url, &template, attempt)
+    .await
+    .map_err(DNSClientError::HTTPClientError)?;
+  checked(method, url, response).await
+}
+
+/// The span of one record write: `action` is `create`, `update` or `delete`.
+/// The record name and the zone are recorded when they are known; a delete
+/// knows only the record identifier, which is not recorded.
+fn write_span(action: &'static str) -> tracing::Span {
+  tracing::info_span!(
+    "rosddns.provider.write",
+    rosddns.record.action = action,
+    rosddns.record.name = Empty,
+    rosddns.record.type = "A",
+    rosddns.zone = Empty,
+    error.type = Empty,
+    otel.status_code = Empty,
+  )
+}
+
+/// Mark a write span as failed with the kind of the provider error.
+fn record_write_error<T>(span: &tracing::Span, result: &std::result::Result<T, ProviderError>) {
+  if let Err(error) = result {
+    telemetry::record_error(span, telemetry::provider_error_type(error));
+  }
+}
+
+/// The path of a Cloudflare API URL with its identifiers replaced by names, for
+/// example `/client/v4/zones/{zone_id}/dns_records/{dns_record_id}`.
+fn url_template(url: &Url) -> String {
+  let mut template = String::new();
+  let mut previous = "";
+  for segment in url.path_segments().into_iter().flatten() {
+    let part = match previous {
+      "zones" => "{zone_id}",
+      "dns_records" if segment != "batch" => "{dns_record_id}",
+      _ => segment,
+    };
+    template.push('/');
+    template.push_str(part);
+    previous = segment;
+  }
+  template
+}
+
+/// Turn an unsuccessful status into [`DNSClientError::BadStatusCode`], with any
+/// `Retry-After` value.
+async fn checked(
+  method: Method,
+  url: &Url,
+  response: reqwest::Response,
+) -> Result<reqwest::Response> {
+  if response.status().is_success() {
+    return Ok(response);
+  }
+  let status_code = response.status();
+  let retry_after = retry_after(response.headers());
+  let messages = match response.bytes().await {
+    Ok(body) => error_messages(&body),
+    Err(_) => Vec::new(),
+  };
+  Err(DNSClientError::BadStatusCode {
+    method,
+    url: url.to_string(),
+    status_code,
+    retry_after,
+    messages,
+  })
+}
+
+/// Decode a successful Cloudflare response. When the JSON does not have the
+/// expected shape, the error says why (for example ``missing field `name` at
+/// line 1 column 312``). Cloudflare responses carry no credentials, so the
+/// reason can be shown as it is.
+async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+  let body = response
+    .bytes()
+    .await
+    .map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
+  serde_json::from_slice(&body).map_err(|error| {
+    DNSClientError::UnexpectedResponse(format!("Invalid Cloudflare response JSON: {error}"))
+  })
+}
+
+/// Cloudflare's `errors[].code` and `errors[].message` from an error body: at
+/// most 5 pairs, each message cut at 300 characters. A body that is not
+/// Cloudflare's JSON envelope gives none; no other part of it is kept.
+fn error_messages(body: &[u8]) -> Vec<(u64, String)> {
+  let Ok(body) = serde_json::from_slice::<Value>(body) else {
+    return Vec::new();
+  };
+  let Some(errors) = body.get("errors").and_then(Value::as_array) else {
+    return Vec::new();
+  };
+  errors
+    .iter()
+    .filter_map(|error| {
+      let code = error.get("code")?.as_u64()?;
+      let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+      Some((code, message.chars().take(300).collect()))
+    })
+    .take(5)
+    .collect()
+}
+
+/// Classify a Cloudflare failure by who can fix it (see [`ProviderError`]).
+///
+/// The category comes from the status code only, never from the message text.
+/// The detail never contains a credential: request URLs carry zone IDs and names,
+/// credentials travel only in sensitive headers, and of a response body only
+/// Cloudflare's own `errors[].code` and `errors[].message` are quoted, as
+/// received (see [`DNSClientError::BadStatusCode`]).
+pub(super) fn classify(error: DNSClientError, zone: Option<&str>) -> ProviderError {
+  let detail = error.to_string();
+  match &error {
+    DNSClientError::BadStatusCode {
+      status_code,
+      retry_after,
+      ..
+    } => match status_code.as_u16() {
+      401 => ProviderError::CredentialsRejected { detail },
+      403 => ProviderError::AccessDenied {
+        zone: zone.map(str::to_string),
+        detail,
+      },
+      429 | 500..=599 => ProviderError::Temporary {
+        detail,
+        retry_after: *retry_after,
+      },
+      400 | 422 => ProviderError::InvalidRequest { detail },
+      _ => ProviderError::Other(detail.into()),
+    },
+    DNSClientError::HTTPClientError(_) => ProviderError::Temporary {
+      detail,
+      retry_after: None,
+    },
+    DNSClientError::ZoneNotFound(_) => ProviderError::AccessDenied {
+      zone: zone.map(str::to_string),
+      detail,
+    },
+    _ => ProviderError::Other(detail.into()),
+  }
+}
+
+/// Convert a Cloudflare A record into a [`ProviderRecord`] for `key`.
+fn record_from(
+  zone_id: &str,
+  key: &RecordKey,
+  record: &CFRecordResponse,
+) -> std::result::Result<ProviderRecord, ProviderError> {
+  let address = record.content().parse::<Ipv4Addr>();
+  let (false, Ok(address)) = (record.id().is_empty(), address) else {
+    return Err(ProviderError::Other(
+      format!("Invalid Cloudflare A record for {}", key.name()).into(),
+    ));
+  };
+  let mut settings = BTreeMap::new();
+  if let Some(proxied) = record.proxied() {
+    settings.insert("proxied".to_string(), SettingValue::Bool(*proxied));
+  }
+  if let Some(comment) = record.comment() {
+    settings.insert("comment".to_string(), SettingValue::Text(comment.clone()));
+  }
+  Ok(ProviderRecord {
+    id: RecordId::new(format!("{zone_id}/{}", record.id())),
+    key: key.clone(),
+    address: address.into(),
+    ttl: record.ttl(),
+    settings,
+  })
+}
+
+/// Copy an error so that every change of a failed batch can report it.
+fn duplicate(error: &ProviderError) -> ProviderError {
+  match error {
+    ProviderError::CredentialsRejected { detail } => ProviderError::CredentialsRejected {
+      detail: detail.clone(),
+    },
+    ProviderError::AccessDenied { zone, detail } => ProviderError::AccessDenied {
+      zone: zone.clone(),
+      detail: detail.clone(),
+    },
+    ProviderError::InvalidRequest { detail } => ProviderError::InvalidRequest {
+      detail: detail.clone(),
+    },
+    ProviderError::Temporary {
+      detail,
+      retry_after,
+    } => ProviderError::Temporary {
+      detail: detail.clone(),
+      retry_after: *retry_after,
+    },
+    other => ProviderError::Other(other.to_string().into()),
+  }
+}
+
+/// Split a Cloudflare [`RecordId`] (`zone_id/record_id`) into its two parts.
+fn split_id(id: &RecordId) -> std::result::Result<(&str, &str), ProviderError> {
+  match id.as_str().split_once('/') {
+    Some((zone, record)) if !zone.is_empty() && !record.is_empty() && !record.contains('/') => {
+      Ok((zone, record))
+    }
+    _ => Err(ProviderError::InvalidRequest {
+      detail: format!("{id} is not a Cloudflare record identifier (zone_id/record_id)"),
+    }),
+  }
+}
+
+/// Classify a write failure: like [`classify`], plus 404 for a known record means
+/// the record no longer exists.
+fn classify_write(
+  error: DNSClientError,
+  zone: Option<&str>,
+  id: Option<&RecordId>,
+) -> ProviderError {
+  match (&error, id) {
+    (DNSClientError::BadStatusCode { status_code, .. }, Some(id))
+      if status_code.as_u16() == 404 =>
+    {
+      ProviderError::NotFound { id: id.clone() }
+    }
+    _ => classify(error, zone),
+  }
+}
+
+/// JSON fields for a record's settings. `Remove` becomes `null`, which removes the
+/// value at Cloudflare; an empty string is never sent.
+fn settings_json(
+  settings: impl Iterator<Item = (String, Option<SettingValue>)>,
+  body: &mut serde_json::Map<String, Value>,
+) -> std::result::Result<(), ProviderError> {
+  for (key, value) in settings {
+    let json = match (key.as_str(), value) {
+      ("proxied", Some(SettingValue::Bool(value))) => Value::Bool(value),
+      ("comment", Some(SettingValue::Text(text))) if !text.is_empty() => Value::String(text),
+      ("comment", None) => Value::Null,
+      (key, value) => {
+        return Err(ProviderError::InvalidSetting {
+          key: key.to_string(),
+          detail: format!("Cloudflare cannot set {key} to {value:?}"),
+        });
+      }
+    };
+    body.insert(key, json);
+  }
+  Ok(())
+}
+
+fn create_body(record: &NewRecord) -> std::result::Result<Value, ProviderError> {
+  if !record.address.is_ipv4() || record.key.ip_version() != 4 {
+    return Err(ProviderError::InvalidRequest {
+      detail: format!(
+        "Cloudflare writes support IPv4 (A records) only: {}",
+        record.key.name()
+      ),
+    });
+  }
+  let mut body = serde_json::Map::new();
+  body.insert("type".into(), "A".into());
+  body.insert("name".into(), record.key.name().into());
+  body.insert("content".into(), record.address.to_string().into());
+  if let Some(ttl) = record.ttl {
+    body.insert("ttl".into(), ttl.into());
+  }
+  settings_json(
+    record
+      .settings
+      .iter()
+      .map(|(key, value)| (key.clone(), Some(value.clone()))),
+    &mut body,
+  )?;
+  Ok(Value::Object(body))
+}
+
+fn patch_body(
+  change: &RecordChange,
+) -> std::result::Result<serde_json::Map<String, Value>, ProviderError> {
+  let mut body = serde_json::Map::new();
+  if let Some(address) = change.address {
+    if !address.is_ipv4() {
+      return Err(ProviderError::InvalidRequest {
+        detail: "Cloudflare writes support IPv4 (A records) only".into(),
+      });
+    }
+    body.insert("content".into(), address.to_string().into());
+  }
+  if let Some(ttl) = change.ttl {
+    body.insert("ttl".into(), ttl.into());
+  }
+  settings_json(
+    change.settings.iter().map(|(key, change)| {
+      (
+        key.clone(),
+        match change {
+          SettingChange::Set(value) => Some(value.clone()),
+          SettingChange::Remove => None,
+        },
+      )
+    }),
+    &mut body,
+  )?;
+  Ok(body)
+}
+
+impl CloudFlareClient {
+  /// Send one write request and decode a single-object `result`.
+  ///
+  /// Like [`Self::paginate`], error bodies are not quoted: only numeric API codes
+  /// are reported, because Cloudflare can echo submitted values.
+  async fn send<R: DeserializeOwned>(
+    &self,
+    method: Method,
+    url: Url,
+    headers: &HeaderMap,
+    body: Option<&Value>,
+  ) -> Result<R> {
+    // A POST (create, batch) may have been applied before a timeout or a 5xx, so
+    // only PATCH and DELETE are repeated after one; every write is retried on 429.
+    let repeatable = method != Method::POST;
+    let response = self
+      .gate
+      .run(repeatable, |attempt| {
+        let mut request = self
+          .inner
+          .request(method.clone(), url.clone())
+          .headers(headers.clone());
+        if let Some(body) = body {
+          request = request.json(body);
+        }
+        send_attempt(request, method.clone(), &url, attempt)
+      })
+      .await?;
+    let response: CFSingleResponse<R> = decode(response).await?;
+    if !response.success || !response.errors.is_empty() {
+      return Err(DNSClientError::ErrorsInResponse {
+        method,
+        url: url.to_string(),
+        errors: response
+          .errors
+          .iter()
+          .map(|error| match error.get("code").and_then(Value::as_u64) {
+            Some(code) => format!("Cloudflare API error {code}"),
+            None => "Cloudflare reported an error without a numeric code".into(),
+          })
+          .collect(),
+      });
+    }
+    response
+      .result
+      .ok_or_else(|| DNSClientError::UnexpectedResponse("Cloudflare response has no result".into()))
+  }
+
+  /// URL of `zones/{zone_id}/dns_records[/{record}]`.
+  fn records_url(&self, zone_id: &str, tail: &[&str]) -> std::result::Result<Url, ProviderError> {
+    let mut url = self.zones_url.clone();
+    {
+      let mut segments = url
+        .path_segments_mut()
+        .map_err(|_| ProviderError::Other("Invalid Cloudflare zones URL".into()))?;
+      segments.push(zone_id).push("dns_records");
+      for segment in tail {
+        segments.push(segment);
+      }
+    }
+    Ok(url)
+  }
+
+  /// Credentials and zone name for a zone identifier seen earlier.
+  ///
+  /// A global API key covers every zone. A token is chosen by zone name, which the
+  /// client learns from zone lookups; an update or delete before any read or create
+  /// in that zone therefore fails with [`ProviderError::AccessDenied`]. The library
+  /// always reads a record before it changes it.
+  fn zone_access(&self, zone_id: &str) -> std::result::Result<(String, HeaderMap), ProviderError> {
+    let name = self.zone_names.lock().unwrap().get(zone_id).cloned();
+    let lookup = name.clone().unwrap_or_default();
+    match (self.auth.for_name(&lookup), name) {
+      (Ok((None, headers)), name) => Ok((name.unwrap_or_default(), headers.clone())),
+      (Ok((Some(_), headers)), Some(name)) => Ok((name, headers.clone())),
+      _ => Err(ProviderError::AccessDenied {
+        zone: None,
+        detail: format!("Cloudflare zone {zone_id} has not been looked up; read the record first"),
+      }),
+    }
+  }
+
+  /// The write check of one zone; see [`Provider::check_writes`].
+  async fn check_zone_writes(
+    &self,
+    zone: &CFZone,
+    headers: &HeaderMap,
+  ) -> std::result::Result<(), ProviderError> {
+    let name = format!("{WRITE_CHECK_LABEL}.{}", zone.name);
+    let mut url = self.records_url(&zone.id, &[])?;
+    url
+      .query_pairs_mut()
+      .append_pair("name.exact", &name)
+      .append_pair("type", "TXT")
+      .append_pair("match", "all");
+    let found: Vec<CFRecordResponse> = self
+      .paginate(url, headers)
+      .await
+      .map_err(|error| classify(error, Some(&zone.name)))?;
+    let mut probes: Vec<String> = found
+      .iter()
+      .filter(|record| {
+        record.r#type() == "TXT"
+          && record
+            .name()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&name)
+      })
+      .map(|record| record.id().to_string())
+      .collect();
+    if probes.is_empty() {
+      let body = serde_json::json!({
+        "type": "TXT",
+        "name": name,
+        "content": format!("\"{WRITE_CHECK_CONTENT}\""),
+      });
+      let url = self.records_url(&zone.id, &[])?;
+      let created: CFRecordResponse = self
+        .send(Method::POST, url, headers, Some(&body))
+        .await
+        .map_err(|error| classify_write(error, Some(&zone.name), None))?;
+      probes.push(created.id().to_string());
+    }
+    for id in probes {
+      let url = self.records_url(&zone.id, &[&id])?;
+      self
+        .send::<Value>(Method::DELETE, url, headers, None)
+        .await
+        .map_err(|error| classify_write(error, Some(&zone.name), None))?;
+    }
+    Ok(())
+  }
+
+  /// Zone and credentials of a new record's name.
+  async fn zone_for_new(
+    &self,
+    key: &RecordKey,
+  ) -> std::result::Result<(CFZone, HeaderMap), ProviderError> {
+    let (configured, headers) = self
+      .auth
+      .for_name(key.name())
+      .map_err(|error| classify(error, None))?;
+    let zone = self
+      .zone_for(key.name(), configured, headers, &mut BTreeMap::new())
+      .await?;
+    Ok((zone, headers.clone()))
+  }
+}
+
+impl Provider for CloudFlareClient {
+  fn name(&self) -> &str {
+    super::PROVIDER_NAME
+  }
+
+  /// Reads the exact-name A records of each requested name.
+  ///
+  /// Names are grouped by the credential that covers them: the longest
+  /// label-boundary token zone, or the global API key. Zones are looked up by
+  /// name (`GET /zones?name=`), never listed. Each failure stays with the names it
+  /// affects: a rejected token fails only the names in its zone, a name no
+  /// credential covers fails as [`ProviderError::AccessDenied`], and the other
+  /// names are still read. Multiple valid records for one name are all returned;
+  /// the controller reports them as ambiguous instead of choosing one.
+  async fn read(&self, names: &[RecordKey]) -> std::result::Result<ReadResult, ProviderError> {
+    let mut result = ReadResult::default();
+    let mut groups: BTreeMap<Option<&str>, (&HeaderMap, BTreeSet<RecordKey>)> = BTreeMap::new();
+    for key in names {
+      if key.ip_version() != 4 {
+        result.failures.insert(
+          key.clone(),
+          ProviderError::InvalidRequest {
+            detail: format!(
+              "Cloudflare reads support IPv4 (A records) only: {}",
+              key.name()
+            ),
+          },
+        );
+        continue;
+      }
+      match self.auth.for_name(key.name()) {
+        Ok((zone, headers)) => {
+          groups
+            .entry(zone)
+            .or_insert_with(|| (headers, BTreeSet::new()))
+            .1
+            .insert(key.clone());
+        }
+        Err(error) => {
+          result.failures.insert(key.clone(), classify(error, None));
+        }
+      }
+    }
+    for (configured, (headers, keys)) in groups {
+      // One span per credential: a token covers one zone, the global API key
+      // every zone, so its span has no zone.
+      let zone_span = tracing::info_span!(
+        "rosddns.provider.zone.read",
+        rosddns.zone = configured,
+        rosddns.record.count = telemetry::count(keys.len()),
+      );
+      async {
+        let mut cache = BTreeMap::new();
+        for key in keys {
+          let span = tracing::info_span!(
+            "rosddns.provider.record.read",
+            rosddns.record.name = key.name(),
+            rosddns.record.type = "A",
+            rosddns.zone = Empty,
+            error.type = Empty,
+            otel.status_code = Empty,
+          );
+          let records = async {
+            let zone = self
+              .zone_for(key.name(), configured, headers, &mut cache)
+              .await?;
+            span.record("rosddns.zone", zone.name.as_str());
+            self.records_for(&key, &zone, headers).await
+          }
+          .instrument(span.clone())
+          .await;
+          match records {
+            Ok(records) => result.records.extend(records),
+            Err(error) => {
+              telemetry::record_error(&span, telemetry::provider_error_type(&error));
+              result.failures.insert(key, error);
+            }
+          }
+        }
+      }
+      .instrument(zone_span)
+      .await;
+    }
+    Ok(result)
+  }
+
+  /// Create an A record with `POST /zones/{zone_id}/dns_records`.
+  ///
+  /// An omitted TTL lets Cloudflare apply its automatic TTL (1). Settings are
+  /// `proxied` and `comment`; a cleared comment is left out, never sent empty.
+  async fn create(&self, record: &NewRecord) -> std::result::Result<ProviderRecord, ProviderError> {
+    let span = write_span("create");
+    span.record("rosddns.record.name", record.key.name());
+    let result = async {
+      let body = create_body(record)?;
+      let (zone, headers) = self.zone_for_new(&record.key).await?;
+      span.record("rosddns.zone", zone.name.as_str());
+      let url = self.records_url(&zone.id, &[])?;
+      let created: CFRecordResponse = self
+        .send(Method::POST, url, &headers, Some(&body))
+        .await
+        .map_err(|error| classify_write(error, Some(&zone.name), None))?;
+      record_from(&zone.id, &record.key, &created)
+    }
+    .instrument(span.clone())
+    .await;
+    record_write_error(&span, &result);
+    result
+  }
+
+  /// Change only the given fields with `PATCH /zones/{zone_id}/dns_records/{id}`.
+  ///
+  /// `SettingChange::Remove` of `comment` sends `"comment": null`. A record that
+  /// no longer exists (HTTP 404) returns [`ProviderError::NotFound`].
+  async fn update(
+    &self,
+    id: &RecordId,
+    change: &RecordChange,
+  ) -> std::result::Result<ProviderRecord, ProviderError> {
+    let span = write_span("update");
+    let result = async {
+      let (zone_id, record_id) = split_id(id)?;
+      let body = Value::Object(patch_body(change)?);
+      let (zone, headers) = self.zone_access(zone_id)?;
+      span.record("rosddns.zone", zone.as_str());
+      let url = self.records_url(zone_id, &[record_id])?;
+      let updated: CFRecordResponse = self
+        .send(Method::PATCH, url, &headers, Some(&body))
+        .await
+        .map_err(|error| classify_write(error, Some(&zone), Some(id)))?;
+      let key = RecordKey::new(updated.name().trim_end_matches('.'), 4);
+      span.record("rosddns.record.name", key.name());
+      record_from(zone_id, &key, &updated)
+    }
+    .instrument(span.clone())
+    .await;
+    record_write_error(&span, &result);
+    result
+  }
+
+  /// Delete with `DELETE /zones/{zone_id}/dns_records/{id}`; HTTP 404 returns
+  /// [`ProviderError::NotFound`], which the library treats as success.
+  async fn delete(&self, id: &RecordId) -> std::result::Result<(), ProviderError> {
+    let span = write_span("delete");
+    let result = async {
+      let (zone_id, record_id) = split_id(id)?;
+      let (zone, headers) = self.zone_access(zone_id)?;
+      span.record("rosddns.zone", zone.as_str());
+      let url = self.records_url(zone_id, &[record_id])?;
+      self
+        .send::<Value>(Method::DELETE, url, &headers, None)
+        .await
+        .map_err(|error| classify_write(error, Some(&zone), Some(id)))?;
+      Ok(())
+    }
+    .instrument(span.clone())
+    .await;
+    record_write_error(&span, &result);
+    result
+  }
+
+  /// Apply changes with one `POST /zones/{zone_id}/dns_records/batch` per zone.
+  ///
+  /// <div class="warning">
+  ///
+  /// Cloudflare runs a batch in its own order: deletes, then patches, then posts,
+  /// whatever the order of `changes`. A batch is used only when that order cannot
+  /// change the result, that is when no record identifier appears twice and every
+  /// new record's zone is known; otherwise the changes run one by one, in order.
+  /// Cloudflare applies a batch all or nothing: when one change fails, none is
+  /// applied, and the batch returns the first error. So that one refused value
+  /// does not fail every record of the zone, a batch refused with 400 or 422 is
+  /// sent again one change per request; each change then gets its own outcome,
+  /// and the extra requests go through the limiter. Any other failed batch
+  /// (401, 403, 429, 5xx, network) reports its error for each of its changes,
+  /// and the library re-reads the affected names before writing again.
+  ///
+  /// </div>
+  async fn apply(
+    &self,
+    changes: &[Change],
+  ) -> std::result::Result<Vec<ChangeOutcome>, ProviderError> {
+    let mut seen = BTreeSet::new();
+    let mut zones: BTreeMap<String, (CFZone, HeaderMap, Vec<usize>)> = BTreeMap::new();
+    let mut batchable = true;
+    for (index, change) in changes.iter().enumerate() {
+      let zone = match change {
+        Change::Create(record) => self.zone_for_new(&record.key).await.ok(),
+        Change::Update(id, _) | Change::Delete(id) => {
+          if !seen.insert(id.clone()) {
+            batchable = false;
+          }
+          split_id(id)
+            .and_then(|(zone_id, _)| {
+              self.zone_access(zone_id).map(|(name, headers)| {
+                (
+                  CFZone {
+                    id: zone_id.into(),
+                    name,
+                  },
+                  headers,
+                )
+              })
+            })
+            .ok()
+        }
+      };
+      match zone {
+        Some((zone, headers)) => zones
+          .entry(zone.id.clone())
+          .or_insert_with(|| (zone, headers, Vec::new()))
+          .2
+          .push(index),
+        None => batchable = false,
+      }
+    }
+    if !batchable {
+      let mut outcomes = Vec::with_capacity(changes.len());
+      for change in changes {
+        outcomes.push(match change {
+          Change::Create(record) => self.create(record).await.map(Some),
+          Change::Update(id, change) => self.update(id, change).await.map(Some),
+          Change::Delete(id) => self.delete(id).await.map(|()| None),
+        });
+      }
+      return Ok(outcomes);
+    }
+
+    let mut outcomes: Vec<Option<ChangeOutcome>> = changes.iter().map(|_| None).collect();
+    for (zone, headers, indices) in zones.into_values() {
+      let (mut deletes, mut patches, mut posts) = (Vec::new(), Vec::new(), Vec::new());
+      let mut built = Ok(());
+      for &index in &indices {
+        match &changes[index] {
+          Change::Delete(id) => deletes.push((index, serde_json::json!({"id": split_id(id)?.1}))),
+          Change::Update(id, change) => match patch_body(change) {
+            Ok(mut body) => {
+              body.insert("id".into(), split_id(id)?.1.into());
+              patches.push((index, Value::Object(body)));
+            }
+            Err(error) => built = Err(error),
+          },
+          Change::Create(record) => match create_body(record) {
+            Ok(body) => posts.push((index, body)),
+            Err(error) => built = Err(error),
+          },
+        }
+      }
+      if let Err(error) = built {
+        let detail = error.to_string();
+        for &index in &indices {
+          outcomes[index] = Some(Err(ProviderError::InvalidRequest {
+            detail: detail.clone(),
+          }));
+        }
+        continue;
+      }
+      let body = serde_json::json!({
+        "deletes": deletes.iter().map(|(_, body)| body).collect::<Vec<_>>(),
+        "patches": patches.iter().map(|(_, body)| body).collect::<Vec<_>>(),
+        "posts": posts.iter().map(|(_, body)| body).collect::<Vec<_>>(),
+      });
+      let url = self.records_url(&zone.id, &["batch"])?;
+      let span = tracing::info_span!(
+        "rosddns.provider.batch",
+        rosddns.zone = zone.name.as_str(),
+        rosddns.change.creates = telemetry::count(posts.len()),
+        rosddns.change.updates = telemetry::count(patches.len()),
+        rosddns.change.deletes = telemetry::count(deletes.len()),
+        error.type = Empty,
+        otel.status_code = Empty,
+      );
+      match self
+        .send::<CFBatchResult>(Method::POST, url, &headers, Some(&body))
+        .instrument(span.clone())
+        .await
+      {
+        Ok(result)
+          if result.deletes.len() == deletes.len()
+            && result.patches.len() == patches.len()
+            && result.posts.len() == posts.len() =>
+        {
+          for (index, _) in &deletes {
+            outcomes[*index] = Some(Ok(None));
+          }
+          for ((index, _), record) in patches.iter().zip(&result.patches) {
+            let key = RecordKey::new(record.name().trim_end_matches('.'), 4);
+            outcomes[*index] = Some(record_from(&zone.id, &key, record).map(Some));
+          }
+          for ((index, _), record) in posts.iter().zip(&result.posts) {
+            let Change::Create(new) = &changes[*index] else {
+              unreachable!("posts are built from creates");
+            };
+            outcomes[*index] = Some(record_from(&zone.id, &new.key, record).map(Some));
+          }
+        }
+        Ok(_) => {
+          telemetry::record_error(&span, "invalid_response");
+          for &index in &indices {
+            outcomes[index] = Some(Err(ProviderError::Other(
+              "Cloudflare batch result does not match the request".into(),
+            )));
+          }
+        }
+        // A refused request (400/422) is usually one bad value. Cloudflare applied
+        // nothing, so the changes go again one by one: the refusal stays with the
+        // change that caused it and the others are applied.
+        Err(DNSClientError::BadStatusCode { status_code, .. })
+          if matches!(status_code.as_u16(), 400 | 422) =>
+        {
+          // The batch span ends refused; the writes sent one by one are its children.
+          telemetry::record_error(&span, status_code.as_str());
+          async {
+            for &index in &indices {
+              outcomes[index] = Some(match &changes[index] {
+                Change::Create(record) => self.create(record).await.map(Some),
+                Change::Update(id, change) => self.update(id, change).await.map(Some),
+                Change::Delete(id) => self.delete(id).await.map(|()| None),
+              });
+            }
+          }
+          .instrument(span.clone())
+          .await;
+        }
+        Err(error) => {
+          let error = classify(error, Some(&zone.name));
+          telemetry::record_error(&span, telemetry::provider_error_type(&error));
+          for &index in &indices {
+            outcomes[index] = Some(Err(duplicate(&error)));
+          }
+        }
+      }
+    }
+    Ok(
+      outcomes
+        .into_iter()
+        .map(|outcome| outcome.expect("every change belongs to one zone"))
+        .collect(),
+    )
+  }
+
+  fn settings(&self) -> &[SettingSpec] {
+    SETTINGS
+  }
+
+  /// Parse `proxied` as `true`/`false`, and check a `comment` against the
+  /// limits every Cloudflare plan accepts.
+  ///
+  /// <div class="warning">
+  ///
+  /// A comment may have at most 100 characters, the Free-plan
+  /// limit (paid plans allow 500), and no line break. The client cannot see the
+  /// account's plan, so it applies the lowest limit to every account. To keep a
+  /// longer comment on a paid plan, do not declare `comment`: undeclared settings
+  /// are never changed.
+  ///
+  /// </div>
+  fn parse_setting(
+    &self,
+    key: &str,
+    raw: &str,
+  ) -> std::result::Result<SettingValue, ProviderError> {
+    let invalid = |detail: String| ProviderError::InvalidSetting {
+      key: key.to_string(),
+      detail,
+    };
+    match key {
+      "proxied" => raw
+        .parse()
+        .map(SettingValue::Bool)
+        .map_err(|_| invalid(format!("expected true or false, got {raw:?}"))),
+      "comment" if raw.chars().count() > COMMENT_LIMIT => Err(invalid(format!(
+        "at most {COMMENT_LIMIT} characters, the limit of Cloudflare's Free plan (paid plans allow 500), got {}; to keep a longer comment, do not declare it here and manage it in Cloudflare",
+        raw.chars().count()
+      ))),
+      "comment" if raw.contains(['\n', '\r']) => Err(invalid(
+        "Cloudflare does not accept a line break in a comment".into(),
+      )),
+      "comment" => Ok(SettingValue::Text(raw.to_string())),
+      _ => Err(invalid(format!(
+        "not a setting of provider cloudflare, got {raw:?}"
+      ))),
+    }
+  }
+
+  /// Accept 1 ("automatic") or 60 to 86400 seconds.
+  ///
+  /// <div class="warning">
+  ///
+  /// Cloudflare allows 30 to 59 seconds only on Enterprise plans. The client
+  /// cannot see the plan, so it refuses them on every account: a refused TTL is
+  /// then a configuration error before the first request, not a write failure
+  /// in every cycle.
+  ///
+  /// </div>
+  fn validate_ttl(&self, ttl: u32) -> std::result::Result<(), ProviderError> {
+    if ttl == 1 || (60..=86400).contains(&ttl) {
+      Ok(())
+    } else {
+      Err(ProviderError::InvalidSetting {
+        key: "ttl".into(),
+        detail: format!(
+          "Cloudflare accepts 1 (automatic) or 60 to 86400 seconds, not {ttl}; 30 to 59 need an Enterprise plan, which this application does not support"
+        ),
+      })
+    }
+  }
+
+  fn default_ttl(&self) -> Option<u32> {
+    Some(CLOUDFLARE_DEFAULT_TTL)
+  }
+
+  /// Check, without a request, that a credential covers each name: a global API
+  /// key covers every name; with tokens, a name outside every configured zone is
+  /// [`ProviderError::AccessDenied`]. Rejected tokens and denied zones show up in
+  /// the first read, with their own category.
+  async fn check_credentials(
+    &self,
+    names: &[RecordKey],
+  ) -> std::result::Result<BTreeMap<RecordKey, ProviderError>, ProviderError> {
+    Ok(
+      names
+        .iter()
+        .filter(|key| self.auth.for_name(key.name()).is_err())
+        .map(|key| {
+          (
+            key.clone(),
+            ProviderError::AccessDenied {
+              zone: None,
+              detail: format!(
+                "no Cloudflare credentials are configured for a zone containing {}; add a `token:ZONE:TOKEN` entry for its zone to ROSDDNS_DNS_PROVIDER_CREDENTIALS",
+                key.name()
+              ),
+            },
+          )
+        })
+        .collect(),
+    )
+  }
+
+  /// Cloudflare's documented limits, or the ones set with
+  /// [`CloudFlareClient::with_request_limits`]; empty when the limiter is off.
+  fn request_budget(&self) -> Vec<RequestLimit> {
+    self.gate.limits()
+  }
+
+  /// Prove write access once per zone of `names` with the TXT record
+  /// `_rosddns-write-check.<zone>`: read it; delete a leftover of an interrupted
+  /// run; otherwise create it and delete it again.
+  ///
+  /// <div class="warning">
+  ///
+  /// This writes to every zone of the declared names at each start: one read and
+  /// at most two writes per zone. Only that name is read or changed. A name
+  /// whose zone cannot be found is left out: its reads already report why.
+  ///
+  /// </div>
+  async fn check_writes(
+    &self,
+    names: &[RecordKey],
+  ) -> std::result::Result<WriteCheck, ProviderError> {
+    let mut failures = BTreeMap::new();
+    let mut zones: BTreeMap<String, (CFZone, HeaderMap, Vec<RecordKey>)> = BTreeMap::new();
+    for key in names {
+      match self.zone_for_new(key).await {
+        Ok((zone, headers)) => {
+          zones
+            .entry(zone.id.clone())
+            .or_insert_with(|| (zone, headers, Vec::new()))
+            .2
+            .push(key.clone());
+        }
+        Err(error) => {
+          failures.insert(key.clone(), error);
+        }
+      }
+    }
+    for (zone, headers, keys) in zones.into_values() {
+      let span = tracing::info_span!(
+        "rosddns.provider.zone.write_check",
+        rosddns.zone = zone.name.as_str(),
+        error.type = Empty,
+        otel.status_code = Empty,
+      );
+      let checked = self
+        .check_zone_writes(&zone, &headers)
+        .instrument(span.clone())
+        .await;
+      if let Err(error) = checked {
+        telemetry::record_error(&span, telemetry::provider_error_type(&error));
+        for key in keys {
+          failures.insert(key, duplicate(&error));
+        }
+      }
+    }
+    Ok(WriteCheck::Checked(failures))
+  }
+
+  /// 20 seconds: with the declared 1,200 requests per 5 minutes, a cycle can
+  /// then spend up to 80 requests.
+  fn read_interval(&self) -> Duration {
+    Duration::from_secs(20)
+  }
+
+  /// An upper bound of the requests `plan` sends, retries not included.
+  ///
+  /// - Each read costs one records request, plus one zone lookup per candidate zone
+  ///   not looked up yet in the same plan: the configured zone of a token, or every
+  ///   parent name for a global API key (the real read stops at the first match).
+  /// - Writes cost one batch request per zone when [`Provider::apply`] can batch
+  ///   them (no record identifier twice), otherwise one request per change; a new
+  ///   record's zone lookups count like a read's, and a new record whose zone is
+  ///   not known yet counts as a zone of its own.
+  fn estimate_requests(&self, plan: &RequestPlan<'_>) -> u32 {
+    let mut lookups = BTreeSet::new();
+    let mut count: usize = 0;
+    let mut look_up = |name: &str, count: &mut usize| -> Option<String> {
+      let candidates: Vec<String> = match self.auth.for_name(name) {
+        Ok((Some(zone), _)) => vec![zone.to_string()],
+        Ok((None, _)) => {
+          let labels: Vec<&str> = name.split('.').collect();
+          (0..labels.len().saturating_sub(1))
+            .map(|start| labels[start..].join("."))
+            .collect()
+        }
+        Err(_) => Vec::new(),
+      };
+      for candidate in &candidates {
+        if lookups.insert(candidate.clone()) {
+          *count += 1;
+        }
+      }
+      // Only a token names the zone for sure.
+      (candidates.len() == 1).then(|| candidates[0].clone())
+    };
+    for key in plan.reads {
+      look_up(key.name(), &mut count);
+      count += 1;
+    }
+    let mut ids = BTreeSet::new();
+    let mut batchable = true;
+    let mut zones = BTreeSet::new();
+    for (index, change) in plan.writes.iter().enumerate() {
+      match change {
+        Change::Create(record) => {
+          let zone = look_up(record.key.name(), &mut count);
+          zones.insert(zone.map_or_else(|| format!("new:{index}"), |zone| format!("name:{zone}")));
+        }
+        Change::Update(id, _) | Change::Delete(id) => {
+          batchable &= ids.insert(id.clone());
+          let zone = split_id(id)
+            .map(|(zone, _)| zone.to_string())
+            .unwrap_or_default();
+          let name = self.zone_names.lock().unwrap().get(&zone).cloned();
+          zones.insert(name.map_or_else(|| format!("id:{zone}"), |name| format!("name:{name}")));
+        }
+      }
+    }
+    count += if batchable {
+      zones.len()
+    } else {
+      plan.writes.len()
+    };
+    u32::try_from(count).unwrap_or(u32::MAX)
+  }
+}

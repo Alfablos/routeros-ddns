@@ -1,0 +1,27 @@
+[package]
+name = "sliding_log_limiter"
+version = "0.1.0"
+edition = "2024"
+description = "An exact sliding-window rate limiter with several limits charged atomically"
+publish = false
+
+[features]
+default = []
+# One span around the wait for a slot in `RateLimiter::acquire`.
+tracing = ["dep:tracing"]
+
+[dependencies]
+tokio = { version = "1.53", default-features = false, features = ["time"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.53", default-features = false, features = ["time", "test-util", "macros", "rt"] }
+# tests/spans.rs: observe the wait span through an in-memory span exporter.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry"] }
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }
+
+[lints]
+workspace = true

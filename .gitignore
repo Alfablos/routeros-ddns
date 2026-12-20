@@ -1,13 +1,41 @@
 /target
+# Raw coverage profiles that cargo tarpaulin --engine llvm leaves in the package directories
+*.profraw
 
 .idea
 .direnv
 .devenv
 .devenv.flake.nix
 
+*.json
+
 *.drawio
 *.drawio.bkp
 
 *.md
 !README.md
-!README.adoc
+!AGENTS.md
+!COLLABORATION_GUIDELINES.md
+
+Caddyfile
+markdown.html
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+node_modules/
+
+# Generated documentation
+*.html
+docs/generated
+
+
+# Local environment with secrets for the end-to-end checks
+.envrc.local
+
+# Static binaries and images (just static, just images), and the links of Nix builds
+/dist
+/result
+/result-*
+
+# The Grafana dashboard of compose.observability.yml is versioned.
+!observability/grafana/dashboards/*.json

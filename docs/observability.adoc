@@ -1,0 +1,294 @@
+= Observability
+:toc:
+
+`rosddns` writes structured log lines on stdout through `tracing` (including cycle report events and startup warnings). Built with the default Cargo feature `otlp`, it also exports spans (<<spans>>), application and Linux process metrics (<<metrics>>), and logs over OTLP, the OpenTelemetry protocol, configured via standard `OTEL_*` environment variables (<<protocols>>), flushing them on `SIGTERM` or `SIGINT`. This page records the design choices behind both, the protocols and variables it supports, and example runs and queries.
+
+[#stdout]
+== Log lines on stdout
+
+Each line has the format `<UTC timestamp> <LEVEL> [<target>] <message>`, for example `2026-12-11T16:48:19.642Z INFO  [rosddns] rosddns 0.1.0 (database schema 1)`. Structured fields follow the message as `key=value` (quoted when a value is empty or contains whitespace or quotes). The level is coloured when stdout is a terminal; `CLICOLOR`, `CLICOLOR_FORCE` and `NO_COLOR` work as usual. Spans are not printed.
+
+* `--log-level` (or `ROSDDNS_LOG_LEVEL`) applies to the crates of this workspace. It accepts `off`, `error`, `warn`, `info` (default), `debug` and `trace`, in any letter case.
+* Cycle reports emit one structured `tracing` event per changed record (or every record on the first cycle and at `debug`/`trace`), with target `rosddns::report`: `ERROR` for failed writes and user errors, `WARN` for blocked records, warnings and external changes, and `INFO` otherwise. Record events carry the structured fields `record`, `action`, `observed`, and when applicable `write`, `interface`, `address`, `ttl`, `no_delete`, `settings`, `sources`, `adopted`, `change`, `reason` and `error`. Events run inside the `rosddns.cycle` span so OTLP logs carry the cycle's trace and span identifiers. Startup warnings and `preview` notices also go through `tracing`.
+* Other crates (the database engine, the HTTP, gRPC and TLS stacks, OpenTelemetry itself) print only warnings and errors, or less when the level is below `warn`. For example, `--log-level debug` does not show the connection messages of the HTTP client.
+* `ROSDDNS_EXTRA_LOG_TARGETS` enables additional non-workspace targets on demand, as a comma-separated list of `target` or `target=level` entries (for example `surrealdb=trace,surrealdb_core=trace`). An entry without `=level` uses `--log-level`; an invalid entry or level stops startup.
+
+The OTLP logs hold the events of the crates of this workspace at the level of `--log-level`, plus any target requested through `ROSDDNS_EXTRA_LOG_TARGETS` except crates on the OTLP export path (`opentelemetry*`, `tonic`, `hyper`, `h2`, `tower`, `reqwest`, `rustls`, `tokio_rustls`). Exporting those crates would generate new events while sending telemetry, creating a feedback loop. OTLP traces always stay limited to the crates of this workspace.
+
+[#choices]
+== Choices
+
+Crate boundaries::
+The libraries (`routeros_ddns`, `routeros_ddns_providers`) create spans and log events with `tracing`, and record metrics with the OpenTelemetry API crate only. That crate does nothing until a program installs a provider. Only the executable depends on the OpenTelemetry SDK, the exporters and `tracing-subscriber`. `sliding_log_limiter` has an optional `tracing` feature and stays free of dependencies by default.
+
+Cargo feature::
+`otlp` is a default feature of `rosddns`. Each DNS provider is a Cargo feature of its own as well; release builds enable every provider. A build with `--no-default-features --features cloudflare` contains no OpenTelemetry SDK or exporter. If such a build finds an OTLP endpoint variable, it prints one warning and runs. The feature adds about 2.8 MB to the static musl binary and about 2 to 4 MB of resident memory.
+
+Configuration::
+Only the standard `OTEL_*` environment variables configure the export, never the configuration file or the command line. They are the one exception to the `ROSDDNS_` prefix, so that the variables work as in any other OpenTelemetry program. `dump-config` lists the ones in use, with header values shown as `[REDACTED]`.
+
+Failure behaviour::
+Telemetry never slows a cycle or makes it fail. Queues have a fixed size and drop data when full. When the export of a signal fails, `rosddns` logs this once, and logs once more when the export works again; what could not be sent is lost. A collector that cannot be reached does not stop the start, but a wrong `OTEL_*` variable does: the exporters would ignore it without a message. On `SIGTERM` or `SIGINT` the cycle in progress ends, within 4 seconds, then the three signals are flushed together, off the runtime thread, within 5 seconds. Docker kills a container 10 seconds after `SIGTERM`. A signal during startup ends the program at once.
+
+Names::
+Spans and metrics use the OpenTelemetry semantic conventions where one exists, for example `http.request.method` and `http.client.request.duration`. Names of our own use the `rosddns.` prefix, for example `rosddns.cycle`, `rosddns.record.name` and `rosddns.zone`. Metric attributes never hold the name or the address of a DNS record, or an error text, so that the number of series stays small. No span, metric or log holds a credential, a header value or a URL with its query string.
+
+[#spans]
+== Spans
+
+Each cycle is one root span, `rosddns.cycle`. Startup and the hourly history pruning are root spans of their own. The tree below shows a cycle that reads Cloudflare with a zone token and creates one record:
+
+----
+rosddns.startup                         rosddns.mode = run | preview
+rosddns.store.history.prune
+rosddns.cycle                           rosddns.cycle.{applying, provider_refresh, records, errors, warnings}
+├── rosddns.router.annotations.read
+│   └── GET /rest/interface             (HTTP client span)
+├── rosddns.provider.credentials.check  rosddns.provider.name, rosddns.record.count
+├── rosddns.provider.write_check        first cycle of a run that writes
+│   └── rosddns.provider.zone.write_check   rosddns.zone
+├── rosddns.router.addresses.read
+│   ├── GET /rest/interface
+│   └── GET /rest/ip/address
+├── rosddns.provider.read               rosddns.provider.name, rosddns.record.count
+│   └── rosddns.provider.zone.read      rosddns.zone (absent for the global API key)
+│       └── rosddns.provider.record.read    rosddns.record.{name, type}, rosddns.zone
+│           ├── GET /client/v4/zones
+│           └── GET /client/v4/zones/{zone_id}/dns_records
+├── rosddns.plan                        rosddns.record.count, rosddns.change.count
+├── rosddns.provider.apply              rosddns.change.{count, creates, updates, deletes}
+│   └── rosddns.provider.batch          rosddns.zone, rosddns.change.{creates, updates, deletes}
+│       ├── sliding_log_limiter.wait    only when the limiter makes the request wait
+│       └── POST /client/v4/zones/{zone_id}/dns_records/batch
+├── rosddns.store.save                  first cycle or when the snapshot changed
+└── rosddns.store.history.append        rosddns.history.entries
+----
+
+* A change that cannot go in a batch is a `rosddns.provider.write` span (`rosddns.record.action`, `rosddns.record.name`, `rosddns.zone`). When Cloudflare refuses a batch with 400 or 422, the batch span is marked as failed and holds the writes sent one by one.
+* HTTP client spans are named `<method> <url.template>` and carry `http.request.method`, `server.address`, `server.port`, `url.template`, `http.response.status_code` and, from the second attempt, `http.request.resend_count`.
+* A failed step sets the span status to error and `error.type` to a short kind, such as `401`, `timeout`, `access_denied` or `validation`. The error text is never recorded, because it can quote what a server sent.
+* The library adds no subscriber. A program that uses `routeros_ddns` gets these spans when it installs one.
+* A provider runs inside the span the library opens for each call, so it cannot change the spans above. <<provider-checks>> lists the checks on what a provider emits itself.
+
+[#metrics]
+== Metrics
+
+[cols="3,1,1,4"]
+|===
+|Name |Type |Unit |Attributes
+
+|`http.client.request.duration`
+|Histogram
+|`s`
+|`http.request.method`, `server.address` and `server.port` (the router or the API of the provider), `url.template`, `http.response.status_code` (absent without a response), `error.type` (failed requests). One measurement per attempt, to RouterOS and to the provider.
+
+|`rosddns.cycles`
+|Counter
+|`{cycle}`
+|`rosddns.cycle.outcome`: `completed`, `completed_with_errors` (the cycle finished with problems the user must fix) or `failed` (the cycle was rejected as a whole), the last one with `error.type` (`storage` or `validation`).
+
+|`rosddns.cycle.duration`
+|Histogram
+|`s`
+|As `rosddns.cycles`.
+
+|`rosddns.records`
+|Gauge
+|`{record}`
+|`rosddns.record.status`: `create`, `update`, `unchanged`, `blocked`, `left_unmanaged` or `delete`. The records of the last finished cycle by what that cycle found they need; a status without records is 0.
+
+|`rosddns.provider.operation.duration`
+|Histogram
+|`s`
+|`rosddns.provider.name`, `rosddns.provider.operation` (`read`, `apply`, `credentials_check` or `write_check`), `rosddns.operation.outcome`: `completed`, `completed_with_errors` (an error for at least one name or change), `unsupported` (the provider has no write check) or `failed` (the call failed as a whole), the last one with `error.type`. One measurement per call of the library to the provider, with its limiter waits and retries included.
+
+|`rosddns.provider.writes`
+|Counter
+|`{change}`
+|`rosddns.provider.name`, `rosddns.record.action` (`create`, `update` or `delete`), `rosddns.write.outcome` (`applied` or `failed`), `error.type` (failed changes).
+
+|`rosddns.provider.throttled`
+|Counter
+|`{response}`
+|`rosddns.provider.name`, `rosddns.throttled.explained`: `yes` (our own requests had used up a limit), `no` (they had not, so another client uses the account or Cloudflare lowered its limit) or `unknown` (the limiter is off, so there is no count). One per HTTP 429 response.
+
+|`rosddns.limiter.wait.duration`
+|Histogram
+|`s`
+|`rosddns.provider.name`. One measurement per request that passes the limiter, also when it does not wait. A wait for `Retry-After` is not included.
+
+|`rosddns.store.operation.duration`
+|Histogram
+|`s`
+|`rosddns.store.operation`: `load`, `save`, `append_history` or `prune_history`; `error.type` is `storage` when it failed.
+|===
+
+* `server.address` and `server.port` are the only place where a metric holds a host: a run talks to one router and to the API of its provider, so they add few time series. The names and the addresses of the DNS records never appear in a metric.
+* The core records the cycle, the records, the calls to the provider, the writes and the store, so they are the same for every provider. A provider records its requests, its limiter waits and its 429 responses with the functions of `routeros_ddns::telemetry::metrics`.
+* An instrument is looked up for each measurement. One created before the program installs its meter provider would never record anything.
+
+=== Process metrics (Linux)
+
+When metrics export is enabled on Linux, `rosddns` also exports process metrics from `/proc/self` through `opentelemetry-instrumentation-process`. Off Linux this is a no-op; if initialisation fails, `rosddns` logs a warning and continues exporting application metrics.
+
+[cols="3,1,1,3"]
+|===
+|OTel name |Type |Unit |Attributes / notes
+
+|`process.memory.usage`
+|Gauge
+|`By`
+|Resident physical memory (RSS). Translated to `process_memory_usage_bytes` in Prometheus.
+
+|`process.memory.virtual`
+|Gauge
+|`By`
+|Committed virtual memory (`vsize`). Translated to `process_memory_virtual_bytes`.
+
+|`process.cpu.time`
+|Counter
+|`s`
+|`cpu.mode` (`user`, `system`). Translated to `process_cpu_time_seconds_total`.
+
+|`process.disk.io`
+|Counter
+|`By`
+|`disk.io.direction` (`read`, `write`). Translated to `process_disk_io_bytes_total`.
+
+|`process.thread.count`
+|Gauge
+|`{thread}`
+|Active threads of the process (`process_thread_count`).
+
+|`process.unix.file_descriptor.count`
+|Gauge
+|`{file_descriptor}`
+|Open file descriptors (`process_unix_file_descriptor_count`).
+
+|`process.context_switches`
+|Gauge
+|`{context_switch}`
+|`process.context_switch_type` (`voluntary`, `involuntary`). Translated to `process_context_switches`.
+|===
+
+[#provider-checks]
+== Checks on provider telemetry
+
+* `routeros_ddns::telemetry::opentelemetry` is the version of the API that the library uses. A provider records its own metrics through it: with another version they would be lost without an error. `deny.toml` refuses a second version of the `opentelemetry` crates, and `deny-sdk.toml` refuses the SDK in any crate but `rosddns`.
+* The conformance suite fails when a forbidden string, such as the test credential, appears in a span, an event or a metric attribute. It also fails when a metric uses an attribute key outside `routeros_ddns::telemetry::metrics::ATTRIBUTES`, or an attribute value holds the name or the address of a record of the test.
+* `clippy.toml` refuses the calls that install a global subscriber, tracer provider or meter provider, and a `tracing` span entered across an `.await`.
+
+[#protocols]
+== Protocols and variables
+
+[cols="1,3"]
+|===
+|Variable |Rule
+
+|`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT`
+|A signal is exported only when its endpoint or the generic one is set. The scheme must be `http` or `https`. Any other scheme, `grpcs://` included, is a startup error. A user, a password, a query or a fragment in the URL is a startup error too: credentials belong in the headers. `https` means TLS; `http` works but prints one warning, because headers travel in clear. For HTTP, `/v1/traces`, `/v1/metrics` or `/v1/logs` is added to the generic endpoint, not to a per-signal one.
+
+|`OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_PROTOCOL`
+|`grpc`, `http/protobuf` (default) or `http/json`, in any letter case. Any other value is a startup error that names the variable. `rosddns` resolves the protocol itself and passes it to the exporter, so the default stays `http/protobuf` as the specification asks.
+
+|`OTEL_EXPORTER_OTLP_HEADERS` and per-signal forms
+|`key=value` pairs separated by commas; values are percent-decoded, so a space is written `%20`. A per-signal variable replaces the generic one; the two are not merged. A malformed entry is a startup error that names its key, never its value.
+
+|`OTEL_EXPORTER_OTLP_TIMEOUT` and per-signal forms
+|Milliseconds, default 10000. The limit of one export, with its retries.
+
+|`OTEL_EXPORTER_OTLP_COMPRESSION` and per-signal forms
+|Not supported: any value but `none` is ignored with a warning.
+
+|`OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY` and per-signal forms
+|An extra trusted CA, and a client certificate and key for mutual TLS. The trusted roots are otherwise the ones the application already uses: `SSL_CERT_FILE` if it is set, else the Mozilla roots built into the binary.
+
+|`OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER`
+|`otlp` (default) or `none`. With an endpoint, all three signals are exported unless one of these variables is `none`.
+
+|`OTEL_SDK_DISABLED`
+|`true` disables all export, and the other variables are then not checked. Any value but `true` and `false` is ignored with a warning, as the specification asks.
+
+|`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`
+|`service.name` is `OTEL_SERVICE_NAME` if it is not empty, else the `service.name` entry of `OTEL_RESOURCE_ATTRIBUTES`, else `rosddns`.
+
+|`OTEL_METRIC_EXPORT_INTERVAL`
+|Milliseconds between metric exports, default 60000.
+|===
+
+* An empty variable counts as unset.
+* The variables of a signal that is not exported are not checked.
+* The OpenTelemetry SDK reads its own variables too, such as `OTEL_TRACES_SAMPLER` and `OTEL_BSP_SCHEDULE_DELAY`. `rosddns` does not check them.
+
+[#example]
+== Example run
+
+Traces and logs to a collector over gRPC with TLS and Basic authentication, without metrics:
+
+[source,shell]
+----
+export OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.example.com:443
+export OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic%20$(printf '%s' 'user:password' | base64 -w0)"
+export OTEL_SERVICE_NAME=rosddns-home
+export OTEL_METRICS_EXPORTER=none
+rosddns
+----
+
+For OTLP over HTTP, set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and the collector's HTTP endpoint. For a local collector without TLS, use for example `http://127.0.0.1:4318`.
+
+[#local-stack]
+== Local stack
+
+`compose.observability.yml` runs `rosddns` with Alloy, Tempo, Loki, Prometheus and Grafana. It needs only the normal `ROSDDNS_*` variables, from your shell, and follows the annotations on the router. It is a normal run, so it writes the records at Cloudflare; stop any other `rosddns` that manages the same records first. The comment at the top of the file lists the commands, including a `preview` that writes nothing.
+
+`rosddns` uses the embedded database. Add `-f compose.observability.surrealdb.yml` to use an external SurrealDB instead, which then sends its own telemetry too. The second file changes the same service, so only one `rosddns` runs at a time.
+
+In the dashboard and in Loki, `{service="rosddns"}` selects the stdout of the container. `{service_name="rosddns-embedded-db"}` (or `rosddns-external-db`) selects the OTLP logs, which carry the level and the trace.
+
+[#queries]
+== Example queries (Prometheus and Loki)
+
+When an OpenTelemetry collector (such as Alloy's `otelcol.exporter.prometheus`) translates OTLP metrics to Prometheus:
+
+* `service.name` (`OTEL_SERVICE_NAME`) becomes the `job` label (for example `job="rosddns-embedded-db"`).
+* Other resource attributes (such as `service.version`) are exposed on the `target_info` series rather than copied onto every metric.
+* Dots become underscores, units are appended (`_seconds`, `_bytes`) and counters get `_total`.
+
+.PromQL examples (replace `rosddns-embedded-db` with your `OTEL_SERVICE_NAME`)
+[source,promql]
+----
+# All metrics exported by one rosddns instance
+{job="rosddns-embedded-db"}
+
+# Resident memory (RSS) of the rosddns process
+process_memory_usage_bytes{job="rosddns-embedded-db"}
+
+# Current DNS record counts by status (create, update, unchanged, blocked, left_unmanaged, delete)
+rosddns_records{job="rosddns-embedded-db"}
+
+# Failed writes at the DNS provider over the last hour
+increase(rosddns_provider_writes_total{job="rosddns-embedded-db", rosddns_write_outcome="failed"}[1h])
+
+# Actual database snapshot saves since startup (stays flat when nothing changes)
+rosddns_store_operation_duration_seconds_count{job="rosddns-embedded-db", rosddns_store_operation="save"}
+
+# p95 HTTP client latency by target host (RouterOS and provider API)
+histogram_quantile(0.95, sum by (le, server_address) (rate(http_client_request_duration_seconds_bucket{job="rosddns-embedded-db"}[5m])))
+----
+
+.LogQL examples
+[source,logql]
+----
+# OTLP logs of one instance (with structured fields and trace_id)
+{service_name="rosddns-embedded-db"}
+
+# Warnings and errors only
+{service_name="rosddns-embedded-db"} | detected_level =~ "warn|error"
+
+# Events for a specific DNS record
+{service_name="rosddns-embedded-db"} | record="home.example.com"
+
+# Raw container stdout collected from Docker
+{service="rosddns"}
+----

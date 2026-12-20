@@ -1,0 +1,20 @@
+# Clippy configuration: `just lint` reads it for every crate of the workspace.
+
+# The subscriber and the OpenTelemetry providers belong to the program. A library or
+# a DNS provider that installs its own silently replaces the program's telemetry, or
+# makes the program fail to start. A test that installs one uses
+# `#[expect(clippy::disallowed_methods, reason = "…")]`.
+disallowed-methods = [
+  { path = "opentelemetry::global::set_meter_provider", reason = "only the executable installs OpenTelemetry providers" },
+  { path = "opentelemetry::global::set_tracer_provider", reason = "only the executable installs OpenTelemetry providers" },
+  { path = "tracing::subscriber::set_global_default", reason = "only the executable installs the tracing subscriber" },
+  { path = "tracing::dispatcher::set_global_default", reason = "only the executable installs the tracing subscriber" },
+  { path = "reqwest::RequestBuilder::send", reason = "send provider requests through `routeros_ddns_providers::http::send_attempt` so TLS, rate limits, spans and metrics apply" },
+]
+
+# A span entered across an `.await` stays entered while other tasks run, so their
+# events and spans get the wrong parent. Use `.instrument(span)` on the future.
+await-holding-invalid-types = [
+  { path = "tracing::span::Entered", reason = "use `.instrument(span)` on the future instead" },
+  { path = "tracing::span::EnteredSpan", reason = "use `.instrument(span)` on the future instead" },
+]

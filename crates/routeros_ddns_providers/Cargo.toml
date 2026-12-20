@@ -1,0 +1,27 @@
+[package]
+name = "routeros_ddns_providers"
+version = "0.1.0"
+edition = "2024"
+description = "Built-in DNS providers for routeros_ddns, one Cargo feature per provider"
+publish = false
+
+[features]
+default = []
+cloudflare = ["dep:reqwest", "dep:serde_json", "dep:sliding_log_limiter", "dep:tokio", "dep:tracing"]
+
+[dependencies]
+routeros_ddns = { path = "../routeros_ddns" }
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = { version = "2", default-features = false, features = ["std"] }
+# `query` is needed by `RequestBuilder::query` (Cloudflare `page`/`per_page`); `json` does not enable it.
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "http2", "rustls"], optional = true }
+serde_json = { version = "1", default-features = false, optional = true }
+sliding_log_limiter = { path = "../sliding_log_limiter", features = ["tracing"], optional = true }
+tokio = { version = "1", default-features = false, features = ["time"], optional = true }
+tracing = { version = "0.1.44", optional = true, default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["time", "test-util", "macros", "rt"] }
+
+[lints]
+workspace = true

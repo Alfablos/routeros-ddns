@@ -1,0 +1,4 @@
+# Only the static binaries are part of the Dockerfile build context.
+*
+!dist/
+dist/images

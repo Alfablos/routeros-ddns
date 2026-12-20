@@ -1,0 +1,64 @@
+# The stack of compose.observability.yml with an external SurrealDB in place of the
+# embedded database. It changes the same rosddns service, so the two variants never
+# run together: they would manage the same records. To compare their memory, run
+# one after the other; the dashboard keeps both, as rosddns-embedded-db and
+# rosddns-external-db (alongside the surrealdb server container).
+#
+# SurrealDB uses publicly known credentials and listens only on 127.0.0.1.
+#
+# Usage, with both files in every command:
+#   docker compose -f compose.observability.yml -f compose.observability.surrealdb.yml up -d --build
+#   docker compose -f compose.observability.yml -f compose.observability.surrealdb.yml down
+services:
+  rosddns:
+    container_name: rosddns-external-db
+    restart: no
+    environment:
+      ROSDDNS_DATABASE_ENDPOINT: ws://surrealdb:8000
+      ROSDDNS_DATABASE_AUTH_TYPE: root
+      ROSDDNS_DATABASE_USER: root
+      ROSDDNS_DATABASE_PASSWORD: password
+      OTEL_SERVICE_NAME: rosddns-external-db
+    depends_on:
+      surrealdb:
+        condition: service_healthy
+
+  surrealdb:
+    image: surrealdb/surrealdb:v4.1.0
+    container_name: surrealdb
+    restart: no
+    # A fresh named volume is root-owned.
+    user: root
+    command:
+      [
+        start,
+        --bind,
+        0.0.0.0:8000,
+        --user,
+        root,
+        --pass,
+        password,
+        surrealkv:/data/ddns,
+      ]
+    environment:
+      # SurrealDB's own traces and metrics. Its exporter speaks gRPC.
+      SURREAL_TELEMETRY_PROVIDER: otlp
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4317
+    ports:
+      - "127.0.0.1:8001:8000"
+    volumes:
+      - surrealdb-data:/data
+    healthcheck:
+      test:
+        ["CMD", "/surreal", "isready", "--endpoint", "http://127.0.0.1:8000"]
+      interval: 10s
+      start_interval: 2s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+    depends_on:
+      alloy:
+        condition: service_started
+
+volumes:
+  surrealdb-data:

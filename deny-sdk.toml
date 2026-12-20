@@ -1,0 +1,24 @@
+# cargo-deny configuration for one rule: only the executable may depend on the
+# OpenTelemetry SDK. `just deny` runs it with
+# `cargo deny --exclude-dev --config deny-sdk.toml check bans`.
+#
+# It is not in deny.toml because it needs a graph without dev-dependencies: the tests
+# of the libraries use the SDK's in-memory exporters, and cargo-deny cannot leave out
+# dev-dependencies for one rule only.
+
+[graph]
+all-features = true
+
+[bans]
+# deny.toml reports duplicate versions.
+multiple-versions = "allow"
+# A library records through the `opentelemetry` API and leaves the SDK and the
+# exporters to the program.
+deny = [
+  # The exporter and its messages use the SDK themselves; only the executable may use them.
+  { crate = "opentelemetry_sdk", wrappers = ["rosddns", "opentelemetry-otlp", "opentelemetry-proto"], reason = "libraries use the opentelemetry API only" },
+  { crate = "opentelemetry-otlp", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
+  { crate = "opentelemetry-appender-tracing", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
+  { crate = "opentelemetry-instrumentation-process", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
+  { crate = "tracing-opentelemetry", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
+]

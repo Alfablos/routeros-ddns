@@ -1,0 +1,114 @@
+# cargo-deny configuration: run `just deny` (or `cargo deny check`). `just deny` also
+# runs the rule of deny-sdk.toml.
+#
+# cargo-deny checks the resolved dependency graph in Cargo.lock for four things:
+# security advisories, licenses, banned or duplicate crates, and crate sources.
+
+[graph]
+# Check the dependencies of every feature too, such as the live Cloudflare tests
+# and the conformance suite, and not only the default build.
+all-features = true
+# The platforms of the packages and images that flake.nix builds. A crate that only
+# another platform compiles, such as WebAssembly, is not in what we ship.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "armv7-unknown-linux-musleabihf",
+]
+
+[advisories]
+# Every advisory fails the check unless it is listed here with the reason it
+# does not affect rosddns. Remove an entry when the dependency is upgraded.
+# .cargo/audit.toml accepts the same advisories for `just audit`.
+ignore = [
+  # Unmaintained crates inside SurrealDB, with no known vulnerability.
+  { id = "RUSTSEC-2025-0141", reason = "bincode is unmaintained; used by the SurrealDB in-memory store" },
+  # SurrealDB 4.1 still uses these two, and no version of them is maintained.
+  { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained; used by SurrealDB and its object_store" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; used by SurrealDB" },
+]
+
+[licenses]
+# Licenses that allow us to build and distribute the rosddns binary and images.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+# The SurrealDB crates declare no license expression in their manifests, so
+# cargo-deny reads their LICENSE file. That file is the BUSL-1.1 text with
+# SurrealDB's own parameters, which cargo-deny matches with 0.87 confidence.
+confidence-threshold = 0.85
+# SurrealDB is under the Business Source License 1.1. Its Additional Use Grant
+# allows any use except a "Database Service", which gives third parties
+# database functionality, such as creating tables or running queries. rosddns
+# keeps its own state in the database and gives no one else database access, so
+# the exception allows BUSL-1.1 for the SurrealDB crates only. On 2030-11-03
+# SurrealDB 4.1 changes to Apache-2.0.
+exceptions = [
+  { allow = ["BUSL-1.1"], crate = "surrealdb" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-catalog" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-cnf" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-cbor" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-collections" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-common" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-core" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-datastore" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-engine-api" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-engine-local" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-expr" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-iam" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-idx" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-keyspace-macro" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-kvs" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-kvs-any" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-kvs-mem" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-observe" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-parse-common" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-parser-next" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-rpc" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-runtime" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-stored-derive" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-strand" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-types" },
+  { allow = ["BUSL-1.1"], crate = "surrealdb-types-derive" },
+]
+
+[licenses.private]
+# Workspace crates with `publish = false` need no license field.
+ignore = true
+
+[bans]
+# Two versions of one crate cost build time and binary size but are not a
+# defect, so they are reported and do not fail the check.
+multiple-versions = "warn"
+# The OpenTelemetry crates are the exception. Each version of `opentelemetry` has its
+# own global meter provider: what a crate records through a second version is lost
+# without an error.
+deny = [
+  { crate = "opentelemetry", deny-multiple-versions = true },
+  { crate = "opentelemetry_sdk", deny-multiple-versions = true },
+  { crate = "opentelemetry-semantic-conventions", deny-multiple-versions = true },
+  { crate = "tracing-opentelemetry", deny-multiple-versions = true },
+]
+wildcards = "deny"
+# Workspace crates refer to each other by path.
+allow-wildcard-paths = true
+
+[sources]
+# Every dependency comes from crates.io.
+unknown-registry = "deny"
+unknown-git = "deny"

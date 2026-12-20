@@ -1,37 +1,15 @@
-[package]
-name = "mikrotik-cloudflare"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
 
-[lib]
-name = "mikrotik_ddns"
-path = "src/lib.rs"
+[workspace.lints.rust]
+# Every public item is documented (definition of done).
+missing_docs = "deny"
 
-[[bin]]
-name = "mikrotik_ddns"
-path = "src/main.rs"
-
-
-[dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls"] }
-url = { version = "2.5", default-features = false }
-serde_json = { version = "1", default-features = false }
-tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
-clap = { version = "4.5.48", default-features = false, features = ["derive", "std", "help", "usage", "suggestions"] }
-config = { version = "0.15", default-features = false, features = ["convert-case", "preserve_order", "json"] }
-indexmap = { version = "2.11", default-features = false }
-simple_logger = { version = "5", default-features = false, features = ["colors", "timestamps"] }
-log = "0.4.22"
-regex = { version = "1.12", default-features = false }
-base64 = { version = "0.22.1", default-features = true }
-serde = { version = "1.0.228", features = ["derive"] }
-ipnetwork = { version = "0.21", default-features = false }
-lazy_static = { version = "1", default-features = false }
-surrealdb = { version = "2", default-features = false, features = ["kv-mem", "protocol-ws"] }
-futures = { version = "0.3", default-features = false }
-async-trait = "0.1"
-thiserror = { version = "2", default-features = false, features = ["std"] }
-anyhow = { version = "1", default-features = false, features = ["std"] }
-
-
-
+# The binaries we ship: `release` made smaller, for routers with little storage.
+# The build takes much longer.
+[profile.dist]
+inherits = "release"
+strip = "symbols"
+lto = "fat"
+codegen-units = 1
