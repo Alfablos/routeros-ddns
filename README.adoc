@@ -121,6 +121,79 @@ Note: `@ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.ho
 
 * **only supports A records**. does **not** currently support **IPv6** (planned).
 
+[#compatibility]
+== Supported architectures and RouterOS models
+
+`rosddns` can run either directly on a Linux host or as a container on RouterOS 7.
+Pre-configured static `musl` container builds cover `arm64`, `arm` (ARMv7), and `x86_64`.
+
+Tested setups:
+
+* **CCR2116-12G-4S+** (RouterOS container, embedded database): tested with both `armv7` and `arm64` images.
+* **x86_64** (Linux/Docker, external SurrealDB): tested with the `x86_64` build.
+
+[cols="2,1,1,3,4",options="header"]
+|===
+|RouterOS architecture |RouterOS 7 containers |`rosddns` build |Target / container platform |Representative MikroTik models
+
+|`arm64` (`aarch64`)
+|Yes
+|Yes
+|`aarch64-unknown-linux-musl` (`linux/arm64`)
+|RB5009, hAP ax^2^, hAP ax^3^, CCR2004, CCR2116, CCR2216, Chateau 5G ax / LTE6 ax, CRS520
+
+|`arm` (ARMv7, 32-bit)
+|Yes
+|Yes
+|`armv7-unknown-linux-musleabihf` (`linux/arm/v7`)
+|hAP ac^2^, hAP ac^3^, RB4011, L009, Chateau LTE12, most CRS3xx (e.g. CRS326-24G-2S+, CRS328, CRS317)
+
+|`arm` (ARMv5te, EN7562CT)
+|Yes (`arm32v5` only; ARMv7 binaries crash with `SIGILL`)
+|No (embedded SurrealDB requires 64-bit atomics)
+|—
+|hEX refresh (`E50UG`), hEX S 2025 (`E60iUGS`)
+
+|`x86` / `x86_64`
+|Yes
+|Yes
+|`x86_64-unknown-linux-musl` (`linux/amd64`)
+|CHR (Cloud Hosted Router), bare-metal `x86_64`
+
+|`mipsbe`
+|No
+|No
+|—
+|CRS504, CRS510, CRS518, some CRS3xx (CRS354, CRS326-24S+2Q+), hAP ac lite, RB2011, CRS1xx/2xx
+
+|`mmips`
+|No
+|No
+|—
+|hEX (`RB750Gr3`), classic hEX S (`RB760iGS`)
+
+|`smips`
+|No
+|No
+|—
+|hAP lite (`RB941-2nD`), hAP mini
+
+|`tile`
+|No
+|No
+|—
+|CCR1009, CCR1036, CCR1072
+
+|`ppc`
+|No
+|No
+|—
+|RB1100AHx2, RB800 (legacy)
+|===
+
+Running as a RouterOS container requires the `container.npk` extra package, `/system/device-mode/update container=yes`, and external storage (USB, microSD, or NVMe formatted as `ext4`) on boards with small internal flash.
+Watch out for mixed-architecture families (`CRS5xx`, `CRS3xx`, `hEX S`, `Chateau`): check `/system/resource/print` (`architecture-name`) on your router before choosing an image.
+
 [#building]
 == Building
 
