@@ -127,9 +127,19 @@ rosddns.cycle                           rosddns.cycle.{applying, provider_refres
 * The core records the cycle, the records, the calls to the provider, the writes and the store, so they are the same for every provider. A provider records its requests, its limiter waits and its 429 responses with the functions of `routeros_ddns::telemetry::metrics`.
 * An instrument is looked up for each measurement. One created before the program installs its meter provider would never record anything.
 
+[#process-metrics]
 === Process metrics (Linux)
 
 When metrics export is enabled on Linux, `rosddns` also exports process metrics from `/proc/self` through `opentelemetry-instrumentation-process`. Off Linux this is a no-op; if initialisation fails, `rosddns` logs a warning and continues exporting application metrics.
+
+On Linux kernels built without `CONFIG_TASK_IO_ACCOUNTING` (such as MikroTik RouterOS) or in containers that block `/proc/self/io`, `rosddns` detects that `/proc/self/io` cannot be opened at startup and drops `process.disk.io` through an OpenTelemetry SDK view (`Aggregation::Drop`). The callback for `process.disk.io` is never registered, avoiding a warning on every metric collection while keeping all other process metrics and real warnings active. Because `opentelemetry_sdk` logs a one-time error whenever a view drops an observable instrument, you will see a single line like the following at startup:
+
+[source,text]
+----
+ERROR [opentelemetry_sdk] name=InstrumentCreationFailed meter_name=opentelemetry-instrumentation-process instrument_name=process.disk.io message="Callbacks for this ObservableCounter will not be invoked. Check View Configuration."
+----
+
+This message is expected on kernels without `/proc/self/io` and is safe to ignore.
 
 [cols="3,1,1,3"]
 |===
