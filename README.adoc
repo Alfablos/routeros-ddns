@@ -4,7 +4,6 @@
 
 A DDNS reconciler for RouterOS-managed interfaces and your favorite DNS Provider. It reads record declarations from RouterOS interface annotations (comments), the command line, and the environment, RouterOS interface addresses and provider records and continuously creates and updates the records so that they match in each loop cycle.
 
-
 == Provider support
 
 * Cloudflare
