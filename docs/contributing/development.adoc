@@ -1,7 +1,7 @@
 = Contributor Guide
 :toc:
 
-This guide explains how to verify the reconciler, why the tests use their current boundaries, and how to build the guides and API reference as one linked documentation set.
+This guide explains how to verify the reconciler, how to work with LLMs on this repository, why the tests use their current boundaries, and how to build the guides and API reference as one linked documentation set.
 Run the commands below from the repository root.
 
 == Build and automated checks
@@ -29,6 +29,42 @@ Each test owns its data and controls its readers; a passing run must not depend 
 Configuration tests construct CLI structs and call the real assembly with a local environment lookup; config-dump tests call serialization/redaction directly.
 The storage tests cover persistence and database reuse; reconciliation tests exercise finite cycles and report selection; HTTP tests call the real clients directly. Startup tests call the same preparation function as `main`. None of these tests launches the executable.
 
+
+[#contributing-with-llms]
+== Contributing with LLMs
+
+AI coding assistants and agents are welcome on this repository, provided their output meets the same bar for clarity, correctness, and maintainability as human-written code.
+This repository keeps explicit guideline files so an agent does not guess project conventions or fall back on verbose, opaque patterns.
+
+=== Guidelines an LLM must load
+
+`AGENTS.md` at the repository root is the entry point for coding agents and references the always-on rules:
+
+* `docs/contributing/COLLABORATION_GUIDELINES.md`: how human and agent work as peers, write clear handoffs, and record decisions and verification evidence.
+* `docs/contributing/WRITING_STYLE.md`: how to write prose, comments, documentation, and reports for understanding rather than reconstruction (explicit context, defined terms, no compressed jargon).
+* `docs/contributing/CODING_GUIDELINES.md`: language-agnostic rules for decomposing multi-step functions, adding guiding inline comments (`//`), writing self-contained library entry-point docs, avoiding speculative abstractions (YAGNI), and writing meaningful tests.
+* `docs/contributing/CODING_GUIDELINES_RUST.md`: Rust-specific rules covering borrowing before `.clone()`, parse-once validation, avoiding `unwrap()`/`expect()`/unchecked indexing in production, consistent `Mutex` handling, `async` discipline, and `src/lib.rs` landing pages.
+* `AGENTS.adoc`: repository setup, the locked Nix development shell (`nix develop --inputs-from .`), `graft` usage for navigating the codebase, and local check rules.
+
+If your tool does not automatically follow `@` includes in `AGENTS.md`, load those files into the session explicitly before asking the model to edit code.
+
+=== Working workflow for LLM-assisted changes
+
+* **Scope changes tightly.** Work on one cohesive change at a time and keep refactoring separate from feature work. Review the diff yourself before staging or committing; the contributor—not the model—owns staging, commits, pushes, and any action against a real router or Cloudflare zone.
+* **Use the project environment and navigation tools.** Instruct the agent to run project commands inside the flake devShell (`nix develop --inputs-from . --command ...`) and to query `graft` before opening whole source files. Do not let an agent execute third-party flakes or install ad-hoc tools to mask missing dependencies.
+* **Watch for documentation and readability slop.** `missing_docs = "deny"` guarantees that every public item has a doc comment, not that the comment is useful. Reject abstract, compressed doc comments that rely on undefined internal labels, and require guiding inline `//` comments (or function decomposition) in long multi-step procedures so a human can read the flow without reverse-engineering every branch.
+* **Verify against real gates.** Every change must pass `just check` (formatting, Clippy, Rustdoc, feature matrix, tests, AsciiDoc guides, environment-name check, and end-to-end guide check) and `just deny`. A green test suite proves only what its assertions actually test—check that new tests cover failure paths and observable behavior rather than mirroring implementation details.
+
+=== Running LLM-assisted code reviews
+
+Do not ask a single agent with a generic prompt to "review the repository"; on a multi-crate workspace that produces shallow nitpicks, missed structural defects, and context rot.
+Instead, load `docs/contributing/REVIEW_GUIDELINES.md` (deliberately kept out of the always-on coding context so normal coding prompts stay focused) and follow its three-level workflow:
+
+1. **Level 1 (deterministic tools first):** run strict diagnostic Clippy (`pedantic`, `nursery`, panic/complexity/async lints), dependency checks (`just deny`, `just audit`), and targeted mutation testing where needed to locate objective hotspots cheaply.
+2. **Level 2 (specialized read-only agents + skeptical verifier):** run focused read-only review passes with fresh context—one lens per agent (correctness/async, architecture, Rust idioms/algorithms, observability, tests, and human readability/documentation)—then cross-check every finding against the real code to strip false positives and enforce full repository-relative paths.
+3. **Level 3 (human walkthrough on a dedicated branch):** work through verified findings in small, reviewable commits rather than applying a monolithic AI-generated rewrite.
+
+These guideline files are living documents: when an LLM repeatedly introduces a new defect or friction pattern, record the rule in the guidelines alongside fixing the code.
 
 [#testing-strategy]
 == What the tests prove, and why
@@ -110,7 +146,7 @@ Run preview's direct HTTP and storage regressions with `cargo test -p rosddns --
 
 Finite-cycle tests pass refresh requests explicitly and do not wait for the five-second polling interval. Each fixture owns its database and loopback server, so tests can run together.
 
-See link:generated/routeros_ddns/db/trait.Store.html[`Store`], link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`] and the xref:architecture.adoc#cycle[cycle walkthrough] for the contracts the tests protect.
+See link:../generated/routeros_ddns/db/trait.Store.html[`Store`], link:../generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`] and the xref:../architecture.adoc#cycle[cycle walkthrough] for the contracts the tests protect.
 
 [#database-write-check]
 === Manual check: a database user that cannot write
@@ -148,7 +184,7 @@ The fixtures do not establish live Cloudflare account permissions, external data
 
 RouterOS TLS regression tests use the real `ROSClient` against a shared Axum/axum-server fixture in `crates/rosddns/tests/support/mod.rs`. The HTTP, startup and preview tests use the same fixture instead of parsing HTTP bytes. Each server binds an ephemeral loopback port, signals readiness and shuts down independently of the test's async runtime. TLS fixtures use HTTP/1 with connection closure so certificate changes cause a new handshake rather than reusing an existing HTTP/2 connection.
 
-The PEM certificates and test-only server keys are in `crates/rosddns/tests/assets/`. link:../crates/rosddns/tests/assets/generate.sh[`generate.sh`] records how to regenerate them with OpenSSL; generation is not part of the test run. Valid certificates have a fixed long validity window, while the expired fixture is already expired. No fixture CA is installed in the machine's trust store. Never use these public test keys for a real service.
+The PEM certificates and test-only server keys are in `crates/rosddns/tests/assets/`. link:../../crates/rosddns/tests/assets/generate.sh[`generate.sh`] records how to regenerate them with OpenSSL; generation is not part of the test run. Valid certificates have a fixed long validity window, while the expired fixture is already expired. No fixture CA is installed in the machine's trust store. Never use these public test keys for a real service.
 
 Run the targeted checks with `cargo test -p rosddns --test routeros_transport` and `cargo test -p rosddns --lib configuration::tests`. The configuration tests cover the complete transport matrix in both strict modes, merged-source conflicts, explicit false overrides and bare flags immediately before `preview`.
 
@@ -234,7 +270,7 @@ docker compose -f compose.observability.yml -f compose.observability.surrealdb.y
 
 On hosts where Docker's containerd socket is not at the default path (for example `/run/docker/containerd/containerd.sock`), export `OBS_CONTAINERD_SOCK=/run/docker/containerd/containerd.sock` before starting the stack so cAdvisor attaches the `name` label to container memory metrics (`container_memory_rss`).
 
-See xref:observability.adoc#local-stack[Observability, Local stack] and xref:observability.adoc#queries[Example queries] for PromQL and LogQL queries against this stack.
+See xref:../observability.adoc#local-stack[Observability, Local stack] and xref:../observability.adoc#queries[Example queries] for PromQL and LogQL queries against this stack.
 
 [#end-to-end]
 == End-to-end checks
@@ -835,7 +871,7 @@ These cases show the RouterOS rows of the operator guide's transport matrix, and
 [#router-container-checks]
 === Manual checks of the RouterOS container
 
-The end-to-end cases run `rosddns` on a workstation. These checks run the image on the router, as the quickstart installs it (xref:quickstart.adoc[quickstart]), with an external SurrealDB database. They cover only what the end-to-end cases cannot show: the empty `FROM scratch` image, the container's network path to the router, the mounted folder, the RouterOS log, and restarts of the container, the database and the router. Run them before a release that changes the image, the transport or the storage.
+The end-to-end cases run `rosddns` on a workstation. These checks run the image on the router, as the quickstart installs it (xref:../quickstart.adoc[quickstart]), with an external SurrealDB database. They cover only what the end-to-end cases cannot show: the empty `FROM scratch` image, the container's network path to the router, the mounted folder, the RouterOS log, and restarts of the container, the database and the router. Run them before a release that changes the image, the transport or the storage.
 
 Setup: the container of the installation steps, with a verified router certificate, the read-only `rosddns` RouterOS user and one test mapping under `E2E_DOMAIN`. An external SurrealDB 3.3 or later that the container can reach, with a dedicated namespace and database. Read the output with `/log/print where topics~"container"`. Run `just e2e-cleanup` from the workstation when you finish.
 
@@ -890,7 +926,7 @@ Setup: the container of the installation steps, with a verified router certifica
 
 |R10
 |While the container runs, stop the database for one minute, then start it again.
-|Record the result. A storage failure is fatal (xref:operator-guide.adoc#polling-recovery[polling and recovery]): the log shows the error and the container stops. Start the container again and check that it reopens the database and its state.
+|Record the result. A storage failure is fatal (xref:../operator-guide.adoc#polling-recovery[polling and recovery]): the log shows the error and the container stops. Start the container again and check that it reopens the database and its state.
 |No end-to-end case stops the database during a run.
 
 |R11
@@ -900,7 +936,7 @@ Setup: the container of the installation steps, with a verified router certifica
 
 |R12
 |Upgrade: stop and remove the container, import the image of the next build and add the container again with the same properties.
-|The new container reopens the external database with its state. A schema change needs `ROSDDNS_MIGRATE_DB` in the environment list; see xref:operator-guide.adoc#database-migrations[database schema migrations].
+|The new container reopens the external database with its state. A schema change needs `ROSDDNS_MIGRATE_DB` in the environment list; see xref:../operator-guide.adoc#database-migrations[database schema migrations].
 |It checks the documented upgrade steps on the router.
 
 |R13
@@ -912,9 +948,9 @@ Setup: the container of the installation steps, with a verified router certifica
 [#static-binaries]
 == Static release binaries
 
-`just static ARCH...` builds static `rosddns` binaries with Cargo and copies each one to `dist/linux/<platform>/rosddns`, the build context of the `Dockerfile`. Without an argument it builds for the architecture of your machine. `just images ARCH...` then builds the container images with Docker. The xref:../README.adoc#building[README] gives the plain `cargo build` commands and what they need.
+`just static ARCH...` builds static `rosddns` binaries with Cargo and copies each one to `dist/linux/<platform>/rosddns`, the build context of the `Dockerfile`. Without an argument it builds for the architecture of your machine. `just images ARCH...` then builds the container images with Docker. The xref:../../README.adoc#building[README] gives the plain `cargo build` commands and what they need.
 
-`just static-nix` and `just images-nix` take the same arguments and use the flake, which pins the compilers too: the same revision gives the same file. They also link their results as `result-static-<arch>` and `result-image-<arch>`. Quickstart step 7 describes both ways to build an image (xref:quickstart.adoc#image[Build the image and create the container]).
+`just static-nix` and `just images-nix` take the same arguments and use the flake, which pins the compilers too: the same revision gives the same file. They also link their results as `result-static-<arch>` and `result-image-<arch>`. Quickstart step 7 describes both ways to build an image (xref:../quickstart.adoc#image[Build the image and create the container]).
 
 [cols="1,2,2",options="header"]
 |===
@@ -966,7 +1002,13 @@ docs/
   architecture.html
   provider-guide.html
   observability.html
-  development.html
+  contributing/
+    development.html
+    COLLABORATION_GUIDELINES.md
+    WRITING_STYLE.md
+    CODING_GUIDELINES.md
+    CODING_GUIDELINES_RUST.md
+    REVIEW_GUIDELINES.md
   flow.svg
   basic_flow.md
   generated/
@@ -1000,19 +1042,19 @@ This serves the checkout locally; it is not a deployment or hosting configuratio
 `cargo doc --no-deps --document-private-items --open` is still useful while editing an API comment. `--document-private-items` includes the merge/report helpers, parser and database serialization adapters that maintainers need to understand.
 Backlinks to guides use the `docs/generated/` layout produced by `just docs`; an API-only Cargo build neither copies that output nor renders AsciiDoc.
 
-The crate landing page links into the implementation modules. Examples of useful detailed entry points are link:generated/rosddns_config/configuration/fn.parse_db_config.html[database option selection], link:generated/routeros_ddns/ddns/fn.merge_declarations.html[source merging], link:generated/routeros_ddns/ddns/struct.CycleReport.html#method.render[report rendering], and link:generated/routeros_ddns/db/struct.SurrealStore.html[storage].
-The executable has its own link:generated/rosddns/index.html[Rustdoc page] for startup, polling, dump redaction and output recovery.
+The crate landing page links into the implementation modules. Examples of useful detailed entry points are link:../generated/rosddns_config/configuration/fn.parse_db_config.html[database option selection], link:../generated/routeros_ddns/ddns/fn.merge_declarations.html[source merging], link:../generated/routeros_ddns/ddns/struct.CycleReport.html#method.render[report rendering], and link:../generated/routeros_ddns/db/struct.SurrealStore.html[storage].
+The executable has its own link:../generated/rosddns/index.html[Rustdoc page] for startup, polling, dump redaction and output recovery.
 
 === Authoring and verification rules
 
 * Give each explanation one home. The operator guide says what happens, why the choice matters, how to configure it and how to recognize a failure, so that an operator never has to read an implementation function. The architecture guide connects the modules and explains why they work as they do. Rustdoc repeats the rule in one or two sentences, then specifies arguments, fields, validation, state transitions, errors and limits. This guide explains how the tests verify those contracts. When behavior changes, update the guide and the Rustdoc in the same change.
 * Give cross-document destinations explicit AsciiDoc anchors. Use `xref:` between guide source files so Asciidoctor produces HTML links.
-* Guide API links start at `generated/routeros_ddns/` or `generated/rosddns/`. The README uses `xref:{doc-guides}/generated/routeros_ddns/index.html`. Rustdoc links back out of `generated/` to the guide HTML using the number of parent directories appropriate to that module.
+* Guide API links start at `generated/routeros_ddns/` or `generated/rosddns/` from top-level guides in `docs/`, and `../generated/...` from guides under `docs/contributing/`. The README uses `xref:{doc-guides}/generated/routeros_ddns/index.html`. Rustdoc links back out of `generated/` to the guide HTML using the number of parent directories appropriate to that module.
 * Use Rustdoc intra-doc links for Rust symbols where possible. Public Rustdoc cannot directly link private implementation items through an intra-doc link; the combined private-item output can still be linked explicitly from guides.
 * Check rendered links and fragments, not merely whether an `.adoc` source file exists. Exercise guide -> function/type -> guide navigation in a browser.
 * `docs/provider-guide.adoc` includes code from `crates/routeros_ddns/examples/custom_provider.rs` through `// tag::NAME[]` regions. Change a tag in both files; Asciidoctor reports a missing tag as a warning, so `--failure-level WARN` catches it. Viewers that do not process includes (for example a Git forge's preview) show no code there; read the rendered HTML.
 * Keep user-facing Clap help separate from internal API prose. Derive macros interpret doc comments as help metadata; flattened argument groups must not replace the parent command description. Smoke-run `rosddns --help` after changing those docs.
 
-When changing the sequence diagram, edit the Mermaid block in `docs/basic_flow.md`, run `just diagrams` to regenerate `docs/flow.svg` with the Mermaid CLI pinned by `flake.lock`, then inspect the rendered image. A second run without a source change produces the same file, so a diff of `flow.svg` shows only what the source changed. It summarizes the flow; the xref:architecture.adoc#cycle[cycle explanation] owns the detailed error and publication rules.
+When changing the sequence diagram, edit the Mermaid block in `docs/basic_flow.md`, run `just diagrams` to regenerate `docs/flow.svg` with the Mermaid CLI pinned by `flake.lock`, then inspect the rendered image. A second run without a source change produces the same file, so a diff of `flow.svg` shows only what the source changed. It summarizes the flow; the xref:../architecture.adoc#cycle[cycle explanation] owns the detailed error and publication rules.
 
 Generated HTML and Cargo output are build artifacts, not another set of documentation to edit or commit. A normal source change belongs in AsciiDoc, Mermaid or Rustdoc; rebuild the linked view afterward.

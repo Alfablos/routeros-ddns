@@ -3,7 +3,7 @@
 
 This guide describes the application: a polling reconciler for IPv4 A records on Cloudflare. It reads declarations and live observations, stores current state, and applies the creates and updates the records need. It deletes a record only when you remove its RouterOS annotation during a run and its `NoDelete` is `false` (<<deletion>>). `preview` shows the same changes without applying them.
 
-See xref:development.adoc#documentation[the contributor guide] for the documentation build. Run `just docs`: guides are rendered under `docs/`, and generated Rustdoc lives under `docs/generated/`. The links below use that local layout, not a separately hosted service.
+See xref:contributing/development.adoc#documentation[the contributor guide] for the documentation build. Run `just docs`: guides are rendered under `docs/`, and generated Rustdoc lives under `docs/generated/`. The links below use that local layout, not a separately hosted service.
 
 CAUTION: The normal command *writes DNS records*: it creates every declared record that does not exist and updates every record it created or adopted (<<adoption>>) when the record differs from the declaration. Run <<preview>> first to see those changes without applying them. Only Cloudflare, IPv4, and one usable address per interface are supported. Read <<transport-security>> before supplying credentials: RouterOS verifies HTTPS by default, and insecure connections require explicit permission.
 

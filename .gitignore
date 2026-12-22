@@ -15,7 +15,7 @@
 *.md
 !README.md
 !AGENTS.md
-!COLLABORATION_GUIDELINES.md
+!docs/contributing/*.md
 
 Caddyfile
 markdown.html

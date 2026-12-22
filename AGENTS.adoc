@@ -2,7 +2,7 @@
 
 == Project Overview
 
-xref:./README.adoc#routeros-ddns[RouterOS DDNS] (Rust edition 2024) keeps DNS A records at a provider in line with the IPv4 addresses of MikroTik RouterOS interfaces. Cloudflare is the built-in provider; others implement the `Provider` trait of the `routeros_ddns` library. Records are declared with xref:./docs/architecture.adoc#declarations[CLI flags, environment variables or `@ddns(...)` annotations] in RouterOS interface comments. State lives in SurrealDB, in memory or external. The `rosddns` executable runs one cycle (`--loop=false`) or polls; it runs anywhere, including RouterOS containers. See `docs/development.adoc` for the crates and the checks.
+xref:./README.adoc#routeros-ddns[RouterOS DDNS] (Rust edition 2024) keeps DNS A records at a provider in line with the IPv4 addresses of MikroTik RouterOS interfaces. Cloudflare is the built-in provider; others implement the `Provider` trait of the `routeros_ddns` library. Records are declared with xref:./docs/architecture.adoc#declarations[CLI flags, environment variables or `@ddns(...)` annotations] in RouterOS interface comments. State lives in SurrealDB, in memory or external. The `rosddns` executable runs one cycle (`--loop=false`) or polls; it runs anywhere, including RouterOS containers. See `docs/contributing/development.adoc` for the crates and the checks.
 
 == Development Environment
 

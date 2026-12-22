@@ -4,7 +4,7 @@
 # Docker; only the recipes of the group `nix`, with the suffix `-nix`, need Nix.
 #
 # The end-to-end recipes (group `e2e`) run rosddns against your own RouterOS and
-# Cloudflare zone; docs/development.adoc explains each case. They read these
+# Cloudflare zone; docs/contributing/development.adoc explains each case. They read these
 # variables from the environment, never from this file, so that secrets stay out
 # of the repository. Put them in an untracked `.envrc.local`, which `.envrc`
 # loads. A recipe stops and names a variable it needs that is not set.
@@ -74,7 +74,7 @@ check: check-env-names e2e-guide-check
   cargo clippy --package rosddns --all-targets --no-default-features --features cloudflare -- -D warnings
   cargo nextest run --package rosddns --bin rosddns --no-default-features --features cloudflare telemetry
   cargo nextest run --workspace
-  asciidoctor --failure-level WARN README.adoc docs/*.adoc
+  asciidoctor --failure-level WARN README.adoc docs/*.adoc docs/contributing/*.adoc
 
 # Build the Nix package, which also runs the tests in the release profile. Needs Nix.
 [group('nix')]
@@ -126,7 +126,7 @@ check-env-names:
 e2e-guide-check:
   #!/usr/bin/env bash
   set -euo pipefail
-  guide=docs/development.adoc
+  guide=docs/contributing/development.adoc
   # Only the text between the markers is checked: the end-to-end guide.
   section="$(sed -n '/^\/\/ e2e-guide-check: begin$/,/^\/\/ e2e-guide-check: end$/p' "$guide")"
   if [ -z "$section" ]; then
@@ -1302,7 +1302,7 @@ docs:
   doc_dir="$(cargo metadata --no-deps --format-version 1 | jq -r '.target_directory')/doc" && \
   rm -rf docs/generated && mkdir -p docs/generated && \
   cp -a "$doc_dir/." docs/generated/
-  asciidoctor README.adoc docs/*.adoc
+  asciidoctor README.adoc docs/*.adoc docs/contributing/*.adoc
 
 # Show the command-line help.
 [group('usage')]
