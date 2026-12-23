@@ -141,8 +141,23 @@ pub struct ConformanceFailure {
 
 /// Run every check against `provider`, then delete what the suite created.
 ///
-/// Returns the first broken promise. Cleanup runs also after a failure; its own
-/// errors are ignored, because the result already describes the first problem.
+/// Cleanup runs even after a failure; its own errors are ignored, though any
+/// telemetry it emits is still observed.
+///
+/// Observed spans, events and metrics are always checked, even when a
+/// functional check fails. Error paths are a common place for credentials or
+/// record values to leak into telemetry, so a functional failure must not hide
+/// a telemetry violation. When a run breaks more than one promise, the suite
+/// reports them in this order:
+///
+/// 1. [`NO_SECRETS_IN_TELEMETRY`]: a forbidden string appeared in a span,
+///    event or metric attribute.
+/// 2. [`NO_SECRETS_IN_OUTPUT`]: a forbidden string appeared in an error
+///    message or record identifier.
+/// 3. [`LOW_CARDINALITY_METRICS`]: a metric used an attribute key outside
+///    [`ATTRIBUTES`](crate::telemetry::metrics::ATTRIBUTES) or put a record
+///    name or address in an attribute value.
+/// 4. The functional check failure (or [`VALID_CONFIGURATION`]).
 pub async fn check<P: Provider>(
   provider: &P,
   config: &ConformanceConfig,
@@ -169,23 +184,40 @@ pub async fn check<P: Provider>(
   }
   .with_subscriber(dispatch.clone())
   .await;
-  result?;
   let observer = dispatch
     .downcast_ref::<observer::Observer>()
     .expect("the dispatch holds the observer");
+  // Always read telemetry findings before returning `result`. Error paths are
+  // where providers most easily attach credentials or record values to spans,
+  // events or metrics, so a failing call must not hide a secret leak or a
+  // disallowed metric attribute.
+  //
+  // Precedence:
+  // 1. `NO_SECRETS_IN_TELEMETRY` (forbidden string in a span, event or metric)
+  // 2. `NO_SECRETS_IN_OUTPUT` (forbidden string in an error message or record ID)
+  // 3. `LOW_CARDINALITY_METRICS` (disallowed metric attribute key or record value)
+  // 4. Any other failure from `run.checks()`
+  let secret_leak = observer.secret();
+  let metric_violation = observer.metric();
   let broken = |promise, detail| ConformanceFailure {
     provider: provider.name().to_string(),
     promise,
     detail,
   };
-  if let Some(place) = observer.secret() {
+  if let Some(place) = secret_leak {
     let detail = format!("a forbidden string appeared in {place}");
     return Err(broken(NO_SECRETS_IN_TELEMETRY, detail));
   }
-  match observer.metric() {
-    Some(detail) => Err(broken(LOW_CARDINALITY_METRICS, detail)),
-    None => Ok(()),
+  if result
+    .as_ref()
+    .is_err_and(|failure| failure.promise == NO_SECRETS_IN_OUTPUT)
+  {
+    return result;
   }
+  if let Some(detail) = metric_violation {
+    return Err(broken(LOW_CARDINALITY_METRICS, detail));
+  }
+  result
 }
 
 struct Run<'a, P> {

@@ -41,6 +41,20 @@ pub enum Breakage {
   UnknownMetricAttribute,
   /// A metric of `create` has the record name in an allowed attribute.
   RecordNameInMetric,
+  /// `create` returns a functional error without any telemetry violation.
+  FailsCreate,
+  /// `create` attaches the secret to a span and then returns an error.
+  FailsAndLeaksSecretInSpan,
+  /// `create` logs the secret in an event and then returns an error.
+  FailsAndLeaksSecretInEvent,
+  /// `create` puts the secret in a metric attribute and then returns an error.
+  FailsAndLeaksSecretInMetric,
+  /// `create` emits a disallowed metric attribute key and then returns an error.
+  FailsWithUnknownMetricAttribute,
+  /// `create` puts the record name in a metric attribute and then returns an error.
+  FailsWithRecordNameInMetric,
+  /// `create` emits a disallowed metric attribute and returns an error containing the secret.
+  FailsWithSecretInOutputAndUnknownMetricAttribute,
 }
 
 /// Secret that `Breakage::LeaksSecret` leaks into an error message.
@@ -87,7 +101,7 @@ impl MemoryProvider {
         .add(1, &[opentelemetry::KeyValue::new(key, value.to_string())]);
     };
     match self.breakage {
-      Breakage::LeaksSecretInSpan => {
+      Breakage::LeaksSecretInSpan | Breakage::FailsAndLeaksSecretInSpan => {
         tracing::info_span!("memory.create", credential = MEMORY_SECRET);
       }
       Breakage::LeaksSecretInCurrentSpan => {
@@ -95,10 +109,20 @@ impl MemoryProvider {
           tracing::Span::current().record("credential", MEMORY_SECRET);
         });
       }
-      Breakage::LeaksSecretInEvent => tracing::debug!("creating with {MEMORY_SECRET}"),
-      Breakage::LeaksSecretInMetric => count("error.type", MEMORY_SECRET),
-      Breakage::UnknownMetricAttribute => count("memory.shard", "1"),
-      Breakage::RecordNameInMetric => count("error.type", record.key.name()),
+      Breakage::LeaksSecretInEvent | Breakage::FailsAndLeaksSecretInEvent => {
+        tracing::debug!("creating with {MEMORY_SECRET}");
+      }
+      Breakage::LeaksSecretInMetric | Breakage::FailsAndLeaksSecretInMetric => {
+        count("error.type", MEMORY_SECRET);
+      }
+      Breakage::UnknownMetricAttribute
+      | Breakage::FailsWithUnknownMetricAttribute
+      | Breakage::FailsWithSecretInOutputAndUnknownMetricAttribute => {
+        count("memory.shard", "1");
+      }
+      Breakage::RecordNameInMetric | Breakage::FailsWithRecordNameInMetric => {
+        count("error.type", record.key.name());
+      }
       _ => {}
     }
   }
@@ -145,6 +169,22 @@ impl Provider for MemoryProvider {
 
   async fn create(&self, record: &NewRecord) -> Result<ProviderRecord, ProviderError> {
     self.emit(record);
+    match self.breakage {
+      Breakage::FailsCreate
+      | Breakage::FailsAndLeaksSecretInSpan
+      | Breakage::FailsAndLeaksSecretInEvent
+      | Breakage::FailsAndLeaksSecretInMetric
+      | Breakage::FailsWithUnknownMetricAttribute
+      | Breakage::FailsWithRecordNameInMetric => {
+        return Err(ProviderError::Other("create failed".into()));
+      }
+      Breakage::FailsWithSecretInOutputAndUnknownMetricAttribute => {
+        return Err(ProviderError::Other(
+          format!("create failed for credential {MEMORY_SECRET}").into(),
+        ));
+      }
+      _ => {}
+    }
     let id = {
       let mut next = self.next_id.lock().unwrap();
       *next += 1;
