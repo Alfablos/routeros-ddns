@@ -2,6 +2,7 @@
 
 use std::fmt::Debug;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -70,13 +71,19 @@ fn drop_process_disk_io(instrument: &Instrument) -> Option<Stream> {
   }
 }
 
+/// A running SDK provider paired with the exporter's current failure state.
+struct SignalProvider<P> {
+  provider: P,
+  failing: Arc<AtomicBool>,
+}
+
 /// The running exports. [`Telemetry::shutdown`] sends what is still queued.
 pub struct Telemetry {
   /// What the operator must know; the caller prints it.
   pub warnings: Vec<String>,
-  traces: Option<SdkTracerProvider>,
-  metrics: Option<SdkMeterProvider>,
-  logs: Option<SdkLoggerProvider>,
+  traces: Option<SignalProvider<SdkTracerProvider>>,
+  metrics: Option<SignalProvider<SdkMeterProvider>>,
+  logs: Option<SignalProvider<SdkLoggerProvider>>,
 }
 
 /// Check the variables and start the exports they ask for. `root_bundle` replaces
@@ -99,9 +106,9 @@ pub fn start(
   })
   .join()
   .map_err(|_| TelemetryError("the OTLP exporters could not be built".to_string()))??;
-  if let Some(provider) = &telemetry.metrics {
+  if let Some(metrics) = &telemetry.metrics {
     #[allow(clippy::disallowed_methods)] // This is the executable, which installs it.
-    opentelemetry::global::set_meter_provider(provider.clone());
+    opentelemetry::global::set_meter_provider(metrics.provider.clone());
     // Must run after set_meter_provider: the crate binds its meter on first use.
     if let Err(error) = opentelemetry_instrumentation_process::init() {
       telemetry.warnings.push(format!(
@@ -142,27 +149,67 @@ fn build(settings: Settings, root_bundle: Option<PathBuf>) -> Result<Telemetry, 
   Ok(Telemetry {
     warnings: settings.warnings,
     traces: traces.map(|exporter| {
-      SdkTracerProvider::builder()
+      let (reported, failing) = Reported::new(Signal::Traces, exporter);
+      let provider = SdkTracerProvider::builder()
         .with_resource(resource.clone())
-        .with_batch_exporter(Reported::new(Signal::Traces, exporter))
-        .build()
+        .with_batch_exporter(reported)
+        .build();
+      SignalProvider { provider, failing }
     }),
     metrics: metrics.map(|exporter| {
+      let (reported, failing) = Reported::new(Signal::Metrics, exporter);
       let mut builder = SdkMeterProvider::builder()
         .with_resource(resource.clone())
-        .with_periodic_exporter(Reported::new(Signal::Metrics, exporter));
+        .with_periodic_exporter(reported);
       if !process_io_available() {
         builder = builder.with_view(drop_process_disk_io);
       }
-      builder.build()
+      SignalProvider {
+        provider: builder.build(),
+        failing,
+      }
     }),
     logs: logs.map(|exporter| {
-      SdkLoggerProvider::builder()
+      let (reported, failing) = Reported::new(Signal::Logs, exporter);
+      let provider = SdkLoggerProvider::builder()
         .with_resource(resource.clone())
-        .with_batch_exporter(Reported::new(Signal::Logs, exporter))
-        .build()
+        .with_batch_exporter(reported)
+        .build();
+      SignalProvider { provider, failing }
     }),
   })
+}
+
+/// Build the `tracing_opentelemetry` layer for workspace spans only.
+///
+/// `tracing-opentelemetry` copies `tracing` events into span events and flips
+/// the span status to `Error` on any `ERROR` event inside `on_event`, which
+/// would copy raw error text into Tempo spans and mark `rosddns.cycle` failed
+/// on confined `UserError`s. Filtering the layer to spans only prevents
+/// `on_event` from running while keeping `on_enter` context activation intact
+/// so `OpenTelemetryTracingBridge` still correlates OTLP logs with the active
+/// span. Automatic error-to-status and error-to-exception mapping are also
+/// disabled so spans carry only explicitly recorded `error.type` and
+/// `otel.status_code`.
+pub(crate) fn otel_tracing_layer<S, T>(tracer: T) -> impl Layer<S> + use<S, T>
+where
+  S: Subscriber + for<'a> LookupSpan<'a>,
+  T: opentelemetry::trace::Tracer + 'static,
+  T::Span: Send + Sync,
+{
+  let targets = logging::own_targets(LevelFilter::INFO);
+  tracing_opentelemetry::layer()
+    .with_tracer(tracer)
+    .with_error_events_to_status(false)
+    .with_error_events_to_exceptions(false)
+    .with_error_records_to_exceptions(false)
+    .with_error_fields_to_exceptions(false)
+    .with_filter(
+      tracing_subscriber::filter::filter_fn(move |metadata| {
+        metadata.is_span() && targets.would_enable(metadata.target(), metadata.level())
+      })
+      .with_max_level_hint(LevelFilter::INFO),
+    )
 }
 
 impl Telemetry {
@@ -179,13 +226,13 @@ impl Telemetry {
   where
     S: Subscriber + for<'a> LookupSpan<'a> + Send + Sync,
   {
-    let traces = self.traces.as_ref().map(|provider| {
-      tracing_opentelemetry::layer()
-        .with_tracer(provider.tracer("rosddns"))
-        .with_filter(logging::own_targets(LevelFilter::INFO))
-    });
-    let logs = self.logs.as_ref().map(|provider| {
-      OpenTelemetryTracingBridge::new(provider).with_filter(logging::otlp_log_targets(level, extra))
+    let traces = self
+      .traces
+      .as_ref()
+      .map(|traces| otel_tracing_layer(traces.provider.tracer("rosddns")));
+    let logs = self.logs.as_ref().map(|logs| {
+      OpenTelemetryTracingBridge::new(&logs.provider)
+        .with_filter(logging::otlp_log_targets(level, extra))
     });
     Layer::and_then(traces, logs)
   }
@@ -197,52 +244,62 @@ impl Telemetry {
   /// runtime waits for those when it ends, and the limit would not hold.
   pub async fn shutdown(self) {
     type Stop = Box<dyn FnOnce() -> OTelSdkResult + Send>;
+    struct SignalStop {
+      stop: Stop,
+      failing: Arc<AtomicBool>,
+    }
     let Self {
       traces,
       metrics,
       logs,
       ..
     } = self;
-    let stops: [(Signal, Option<Stop>); 3] = [
+    let stops: [(Signal, Option<SignalStop>); 3] = [
       (
         Signal::Traces,
-        traces.map(|provider| -> Stop {
-          Box::new(move || provider.shutdown_with_timeout(SHUTDOWN_LIMIT))
+        traces.map(|traces| SignalStop {
+          stop: Box::new(move || traces.provider.shutdown_with_timeout(SHUTDOWN_LIMIT)),
+          failing: traces.failing,
         }),
       ),
       (
         Signal::Metrics,
-        metrics.map(|provider| -> Stop {
-          Box::new(move || provider.shutdown_with_timeout(SHUTDOWN_LIMIT))
+        metrics.map(|metrics| SignalStop {
+          stop: Box::new(move || metrics.provider.shutdown_with_timeout(SHUTDOWN_LIMIT)),
+          failing: metrics.failing,
         }),
       ),
       (
         Signal::Logs,
-        logs.map(|provider| -> Stop {
-          Box::new(move || provider.shutdown_with_timeout(SHUTDOWN_LIMIT))
+        logs.map(|logs| SignalStop {
+          stop: Box::new(move || logs.provider.shutdown_with_timeout(SHUTDOWN_LIMIT)),
+          failing: logs.failing,
         }),
       ),
     ];
     let running: Vec<_> = stops
       .into_iter()
       .filter_map(|(signal, stop)| {
-        let stop = stop?;
+        let SignalStop { stop, failing } = stop?;
         let (done, result) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || done.send(stop()));
-        Some((signal, result))
+        Some((signal, result, failing))
       })
       .collect();
     let deadline = tokio::time::Instant::now() + SHUTDOWN_LIMIT;
-    for (signal, result) in running {
-      if !matches!(
-        tokio::time::timeout_at(deadline, result).await,
-        Ok(Ok(Ok(())))
-      ) {
-        tracing::warn!(
-          "The last {} could not be sent within {} seconds.",
-          signal.name(),
-          SHUTDOWN_LIMIT.as_secs()
-        );
+    for (signal, result, failing) in running {
+      match tokio::time::timeout_at(deadline, result).await {
+        Err(_) | Ok(Ok(Err(OTelSdkError::Timeout(_)))) => {
+          tracing::warn!(
+            "The last {} could not be sent within {} seconds.",
+            signal.name(),
+            SHUTDOWN_LIMIT.as_secs()
+          );
+        }
+        Ok(Ok(Ok(()))) if !failing.load(Ordering::Acquire) => {}
+        Ok(Ok(Ok(()))) | Ok(Ok(Err(_))) | Ok(Err(_)) => {
+          tracing::warn!("The last {} could not be sent.", signal.name());
+        }
       }
     }
   }
@@ -251,35 +308,39 @@ impl Telemetry {
 /// An exporter that logs a failure once, and once its end.
 ///
 /// The SDK logs every failed export, so a collector that is down would fill the
-/// log. This wrapper reports the failure itself and hides it from the SDK.
+/// log. This wrapper reports the failure itself and hides it from the SDK,
+/// while sharing `failing` with [`Telemetry::shutdown`] so a failed final flush
+/// is still reported on exit.
 #[derive(Debug)]
 struct Reported<E> {
   signal: Signal,
   exporter: E,
-  failing: AtomicBool,
+  failing: Arc<AtomicBool>,
 }
 
 impl<E> Reported<E> {
-  fn new(signal: Signal, exporter: E) -> Self {
-    Self {
+  fn new(signal: Signal, exporter: E) -> (Self, Arc<AtomicBool>) {
+    let failing = Arc::new(AtomicBool::new(false));
+    let reported = Self {
       signal,
       exporter,
-      failing: AtomicBool::new(false),
-    }
+      failing: Arc::clone(&failing),
+    };
+    (reported, failing)
   }
 
   fn report(&self, result: OTelSdkResult) -> OTelSdkResult {
     let signal = self.signal.name();
     match result {
       Ok(()) => {
-        if self.failing.swap(false, Ordering::Relaxed) {
+        if self.failing.swap(false, Ordering::AcqRel) {
           tracing::info!("The export of {signal} works again.");
         }
         Ok(())
       }
       Err(OTelSdkError::AlreadyShutdown) => Err(OTelSdkError::AlreadyShutdown),
       Err(error) => {
-        if !self.failing.swap(true, Ordering::Relaxed) {
+        if !self.failing.swap(true, Ordering::AcqRel) {
           let error = match error {
             OTelSdkError::InternalFailure(text) => text,
             error => error.to_string(),
@@ -555,7 +616,7 @@ mod tests {
 
   #[test]
   fn a_failing_export_is_logged_once_and_its_recovery_once() {
-    let reported = Reported::new(Signal::Traces, ());
+    let (reported, _) = Reported::new(Signal::Traces, ());
     let logged = messages(|| {
       for result in [
         Ok(()),
@@ -648,5 +709,352 @@ mod tests {
     );
 
     provider.shutdown().unwrap();
+  }
+
+  /// Router reader returning one healthy IPv4 interface.
+  struct StaticRouter;
+
+  impl routeros_ddns::ddns::RouterReader for StaticRouter {
+    async fn annotations(
+      &self,
+    ) -> Result<Vec<routeros_ddns::ddns::Subdomain>, routeros_ddns::ddns::RouterReadError> {
+      Ok(Vec::new())
+    }
+
+    async fn addresses(
+      &self,
+    ) -> Result<routeros_ddns::ddns::state::RouterSnapshot, routeros_ddns::ddns::RouterReadError>
+    {
+      let mut addresses = std::collections::BTreeMap::new();
+      addresses.insert("wan".to_string(), "198.51.100.10".to_string());
+      Ok(routeros_ddns::ddns::state::RouterSnapshot::new(
+        addresses,
+        std::collections::BTreeMap::new(),
+      ))
+    }
+  }
+
+  /// Provider that refuses reads with a remote error message, producing a
+  /// confined `UserError` inside a completed reconciliation cycle.
+  struct RefusingProvider {
+    remote_error: &'static str,
+  }
+
+  impl routeros_ddns::provider::Provider for RefusingProvider {
+    fn name(&self) -> &'static str {
+      "refusing"
+    }
+
+    async fn read(
+      &self,
+      names: &[routeros_ddns::ddns::state::RecordKey],
+    ) -> Result<routeros_ddns::provider::ReadResult, routeros_ddns::provider::ProviderError> {
+      let failures = names
+        .iter()
+        .cloned()
+        .map(|key| {
+          (
+            key,
+            routeros_ddns::provider::ProviderError::CredentialsRejected {
+              detail: self.remote_error.to_string(),
+            },
+          )
+        })
+        .collect();
+      Ok(routeros_ddns::provider::ReadResult {
+        records: Vec::new(),
+        failures,
+      })
+    }
+
+    async fn create(
+      &self,
+      _record: &routeros_ddns::provider::NewRecord,
+    ) -> Result<routeros_ddns::provider::ProviderRecord, routeros_ddns::provider::ProviderError>
+    {
+      unreachable!("blocked record must not be created")
+    }
+
+    async fn update(
+      &self,
+      _id: &routeros_ddns::provider::RecordId,
+      _change: &routeros_ddns::provider::RecordChange,
+    ) -> Result<routeros_ddns::provider::ProviderRecord, routeros_ddns::provider::ProviderError>
+    {
+      unreachable!("blocked record must not be updated")
+    }
+
+    async fn delete(
+      &self,
+      _id: &routeros_ddns::provider::RecordId,
+    ) -> Result<(), routeros_ddns::provider::ProviderError> {
+      unreachable!("blocked record must not be deleted")
+    }
+  }
+
+  #[tokio::test]
+  async fn cycle_user_error_stays_out_of_span_events_and_status_while_correlating_otlp_logs() {
+    use opentelemetry::logs::AnyValue;
+    use opentelemetry::trace::Status;
+    use opentelemetry_sdk::logs::InMemoryLogExporter;
+    use opentelemetry_sdk::trace::InMemorySpanExporter;
+    use routeros_ddns::db::SurrealStore;
+    use routeros_ddns::ddns::state::{Declaration, RecordKey, Source};
+    use routeros_ddns::ddns::{CycleOptions, DDNSController};
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    const REMOTE_ERROR: &str = "remote-server-secret-error-payload";
+
+    let span_exporter = InMemorySpanExporter::default();
+    let log_exporter = InMemoryLogExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+      .with_simple_exporter(span_exporter.clone())
+      .build();
+    let logger_provider = SdkLoggerProvider::builder()
+      .with_simple_exporter(log_exporter.clone())
+      .build();
+    let telemetry = Telemetry {
+      warnings: Vec::new(),
+      traces: Some(SignalProvider {
+        provider: tracer_provider.clone(),
+        failing: Arc::new(AtomicBool::new(false)),
+      }),
+      metrics: None,
+      logs: Some(SignalProvider {
+        provider: logger_provider.clone(),
+        failing: Arc::new(AtomicBool::new(false)),
+      }),
+    };
+
+    let subscriber = tracing_subscriber::registry().with(telemetry.layer(LevelFilter::INFO, &[]));
+
+    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let router = Arc::new(StaticRouter);
+    let provider = Arc::new(RefusingProvider {
+      remote_error: REMOTE_ERROR,
+    });
+    let mut options = CycleOptions::default();
+    options.annotations = false;
+    options.apply_changes = false;
+    options.write_check = false;
+    let declarations = vec![Declaration::new(
+      RecordKey::new("blocked.example.com", 4),
+      "wan",
+      Source::CLI,
+    )];
+    let mut controller = DDNSController::new(store, router, provider, options, declarations)
+      .await
+      .unwrap();
+
+    let report = controller
+      .poll_with(true, |result| {
+        if let Ok(report) = result {
+          crate::report::emit(report, None, false);
+        }
+      })
+      .with_subscriber(subscriber)
+      .await
+      .unwrap();
+    assert!(
+      report
+        .errors()
+        .iter()
+        .any(|error| error.message().contains(REMOTE_ERROR)),
+      "expected a UserError with the remote text: {:?}",
+      report.errors()
+    );
+
+    tracer_provider.force_flush().unwrap();
+    logger_provider.force_flush().unwrap();
+
+    let spans = span_exporter.get_finished_spans().unwrap();
+    let cycle = spans
+      .iter()
+      .find(|span| span.name == "rosddns.cycle")
+      .expect("rosddns.cycle span must be recorded");
+    assert!(
+      cycle.events.is_empty(),
+      "rosddns.cycle must not copy tracing events into span events: {:?}",
+      cycle.events
+    );
+    assert_eq!(
+      cycle.status,
+      Status::Unset,
+      "confined UserErrors must not flip rosddns.cycle to Status::Error"
+    );
+    assert!(
+      !cycle
+        .attributes
+        .iter()
+        .any(|attribute| attribute.key.as_str() == "error.type"),
+      "completed cycle must not set error.type: {:?}",
+      cycle.attributes
+    );
+    for span in &spans {
+      let dumped = format!(
+        "{} {:?} {:?} {:?}",
+        span.name, span.attributes, span.events, span.status
+      );
+      assert!(
+        !dumped.contains(REMOTE_ERROR),
+        "raw error text leaked into span {}: {dumped}",
+        span.name
+      );
+    }
+
+    let logs = log_exporter.get_emitted_logs().unwrap();
+    let error_log = logs
+      .iter()
+      .find(|entry| {
+        matches!(
+          entry.record.body(),
+          Some(AnyValue::String(text)) if text.as_str().contains(REMOTE_ERROR)
+        )
+      })
+      .expect("OTLP log bridge must receive the UserError log record");
+    let trace_context = error_log
+      .record
+      .trace_context()
+      .expect("OTLP log record must carry trace context from rosddns.cycle");
+    assert_eq!(trace_context.trace_id, cycle.span_context.trace_id());
+    assert_eq!(trace_context.span_id, cycle.span_context.span_id());
+
+    telemetry.shutdown().await;
+  }
+
+  /// Span exporter that fails or succeeds immediately according to `should_fail`.
+  #[derive(Debug, Clone)]
+  struct SwitchableSpanExporter {
+    should_fail: Arc<AtomicBool>,
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
+  }
+
+  impl opentelemetry_sdk::trace::SpanExporter for SwitchableSpanExporter {
+    async fn export(&self, _batch: Vec<SpanData>) -> OTelSdkResult {
+      self.attempts.fetch_add(1, Ordering::SeqCst);
+      if self.should_fail.load(Ordering::SeqCst) {
+        Err(OTelSdkError::InternalFailure("connection refused".into()))
+      } else {
+        Ok(())
+      }
+    }
+  }
+
+  /// Collect messages emitted while `future` runs.
+  async fn messages_async(future: impl std::future::Future<Output = ()>) -> Vec<String> {
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    impl<S: Subscriber> Layer<S> for Capture {
+      fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+      ) {
+        struct Message<'a>(&'a Mutex<Vec<String>>);
+        impl tracing::field::Visit for Message<'_> {
+          fn record_debug(&mut self, _field: &tracing::field::Field, value: &dyn Debug) {
+            self.0.lock().unwrap().push(format!("{value:?}"));
+          }
+        }
+        event.record(&mut Message(&self.0));
+      }
+    }
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let found = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&found)));
+    future.with_subscriber(subscriber).await;
+    Arc::into_inner(found).unwrap().into_inner().unwrap()
+  }
+
+  #[tokio::test]
+  async fn shutdown_warns_when_final_export_fails_immediately_even_after_earlier_failure() {
+    use opentelemetry::trace::Tracer as _;
+
+    let should_fail = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (reported, failing) = Reported::new(
+      Signal::Traces,
+      SwitchableSpanExporter {
+        should_fail: Arc::clone(&should_fail),
+        attempts: Arc::clone(&attempts),
+      },
+    );
+    let provider = SdkTracerProvider::builder()
+      .with_batch_exporter(reported)
+      .build();
+    let tracer = provider.tracer("test");
+
+    // First export fails before shutdown so `failing` is already true.
+    tracer.in_span("first", |_| {});
+    provider.force_flush().unwrap();
+    assert!(failing.load(Ordering::Acquire));
+
+    // Queue a final span that fails immediately during shutdown.
+    tracer.in_span("final", |_| {});
+    let telemetry = Telemetry {
+      warnings: Vec::new(),
+      traces: Some(SignalProvider { provider, failing }),
+      metrics: None,
+      logs: None,
+    };
+
+    let started = std::time::Instant::now();
+    let logged = messages_async(telemetry.shutdown()).await;
+    assert!(
+      started.elapsed() < Duration::from_secs(2),
+      "immediate failure should not wait for the shutdown timeout"
+    );
+    assert!(
+      attempts.load(Ordering::SeqCst) >= 2,
+      "expected both the earlier export and the final flush to run"
+    );
+    assert!(
+      logged
+        .iter()
+        .any(|line| line.contains("The last traces could not be sent.")),
+      "expected shutdown warning after immediate final flush failure: {logged:?}"
+    );
+  }
+
+  #[tokio::test]
+  async fn shutdown_stays_quiet_when_final_export_recovers() {
+    use opentelemetry::trace::Tracer as _;
+
+    let should_fail = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (reported, failing) = Reported::new(
+      Signal::Traces,
+      SwitchableSpanExporter {
+        should_fail: Arc::clone(&should_fail),
+        attempts: Arc::clone(&attempts),
+      },
+    );
+    let provider = SdkTracerProvider::builder()
+      .with_batch_exporter(reported)
+      .build();
+    let tracer = provider.tracer("test");
+
+    // Earlier export fails, then the collector recovers before shutdown.
+    tracer.in_span("first", |_| {});
+    provider.force_flush().unwrap();
+    assert!(failing.load(Ordering::Acquire));
+
+    should_fail.store(false, Ordering::SeqCst);
+    tracer.in_span("final", |_| {});
+    let telemetry = Telemetry {
+      warnings: Vec::new(),
+      traces: Some(SignalProvider { provider, failing }),
+      metrics: None,
+      logs: None,
+    };
+
+    let logged = messages_async(telemetry.shutdown()).await;
+    assert!(
+      !logged
+        .iter()
+        .any(|line| line.contains("The last traces could not be sent")),
+      "recovered final flush must not warn about lost telemetry: {logged:?}"
+    );
   }
 }
