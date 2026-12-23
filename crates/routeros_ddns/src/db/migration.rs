@@ -120,10 +120,11 @@ pub(super) fn version(versions: &[Version], number: u32) -> Option<&Version> {
 /// marker, other tables or other definitions are [`Error::IncompatibleSchema`].
 ///
 /// Definitions are compared with the ones the version's schema produces in a
-/// fresh embedded database: SurrealDB has no public statement formatter.
-/// Sets remove ordering differences, not semantic differences. This
-/// conservative check can reject a server formatting difference or deliberate
-/// customization; it does not attempt to prove schema equivalence.
+/// fresh embedded database because SurrealDB has no public statement formatter.
+/// Comparing them as sets ignores definition order, not differences in meaning
+/// or text. This conservative check can reject a server formatting difference
+/// or deliberate customization; it does not attempt to prove that two
+/// differently written schemas behave identically.
 pub(super) async fn inspect(db: &Surreal<Any>, versions: &[Version]) -> Result<Stored> {
   let mut response = db.query("INFO FOR DB;").await?.check()?;
   let info = schema_info(&mut response, 0)?;

@@ -59,21 +59,19 @@ pub mod domains {
   /// alphabetic top-level label. It does not trim or lowercase; see
   /// [`normalize_domain`].
   pub fn validate_domain(domain: &str) -> Result<(), ValidationError> {
-    // No empty domains
     if domain.is_empty() {
       return Err(ValidationError::InvalidDomain(
         domain.to_string(),
         "Domain is empty".to_string(),
       ));
     }
-    // No lengthy domain beyond threshold
+    // RFC 1035 limits a full DNS name to 253 ASCII characters.
     if domain.len() > 253 {
       return Err(ValidationError::InvalidDomain(
         domain.to_string(),
         "Domain is too long".to_string(),
       ));
     }
-    // Label validation
     for sub in domain.split('.') {
       if !is_valid_label(sub) {
         return Err(ValidationError::InvalidDomain(
@@ -93,14 +91,12 @@ pub mod domains {
     Ok(())
   }
 
-  /// The comparison form of a DNS name: trimmed, without trailing dots, and
-  /// lowercased, then validated. `HOME.Example.com.` becomes `home.example.com`.
+  /// Returns the normalized comparison form of a DNS name: trimmed of
+  /// surrounding whitespace, stripped of trailing dots, lowercased, and
+  /// validated. For example, `"HOME.Example.com."` becomes `"home.example.com"`.
   pub fn normalize_domain(domain: &str) -> Result<String, ValidationError> {
-    // No leading/trailing whitespaces
     let domain = domain.trim();
-    // No ending '.'
     let domain = domain.trim_end_matches('.');
-    // Lowercase
     let domain = domain.to_lowercase();
 
     validate_domain(&domain)?;

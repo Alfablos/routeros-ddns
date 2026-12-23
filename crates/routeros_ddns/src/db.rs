@@ -38,12 +38,12 @@
 //! Retaining its connection permits reopening that same state in tests. External
 //! state can survive application restarts, but persisted declarations are not
 //! automatically authoritative: the controller replaces them with current
-//! CLI/environment input and a successful annotation baseline.
+//! CLI and environment input and a successful annotation baseline.
 //!
 //! # What is stored
 //!
 //! The selected database is dedicated to this application. Ten ordinary tables
-//! replace the old relation/event-driven model:
+//! replace the old relation- and event-driven model:
 //!
 //! | Table | Purpose and identity | Lifetime |
 //! | --- | --- | --- |
@@ -51,21 +51,22 @@
 //! | `credentials` | `current` holds the provider name, not secrets. | Updated only by the provider check. |
 //! | `declarations` | One explicitly supplied declaration per `(record key, source)`. Keeps lower-priority inputs available for fallback. | Replaced by each accepted snapshot. |
 //! | `desired` | One effective target per record key, with supplying sources and any blocked reason. | Replaced by each accepted snapshot. |
-//! | `router_observation` | `current` holds the router address/unavailability snapshot and read error. | Replaced by each accepted snapshot, retaining a stale value when supplied by the controller. |
+//! | `router_observation` | `current` holds the router address and unavailability snapshot and any read error. | Replaced by each accepted snapshot, retaining a stale value when supplied by the controller. |
 //! | `provider_observations` | One lookup result per record key; its value is a list of actual provider records. | Replaced by each accepted snapshot, including retained observations for unmanaged keys. |
 //! | `unmanaged` | Keys previously managed but no longer requested. Enables reporting without treating them as desired. | Replaced by each accepted snapshot; not a deletion queue. |
 //! | `managed` | One row per record the application owns (created or adopted), with the provider identifier that links it to the provider record; a provider identifier can be owned only once. | Replaced by each accepted snapshot. |
 //! | `pending_deletion` | One row per record key whose deletion was authorized in the current run and is not done yet, with failed attempts and the last error. | Replaced by each accepted snapshot; a restart cancels the authorization. |
 //! | `history` | One row per applied or attempted write. | Appended outside the snapshot ([`Store::append_history`]) and pruned by age ([`Store::prune_history`]). |
 //!
-//! A **record key** is normalized DNS name plus IP version, not a provider's
+//! A **record key** is a normalized DNS name plus an IP version, not a provider's
 //! assigned record ID. Provider IDs stay inside observed [`ProviderRecord`] values.
 //! The schema can represent IP versions, but the current reconciler supports IPv4
-//! only. The collection of tables is a current snapshot, not a history of cycles.
+//! only. The snapshot tables hold current state, not a history of past cycles
+//! (write history lives separately in `history`).
 //! Desired values never stand in for successful observations; there is no stored
-//! "synced" flag and no trigger that applies DNS changes.
+//! "synced" flag and no database trigger that applies DNS changes.
 //!
-//! # Observation and omission semantics
+//! # Observations, missing values, and errors
 //!
 //! [`Observation`] deliberately stores `value` and `error` separately:
 //!
@@ -78,9 +79,10 @@
 //!
 //! A provider failure must therefore never become an empty successful lookup.
 //! The private `ProviderObservation` struct below documents the row used by `load`.
-//! Optional declaration/desired settings have a different meaning: absence means
-//! "not requested", while `false` and an empty comment remain explicit requests.
-//! Defaulting or discarding those distinctions here would change reconciliation.
+//! Optional settings on declarations and desired records have a different meaning:
+//! absence means "not requested", while `false` and an empty comment remain
+//! explicit requests. Defaulting or discarding those distinctions here would
+//! change reconciliation.
 //!
 //! # Consistency, tradeoffs, and maintenance
 //!
@@ -200,7 +202,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum DBAuthType {
   /// Embedded storage needs no sign-in and returns no authentication token.
   Memory,
-  /// Server-level credentials; namespace/database selection happens afterward.
+  /// Server-level credentials; namespace and database selection happen afterward.
   Root(Root),
   /// Credentials scoped to a database within a namespace.
   Database(Database),
@@ -220,7 +222,7 @@ impl DBAuthType {
   }
   /// Sign in using this scope, or skip sign-in for embedded memory storage.
   ///
-  /// The selected namespace/database is set separately by [`open`].
+  /// The namespace and database are selected separately by [`open`].
   pub async fn authenticate<C: Connection>(
     self,
     db: Arc<Surreal<C>>,
@@ -232,7 +234,7 @@ impl DBAuthType {
       Self::Database(auth) => db.signin(auth).await.map(Some),
     }
   }
-  /// Scope comparison order used by `Eq`/`Ord`; credential contents are ignored.
+  /// Scope comparison order used by `Eq` and `Ord`; credential contents are ignored.
   fn rank(&self) -> u8 {
     match self {
       Self::Database(_) => 0,
@@ -399,7 +401,7 @@ impl From<surrealdb::Error> for Error {
 /// Application-facing persistence contract, independent of SurrealDB query types.
 ///
 /// The caller validates and resolves a complete [`CurrentState`] before saving.
-/// Implementations preserve optional values and keep desired/observed state
+/// Implementations preserve optional values and keep desired and observed state
 /// separate; they do not perform source merging or provider writes.
 ///
 /// Methods return `Send` futures so that a controller generic over the store can
@@ -408,7 +410,8 @@ pub trait Store: Send + Sync {
   /// Read the current snapshot. A fresh store yields empty collections and an
   /// unknown router observation, not a fabricated successful empty router read.
   fn load(&self) -> impl Future<Output = Result<CurrentState>> + Send;
-  /// Replace the complete snapshot atomically, leaving provider/schema metadata intact.
+  /// Replace the complete snapshot atomically, leaving schema metadata, provider
+  /// metadata, and write history intact.
   /// An error must not expose a partially replaced snapshot.
   fn save(&self, state: &CurrentState) -> impl Future<Output = Result<()>> + Send;
   /// Refuse a different stored provider and, on acceptance, persist the metadata.
@@ -441,7 +444,7 @@ pub trait Store: Send + Sync {
   fn check_writes(&self) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// SurrealDB implementation of [`Store`] using one selected namespace/database.
+/// SurrealDB implementation of [`Store`] using one selected namespace and database.
 ///
 /// Clones share the connection and its selected state; they do not create new
 /// databases. Callers must not change that connection's selection while in use.
@@ -458,7 +461,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// Exact table set of the schema. Additional tables are rejected even if
 /// empty because this store owns a dedicated database, not a subset of a shared
 /// application's schema. See the module-level table guide for each table's
-/// purpose/lifetime.
+/// purpose and lifetime.
 const TABLES: [&str; 10] = [
   "credentials",
   "ddns_schema",
@@ -483,18 +486,22 @@ const TABLES: [&str; 10] = [
 ///   data inside observation values, never the identity of a desired record.
 /// - `position` preserves the order of Rust vectors across a database round trip.
 ///   It is not a timestamp, revision, or source-priority rank.
-/// - `declarations.interface/source` retain where each request came from;
-///   optional `ttl/no_delete` and the `settings` map retain exactly what it supplied.
-///   Uniqueness on `(key, source)` allows cross-source declarations but not two
-///   declarations of the same record within a source.
-/// - `desired.interface/address` is the resolved target; an absent address and
-///   `blocked` reason represent an unusable mapping rather than reusing an old IP.
-///   `sources` maps each resolved field, provider setting keys included, to its
-///   supplying source. A provider setting absent from `settings` means "not
-///   requested"; `no_delete` is required because its
-///   default has already been resolved in Rust. This does not enable deletion.
-/// - Observation `value/error` fields implement the four states in the module
-///   guide. Router `value` contains interface-to-address and unavailability maps.
+/// - `declarations.interface` and `declarations.source` record where each
+///   request came from; optional `ttl`, optional `no_delete`, and the `settings`
+///   map preserve exactly what that source supplied. Uniqueness on `(key, source)`
+///   allows cross-source declarations but not two declarations of the same record
+///   within one source.
+/// - `desired.interface` and `desired.address` hold the resolved target; an
+///   absent address and `blocked` reason represent an unusable mapping rather
+///   than reusing an old IP. `sources` maps each resolved field, provider
+///   setting keys included, to its supplying source. A provider setting absent
+///   from `settings` means "not requested". `no_delete` is required because its
+///   default (`true` when omitted) has already been resolved in Rust; the
+///   controller consults it to decide whether removing a RouterOS annotation
+///   during a run authorizes deleting the managed DNS record.
+/// - Observation `value` and `error` fields implement the four states in the
+///   module guide. Router `value` contains interface-to-address and
+///   unavailability maps.
 ///   Provider `value` is a list: one lookup can return multiple provider records,
 ///   and storing all of them avoids silently choosing one. A successful empty
 ///   list differs from an absent value or failed read.
@@ -662,22 +669,22 @@ impl SurrealStore {
   /// Open a selected connection without modifying any existing unrecognized schema or data.
   /// Keeping this connection alive permits reopening an embedded database in tests.
   ///
-  /// The caller must already have authenticated and selected a namespace/database.
+  /// The caller must already have authenticated and selected a namespace and database.
   /// Initialization is allowed only when no tables or other unrecognized
-  /// definitions exist; existing users/access definitions are allowed because
+  /// definitions exist; existing user and access definitions are allowed because
   /// external database authentication may require them.
   ///
   /// Reuse requires the exact table set, a known `ddns_schema:current` version,
-  /// and matching table/field/index/event definitions for that version. A
+  /// and matching table, field, index, and event definitions for that version. A
   /// database at an older version is migrated only when `policy` names
   /// [`SCHEMA_VERSION`]; [`Self::migration`] then reports it. The checks are
   /// read-only, and a refusal writes nothing.
   ///
   /// Definitions are compared with the ones the version's schema produces in a
-  /// fresh embedded database. This conservative check can reject a server/SDK formatting
-  /// difference or deliberate customization; it does not attempt to prove
-  /// schema equivalence. Callers receive [`Error::IncompatibleSchema`] rather
-  /// than an automatic repair.
+  /// fresh embedded database. This conservative check can reject a server or SDK
+  /// formatting difference or deliberate customization; it does not attempt to
+  /// prove schema equivalence. Callers receive [`Error::IncompatibleSchema`]
+  /// rather than an automatic repair.
   pub async fn open_with(db: Arc<Surreal<Any>>, policy: MigrationPolicy) -> Result<Self> {
     Self::open_in(db, policy, migration::VERSIONS).await
   }
@@ -712,7 +719,7 @@ impl SurrealStore {
 
   /// Copy a selected source into a fresh in-memory store without writing to it.
   ///
-  /// Empty sources stay empty, including their schema and namespace/database
+  /// Empty sources stay empty, including their schema, namespace, and database
   /// definitions. Existing sources pass the same read-only schema gate as
   /// [`Self::open`]; incompatible schema and read failures are returned
   /// without repair. Definitions and rows are copied, so
@@ -781,7 +788,7 @@ struct UnmanagedRecord {
 // Write-side flattening only serializes our own fields, with no SurrealDB `id`.
 // The read side above is separate because it never receives the `id`.
 
-/// Add a vector index beside a declaration/desired record's fields when saving.
+/// Add a vector index beside a declaration or desired record's fields when saving.
 ///
 /// `serde(flatten)` makes `{ position, key, interface, ... }`, not
 /// `{ position, row: { ... } }`, matching [`SCHEMA`] without adding storage-only
@@ -805,8 +812,9 @@ fn positioned<T: Serialize>(rows: &[T]) -> Vec<PositionedRow<'_, T>> {
 /// Write-side entry for the application's key-to-observation map.
 ///
 /// Serialization produces `{ key, value, error }`: the map key becomes a column
-/// and the observation supplies its value/error columns. This is the counterpart
-/// of [`ProviderObservation`], not a second kind of provider observation.
+/// and the observation supplies its `value` and `error` columns. This is the
+/// counterpart of [`ProviderObservation`], not a second kind of provider
+/// observation.
 #[derive(Serialize)]
 struct ProviderObservationRow<'a> {
   key: &'a RecordKey,
@@ -826,7 +834,7 @@ fn provider_rows(state: &CurrentState) -> Vec<ProviderObservationRow<'_>> {
 /// Write-side unmanaged key plus its position in the application's vector.
 ///
 /// Unlike [`PositionedRow`], this must keep `key` nested: flattening a bare
-/// [`RecordKey`] would emit `name`/`ip_version` at the wrong level for [`SCHEMA`].
+/// [`RecordKey`] would emit `name` and `ip_version` at the wrong level for [`SCHEMA`].
 // RecordKey flattening would inline its fields, so unmanaged keeps an explicit key column.
 #[derive(Serialize)]
 struct UnmanagedRow<'a> {
@@ -870,12 +878,14 @@ fn keyed_rows<V>(map: &BTreeMap<RecordKey, V>) -> Vec<KeyedRowRef<'_, V>> {
 }
 
 impl Store for SurrealStore {
-  /// Read the five snapshot tables together; metadata is checked separately.
+  /// Read all seven snapshot tables together in one transaction; schema
+  /// metadata, provider metadata, and write history are managed separately.
   ///
-  /// Vector order comes from `position`; provider rows become a keyed map.
-  /// A missing singleton router row is expected before the first save and yields
-  /// `Observation::default()` (unknown), not an empty successful observation.
-  /// Query failures and invalid stored shapes propagate instead of looking empty.
+  /// Vector order comes from `position`; provider, managed, and pending
+  /// deletion rows become keyed maps. A missing singleton router row is
+  /// expected before the first save and yields `Observation::default()`
+  /// (unknown), not an empty successful observation. Query failures and invalid
+  /// stored shapes propagate instead of looking empty.
   async fn load(&self) -> Result<CurrentState> {
     let mut response = self
       .db
@@ -894,9 +904,11 @@ impl Store for SurrealStore {
       )
       .await?
       .check()?;
-    // SurrealDB counts `BEGIN` as statement 0, so the five SELECT results are
-    // 1 to 5. ProviderObservation is the read adapter above, preserving both a
-    // last successful value and a later read error.
+    // SurrealDB counts `BEGIN TRANSACTION` as statement 0, so the seven SELECT
+    // results are statements 1 to 7: declarations (1), desired (2),
+    // router_observation (3), provider_observations (4), unmanaged (5),
+    // managed (6), and pending_deletion (7). `ProviderObservation` preserves
+    // both a last successful value and a later read error.
     let provider: Vec<ProviderObservation> = take(&mut response, 4)?;
     let unmanaged: Vec<UnmanagedRecord> = take(&mut response, 5)?;
     let managed: Vec<KeyedRow<ManagedRecord>> = take(&mut response, 6)?;
@@ -933,10 +945,11 @@ impl Store for SurrealStore {
   ///
   /// Full replacement intentionally removes rows absent from the new state.
   /// The controller, not this method, decides which stale observations and
-  /// unmanaged keys remain useful. `credentials` and `ddns_schema` are untouched.
-  /// Bound values keep names/settings out of SQL text; deterministic record IDs
-  /// and unique indexes use the same logical keys. Statement errors are checked
-  /// as well as transport errors so a rejected replacement is not reported saved.
+  /// unmanaged keys remain useful. `credentials`, `ddns_schema`, and `history`
+  /// are untouched. Bound values keep names and settings out of SQL text;
+  /// deterministic record IDs and unique indexes use the same logical keys.
+  /// Statement errors are checked as well as transport errors so a rejected
+  /// replacement is not reported saved.
   async fn save(&self, state: &CurrentState) -> Result<()> {
     self
       .db
@@ -990,8 +1003,9 @@ impl Store for SurrealStore {
   /// a mismatch fails before any write. Credential changes need no
   /// confirmation because the provider decides access on every call.
   ///
-  /// Only `credentials:current` is upserted. The read/compare/upsert sequence
-  /// assumes the module's single-writer model; it is not a multi-writer claim.
+  /// Only `credentials:current` is upserted. The read, compare, and upsert
+  /// sequence assumes the module's single-writer model; it is not a
+  /// multi-writer claim.
   async fn check_provider(&self, provider: &ProviderMetadata) -> Result<()> {
     let mut response = self
       .db

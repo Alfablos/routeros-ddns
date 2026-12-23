@@ -1,39 +1,104 @@
-//! RouterOS-to-DNS reconciliation with persisted current state.
+//! Core library for reconciling MikroTik RouterOS IPv4 addresses with a DNS
+//! provider while keeping current state in SurrealDB.
 //!
-//! # Read the process, then the contract
+//! `routeros_ddns` reads interface comments and IPv4 addresses from a RouterOS
+//! router, merges them with declarations supplied by the caller, compares the
+//! resulting desired records with what the DNS provider currently serves, and
+//! optionally creates, updates, or deletes DNS records to match. Each accepted
+//! cycle saves a snapshot of declarations, desired records, observations, and
+//! record ownership so restarts preserve continuity and failed reads are never
+//! mistaken for missing DNS records.
 //!
-//! The [operator guide](../../operator-guide.html) explains configuration,
-//! worked source merges, authentication, reports and recovery.
-//! The [architecture guide](../../architecture.html) follows startup and a
-//! complete cycle, including the reasons for separating declarations, desired
-//! state and observed records. This API reference repeats enough context to
-//! explain each module on its own, then gives its exact contracts and limits.
+//! # Workspace crates
 //!
-//! ## Reading map
+//! This crate contains only the core reconciliation engine, storage layer,
+//! RouterOS REST client, and DNS provider contract. It ships no built-in DNS
+//! provider and reads no command-line flags or environment variables:
 //!
-//! - [`db`]: storage ownership, schema compatibility, transactions, the stored
-//!   provider check, and the database serialization adapters.
-//! - [`ddns::state`]: declarations, desired state, observed values, and current
-//!   snapshots, including field meanings and validation limits.
-//! - [`ddns`]: controller, reader, and reporting APIs.
-//! - [`provider`]: the DNS provider contract that built-in and user providers
-//!   implement; the [provider guide](../../provider-guide.html) explains how.
-//! - [`parser`]: the declaration syntax shared by `rosddns` and annotations.
-//! - [`routeros`]: RouterOS authentication, interface/address values, and reads.
-//! - [`transport`]: the HTTPS/HTTP policy shared by RouterOS and provider clients.
-//! - [`telemetry`]: span and metric helpers and their naming rules.
-//! - [`validators`]: DNS-name validation and normalization.
-//! - `conformance` (Cargo feature `conformance`): checks that a provider keeps
-//!   the contract.
+//! - `routeros_ddns_providers`: built-in [`provider::Provider`] implementations
+//!   (such as Cloudflare).
+//! - `rosddns`: the CLI executable that parses flags and environment variables,
+//!   configures logging and telemetry, and runs the polling loop.
+//! - `sliding_log_limiter`: the exact sliding-window rate limiter used by
+//!   providers to enforce API request budgets.
 //!
-//! This package has no built-in provider and reads no CLI flags or environment
-//! variables. Cloudflare lives in `routeros_ddns_providers`; command-line and
-//! environment parsing live in the `rosddns` executable.
+//! # Example
 //!
-//! Generate with `just docs` inside `nix develop` to include the
-//! private helpers used by maintainers. For working links in both directions,
-//! follow the [combined documentation build](../../contributing/development.html#documentation):
-//! it copies the Cargo API output under `docs/generated/`.
+//! The function below wires an in-memory [`db::SurrealStore`], a read-only
+//! [`routeros::ROSClient`], and any [`provider::Provider`] implementation into
+//! a [`ddns::DDNSController`], runs a single reconciliation cycle, and prints
+//! the human-readable report.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//!
+//! use routeros_ddns::db::{Store, SurrealStore};
+//! use routeros_ddns::ddns::state::{Declaration, ProviderMetadata, RecordKey, Source};
+//! use routeros_ddns::ddns::{CycleOptions, DDNSController};
+//! use routeros_ddns::provider::Provider;
+//! use routeros_ddns::routeros::{ROSAuth, ROSClient, TransportPolicy};
+//!
+//! async fn reconcile_once<P: Provider>(
+//!   provider: Arc<P>,
+//! ) -> Result<(), Box<dyn std::error::Error>> {
+//!   // Open storage (use `db::open` for an external SurrealDB server) and record
+//!   // which DNS provider owns this database.
+//!   let store = Arc::new(SurrealStore::memory().await?);
+//!   store
+//!     .check_provider(&ProviderMetadata::new(provider.name()))
+//!     .await?;
+//!
+//!   // Build a read-only RouterOS REST client using verified HTTPS.
+//!   let router = Arc::new(ROSClient::new(
+//!     ROSAuth::new(
+//!       "https://router.example".into(),
+//!       "ddns".into(),
+//!       "router-password".into(),
+//!     ),
+//!     TransportPolicy::default(),
+//!   )?);
+//!
+//!   // Declare a DNS record tied to the `ether1` interface and enable writes.
+//!   let declarations = vec![Declaration::new(
+//!     RecordKey::new("home.example.com", 4),
+//!     "ether1",
+//!     Source::CLI,
+//!   )];
+//!   let mut options = CycleOptions::default();
+//!   options.apply_changes = true;
+//!
+//!   // Create the controller, run one cycle with a fresh provider read, and
+//!   // render the full report.
+//!   let mut controller =
+//!     DDNSController::new(store, router, provider, options, declarations).await?;
+//!   let report = controller.poll(true).await?;
+//!   print!("{}", report.render(None, true));
+//!   Ok(())
+//! }
+//! ```
+//!
+//! # Modules
+//!
+//! - [`ddns`]: reconciliation controller ([`ddns::DDNSController`]), cycle
+//!   options, router reader trait, and human-readable cycle reports.
+//! - [`ddns::state`]: serializable data types for declarations, merged desired
+//!   records, router and provider observations, ownership, pending deletions,
+//!   and write history.
+//! - [`provider`]: the [`provider::Provider`] trait and error taxonomy shared by
+//!   built-in and custom DNS providers.
+//! - [`db`]: SurrealDB persistence, schema checks, opt-in migrations, and
+//!   in-memory preview stores.
+//! - [`routeros`]: read-only RouterOS REST client for reading interfaces,
+//!   `@ddns(...)` annotations, and IPv4 addresses.
+//! - [`parser`]: declaration syntax shared by CLI mappings, environment
+//!   mappings, and RouterOS interface annotations.
+//! - [`transport`]: HTTPS and WebSocket TLS verification policies shared by the
+//!   RouterOS client, providers, and external database connections.
+//! - [`telemetry`]: `tracing` spans and OpenTelemetry metric helpers.
+//! - [`validators`]: DNS-name normalization and input validation helpers.
+//! - `conformance` (enabled by the `conformance` Cargo feature): black-box test
+//!   suite that checks whether a [`provider::Provider`] keeps the trait
+//!   contract.
 
 #[cfg(feature = "conformance")]
 pub mod conformance;

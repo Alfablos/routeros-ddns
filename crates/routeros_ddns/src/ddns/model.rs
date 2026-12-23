@@ -19,8 +19,8 @@ pub struct Subdomain {
 }
 
 impl Subdomain {
-  /// A declaration without a settings block. `name` is expected normalized
-  /// (see [`crate::validators::domains::normalize_domain`]).
+  /// Creates a declaration without a settings block. Callers should pass a
+  /// normalized DNS name (see [`crate::validators::domains::normalize_domain`]).
   pub fn new(name: String, interface: String, source: Source) -> Self {
     Self {
       name,
@@ -31,7 +31,7 @@ impl Subdomain {
     }
   }
 
-  /// A declaration with a settings block (`name<...>`), even an empty one.
+  /// Creates a declaration with a settings block (`name<...>`), which may be empty.
   pub fn with_config(
     name: String,
     interface: String,
