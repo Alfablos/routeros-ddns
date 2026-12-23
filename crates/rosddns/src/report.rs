@@ -12,14 +12,17 @@ use std::collections::BTreeMap;
 /// Emit structured `tracing` events for `report`, using [`CycleReport::diff`]
 /// so unchanged cycles are suppressed the same way as in [`CycleReport::render`].
 ///
-/// When `full` is `true` or `previous` is `None`, every record is emitted.
-/// Otherwise only records, warnings, and errors whose state or outcome changed
-/// since `previous` are emitted (external-change warnings always repeat).
+/// When `full` is `true` or `previous` is `None`, every record, warning, and
+/// user error is emitted. Otherwise unchanged records and unchanged warnings
+/// are omitted, external-change warnings always repeat, and user errors are
+/// emitted immediately whenever they appear or change—while unchanged
+/// repeating user errors are re-emitted only when `repeat_errors` is `true`
+/// (on provider-refresh cycles in loop mode).
 ///
 /// Call this inside the cycle's `rosddns.cycle` span (through
 /// [`DDNSController::poll_with`](routeros_ddns::ddns::DDNSController::poll_with))
 /// so every event carries the cycle's trace and span identifiers.
-pub fn emit(report: &CycleReport, previous: Option<&CycleReport>, full: bool) {
+pub fn emit(report: &CycleReport, previous: Option<&CycleReport>, full: bool, repeat_errors: bool) {
   let diff = report.diff(previous, full);
   if diff.is_empty() {
     return;
@@ -32,14 +35,21 @@ pub fn emit(report: &CycleReport, previous: Option<&CycleReport>, full: bool) {
     tracing::warn!(external_change = true, "{message}");
   }
 
-  for error in diff.errors() {
-    let notice = if report.is_strict() {
-      " In strict mode, this error will prevent the next start."
-    } else {
-      ""
-    };
-    let record = error.key().map(|key| key.name());
-    tracing::error!(record, "{}.{notice}", error.message().trim_end_matches('.'));
+  // Always emit new or changed user errors immediately; throttle unchanged
+  // repeating user errors to provider-refresh cycles (`repeat_errors`) unless
+  // full output is requested, so loop mode does not log identical errors every
+  // 5 seconds.
+  let errors_changed = previous.is_none_or(|old| old.errors() != report.errors());
+  if full || repeat_errors || errors_changed {
+    for error in diff.errors() {
+      let notice = if report.is_strict() {
+        " In strict mode, this error will prevent the next start."
+      } else {
+        ""
+      };
+      let record = error.key().map(|key| key.name());
+      tracing::error!(record, "{}.{notice}", error.message().trim_end_matches('.'));
+    }
   }
 
   for warning in diff.warnings() {
@@ -377,7 +387,7 @@ mod tests {
       .unwrap();
 
     let first = controller.poll(true).await.unwrap();
-    let lines = capture(|| emit(&first, None, false));
+    let lines = capture(|| emit(&first, None, false, true));
     assert!(
       lines.iter().any(|line| {
         line.starts_with("INFO  [rosddns::report] ok.example.com IPv4: created")
@@ -402,9 +412,12 @@ mod tests {
     // then a third identical cycle emits nothing at info level.
     let second = controller.poll(true).await.unwrap();
     let third = controller.poll(true).await.unwrap();
-    assert!(capture(|| emit(&third, Some(&second), false)).is_empty());
+    assert!(capture(|| emit(&third, Some(&second), false, true)).is_empty());
     // Debug (`full=true`) emits all records again.
-    assert_eq!(capture(|| emit(&third, Some(&second), true)).len(), 2);
+    assert_eq!(
+      capture(|| emit(&third, Some(&second), true, false)).len(),
+      2
+    );
   }
 
   #[tokio::test]
@@ -433,7 +446,7 @@ mod tests {
     let first = controller.poll(true).await.unwrap();
     let second = controller.poll(true).await.unwrap();
     // Even with `previous = Some(&first)`, a failed write is emitted every cycle.
-    let lines = capture(|| emit(&second, Some(&first), false));
+    let lines = capture(|| emit(&second, Some(&first), false, true));
     assert!(
       lines.iter().any(|line| {
         line.starts_with("ERROR [rosddns::report] fail.example.com IPv4: create failed")
@@ -493,7 +506,7 @@ mod tests {
     let _ = controller
       .poll_with(true, |result| {
         if let Ok(report) = result {
-          emit(report, None, false);
+          emit(report, None, false, true);
         }
       })
       .await
@@ -535,7 +548,7 @@ mod tests {
       .unwrap()
       .address = "198.51.100.99".parse().unwrap();
     let second = controller.poll(true).await.unwrap();
-    let lines = capture(|| emit(&second, Some(&first), false));
+    let lines = capture(|| emit(&second, Some(&first), false, true));
     let external_warns: Vec<_> = lines
       .iter()
       .filter(|line| {
@@ -563,7 +576,7 @@ mod tests {
       .address = "198.51.100.99".parse().unwrap();
     let third = controller.poll(true).await.unwrap();
     assert_eq!(third, second);
-    let repeated = capture(|| emit(&third, Some(&second), false));
+    let repeated = capture(|| emit(&third, Some(&second), false, true));
     let repeated_warns: Vec<_> = repeated
       .iter()
       .filter(|line| {
@@ -617,7 +630,7 @@ mod tests {
     controller
       .poll_with(true, |result| {
         if let Ok(report) = result {
-          emit(report, None, false);
+          emit(report, None, false, true);
         }
       })
       .await
@@ -640,6 +653,117 @@ mod tests {
     assert!(
       unsupported_warns[0].starts_with("WARN  [rosddns::report]"),
       "{unsupported_warns:#?}"
+    );
+  }
+
+  #[tokio::test]
+  async fn repeating_user_errors_wait_for_provider_refresh_while_changes_emit_immediately() {
+    struct MutableAnnotationRouter {
+      annotation_error: Mutex<Option<String>>,
+    }
+
+    impl RouterReader for MutableAnnotationRouter {
+      async fn annotations(&self) -> Result<Vec<routeros_ddns::ddns::Subdomain>, RouterReadError> {
+        match self.annotation_error.lock().unwrap().clone() {
+          Some(message) => Err(RouterReadError::Invalid(message)),
+          None => Ok(Vec::new()),
+        }
+      }
+
+      async fn addresses(&self) -> Result<RouterSnapshot, RouterReadError> {
+        Ok(RouterSnapshot::new(
+          BTreeMap::from([("wan".to_string(), "198.51.100.10".to_string())]),
+          BTreeMap::new(),
+        ))
+      }
+    }
+
+    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let router = Arc::new(MutableAnnotationRouter {
+      annotation_error: Mutex::new(None),
+    });
+    let provider = Arc::new(InMemoryProvider::default());
+    let mut options = CycleOptions::default();
+    options.annotations = true;
+    options.apply_changes = true;
+    options.write_check = false;
+    options.strict = true;
+    let mut controller = DDNSController::new(
+      store,
+      Arc::clone(&router),
+      provider,
+      options,
+      vec![Declaration::new(
+        RecordKey::new("ok.example.com", 4),
+        "wan",
+        Source::CLI,
+      )],
+    )
+    .await
+    .unwrap();
+
+    // Cycle 1: clean startup succeeds.
+    let first = controller.poll(true).await.unwrap();
+    assert!(first.errors().is_empty());
+
+    // Cycle 2 (non-refresh): a newly appearing UserError emits immediately.
+    *router.annotation_error.lock().unwrap() = Some("malformed comment v1".into());
+    let second = controller.poll(false).await.unwrap();
+    let lines = capture(|| emit(&second, Some(&first), false, false));
+    assert!(
+      lines.iter().any(|line| {
+        line.starts_with("ERROR [rosddns::report]") && line.contains("malformed comment v1")
+      }),
+      "new user error must emit immediately on a non-refresh cycle: {lines:#?}"
+    );
+
+    // Cycle 3 (non-refresh): identical repeating UserError is suppressed.
+    let third = controller.poll(false).await.unwrap();
+    assert_eq!(third.errors(), second.errors());
+    let suppressed = capture(|| emit(&third, Some(&second), false, false));
+    assert!(
+      suppressed.is_empty(),
+      "unchanged repeating user error must stay silent between provider refreshes: {suppressed:#?}"
+    );
+
+    // Cycle 4 (non-refresh): a changed UserError emits immediately.
+    *router.annotation_error.lock().unwrap() = Some("malformed comment v2".into());
+    let fourth = controller.poll(false).await.unwrap();
+    let changed = capture(|| emit(&fourth, Some(&third), false, false));
+    assert!(
+      changed.iter().any(|line| {
+        line.starts_with("ERROR [rosddns::report]") && line.contains("malformed comment v2")
+      }),
+      "changed user error must emit immediately on a non-refresh cycle: {changed:#?}"
+    );
+
+    // Cycle 5 (provider refresh): identical UserError re-emits as a reminder.
+    let fifth = controller.poll(true).await.unwrap();
+    assert_eq!(fifth.errors(), fourth.errors());
+    let refreshed = capture(|| emit(&fifth, Some(&fourth), false, true));
+    assert!(
+      refreshed.iter().any(|line| {
+        line.starts_with("ERROR [rosddns::report]") && line.contains("malformed comment v2")
+      }),
+      "repeating user error must re-emit on provider refresh: {refreshed:#?}"
+    );
+
+    // Cycle 6 (non-refresh, debug/full=true): always emits.
+    let debug_lines = capture(|| emit(&fifth, Some(&fourth), true, false));
+    assert!(
+      debug_lines.iter().any(|line| {
+        line.starts_with("ERROR [rosddns::report]") && line.contains("malformed comment v2")
+      }),
+      "full/debug output must always emit user errors: {debug_lines:#?}"
+    );
+
+    // First cycle / strict startup (`previous = None`) always emits even with `repeat_errors = false`.
+    let first_cycle_lines = capture(|| emit(&fifth, None, false, false));
+    assert!(
+      first_cycle_lines.iter().any(|line| {
+        line.starts_with("ERROR [rosddns::report]") && line.contains("malformed comment v2")
+      }),
+      "first cycle must always emit user errors: {first_cycle_lines:#?}"
     );
   }
 }

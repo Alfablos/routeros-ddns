@@ -854,7 +854,7 @@ mod tests {
     let report = controller
       .poll_with(true, |result| {
         if let Ok(report) = result {
-          crate::report::emit(report, None, false);
+          crate::report::emit(report, None, false, true);
         }
       })
       .with_subscriber(subscriber)
