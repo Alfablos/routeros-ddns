@@ -24,14 +24,31 @@ prometheus.remote_write "local" {
   }
 }
 
-// Container logs: the stdout and stderr of every container, labeled with its
-// name and Compose service.
+// Container logs: the stdout and stderr of containers that do not send OTLP
+// logs, labeled with their container name and Compose service. rosddns
+// containers are excluded so their logs enter Loki only once, over OTLP, with
+// trace_id, span_id, severity level and structured fields attached.
 discovery.docker "containers" {
   host = "unix:///var/run/docker.sock"
 }
 
 discovery.relabel "containers" {
   targets = []
+
+  // Drop rosddns containers (matching either the Compose service label or the
+  // container names used in compose.observability*.yml) so rosddns logs are not
+  // ingested twice alongside OTLP.
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    regex         = "rosddns"
+    action        = "drop"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(rosddns|rosddns-embedded-db|rosddns-external-db)"
+    action        = "drop"
+  }
 
   rule {
     source_labels = ["__meta_docker_container_name"]

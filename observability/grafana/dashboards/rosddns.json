@@ -6,7 +6,7 @@
   ],
   "timezone": "browser",
   "schemaVersion": 41,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
   "time": {
     "from": "now-6h",
@@ -14,17 +14,386 @@
   },
   "panels": [
     {
-      "id": 1,
+      "id": 100,
+      "type": "row",
+      "title": "Reconciliation & DNS records",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 10,
       "type": "timeseries",
-      "title": "Resident memory (RSS)",
-      "description": "Anonymous memory of the process: heap, stacks, embedded database. A leak shows here.",
+      "title": "Reconciliation cycles (per minute)",
+      "description": "Rate of reconciliation cycles per minute grouped by outcome (completed, completed_with_errors, failed).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
         "x": 0,
-        "y": 0,
+        "y": 1,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (job, rosddns_cycle_outcome) (rate(rosddns_cycles_total{job=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"}[5m])) * 60",
+          "legendFormat": "{{job}} - {{rosddns_cycle_outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Managed DNS records by status",
+      "description": "Record counts from the last finished cycle by reconciliation status (create, update, unchanged, blocked, left_unmanaged, delete).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "rosddns_records{job=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"}",
+          "legendFormat": "{{job}} - {{rosddns_record_status}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Provider writes and throttling (per 5 minutes)",
+      "description": "Record changes sent to the DNS provider (applied or failed) and HTTP 429 throttled responses over rolling 5-minute windows.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (job, rosddns_provider_name, rosddns_record_action, rosddns_write_outcome) (increase(rosddns_provider_writes_total{job=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"}[5m]))",
+          "legendFormat": "{{job}} write {{rosddns_provider_name}} {{rosddns_record_action}} ({{rosddns_write_outcome}})"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (job, rosddns_provider_name, rosddns_throttled_explained) (increase(rosddns_provider_throttled_total{job=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"}[5m]))",
+          "legendFormat": "{{job}} 429 {{rosddns_provider_name}} (explained={{rosddns_throttled_explained}})"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Cycle duration (p50 / p95)",
+      "description": "Median (p50) and 95th percentile (p95) end-to-end reconciliation cycle duration.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 9,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, job) (rate(rosddns_cycle_duration_seconds_bucket{job=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"}[5m])))",
+          "legendFormat": "{{job}} p95"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.50, sum by (le, job) (rate(rosddns_cycle_duration_seconds_bucket{job=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"}[5m])))",
+          "legendFormat": "{{job}} p50"
+        }
+      ]
+    },
+    {
+      "id": 101,
+      "type": "row",
+      "title": "Latency",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 17,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "HTTP client request latency (p50 / p95)",
+      "description": "Median (p50) and 95th percentile (p95) HTTP request attempt latency by target host (RouterOS and DNS provider API).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 18,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, job, server_address) (rate(http_client_request_duration_seconds_bucket{job=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"}[5m])))",
+          "legendFormat": "{{job}} {{server_address}} p95"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.50, sum by (le, job, server_address) (rate(http_client_request_duration_seconds_bucket{job=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"}[5m])))",
+          "legendFormat": "{{job}} {{server_address}} p50"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Store operation latency (p50 / p95)",
+      "description": "Median (p50) and 95th percentile (p95) latency of store operations (load, save, append_history, prune_history).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 18,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, job, rosddns_store_operation) (rate(rosddns_store_operation_duration_seconds_bucket{job=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"}[5m])))",
+          "legendFormat": "{{job}} {{rosddns_store_operation}} p95"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.50, sum by (le, job, rosddns_store_operation) (rate(rosddns_store_operation_duration_seconds_bucket{job=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"}[5m])))",
+          "legendFormat": "{{job}} {{rosddns_store_operation}} p50"
+        }
+      ]
+    },
+    {
+      "id": 102,
+      "type": "row",
+      "title": "Process & container resources",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 26,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Process memory (OTLP RSS)",
+      "description": "Resident physical memory (RSS) reported by rosddns from /proc/self over OTLP. Also available on RouterOS where cAdvisor does not run.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 27,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "process_memory_usage_bytes{job=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"}",
+          "legendFormat": "{{job}}"
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Resident memory (cAdvisor RSS)",
+      "description": "Anonymous memory of the process: heap, stacks, embedded database. A leak shows here.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 27,
         "w": 12,
         "h": 8
       },
@@ -65,8 +434,8 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 12,
-        "y": 0,
+        "x": 0,
+        "y": 35,
         "w": 12,
         "h": 8
       },
@@ -107,8 +476,8 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 0,
-        "y": 8,
+        "x": 12,
+        "y": 35,
         "w": 12,
         "h": 8
       },
@@ -149,9 +518,9 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 12,
-        "y": 8,
-        "w": 12,
+        "x": 0,
+        "y": 43,
+        "w": 24,
         "h": 8
       },
       "fieldConfig": {
@@ -182,16 +551,30 @@
       ]
     },
     {
+      "id": 103,
+      "type": "row",
+      "title": "Logs",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 51,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
       "id": 5,
       "type": "timeseries",
       "title": "Warnings and errors in the log (per 5 minutes)",
+      "description": "Counts OTLP log events whose structured severity level is warn or error, without matching words in INFO log messages.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
       },
       "gridPos": {
         "x": 0,
-        "y": 16,
+        "y": 52,
         "w": 24,
         "h": 6
       },
@@ -201,6 +584,15 @@
         },
         "overrides": []
       },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
       "targets": [
         {
           "refId": "A",
@@ -208,8 +600,8 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (container) (count_over_time({service=\"rosddns\"} |~ \"(?i)warn|error\" [5m]))",
-          "legendFormat": "{{container}}"
+          "expr": "sum by (service_name, detected_level) (count_over_time({service_name=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"} | detected_level =~ \"(?i)warn(ing)?|error|fatal|critical\" [5m]))",
+          "legendFormat": "{{service_name}} ({{detected_level}})"
         }
       ]
     },
@@ -217,13 +609,14 @@
       "id": 6,
       "type": "logs",
       "title": "rosddns logs",
+      "description": "Structured OTLP logs from rosddns, including severity level, record fields and trace_id.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
       },
       "gridPos": {
         "x": 0,
-        "y": 22,
+        "y": 58,
         "w": 24,
         "h": 12
       },
@@ -240,7 +633,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "{service=\"rosddns\"}"
+          "expr": "{service_name=~\"rosddns|rosddns-embedded-db|rosddns-external-db\"}"
         }
       ]
     }
