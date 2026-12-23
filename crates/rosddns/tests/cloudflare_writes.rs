@@ -833,3 +833,505 @@ async fn the_classification_of_refused_requests_is_unchanged() {
     assert!(error.to_string().contains(": 1000 message"), "{error}");
   }
 }
+
+/// Build a server that serves `zone-test` lookups and answers every batch request
+/// with the given JSON `result` object.
+fn batch_result_server(batch_result: Value) -> TestServer {
+  TestServer::http(move |request| {
+    if request.method == "GET" && request.path == "/client/v4/zones" {
+      return (
+        200,
+        json!({
+          "success": true,
+          "errors": [],
+          "result": [{"id": "zone-test", "name": "test.example"}],
+          "result_info": {"page": 1, "total_pages": 1},
+        }),
+      );
+    }
+    if request.method == "GET" && request.path == "/client/v4/zones/zone-test/dns_records" {
+      return (
+        200,
+        json!({
+          "success": true,
+          "errors": [],
+          "result": [],
+          "result_info": {"page": 1, "total_pages": 0},
+        }),
+      );
+    }
+    if request.method == "POST" && request.path == "/client/v4/zones/zone-test/dns_records/batch" {
+      return (
+        200,
+        json!({
+          "success": true,
+          "errors": [],
+          "result": batch_result,
+        }),
+      );
+    }
+    (404, json!({"success": false, "errors": [{"code": 7003}]}))
+  })
+}
+
+fn cf_record(id: &str, name: &str, content: &str) -> Value {
+  json!({
+    "id": id,
+    "type": "A",
+    "name": name,
+    "content": content,
+    "ttl": 300,
+    "proxied": false,
+  })
+}
+
+fn zone_lookup_count(server: &TestServer) -> usize {
+  server
+    .requests()
+    .into_iter()
+    .filter(|request| request.method == "GET" && request.path == "/client/v4/zones")
+    .count()
+}
+
+#[tokio::test]
+async fn a_batch_matches_reversed_patches_and_posts_by_identity() {
+  // Return deletes, patches, and posts in reversed order, with uppercase and
+  // trailing dots on post names to verify normalized matching.
+  let server = batch_result_server(json!({
+    "deletes": [{"id": "rec-del-2"}, {"id": "rec-del-1"}],
+    "patches": [
+      cf_record("rec-patch-2", "b.test.example", "192.0.2.22"),
+      cf_record("rec-patch-1", "a.test.example", "192.0.2.21"),
+    ],
+    "posts": [
+      cf_record("rec-post-d", "D.TEST.EXAMPLE.", "192.0.2.24"),
+      cf_record("rec-post-c", "C.test.example.", "192.0.2.23"),
+    ],
+  }));
+  let provider = token_client(&server);
+  // Populate zone-test in the client's zone map before issuing updates/deletes.
+  provider
+    .read(&[RecordKey::new("a.test.example", 4)])
+    .await
+    .unwrap();
+
+  let changes = [
+    Change::Update(
+      RecordId::new("zone-test/rec-patch-1"),
+      RecordChange {
+        address: Some("192.0.2.21".parse().unwrap()),
+        ..RecordChange::default()
+      },
+    ),
+    Change::Update(
+      RecordId::new("zone-test/rec-patch-2"),
+      RecordChange {
+        address: Some("192.0.2.22".parse().unwrap()),
+        ..RecordChange::default()
+      },
+    ),
+    Change::Create(new_record("c.test.example", &[])),
+    Change::Create(new_record("d.test.example", &[])),
+    Change::Delete(RecordId::new("zone-test/rec-del-1")),
+    Change::Delete(RecordId::new("zone-test/rec-del-2")),
+  ];
+  let outcomes = provider.apply(&changes).await.unwrap();
+  assert_eq!(outcomes.len(), 6);
+
+  let patch_1 = outcomes[0].as_ref().unwrap().as_ref().unwrap();
+  let patch_2 = outcomes[1].as_ref().unwrap().as_ref().unwrap();
+  let post_c = outcomes[2].as_ref().unwrap().as_ref().unwrap();
+  let post_d = outcomes[3].as_ref().unwrap().as_ref().unwrap();
+
+  assert_eq!(patch_1.id.as_str(), "zone-test/rec-patch-1");
+  assert_eq!(patch_1.address.to_string(), "192.0.2.21");
+  assert_eq!(patch_2.id.as_str(), "zone-test/rec-patch-2");
+  assert_eq!(patch_2.address.to_string(), "192.0.2.22");
+  assert_eq!(post_c.id.as_str(), "zone-test/rec-post-c");
+  assert_eq!(post_c.key, RecordKey::new("c.test.example", 4));
+  assert_eq!(post_d.id.as_str(), "zone-test/rec-post-d");
+  assert_eq!(post_d.key, RecordKey::new("d.test.example", 4));
+  assert!(outcomes[4].as_ref().unwrap().is_none());
+  assert!(outcomes[5].as_ref().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_batch_with_mismatched_duplicate_or_wrong_length_results_fails_cleanly() {
+  let valid_deletes = json!([{"id": "rec-del-1"}]);
+  let valid_patches = json!([
+    cf_record("rec-patch-1", "a.test.example", "192.0.2.21"),
+    cf_record("rec-patch-2", "b.test.example", "192.0.2.22"),
+  ]);
+  let valid_posts = json!([
+    cf_record("rec-post-c", "c.test.example", "192.0.2.10"),
+    cf_record("rec-post-d", "d.test.example", "192.0.2.10"),
+  ]);
+
+  let bad_payloads = [
+    (
+      "mismatched patch id",
+      json!({
+        "deletes": valid_deletes,
+        "patches": [
+          cf_record("rec-patch-1", "a.test.example", "192.0.2.21"),
+          cf_record("rec-wrong", "b.test.example", "192.0.2.22"),
+        ],
+        "posts": valid_posts,
+      }),
+    ),
+    (
+      "duplicate patch id",
+      json!({
+        "deletes": valid_deletes,
+        "patches": [
+          cf_record("rec-patch-1", "a.test.example", "192.0.2.21"),
+          cf_record("rec-patch-1", "b.test.example", "192.0.2.22"),
+        ],
+        "posts": valid_posts,
+      }),
+    ),
+    (
+      "mismatched post name",
+      json!({
+        "deletes": valid_deletes,
+        "patches": valid_patches,
+        "posts": [
+          cf_record("rec-post-c", "c.test.example", "192.0.2.10"),
+          cf_record("rec-post-d", "unexpected.test.example", "192.0.2.10"),
+        ],
+      }),
+    ),
+    (
+      "duplicate post name",
+      json!({
+        "deletes": valid_deletes,
+        "patches": valid_patches,
+        "posts": [
+          cf_record("rec-post-c", "c.test.example", "192.0.2.10"),
+          cf_record("rec-post-d", "C.TEST.EXAMPLE.", "192.0.2.10"),
+        ],
+      }),
+    ),
+    (
+      "mismatched delete id",
+      json!({
+        "deletes": [{"id": "rec-wrong"}],
+        "patches": valid_patches,
+        "posts": valid_posts,
+      }),
+    ),
+    (
+      "short patches array",
+      json!({
+        "deletes": valid_deletes,
+        "patches": [cf_record("rec-patch-1", "a.test.example", "192.0.2.21")],
+        "posts": valid_posts,
+      }),
+    ),
+    (
+      "extra post entry",
+      json!({
+        "deletes": valid_deletes,
+        "patches": valid_patches,
+        "posts": [
+          cf_record("rec-post-c", "c.test.example", "192.0.2.10"),
+          cf_record("rec-post-d", "d.test.example", "192.0.2.10"),
+          cf_record("rec-post-e", "e.test.example", "192.0.2.10"),
+        ],
+      }),
+    ),
+    (
+      "missing delete entry",
+      json!({
+        "deletes": [],
+        "patches": valid_patches,
+        "posts": valid_posts,
+      }),
+    ),
+  ];
+
+  let changes = [
+    Change::Delete(RecordId::new("zone-test/rec-del-1")),
+    Change::Update(
+      RecordId::new("zone-test/rec-patch-1"),
+      RecordChange {
+        address: Some("192.0.2.21".parse().unwrap()),
+        ..RecordChange::default()
+      },
+    ),
+    Change::Update(
+      RecordId::new("zone-test/rec-patch-2"),
+      RecordChange {
+        address: Some("192.0.2.22".parse().unwrap()),
+        ..RecordChange::default()
+      },
+    ),
+    Change::Create(new_record("c.test.example", &[])),
+    Change::Create(new_record("d.test.example", &[])),
+  ];
+
+  for (case, payload) in bad_payloads {
+    let server = batch_result_server(payload);
+    let provider = token_client(&server);
+    provider
+      .read(&[RecordKey::new("a.test.example", 4)])
+      .await
+      .unwrap();
+    let outcomes = provider.apply(&changes).await.unwrap();
+    assert_eq!(outcomes.len(), changes.len(), "{case}");
+    for outcome in &outcomes {
+      assert!(
+        matches!(outcome, Err(ProviderError::Other(_))),
+        "{case}: expected ProviderError::Other, got {outcome:?}"
+      );
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_batch_with_an_externally_deleted_record_falls_back_per_change() {
+  let (fake, server) = fake();
+  let provider = token_client(&server);
+  let keep = provider
+    .create(&new_record("keep.test.example", &[]))
+    .await
+    .unwrap();
+  let gone_update = provider
+    .create(&new_record("gone-update.test.example", &[]))
+    .await
+    .unwrap();
+  let gone_delete = provider
+    .create(&new_record("gone-delete.test.example", &[]))
+    .await
+    .unwrap();
+  // Simulate external deletions at Cloudflare after the last read.
+  provider.delete(&gone_update.id).await.unwrap();
+  provider.delete(&gone_delete.id).await.unwrap();
+
+  let before_writes = writes(&server).len();
+  let before_lookups = zone_lookup_count(&server);
+  let changes = [
+    Change::Create(new_record("fresh.test.example", &[])),
+    Change::Update(
+      gone_update.id.clone(),
+      RecordChange {
+        address: Some("192.0.2.30".parse().unwrap()),
+        ..RecordChange::default()
+      },
+    ),
+    Change::Update(
+      keep.id.clone(),
+      RecordChange {
+        address: Some("192.0.2.31".parse().unwrap()),
+        ..RecordChange::default()
+      },
+    ),
+    Change::Delete(gone_delete.id.clone()),
+  ];
+  let outcomes = provider.apply(&changes).await.unwrap();
+  assert_eq!(outcomes.len(), 4);
+  assert_eq!(
+    outcomes[0].as_ref().unwrap().as_ref().unwrap().key,
+    RecordKey::new("fresh.test.example", 4)
+  );
+  assert!(
+    matches!(&outcomes[1], Err(ProviderError::NotFound { id }) if id == &gone_update.id),
+    "{:?}",
+    outcomes[1]
+  );
+  assert_eq!(
+    outcomes[2].as_ref().unwrap().as_ref().unwrap().address,
+    "192.0.2.31".parse::<std::net::IpAddr>().unwrap()
+  );
+  assert!(
+    matches!(&outcomes[3], Err(ProviderError::NotFound { id }) if id == &gone_delete.id),
+    "{:?}",
+    outcomes[3]
+  );
+
+  // Batch returned 404, then each change ran individually without repeating zone lookup.
+  assert_eq!(zone_lookup_count(&server) - before_lookups, 1);
+  let sent: Vec<String> = writes(&server)[before_writes..]
+    .iter()
+    .map(|request| format!("{} {}", request.method, request.path))
+    .collect();
+  assert_eq!(
+    sent,
+    [
+      "POST /client/v4/zones/zone-test/dns_records/batch",
+      "POST /client/v4/zones/zone-test/dns_records",
+      "PATCH /client/v4/zones/zone-test/dns_records/rec-2",
+      "PATCH /client/v4/zones/zone-test/dns_records/rec-1",
+      "DELETE /client/v4/zones/zone-test/dns_records/rec-3",
+    ]
+  );
+  let names: Vec<String> = fake
+    .records()
+    .iter()
+    .map(|record| record["name"].as_str().unwrap().to_string())
+    .collect();
+  assert_eq!(names, ["keep.test.example", "fresh.test.example"]);
+}
+
+#[tokio::test]
+async fn apply_and_check_writes_share_one_zone_lookup_per_zone() {
+  use routeros_ddns::provider::WriteCheck;
+
+  // 1. Batchable apply with 3 creates in one zone issues only 1 GET /zones.
+  let (_fake, server) = fake();
+  let provider = token_client(&server);
+  let outcomes = provider
+    .apply(&[
+      Change::Create(new_record("a.test.example", &[])),
+      Change::Create(new_record("b.test.example", &[])),
+      Change::Create(new_record("c.test.example", &[])),
+    ])
+    .await
+    .unwrap();
+  assert!(outcomes.iter().all(Result::is_ok));
+  assert_eq!(zone_lookup_count(&server), 1);
+
+  // 2. Per-change fallback after a refused batch does not repeat GET /zones.
+  let (fake_fallback, server_fallback) = fake();
+  fake_fallback.refuse_comment("refused");
+  let provider_fallback = token_client(&server_fallback);
+  let outcomes = provider_fallback
+    .apply(&[
+      Change::Create(new_record(
+        "bad.test.example",
+        &[("comment", SettingValue::Text("refused".into()))],
+      )),
+      Change::Create(new_record("good1.test.example", &[])),
+      Change::Create(new_record("good2.test.example", &[])),
+    ])
+    .await
+    .unwrap();
+  assert!(matches!(
+    outcomes[0],
+    Err(ProviderError::InvalidRequest { .. })
+  ));
+  assert!(outcomes[1].is_ok());
+  assert!(outcomes[2].is_ok());
+  assert_eq!(zone_lookup_count(&server_fallback), 1);
+
+  // 3. Non-batchable sequential apply reuses the shared zone cache without double-lookup.
+  let (_fake_seq, server_seq) = fake();
+  let provider_seq = token_client(&server_seq);
+  let outcomes = provider_seq
+    .apply(&[
+      Change::Create(new_record("a.test.example", &[])),
+      Change::Create(new_record("b.test.example", &[])),
+      Change::Create(new_record("c.test.example", &[])),
+      // Forces sequential execution because zone-other has not been looked up yet.
+      Change::Delete(RecordId::new("zone-other/rec-99")),
+    ])
+    .await
+    .unwrap();
+  assert!(outcomes[0].is_ok());
+  assert!(outcomes[1].is_ok());
+  assert!(outcomes[2].is_ok());
+  assert!(matches!(
+    outcomes[3],
+    Err(ProviderError::AccessDenied { .. })
+  ));
+  assert_eq!(zone_lookup_count(&server_seq), 1);
+
+  // 4. check_writes with 3 names in one zone issues only 1 GET /zones.
+  let (_fake_check, server_check) = fake();
+  let provider_check = token_client(&server_check);
+  let names = [
+    RecordKey::new("a.test.example", 4),
+    RecordKey::new("b.test.example", 4),
+    RecordKey::new("c.test.example", 4),
+  ];
+  let WriteCheck::Checked(failures) = provider_check.check_writes(&names).await.unwrap() else {
+    panic!("Cloudflare supports the write check");
+  };
+  assert!(failures.is_empty(), "{failures:?}");
+  assert_eq!(zone_lookup_count(&server_check), 1);
+}
+
+#[tokio::test]
+async fn a_batch_isolates_invalid_settings_and_applies_valid_changes() {
+  let (fake, server) = fake();
+  let provider = token_client(&server);
+  let existing = provider
+    .create(&new_record("existing.test.example", &[]))
+    .await
+    .unwrap();
+  let before_writes = writes(&server).len();
+
+  let changes = [
+    Change::Create(new_record(
+      "bad.test.example",
+      &[("comment", SettingValue::Text(String::new()))],
+    )),
+    Change::Create(new_record("good.test.example", &[])),
+    Change::Update(
+      existing.id.clone(),
+      RecordChange {
+        address: Some("192.0.2.20".parse().unwrap()),
+        ..RecordChange::default()
+      },
+    ),
+  ];
+  let outcomes = provider.apply(&changes).await.unwrap();
+  assert_eq!(outcomes.len(), 3);
+  assert!(
+    matches!(&outcomes[0], Err(ProviderError::InvalidSetting { key, .. }) if key == "comment"),
+    "{:?}",
+    outcomes[0]
+  );
+  assert_eq!(
+    outcomes[1].as_ref().unwrap().as_ref().unwrap().key,
+    RecordKey::new("good.test.example", 4)
+  );
+  assert_eq!(
+    outcomes[2].as_ref().unwrap().as_ref().unwrap().address,
+    "192.0.2.20".parse::<std::net::IpAddr>().unwrap()
+  );
+
+  // Only one batch request was sent, containing the two valid changes.
+  let batch = &writes(&server)[before_writes..];
+  assert_eq!(batch.len(), 1);
+  assert_eq!(
+    batch[0].path,
+    "/client/v4/zones/zone-test/dns_records/batch"
+  );
+  assert_eq!(
+    batch[0].body,
+    Some(json!({
+      "deletes": [],
+      "patches": [{"id": "rec-1", "content": "192.0.2.20"}],
+      "posts": [{"type": "A", "name": "good.test.example", "content": "192.0.2.10", "ttl": 300}],
+    }))
+  );
+  let names: Vec<String> = fake
+    .records()
+    .iter()
+    .map(|record| record["name"].as_str().unwrap().to_string())
+    .collect();
+  assert_eq!(names, ["existing.test.example", "good.test.example"]);
+
+  // A zone where every change fails validation sends no batch request at all.
+  let before_invalid_only = writes(&server).len();
+  let invalid_only = provider
+    .apply(&[Change::Update(
+      existing.id.clone(),
+      RecordChange {
+        settings: BTreeMap::from([(
+          "tags".to_string(),
+          SettingChange::Set(SettingValue::Text("home".into())),
+        )]),
+        ..RecordChange::default()
+      },
+    )])
+    .await
+    .unwrap();
+  assert!(
+    matches!(&invalid_only[0], Err(ProviderError::InvalidSetting { key, .. }) if key == "tags"),
+    "{:?}",
+    invalid_only[0]
+  );
+  assert_eq!(writes(&server).len(), before_invalid_only);
+}

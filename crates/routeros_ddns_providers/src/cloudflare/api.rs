@@ -97,9 +97,8 @@ where
   Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// A deleted record in a batch result; only the identifier is used.
+/// A deleted record in a batch result; only the identifier is used when present.
 #[derive(Deserialize)]
 pub(super) struct CFDeleted {
-  #[allow(dead_code)] // Present in Cloudflare's response; outcomes need no field.
   pub id: Option<String>,
 }
