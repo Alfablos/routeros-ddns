@@ -308,9 +308,9 @@ pub enum RequestLimits {
 /// | [`Self::AccessDenied`] | the user | 403, no credential or no access for this zone |
 /// | [`Self::InvalidSetting`] | the user | bad setting value, TTL refused by [`Provider::validate_ttl`], provider 400 about a user value |
 /// | [`Self::Temporary`] | nobody; it passes | timeout, 5xx, 429 |
-/// | [`Self::InvalidRequest`] | the developer | 400/422 not caused by a user value |
+/// | [`Self::InvalidRequest`] | the developer | HTTP 400 or 422 not caused by a user value |
 /// | [`Self::Other`] | unknown | an unexpected or ambiguous response |
-/// | [`Self::NotFound`] | nobody; the library handles it | `update`/`delete` of an identifier that no longer exists |
+/// | [`Self::NotFound`] | nobody; the library handles it | `update` or `delete` of an identifier that no longer exists |
 ///
 /// <div class="warning">
 ///

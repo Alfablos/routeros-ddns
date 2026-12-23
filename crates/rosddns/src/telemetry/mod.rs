@@ -7,9 +7,9 @@
 //! `OTEL_*` variables the program behaves as if this module did not exist.
 //!
 //! Export never stops or delays a cycle: the OpenTelemetry SDK sends from its own
-//! threads, through bounded queues that drop data when they are full. A wrong
-//! variable, on the contrary, stops the start, because the exporters would ignore
-//! it in silence.
+//! threads, through bounded queues that drop data when they are full. An invalid
+//! `OTEL_*` variable, however, fails startup rather than letting the exporters
+//! silently ignore it.
 //!
 //! The Cargo feature `otlp` (on by default) contains the exporters. Without it
 //! [`start`] only warns when an endpoint is set.

@@ -1,8 +1,10 @@
-//! Shared syntax for CLI/environment mappings and RouterOS annotation declarations.
+//! Shared syntax for CLI mappings, environment mappings, and RouterOS interface
+//! annotations.
 //!
-//! Parsing normalizes names and preserves omitted settings as absent; it does not
-//! merge sources, apply provider create defaults or check provider capabilities.
-//! Those application decisions occur during complete controller validation.
+//! Parsing normalizes DNS names and leaves omitted settings unset; it does not
+//! merge sources, apply provider creation defaults, or check which settings a
+//! particular DNS provider supports. Those checks happen later in the
+//! reconciliation controller.
 //! See [declaration syntax](../../../operator-guide.html#declarations) and
 //! [source merging](../../../operator-guide.html#source-merging).
 
@@ -18,11 +20,13 @@ const DDNS_ANNOTATION_TAG_START_STR: &str = "@ddns(";
 pub struct DomainParser;
 
 impl DomainParser {
-  /// Scans every `@ddns(...)` tag, ignoring surrounding ordinary comment text.
+  /// Scans every `@ddns(...)` tag in a RouterOS interface comment, ignoring
+  /// surrounding ordinary text.
   ///
-  /// A recognized tag without a closing parenthesis, malformed specification or
-  /// repeated normalized name fails the complete comment. All returned declarations
-  /// carry annotation provenance and the supplied interface; no tags means no records.
+  /// An unclosed `@ddns(` tag, a malformed domain specification, or a repeated
+  /// normalized DNS name fails the entire comment. Every returned declaration is
+  /// tagged as [`Source::Annotation`] for `interface`; a comment with no tags
+  /// returns an empty vector.
   pub fn parse_comment(comment: &str, interface: String) -> Result<Vec<Subdomain>, ParseError> {
     let mut domains = Vec::new();
     let mut seen = HashMap::new();
@@ -51,10 +55,13 @@ impl DomainParser {
   /// Parses `DOMAIN` or `DOMAIN<field=value;...>` with optional matching outer quotes.
   ///
   /// Names are validated and normalized by the shared domain validator. Settings
-  /// require one closed, non-nested angle block. Omitted fields remain absent,
-  /// including NoDelete; false and empty comments remain explicit values.
-  /// Syntax/type validation happens here, while source overlap, interface conflicts,
-  /// IPv4 support and provider-supported explicit fields are controller responsibilities.
+  /// require one closed, non-nested angle-bracket block. Omitted fields remain
+  /// unset, including `NoDelete`; explicit `false` and empty text values (`key=`)
+  /// are preserved as explicit values.
+  ///
+  /// This function checks only syntax and basic value types (`ttl` as `u32` and
+  /// `NoDelete` as `bool`). Cross-source overlap, competing interfaces, IPv4
+  /// support, and provider-specific settings are checked later by the controller.
   pub fn parse_domain_spec(
     domain_config: &str,
     interface: String,
@@ -166,9 +173,10 @@ impl DomainParser {
   }
 }
 
-// A comma separates records, except inside the record's settings block.
-// Quote characters do not form an escaping language here. Only angle-block depth
-// protects commas, so malformed/nested blocks fail before individual records parse.
+// A comma separates records, except inside a record's `<...>` settings block.
+// Quote characters do not form an escaping language here. Only angle-bracket
+// depth protects commas, so malformed or nested blocks fail before individual
+// records are parsed.
 fn split_domain_specs(input: &str) -> Result<Vec<&str>, ParseError> {
   let mut specs = Vec::new();
   let mut in_config = false;
@@ -195,14 +203,17 @@ fn split_domain_specs(input: &str) -> Result<Vec<&str>, ParseError> {
   Ok(specs)
 }
 
-/// Parses current source mappings, retaining each declaration's supplied provenance.
+/// Parses CLI or environment mappings, tagging each declaration with `source`.
 ///
-/// Each string starts with `INTERFACE:DOMAIN`; following comma-separated domains can
-/// inherit that interface until another header appears. Inheritance resets for each
-/// string. Only header colons select interfaces, so comment-value colons survive.
-/// Empty interfaces and duplicate normalized names across the entire source fail,
-/// even when the duplicate uses a different interface. Cross-source conflict and
-/// provider capability validation are deliberately deferred to the controller.
+/// Each string starts with `INTERFACE:DOMAIN`; following comma-separated domains
+/// inherit that interface until another `INTERFACE:` header appears. Inheritance
+/// resets for each string. Only colons before a `<...>` block select an
+/// interface, so colons inside setting values (such as comments) are preserved.
+///
+/// Empty interface names and duplicate normalized DNS names anywhere within the
+/// same source return an error, even if the duplicates name different
+/// interfaces. Cross-source overlap and provider-specific setting validation are
+/// deferred to the controller.
 pub fn parse_interface_mapping(
   mappings: &[String],
   source: Source,
@@ -254,7 +265,9 @@ pub fn parse_interface_mapping(
   Ok(result)
 }
 
-/// Syntax, normalization or same-input duplication failure, not a failed network read.
+/// Syntax, DNS-name normalization, or within-source duplication failure.
+///
+/// This represents invalid declaration input, not a network or storage error.
 #[derive(Debug, Error)]
 pub enum ParseError {
   /// A CLI or environment mapping is malformed; the text explains why.

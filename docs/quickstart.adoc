@@ -1,7 +1,7 @@
 = Quickstart: rosddns in a RouterOS container
 :toc:
 
-These steps install `rosddns` as a container on a RouterOS 7 router, so that the router updates its own DNS records at Cloudflare. The operator guide section xref:operator-guide.adoc#containers[Container images and RouterOS containers] covers the image and the state across restarts. Read the operator guide too before you use the application for real records: it writes DNS records (xref:operator-guide.adoc#writes[what the normal run writes]).
+These steps install `rosddns` as a container on a RouterOS 7 router so that the router updates its own DNS records at Cloudflare. The operator guide section xref:operator-guide.adoc#containers[Container images and RouterOS containers] explains the image layout and how to keep state across restarts. Read the operator guide before using `rosddns` with real records, because the normal run creates missing DNS records and updates existing ones that differ from your declarations (xref:operator-guide.adoc#writes[what the normal run writes]).
 
 The steps use RouterOS terminal commands, except where a step says "on a PC". Replace the values in `<...>` and the example names.
 
@@ -42,7 +42,7 @@ Confirm within 5 minutes with the reset or mode button, or with a cold reboot (u
 [#veth]
 == 2. Give the container a dedicated veth
 
-The veth has its own /30 network, 172.17.0.4/30: the router is 172.17.0.5 and the container is 172.17.0.6. The router address goes on the veth itself, without a bridge, so that the firewall can identify the container by its interface.
+Create a dedicated virtual Ethernet interface (`veth`) with its own `/30` subnet (`172.17.0.4/30`): the router uses `172.17.0.5` and the container uses `172.17.0.6`. Putting the router's address directly on the `veth`—instead of attaching it to a bridge—lets firewall rules identify traffic from the container by its incoming interface.
 
 [source]
 ----
@@ -56,7 +56,7 @@ The container uses the router's DNS servers (`/ip/dns`), which must be set.
 [#firewall]
 == 3. Accept the REST API from the veth only
 
-The first rule drops the container's address on every other interface, so that nothing else can use it. The second rule accepts HTTPS from the container on its veth. `place-before=0` puts both rules before the default rule that drops traffic not coming from the LAN.
+The first rule drops the container's IP address on every other interface so that no host on the LAN or WAN can spoof it to reach the router's REST API. The second rule accepts HTTPS from the container on its `veth`. `place-before=0` puts both rules ahead of the default rule that drops traffic not coming from the LAN.
 
 [source]
 ----
@@ -77,7 +77,7 @@ Leave the `www` service (plain HTTP) as it is. It needs the same change, and an 
 [#certificate]
 == 4. Choose how the container trusts the router certificate
 
-The container reads the router at `https://172.17.0.5`, the router's address on the veth. Every router address can be reached through the veth, so an address or a name that the `www-ssl` certificate already holds also works. Check the names of the current certificate with `/certificate/print detail` (`subject-alt-name`). Then choose 4a or 4b.
+The container reads the router at `https://172.17.0.5`, the router's address on the `veth`. Every router address is reachable through the `veth`, so an IP address or hostname already listed on the `www-ssl` certificate also works. Check the current certificate with `/certificate/print detail` and confirm that `subject-alt-name` includes the address you plan to put in `ROSDDNS_ROUTEROS_ENDPOINT`. Then choose 4a or 4b.
 
 [#verify]
 === 4a. Verify the certificate (recommended)

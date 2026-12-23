@@ -3,7 +3,7 @@
 use reqwest::StatusCode;
 use thiserror::Error;
 
-/// Result of a provider observation read; failure must not imply record absence.
+/// Result of a Cloudflare API call; errors must never be treated as an absent record.
 pub type Result<T> = core::result::Result<T, DNSClientError>;
 
 /// Why a DNS provider could not be selected or built at startup.
@@ -43,10 +43,12 @@ pub enum DNSProviderError {
   },
 }
 
-/// Provider-read failure propagated into stale/unknown observations by the controller.
+/// Low-level Cloudflare client error from API requests, response decoding, or
+/// local configuration validation.
 ///
-/// Errors are not converted to empty record sets. Concrete clients own response
-/// validation and credential-safe diagnostic construction.
+/// Read failures are never converted to empty record sets: the controller marks
+/// affected records as unreadable so temporary outages cannot trigger deletions.
+/// Diagnostic messages strip URLs and secrets before reaching logs or callers.
 #[derive(Debug, Error)]
 pub enum DNSClientError {
   /// No accessible zone contains the name.

@@ -1,24 +1,32 @@
-//! Executable lifecycle and presentation ownership for reconciliation.
+//! Entry point for the `rosddns` executable: startup, polling loop, and report
+//! output.
 //!
-//! Startup parses ordinary configuration/current declarations, optionally dumps
-//! redacted configuration, then sets up logging/storage/provider clients and checks
-//! the stored provider name before constructing the controller. Zone and record reads
-//! belong to polling, not client construction. The normal run applies creates and
-//! updates at the provider, and deletions under the deletion rules.
+//! At startup, the program parses configuration settings and CLI or environment
+//! record declarations. If the operator asked for `dump-config`, it prints or
+//! writes the redacted configuration and exits. Otherwise, it initializes
+//! logging, telemetry, storage, and the RouterOS and DNS provider clients,
+//! verifies that the stored provider name matches the configured provider, and
+//! builds the reconciliation controller. Zone discovery and DNS record reads
+//! happen during polling rather than during client construction. A normal run
+//! creates and updates records at the provider and deletes records under the
+//! deletion rules.
 //!
-//! `preview` (`dry-run`/`diff`) uses the same controller with an isolated copy of
-//! stored state and provider metadata, and applies nothing: it only reads. It
-//! leaves the persistent source unchanged and defaults to one cycle; an explicit
-//! loop setting still wins.
+//! The `preview` subcommand (also aliased as `dry-run` and `diff`) runs the
+//! same controller against an isolated in-memory copy of stored state and
+//! provider metadata. It only reads and never modifies DNS records or the
+//! persistent database. It defaults to a single cycle, unless `--loop` is set
+//! explicitly.
 //!
-//! RouterOS transport conflicts and a provider `http://` endpoint without
-//! `--allow-provider-http` fail during configuration parsing in either strict
-//! mode. Client construction loads additional CA roots before opening storage;
-//! HTTP/unverified-TLS warnings are logged once through `tracing`.
+//! RouterOS transport conflicts, DNS provider transport conflicts (including an
+//! `http://` endpoint without `--allow-provider-http`), and invalid provider
+//! request limits fail during configuration parsing in both strict and
+//! non-strict mode. Client construction loads any custom CA roots before
+//! opening storage, and warnings about plain HTTP or disabled TLS verification
+//! are logged once at startup through `tracing`.
 //!
 //! See [startup](../../architecture.html#startup),
 //! [dump-config limitations](../../operator-guide.html#dump-config) and
-//! [polling/recovery](../../operator-guide.html#polling-recovery).
+//! [polling and recovery](../../operator-guide.html#polling-recovery).
 
 use clap::Parser;
 use config::Config;
@@ -47,27 +55,43 @@ mod report;
 mod stop;
 mod telemetry;
 
-/// Delay after each completed loop attempt, not an exact wall-clock sampling period.
+/// Delay after each completed cycle before polling RouterOS again. Because the
+/// sleep happens after a cycle finishes, network and storage work extend the
+/// time between polls.
 const ROUTER_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// How often the history older than the retention is removed.
+/// How often history entries older than the configured retention period are removed.
 const HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// Owns startup failures, loop scheduling and report/error suppression.
+/// Run startup, the polling loop, and graceful shutdown.
 ///
-/// Dump checks the RouterOS transport matrix and the provider plain-HTTP permission,
-/// but exits before CA loading, database inference/validation, client creation,
-/// provider check and annotation reads.
-/// A successful dump therefore does not prove normal startup succeeds.
-/// Startup errors are fatal. In loop mode only poll-time declaration validation is
-/// retried: repeated identical errors are suppressed except at debug level, and the
-/// previous-report baseline is cleared to guarantee visible recovery. One-shot
-/// validation, storage failures and output failures propagate to process exit.
-/// Router/provider read failures are represented by controller reports instead.
+/// `dump-config` runs after configuration parsing (which checks the TOML file,
+/// provider credentials, RouterOS and provider transport rules, and provider
+/// request limits), then exits before loading CA certificate files, validating
+/// database options, creating clients, checking the stored provider name, or
+/// reading RouterOS annotations. A successful dump therefore does not prove
+/// that normal startup will succeed.
 ///
-/// Both intervals are five seconds. Provider deadlines are set before a cycle and
-/// loop sleep happens after it, so network/storage time extends the router cadence.
-/// Debug prints complete reports every successful cycle; normal output is semantic
-/// change-only after the first report. There is no configurable interval here.
+/// Startup errors exit the process with a non-zero status. In loop mode,
+/// declaration validation errors during polling are retried on later cycles:
+/// repeated identical errors are logged once unless debug logging is enabled,
+/// and the previous cycle report is cleared so recovery is always logged.
+/// One-shot validation errors, storage failures, and output failures exit the
+/// process. RouterOS and DNS provider read failures are reported inside normal
+/// cycle reports instead of crashing the loop.
+///
+/// RouterOS is polled every [`ROUTER_POLL_INTERVAL`] (5 seconds) after each
+/// cycle finishes. Periodic DNS provider reads default to the provider's own
+/// [`Provider::read_interval`] (20 seconds for Cloudflare) and can be changed
+/// with `--provider-read-interval`, `ROSDDNS_PROVIDER_READ_INTERVAL`, or
+/// `[provider] read_interval` in the configuration file. When desired state
+/// changes (for example, an interface gets a new IP address), the controller
+/// reads and writes the provider immediately during that cycle instead of
+/// waiting for the next periodic read.
+///
+/// At normal log levels (`info`), the first cycle prints all records and later
+/// cycles log only records, warnings, or errors whose state or outcome changed
+/// since the previous cycle (external-change warnings always repeat). At
+/// `debug` level or higher, every successful cycle prints the complete report.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
   let mut telemetry = None;
@@ -426,7 +450,7 @@ impl Schedule {
     }
   }
 
-  /// Whether a periodic read is due at `now`; when it is, the next one is
+  /// Whether the scheduled task is due at `now`; when it is, the next run is
   /// scheduled `interval` later. The first call is always due.
   fn due(&mut self, now: Instant) -> bool {
     if self.next.is_some_and(|next| now < next) {
@@ -501,11 +525,12 @@ async fn prepare_controller(
 #[path = "../tests/support/mod.rs"]
 mod support;
 
-/// Serializes ordinary effective configuration, after best-effort structural
-/// redaction, and the command-line and environment declarations as written.
-/// The `OTEL_*` variables follow, also redacted.
-/// Annotations and desired state are not shown: this path deliberately avoids
-/// live reads.
+/// Serialize the merged configuration with secrets redacted, along with the
+/// command-line and environment record declarations as written and redacted
+/// `OTEL_*` variables.
+///
+/// RouterOS annotations and merged desired records are not included because
+/// `dump-config` never connects to RouterOS, the DNS provider, or the database.
 fn dump_config<'a>(
   config: Config,
   declarations: impl IntoIterator<Item = &'a Subdomain>,
@@ -534,10 +559,11 @@ fn dump_config<'a>(
   Ok(serde_json::to_string_pretty(&value)?)
 }
 
-/// One declaration in the mapping syntax, for example
-/// `wan:home.example.com<ttl=300;NoDelete=false;comment=>`. A bare key stays bare
-/// and `key=` stays empty, so the dump shows a clear apart from an omission.
-/// `ttl` and `NoDelete` come first, then the provider settings by key.
+/// Format one record declaration in the mapping syntax, for example
+/// `wan:home.example.com<ttl=300;NoDelete=false;comment=>`. A bare key stays
+/// bare and `key=` keeps its empty value, so the dump distinguishes clearing a
+/// setting from omitting it. `ttl` and `NoDelete` appear first, followed by
+/// provider-specific settings in key order.
 fn declaration_text(subdomain: &Subdomain) -> String {
   let mut text = format!("{}:{}", subdomain.interface(), subdomain.name());
   if let Some(config) = subdomain.config() {

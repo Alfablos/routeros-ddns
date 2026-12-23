@@ -34,14 +34,17 @@ pub struct ROSClient {
 }
 
 impl ROSClient {
-  /// Builds a client with Basic authentication and a 30-second timeout.
+  /// Builds a client with Basic authentication and a 30-second request timeout.
   ///
-  /// Validates the endpoint/transport pair and loads any additional PEM CA roots
-  /// before requests. Additional roots preserve normal trust and hostname checks.
-  /// Invalid settings or unreadable/malformed CA files are construction errors.
-  /// HTTPS-only remains enforced on redirects, including in unverified mode.
-  /// Runtime TLS failures follow the normal recoverable read-error path.
-  /// Construction does not connect or verify server reachability.
+  /// Validates the endpoint URL against `transport` and loads any extra PEM CA
+  /// certificates before sending any requests. Extra CA roots extend the
+  /// trusted roots without disabling normal hostname verification. Invalid
+  /// URLs, mismatched policies, and unreadable or invalid CA files fail here.
+  ///
+  /// HTTPS-only stays enforced across redirects, even in unverified TLS mode.
+  /// Construction performs no network I/O; runtime TLS and connection failures
+  /// are reported when [`ROSClient::get_addresses`] or [`RouterReader`] methods
+  /// run.
   pub fn new(ros_auth: ROSAuth, transport: TransportPolicy) -> Result<Self, Error> {
     let invalid = |error: TransportError| Error::TransportConfig(format!("RouterOS {error}"));
     let url =
@@ -72,11 +75,13 @@ impl ROSClient {
     index_interfaces(interfaces)
   }
 
-  /// Parses complete interface comments into annotation-source declarations.
+  /// Parses interface comments into [`crate::ddns::state::Source::Annotation`]
+  /// declarations.
   ///
-  /// Text outside `@ddns(...)` tags is ignored; malformed recognized annotations
-  /// fail rather than silently dropping requested records. This read does not merge
-  /// with CLI/environment declarations or validate provider field capabilities.
+  /// Text outside `@ddns(...)` tags is ignored, while any malformed `@ddns(...)`
+  /// annotation returns an error rather than silently dropping requested
+  /// records. Merging with CLI or environment declarations and validating
+  /// provider settings happen later in the controller.
   pub async fn get_annotated_interface_mapping(
     &self,
   ) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
@@ -164,8 +169,9 @@ impl ROSClient {
 }
 
 impl RouterReader for ROSClient {
-  /// Annotation parse errors and duplicate interface names are invalid input;
-  /// transport/status/deserialization errors are recoverable read failures.
+  /// Annotation syntax errors and duplicate interface names are returned as
+  /// [`RouterReadError::Invalid`]; network, HTTP status, and JSON decoding
+  /// errors are returned as [`RouterReadError::Read`].
   async fn annotations(&self) -> Result<Vec<Subdomain>, RouterReadError> {
     self
       .get_annotated_interface_mapping()
@@ -179,13 +185,15 @@ impl RouterReader for ROSClient {
       })
   }
 
-  /// Reads interfaces then address rows and constructs a successful availability map.
+  /// Reads interfaces, then IPv4 address rows, and builds an availability map.
   ///
-  /// Missing/disabled interfaces or addresses, invalid IPv4 values and multiple rows
-  /// on one interface are unavailable, not whole-read failures. Multiple rows remain
-  /// ambiguous even if one is disabled; no arbitrary first-address selection occurs.
-  /// Address rows referring to unknown interfaces are ignored. Failure of either
-  /// REST read (including duplicate interface discovery) fails the complete snapshot.
+  /// Missing or disabled interfaces, disabled or malformed IPv4 addresses, and
+  /// multiple address rows on one interface are recorded as unavailable in the
+  /// returned snapshot rather than failing the whole read. Multiple rows on one
+  /// interface remain ambiguous even if one of them is disabled, so the client
+  /// never guesses a winner. Address rows for unknown interfaces are ignored.
+  /// Failure of either REST request (including duplicate interface names) fails
+  /// the entire snapshot read.
   async fn addresses(&self) -> Result<RouterSnapshot, RouterReadError> {
     let interfaces = self
       .get_interfaces()

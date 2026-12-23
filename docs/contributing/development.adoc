@@ -80,20 +80,20 @@ Keep the individual layers' responsibilities visible:
 |Boundary |What to assert |What it cannot prove alone
 
 |`crates/rosddns/src/configuration/tests.rs` and the test module in `crates/rosddns/src/main.rs`
-|CLI/environment precedence, explicit values versus omission, source declarations, provider authentication/conflicts, DB mode/scope inference, invalid inputs and config-dump redaction.
-|Clap argument parsing, remote credential permissions or database connectivity.
+|CLI and environment precedence, explicit values versus omission, source declarations, provider authentication and conflicts, database mode and scope inference, invalid inputs, and config-dump redaction.
+|Clap argument parsing, remote credential permissions, or database connectivity.
 
 |`crates/routeros_ddns/tests/reconciliation.rs`
-|Source merge/provenance, omission and explicit values, validation rejection, failed saves, drift, failure/recovery, restart baselines, retirement, startup/debug/change-only reports, quiet order-only input changes, visible blocked-reason/recovery/retirement changes, and continued polling and storage updates when output is silent.
+|Source merging and per-field provenance, omission versus explicit values, validation rejection, failed saves, provider drift, failure and recovery, restart baselines, retirement, startup/debug/change-only reports, quiet order-only input changes, visible block-reason, recovery, and retirement changes, and continued polling and storage updates when log output is quiet.
 |Whether the concrete HTTP client uses only GET, or whether a real RouterOS response is decoded correctly.
 
 |`crates/rosddns/tests/storage.rs`
-|Round trips, atomic replacement, fresh/compatible/incompatible/newer opening, consent left set on a current database, retained-state reopening and the provider check through `Store`; preview copies state and provider metadata without changing the source; every provider setting kind, an omission, a cleared value and per-key provenance round-trip with native SurrealDB types. Migration chains are checked by unit tests in `crates/routeros_ddns/src/db/migration/tests.rs` with test-only schema versions.
+|Round trips, atomic replacement, fresh, compatible, incompatible, and newer database opening, consent left set on a current database, retained-state reopening, and the provider check through `Store`; preview copies state and provider metadata without changing the source; every provider setting kind, omission, cleared value, and per-key provenance round-trip with native SurrealDB types. Migration chains are checked by unit tests in `crates/routeros_ddns/src/db/migration/tests.rs` with test-only schema versions.
 |Whether the executable constructs the right clients or explains results correctly.
 
 |`crates/rosddns/tests/preview.rs`
-|Matching normal/preview reports through real RouterOS and Cloudflare clients; create/update/unchanged/blocked/left-unmanaged outcomes, settings omission, repeated reads, annotation removal, source isolation and GET-only provider traffic; the exact `Change::Create`/`Change::Update` values and the `Proposed change` line.
-|Clap parsing, process exit/polling behavior or an external server's authentication setup.
+|Matching normal and preview reports through real RouterOS and Cloudflare clients; create, update, unchanged, blocked, and left-unmanaged outcomes, omitted settings, repeated reads, annotation removal, source isolation, and GET-only provider traffic in preview; exact `Change::Create` and `Change::Update` values and the `Proposed change` line.
+|Clap parsing, process exit and polling behavior, or an external server's authentication setup.
 
 |`crates/rosddns/tests/routeros_transport.rs`
 |Real RouterOS client requests over local TLS: private-CA trust, hostname/IP matching, expired/self-signed/unrelated certificates, explicit exceptions, no HTTP downgrade, and stale observation/recovery across certificate changes.
@@ -109,8 +109,8 @@ Keep the individual layers' responsibilities visible:
 |Sign-in and queries over TLS against a real SurrealDB server; check it manually against a server started with `--web-crt`/`--web-key` and the test certificates.
 
 |`crates/rosddns/tests/http.rs`
-|Global-key/token authentication, real RouterOS and Cloudflare reads, drift, failure/recovery, missing records and declaration removal. The shared HTTP request policy (exact limit waits, `Retry-After`, bounded retries, the unexplained-429 warning, HTTP client spans and metrics) is checked with paused Tokio time in `crates/routeros_ddns_providers/src/http/tests.rs`; `cloudflare_writes.rs` also checks a real HTTP 429 with `Retry-After` and the request estimates. `crates/rosddns/tests/cloudflare_writes.rs` runs the conformance suite against Cloudflare and the stateful fake Cloudflare API in `tests/support/` and checks the method, path and body of each write. Reports and stored snapshots exclude credentials; recorded requests must be GET-only.
-|Process exit/logging behavior, Cloudflare permissions, every pagination/error payload, or an external server's authentication setup.
+|Global-key and per-zone-token authentication, real RouterOS and Cloudflare reads, provider drift, failure and recovery, missing records, and declaration removal in read-only cycles (`apply_changes = false`, where recorded provider requests must be GET-only). The shared HTTP request policy (exact limit waits, `Retry-After` including the 60-second cap, bounded retries, the unexplained-429 warning, HTTP client spans, and metrics) is checked with paused Tokio time in `crates/routeros_ddns_providers/src/http/tests.rs`; `cloudflare_writes.rs` also checks a real HTTP 429 with `Retry-After` and request estimates. `crates/rosddns/tests/cloudflare_writes.rs` runs the conformance suite against Cloudflare and the stateful fake Cloudflare API in `tests/support/` and checks the method, path, and body of each write. Reports and stored snapshots exclude credentials.
+|Process exit and logging behavior, live Cloudflare permissions, every pagination or error payload, or an external server's authentication setup.
 
 |Startup tests in `crates/rosddns/src/main.rs`
 |Invalid provider credentials and a provider change leave retained state and the `credentials` row unchanged and make no network requests. Rotated credentials are accepted without confirmation and preserve old observations when the first provider read after restart fails.
@@ -129,20 +129,20 @@ These checks protect the controller's behavior after a storage error; the storag
 Run both save-failure cases with `cargo test -p routeros_ddns --test reconciliation save_failure_`.
 
 The change-only report tests protect what the operator sees between cycles.
-`reordered_declarations_and_provider_records_keep_reports_equal_and_quiet` reverses the annotations and the two provider records for one name, then restarts on the same store with reversed CLI/environment inputs. The reports and saved declarations must stay equal, normal output must stay empty, and the two records must stay one blocked, ambiguous result.
+`reordered_declarations_and_provider_records_keep_reports_equal_and_quiet` reverses the annotations and the two provider records for one name, then restarts on the same store with reversed CLI and environment inputs. The reports and saved declarations must stay equal, normal output must stay empty, and the two records must stay one blocked, ambiguous result.
 The unavailable-address and live-removal tests check that a changed blocked reason, the recovered action and the left-unmanaged explanation reach the output, and that an identical next cycle prints nothing.
 These checks look for names, addresses, reasons and the typed action's text, not line positions or complete sentences.
 
-Test consumer-visible behavior, not SQL text, private field layout, internal forwarding/call order, or exact human-readable wording. For example, an invalid cycle should leave the last accepted snapshot unchanged; a missing provider record should produce a create proposal without any provider mutation; a changed requested comment should produce the right field difference. These survive ordinary internal refactoring and catch plausible operator-visible regressions.
+Test consumer-visible behavior, not SQL text, private field layout, internal call order, or exact human-readable wording. For example, an invalid cycle should leave the last accepted snapshot unchanged; in a read-only cycle (`apply_changes = false`), a missing provider record should produce a create proposal without modifying the provider; a changed requested comment should produce the right field difference. These assertions survive ordinary internal refactoring and catch plausible operator-visible regressions.
 
-The database-authentication tests construct CLI structs, assembles them with controlled environment values, and validates the resulting database configuration: a scope from either source must not silently choose memory, and explicit memory plus an external hint must fail.
+The database-authentication tests construct CLI structs, assemble them with controlled environment values, and validate the resulting database configuration: a scope from either source must not silently choose memory, and explicit memory plus an external setting must fail.
 Configuration tests supply values through the same lookup used by the production loader and Cloudflare credential parser. They do not call `set_var`/`remove_var`, spawn the executable, or use the operator's environment.
 The config-dump test checks that ordinary settings survive while global keys, zone tokens, passwords and URL credentials disappear; it does not pin human-readable replacement text.
 
 Run just these tests with `cargo test -p rosddns --lib configuration::tests` and `cargo test -p rosddns --bin rosddns`.
 Configuration checks are direct Rust calls.
 
-Run preview's direct HTTP and storage regressions with `cargo test -p rosddns --test preview --test storage`. The configuration suite also checks preview's one-cycle default and explicit CLI/environment loop overrides.
+Run preview's direct HTTP and storage regressions with `cargo test -p rosddns --test preview --test storage`. The configuration suite also checks preview's one-cycle default and explicit CLI and environment loop overrides.
 
 Finite-cycle tests pass refresh requests explicitly and do not wait for the five-second polling interval. Each fixture owns its database and loopback server, so tests can run together.
 
@@ -180,7 +180,7 @@ SurrealDB returns no error when a user without write permission writes: the stat
 
 === Boundaries still requiring separate evidence
 
-The fixtures do not establish live Cloudflare account permissions, external database user provisioning or the correctness of a deployed router's certificate setup. The existing HTTP cases do not exhaustively cover every multi-page/malformed Cloudflare response or concrete RouterOS multi-address payload. Do not infer those proofs from a green suite.
+The fixtures do not establish live Cloudflare account permissions, external database user provisioning, or the correctness of a deployed router's certificate setup. The existing HTTP cases do not exhaustively cover every multi-page or malformed Cloudflare response, or concrete RouterOS multi-address payloads. Do not infer those proofs from a green suite.
 
 RouterOS TLS regression tests use the real `ROSClient` against a shared Axum/axum-server fixture in `crates/rosddns/tests/support/mod.rs`. The HTTP, startup and preview tests use the same fixture instead of parsing HTTP bytes. Each server binds an ephemeral loopback port, signals readiness and shuts down independently of the test's async runtime. TLS fixtures use HTTP/1 with connection closure so certificate changes cause a new handshake rather than reusing an existing HTTP/2 connection.
 
@@ -188,7 +188,7 @@ The PEM certificates and test-only server keys are in `crates/rosddns/tests/asse
 
 Run the targeted checks with `cargo test -p rosddns --test routeros_transport` and `cargo test -p rosddns --lib configuration::tests`. The configuration tests cover the complete transport matrix in both strict modes, merged-source conflicts, explicit false overrides and bare flags immediately before `preview`.
 
-When changing one of those behaviors, add a case at the highest practical boundary that reproduces the failure: real HTTP decoding for a response-format bug, the storage API for persistence, or a complete cycle for merge/lifecycle behavior. Use a smaller helper-only test only when it exposes an otherwise hard-to-diagnose behavior.
+When changing one of those behaviors, add a case at the highest practical boundary that reproduces the failure: real HTTP decoding for a response-format bug, the storage API for persistence, or a complete cycle for merging and lifecycle behavior. Use a smaller helper-only test only when it exposes an otherwise hard-to-diagnose behavior.
 
 [#local-surrealdb-fixture]
 === Local SurrealDB fixture
@@ -1039,7 +1039,7 @@ This serves the checkout locally; it is not a deployment or hosting configuratio
 [#rustdoc]
 === API-only builds and private helpers
 
-`cargo doc --no-deps --document-private-items --open` is still useful while editing an API comment. `--document-private-items` includes the merge/report helpers, parser and database serialization adapters that maintainers need to understand.
+`cargo doc --no-deps --document-private-items --open` is still useful while editing an API comment. `--document-private-items` includes the merging and reporting helpers, parser, and database serialization adapters that maintainers need to understand.
 Backlinks to guides use the `docs/generated/` layout produced by `just docs`; an API-only Cargo build neither copies that output nor renders AsciiDoc.
 
 The crate landing page links into the implementation modules. Examples of useful detailed entry points are link:../generated/rosddns_config/configuration/fn.parse_db_config.html[database option selection], link:../generated/routeros_ddns/ddns/fn.merge_declarations.html[source merging], link:../generated/routeros_ddns/ddns/struct.CycleReport.html#method.render[report rendering], and link:../generated/routeros_ddns/db/struct.SurrealStore.html[storage].

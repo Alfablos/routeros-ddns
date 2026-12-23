@@ -16,8 +16,9 @@ pub static VERSION: LazyLock<String> = LazyLock::new(|| {
   )
 });
 
-/// Command-line options, before environment merging. `None` means the flag was
-/// not given, so an environment value can still apply.
+/// Command-line options, before merging with the configuration file and
+/// environment variables. `None` means the flag was not given, so a value from
+/// the environment or configuration file can still apply.
 #[derive(Parser)]
 #[command(
   about = "RouterOS-to-Cloudflare DNS reconciliation.",
@@ -46,7 +47,7 @@ pub struct CLIConfig {
   /// Repeatable. Replace the provider's request limits: REQUESTS/DURATION (for example 1200/5m), or `off`.
   #[arg(long, value_name = "REQUESTS/DURATION|off")]
   pub provider_rate_limit: Vec<String>,
-  /// How often to read the DNS provider, for example 20s or 1m; the provider's own interval when omitted.
+  /// How often to poll the DNS provider, for example 20s or 1m (defaults to the provider's own interval).
   #[arg(long, value_name = "DURATION")]
   pub provider_read_interval: Option<String>,
   /// Skip the check that creates and deletes a probe record in each zone at startup (default: false).
@@ -59,14 +60,14 @@ pub struct CLIConfig {
   #[arg(long, short = 'v', value_name = "LEVEL", visible_aliases = ["verbosity"])]
   pub log_level: Option<log::LevelFilter>,
 
-  /// Repeatable. Mapping between interface and DNS record. ONLY RECORDS of type A are supported. INTERFACE:DNS_RECORD(S)
-  /// Example: pppoe1:my.domain.com pppoe1:first.domain.com,second.domain.com
+  /// Repeatable. Map a RouterOS interface to one or more DNS A records (`INTERFACE:RECORD[,RECORD...]`).
+  /// Repeat `-m` for each mapping, for example: `-m pppoe1:my.domain.com -m pppoe2:first.domain.com,second.domain.com`.
   #[arg(long, short = 'm', value_name = "INTERFACE:DNS_RECORD(S)", visible_aliases = ["iface-mapping", "mapping", "map"])]
   pub interface_mapping: Vec<String>,
   /// Refuse to start if the first cycle finds a problem you can fix, and reject the same record from different sources (default: true).
   #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true")]
   pub strict: Option<bool>,
-  /// Merge explicitly supplied fields by source priority in non-strict mode (default: true).
+  /// When --strict=false, merge fields from overlapping record declarations by source priority (default: true).
   #[arg(long, value_name = "BOOLEAN", num_args = 0..=1, default_missing_value = "true")]
   pub priority_fallback: Option<bool>,
   /// Database selection and login options.
@@ -91,7 +92,7 @@ pub enum Cmd {
   Preview,
   /// Dump configuration with credentials redacted to stdout (default) or a file.
   DumpConfig {
-    /// The path where to save the JSON configuration
+    /// Path to write the redacted JSON configuration.
     #[arg(short = 'o', long, value_name = "PATH")]
     path: Option<String>,
   },
@@ -131,10 +132,12 @@ impl Display for DBLocation {
   }
 }
 
-/// Optional CLI database settings, before environment merging and validation.
+/// Optional CLI database settings, before merging with the configuration file
+/// and environment variables.
 ///
-/// `None` preserves omission so configuration can distinguish inferred choices
-/// from explicit requests. This type is input configuration, not persisted state.
+/// `None` preserves omission so validation can distinguish an inferred external
+/// database from an explicit request. This type represents input options, not
+/// persisted state.
 ///
 /// This group deliberately disables Clap's automatic command descriptions:
 /// these Rustdoc paragraphs describe a Rust input type, not the whole program.
@@ -145,7 +148,7 @@ pub struct DBConfig {
   /// Where state is stored: `internal` (memory, the default) or `external`.
   #[arg(long, visible_aliases = ["database-type"])]
   pub db_type: Option<DBLocation>,
-  /// User for an external database; the password comes only from ROSDDNS_DATABASE_PASSWORD.
+  /// User for an external database; set the password via ROSDDNS_DATABASE_PASSWORD or the configuration file (`database.password` or `database.password_file`).
   #[arg(long, visible_aliases = ["database-user", "db-username", "database-username"])]
   pub db_user: Option<String>,
   /// Authentication scope for an external database.
@@ -171,14 +174,15 @@ pub struct DBConfig {
   pub migrate_db: Option<u32>,
 }
 
-/// RouterOS options accepted on the command line, before environment merging.
+/// RouterOS options accepted on the command line, before merging with the
+/// configuration file and environment variables.
 #[derive(Args)]
 #[group(multiple = true)]
 pub struct RouterOSCliConfig {
   /// RouterOS REST endpoint; HTTPS unless --allow-ros-http is given.
   #[arg(long, value_name = "PROTOCOL://ADDRESS:PORT", visible_aliases = ["ros-endpoint"])]
   pub routeros_endpoint: Option<String>,
-  /// RouterOS user (default: admin); the password comes only from ROSDDNS_ROUTEROS_PASSWORD.
+  /// RouterOS user (default: admin); set the password via ROSDDNS_ROUTEROS_PASSWORD or the configuration file (`routeros.password` or `routeros.password_file`).
   #[arg(long, value_name = "STRING", visible_aliases = ["routeros-username", "ros-user", "ros-username"])]
   pub routeros_user: Option<String>,
   /// Ignore @ddns(...) annotations in RouterOS interface comments (default: false).

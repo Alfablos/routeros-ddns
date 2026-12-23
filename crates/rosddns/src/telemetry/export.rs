@@ -213,11 +213,14 @@ where
 }
 
 impl Telemetry {
-  /// The subscriber layers that feed the exports: spans of this workspace at any
-  /// log level, and its log events at the operator's `level`, as on stdout.
+  /// Build the subscriber layers that feed OTLP exports: `INFO`-level spans of
+  /// this workspace, and log events from this workspace at `level` plus any
+  /// `extra` targets that are not on the OTLP export path.
   ///
-  /// Other crates are left out. The HTTP and gRPC stacks log while they send
-  /// telemetry, so exporting their events would create new ones without end.
+  /// Other crates are excluded by default, and crates on the OTLP export path
+  /// are always excluded from OTLP logs: the HTTP and gRPC stacks log while
+  /// sending telemetry, so exporting their events would trigger an infinite
+  /// feedback loop.
   pub fn layer<S>(
     &self,
     level: LevelFilter,
@@ -305,12 +308,13 @@ impl Telemetry {
   }
 }
 
-/// An exporter that logs a failure once, and once its end.
+/// Wrapper around an OpenTelemetry exporter that logs the first export failure
+/// and the subsequent recovery once, rather than warning on every failed batch.
 ///
-/// The SDK logs every failed export, so a collector that is down would fill the
-/// log. This wrapper reports the failure itself and hides it from the SDK,
-/// while sharing `failing` with [`Telemetry::shutdown`] so a failed final flush
-/// is still reported on exit.
+/// The SDK logs every failed export on its own, which would flood the log when
+/// a collector is down. This wrapper reports the failure once, suppresses
+/// repeated SDK errors, and shares `failing` with [`Telemetry::shutdown`] so a
+/// failed final flush is still reported on exit.
 #[derive(Debug)]
 struct Reported<E> {
   signal: Signal,

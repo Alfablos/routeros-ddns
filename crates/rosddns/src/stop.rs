@@ -1,16 +1,17 @@
-//! The requests to end the program: SIGTERM and SIGINT.
+//! Graceful shutdown signal handling for `SIGTERM` and `SIGINT`.
 //!
-//! The first process of a container has no default action for these signals, so
-//! without a handler it would go on until the container engine kills it, and the
-//! last telemetry would be lost.
+//! The first process of a container (PID 1) has no default action for these
+//! signals, so without a handler the process would keep running until the
+//! container engine killed it and final telemetry would be lost.
 
 use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
-/// How long a cycle may go on after the signal. With the time limit of the last
-/// export (5 seconds) the program ends before Docker kills it, after 10 seconds.
+/// Maximum time a cycle in progress may run after a stop signal arrives.
+/// Combined with the 5-second telemetry shutdown limit, the program exits
+/// before Docker's default 10-second `SIGKILL` timeout.
 pub const CYCLE_LIMIT: Duration = Duration::from_secs(4);
 
 /// Tells the parts of the program that it must end.

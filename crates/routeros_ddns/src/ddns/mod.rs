@@ -1,11 +1,14 @@
-//! Finite reconciliation of declarations, desired state and observations.
+//! Reconciliation of DNS declarations, desired records, and observed state.
 //!
-//! Current CLI/environment declarations and fresh RouterOS annotations are inputs;
-//! stored observations are evidence, never replacement configuration. Each accepted
-//! cycle builds a complete snapshot, applies its creates and updates when
-//! [`CycleOptions::apply_changes`] is set, saves the snapshot, then publishes it in
-//! memory and returns a report. A record is deleted only when its annotation is
-//! removed during the run with `NoDelete=false` (see the deletion rules).
+//! Current CLI and environment declarations together with fresh RouterOS
+//! annotations are the inputs; stored observations are evidence, never
+//! replacement configuration. Each accepted cycle builds a complete snapshot,
+//! applies creates, updates, and authorized deletes when
+//! [`CycleOptions::apply_changes`] is set, saves the snapshot, publishes it in
+//! memory, and returns a [`CycleReport`]. A record is deleted only when its
+//! RouterOS annotation is removed during the current run with effective
+//! `NoDelete=false`, no RouterOS read gap occurred, and no other declaration
+//! still requires it.
 //!
 //! See the [cycle walkthrough](../../../architecture.html#cycle),
 //! [source-merging examples](../../../operator-guide.html#source-merging) and
@@ -48,25 +51,35 @@ use state::{
 /// Methods return `Send` futures so that a controller generic over the reader can
 /// run on a multi-threaded runtime. Implementations can use `async fn`.
 pub trait RouterReader: Send + Sync {
-  /// Reads the complete current annotation declarations, all with annotation provenance.
-  /// An empty successful result removes the previous current-run annotation baseline.
-  /// The controller checks their provider settings against the provider.
+  /// Reads all current `@ddns(...)` annotations from RouterOS interface
+  /// comments, tagged with [`Source::Annotation`]. An empty successful result
+  /// clears the previous current-run annotation baseline. The controller
+  /// validates each declaration's provider settings against the provider.
   fn annotations(&self) -> impl Future<Output = Result<Vec<Subdomain>, RouterReadError>> + Send;
   /// Reads current IPv4 availability, including per-interface unavailability reasons.
   fn addresses(&self) -> impl Future<Output = Result<RouterSnapshot, RouterReadError>> + Send;
 }
 
-/// Separates recoverable observation failure from invalid live declarations.
+/// Distinguishes a failed RouterOS read from invalid router data.
 ///
-/// `Read` retains stale evidence and produces blocked mappings/warnings. `Invalid`
-/// rejects the whole cycle before publication; the caller decides whether to retry.
+/// [`Self::Read`] represents a transport, HTTP status, or JSON decoding failure;
+/// the controller retains any previous observation as stale, emits a warning,
+/// and blocks only dependent records.
+///
+/// [`Self::Invalid`] represents malformed live declarations or a reader contract
+/// violation. When returned by [`RouterReader::annotations`], the controller
+/// records a [`UserError`], keeps the last accepted annotations as stale, and
+/// blocks only annotated records; when returned by [`RouterReader::addresses`],
+/// the entire cycle fails with [`DDNSControllerError::Validation`] before saving
+/// or publishing.
 #[derive(Debug, Error)]
 pub enum RouterReadError {
   #[error("{0}")]
-  /// Transport, response or other read failure, not proof of absence.
+  /// Transport, HTTP status, or decoding failure; never treated as proof that
+  /// annotations or addresses were removed.
   Read(String),
   #[error("{0}")]
-  /// Invalid declarations or reader contract violation.
+  /// Malformed live declarations or a reader contract violation.
   Invalid(String),
 }
 
@@ -121,10 +134,10 @@ pub struct CycleOptions {
   /// cycle check that these periodic reads fit the provider's request limits
   /// (see [`check_request_budget`]); `None` skips the check.
   pub provider_reads_every: Option<Duration>,
-  /// Whether each cycle applies its creates and updates at the provider
-  /// ([`Provider::apply`]). `false` (the default) only reports them as
-  /// proposals, so a library user opts in to writes. `rosddns` sets it for the
-  /// normal run and leaves it off for `preview`.
+  /// Whether each cycle applies its creates, updates, and authorized deletes at
+  /// the DNS provider ([`Provider::apply`]). `false` (the default) only reports
+  /// them as proposals, so a library user opts in to writes. `rosddns` sets it
+  /// for a normal run and leaves it off for `preview`.
   pub apply_changes: bool,
   /// Whether the first cycle that applies changes asks the provider to prove
   /// write access first ([`Provider::check_writes`]). Default `true`; `rosddns`
@@ -147,12 +160,14 @@ impl Default for CycleOptions {
   }
 }
 
-/// Classification of one record against the provider observation.
+/// Planned action for one DNS record after comparing desired state with
+/// provider observations.
 ///
-/// Create and update say what the record needs; [`RecordReport::write_status`]
-/// says whether the cycle applied it. Blocked means the evidence is insufficient
-/// or ambiguous. Left-unmanaged records have no current declaration and remain
-/// untouched.
+/// [`Self::Create`], [`Self::Update`], and [`Self::Delete`] say what change the
+/// record needs; [`RecordReport::write_status`] says whether the cycle applied
+/// it. [`Self::Blocked`] means the evidence is missing, stale, ambiguous, or
+/// invalid. [`Self::LeftUnmanaged`] means no current declaration requests the
+/// record and deletion is not authorized, so the provider record is left alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordAction {
   /// No record exists at the provider; the record needs a creation.
@@ -188,7 +203,7 @@ impl Display for RecordAction {
 /// What a cycle did with a record's [`RecordReport::change`].
 ///
 /// Reports print it in the record line: `create (proposed, unapplied)`,
-/// `created` or `create failed`, and the same for an update.
+/// `created`, or `create failed`, and the same forms for an update or delete.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteStatus {
   /// Not applied: the cycle does not apply changes ([`CycleOptions::apply_changes`]
@@ -292,12 +307,18 @@ impl CreateDefaults {
   }
 }
 
-/// Evidence and classification for one normalized name/IP-version key.
+/// Per-record details and planned action for one normalized DNS name and IP version.
 ///
-/// Includes all contributing declarations, effective desired fields and provenance,
-/// stale/unknown provider evidence, requested differences and create-only defaults.
-/// A formerly managed key has no desired record and is reported left unmanaged:
-/// neither `NoDelete=false` nor removing a declaration authorizes deletion here.
+/// Holds all contributing declarations, the merged desired state with per-field
+/// sources, the provider observation (including any stale or missing-read
+/// error), field differences for updates, provider defaults for creates, and
+/// any planned or applied [`Change`].
+///
+/// A formerly managed key has no desired record: if its RouterOS annotation was
+/// removed during the current run with effective `NoDelete=false` (with no
+/// RouterOS read gap and no remaining declaration), the report records
+/// [`RecordAction::Delete`] with [`Change::Delete`]; otherwise it is reported
+/// as [`RecordAction::LeftUnmanaged`] and left untouched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordReport {
   key: RecordKey,
@@ -340,7 +361,7 @@ impl RecordReport {
     &self.key
   }
 
-  /// The classification of this record.
+  /// The planned action for this record.
   pub fn action(&self) -> RecordAction {
     self.action
   }
@@ -381,7 +402,7 @@ impl RecordReport {
     &self.declarations
   }
 
-  /// Short outcome text for this record, combining its classification and write
+  /// Short outcome text for this record, combining its planned action and write
   /// status (for example `created`, `update failed`, or `create (proposed, unapplied)`).
   pub fn action_summary(&self) -> String {
     action_text(self)
@@ -393,11 +414,14 @@ impl RecordReport {
   }
 }
 
-/// Deterministically ordered record classifications and deduplicated cycle warnings.
+/// Complete outcome of one reconciliation cycle: sorted per-record reports,
+/// deduplicated warnings, user-fixable errors, and external-change notices.
 ///
-/// Equality includes declarations, desired fields/provenance/block reasons, provider
-/// observations/errors, differences, create defaults and warnings, not just actions.
-/// See [report semantics](../../../operator-guide.html#reports).
+/// Derived equality compares every detail of the report—declarations, merged
+/// desired fields, field sources, block reasons, provider observations, field
+/// differences, create defaults, warnings, and errors—so callers can detect
+/// any change between consecutive cycles.
+/// See [report details](../../../operator-guide.html#reports).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CycleReport {
   records: Vec<RecordReport>,
@@ -492,7 +516,7 @@ impl<'a> CycleReportDiff<'a> {
     &self.warnings
   }
 
-  /// Whether earlier non-external input/read warnings are now completely gone.
+  /// Whether earlier non-external input or read warnings are now completely gone.
   pub fn warnings_cleared(&self) -> bool {
     self.warnings_cleared
   }
@@ -555,7 +579,7 @@ impl CycleReport {
   /// Passing `previous = None` or `full = true` includes every record and
   /// warning. Otherwise unchanged records and unchanged non-external warnings
   /// are omitted, while external changes, user errors, failed writes, and
-  /// cleared input/read warnings remain visible.
+  /// cleared input or read warnings remain visible.
   pub fn diff<'a>(&'a self, previous: Option<&Self>, full: bool) -> CycleReportDiff<'a> {
     let full = full || previous.is_none();
     let records: Vec<&RecordReport> = self
@@ -597,10 +621,13 @@ impl CycleReport {
   /// rejected cycle is owned by the caller: pass `None` to force a full report
   /// even if the state matches the last accepted cycle.
   pub fn render(&self, previous: Option<&Self>, full: bool) -> String {
+    // 1. Select only the items that changed or need ongoing attention.
     let diff = self.diff(previous, full);
     if diff.is_empty() {
       return String::new();
     }
+
+    // 2. Write the cycle banner, user errors, external changes, and warnings.
     let mut output = String::from(if self.applying {
       "DNS reconciliation; creates and updates are applied at the provider.\n"
     } else {
@@ -633,6 +660,9 @@ impl CycleReport {
     if diff.is_full() && diff.records().is_empty() {
       output.push_str("No managed or formerly managed records.\n");
     }
+
+    // 3. Render each selected record: outcome, inputs, desired target,
+    //    observed provider records, and any proposed/applied/failed write.
     for record in diff.records() {
       writeln!(
         output,
@@ -736,8 +766,8 @@ impl CycleReport {
   }
 }
 
-/// The record line's action: the classification, then what the cycle did with
-/// the change, for example `created`, `update failed` or
+/// The record line's action: the planned action combined with what the cycle
+/// did with the change, for example `created`, `update failed`, or
 /// `create (proposed, unapplied)`.
 fn action_text(record: &RecordReport) -> String {
   let verb = match record.action {
@@ -798,14 +828,21 @@ fn settings_text(settings: &BTreeMap<String, SettingValue>) -> String {
     .collect()
 }
 
-/// Stateful owner of accepted reconciliation snapshots, with read-only network readers.
+/// Stateful reconciliation controller linking RouterOS reads, a DNS provider,
+/// and persisted snapshot storage.
 ///
-/// Storage is updated by complete snapshots; DNS and RouterOS are never mutated.
-/// Failed validation/save leaves the controller's last accepted state and annotation
-/// baseline intact, though reads performed during that attempt cannot be undone.
+/// RouterOS is read-only and never mutated. When [`CycleOptions::apply_changes`]
+/// is `true`, each accepted cycle sends creates, updates, and authorized deletes
+/// to the DNS provider before saving the updated snapshot; when `false`, the
+/// controller runs in read-only preview mode and only proposes changes.
 ///
-/// Generic over the store `S`, the RouterOS reader `R` and the DNS provider `P`
-/// (static dispatch). All three are held in an `Arc` so that the caller can keep a
+/// Failed validation or storage leaves the controller's in-memory state and
+/// annotation baseline intact, though provider writes sent before a storage
+/// failure cannot be undone (the next cycle reads them back as existing
+/// records).
+///
+/// Generic over the store `S`, the RouterOS reader `R`, and the DNS provider `P`
+/// (static dispatch). All three are held in an `Arc` so the caller can keep a
 /// handle to the same instance.
 pub struct DDNSController<S, R, P> {
   store: Arc<S>,
@@ -836,15 +873,17 @@ pub struct DDNSController<S, R, P> {
 impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   /// Takes the current startup declarations, then loads the stored observation baseline.
   ///
-  /// Accepts CLI/environment inputs, not historical or supplied annotation declarations.
-  /// Invalid declarations do not fail construction: the first cycle blocks their
-  /// records and reports them ([`CycleReport::errors`]), so that a strict caller can
-  /// list every problem at once. Construction fails only for an annotation passed
-  /// as an input, a request budget the periodic reads exceed, and storage errors. Construction
-  /// performs no router/provider reads and activates no stored annotation baseline.
-  /// Current inputs replace historical inputs on the first accepted cycle; persisted
-  /// observations still support stale evidence and formerly managed reporting.
-  /// The caller owns the stored-provider check before constructing this controller.
+  /// Accepts CLI and environment inputs, not historical or pre-supplied
+  /// annotation declarations. Invalid declarations do not fail construction:
+  /// the first cycle blocks their records and reports them
+  /// ([`CycleReport::errors`]), so a strict caller can list every problem at
+  /// once. Construction fails only when an annotation is passed as a startup
+  /// input, when periodic reads exceed the provider's request budget, or on a
+  /// storage error. Construction performs no router or provider reads and
+  /// activates no stored annotation baseline. Current inputs replace historical
+  /// inputs on the first accepted cycle; persisted observations still support
+  /// stale evidence and formerly managed reporting. The caller must run
+  /// [`Store::check_provider`] before constructing this controller.
   pub async fn new(
     store: Arc<S>,
     router: Arc<R>,
@@ -928,6 +967,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     desired: &mut [DesiredRecord],
     warnings: &mut Vec<String>,
   ) {
+    // 1. Re-run the provider credential check only on the first cycle or when
+    //    the set of declared record keys changed.
     let names: BTreeSet<RecordKey> = desired.iter().map(|record| record.key.clone()).collect();
     if coverage
       .as_ref()
@@ -959,6 +1000,10 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       if let Err(error) = &checked {
         telemetry::record_error(&span, telemetry::provider_error_type(error));
       }
+
+      // 2. Partition per-name failures into cached user-fixable errors vs
+      //    warnings; if the check itself failed, clear the cache so the next
+      //    cycle retries.
       match checked {
         Ok(uncovered) => {
           let mut errors = Vec::new();
@@ -988,6 +1033,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         }
       }
     }
+
+    // 3. Block every desired record whose key failed the credential check.
     let Some((_, errors)) = coverage.as_ref() else {
       return;
     };
@@ -1099,47 +1146,60 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     self.poll(true).await
   }
 
-  /// Router polling and periodic provider reconciliation have independent scheduling.
-  /// Input changes and the first cycle always force a provider refresh.
+  /// Runs one reconciliation cycle, optionally refreshing DNS provider state.
   ///
-  /// Processing order is annotations, declaration validation/field merging, the
-  /// credential check, router addresses, provider observations, classification,
-  /// writes (only with [`CycleOptions::apply_changes`]), then snapshot save.
+  /// Router polling and periodic provider reads can run on different intervals:
+  /// input changes and the first cycle always force a provider refresh even
+  /// when `refresh_provider` is `false`.
+  ///
+  /// Processing order is: read RouterOS annotations, validate and merge
+  /// declarations, check provider credentials (and run the one-time write
+  /// probe on the first applying cycle), read RouterOS addresses, refresh
+  /// provider observations if needed, plan record actions and deletions, apply
+  /// writes (only when [`CycleOptions::apply_changes`] is `true`), then save
+  /// the snapshot and write history.
   ///
   /// Adoption: a declared name with exactly one provider record and no ownership
-  /// yet adopts that record (stored as `managed` with origin adopted), unless
+  /// yet adopts that record (stored in `managed` with origin `adopted`), unless
   /// another name already owns it.
   ///
-  /// Writes: every create and update goes to one [`Provider::apply`] call. In
-  /// strict mode the first cycle writes nothing when it finds a [`UserError`]
-  /// before writing. An applied change stores the record the
-  /// provider returned as the new observation; a create also stores ownership. A
-  /// failed change is not retried in the cycle: its observation is marked stale,
-  /// so the record is read again before another attempt. An update that finds no
-  /// record ([`ProviderError::NotFound`]) ends ownership. The snapshot is saved
-  /// after the writes.
+  /// Writes: every create, update, and authorized delete goes to one
+  /// [`Provider::apply`] call. In strict mode the first cycle writes nothing
+  /// when it finds a [`UserError`] before writing. An applied create or update
+  /// stores the record the provider returned as the new observation; a create
+  /// also records ownership. A failed write is not retried inside the same
+  /// cycle: its observation is marked stale, so the record is read again before
+  /// another attempt. An update that receives [`ProviderError::NotFound`] ends
+  /// ownership. The snapshot is saved after the writes.
   ///
   /// Errors are confined: an invalid declaration, an unreadable annotation
   /// comment, a name the credentials do not cover, rejected credentials or denied
   /// access, and a write refused for one of those reasons block only the records
   /// they concern and are returned as [`CycleReport::errors`] in every cycle; the
-  /// other records are reconciled. Other write failures are warnings.
-  /// Only a reader contract violation, an invalid address read, a request budget
-  /// the reads and the worst-case writes exceed, and a storage failure reject the whole
-  /// attempt; then nothing is published or saved. Writes already applied by a
-  /// cycle that the store then refuses cannot be undone; the next cycle reads
-  /// them as existing records.
+  /// other records are reconciled. Other write failures are warnings. Only a
+  /// reader contract violation, an invalid address read, a request budget
+  /// exceeded by the reads and worst-case writes, or a storage failure rejects
+  /// the whole cycle; then nothing is published or saved. Writes already sent
+  /// before a storage failure cannot be undone; the next cycle reads them back
+  /// as existing records.
   ///
-  /// A failed annotation read retains only a baseline successfully accepted in this
-  /// run, never historical annotations after restart. Dependent mappings are blocked.
-  /// Router read failure retains evidence but clears usable desired addresses.
-  /// Missing/disabled/ambiguous addresses block mappings in every strict-mode setting.
+  /// A failed annotation read retains only a baseline successfully accepted in
+  /// this run, never historical annotations from before a restart, and blocks
+  /// annotated records. A failed router address read retains the previous
+  /// snapshot as stale evidence but clears usable desired addresses. Missing,
+  /// disabled, or ambiguous interface addresses block dependent records in
+  /// every strict-mode setting.
   ///
-  /// Provider reads are forced by the first accepted cycle, changed declarations or
-  /// changed desired state, even when `refresh_provider` is false. Otherwise cached
-  /// observations remain usable between scheduled reads. Failed refreshes preserve
-  /// stale records and block proposals; successful empty reads can propose creation.
-  /// Formerly managed keys remain visible and are read, but never evaluated for deletion.
+  /// Provider reads are forced by the first accepted cycle, changed declarations,
+  /// or changed desired state, even when `refresh_provider` is `false`. Otherwise
+  /// cached observations remain usable between scheduled reads. Failed refreshes
+  /// preserve stale records and block proposals; successful empty reads can
+  /// propose creation. Formerly managed keys remain visible and are read; when a
+  /// RouterOS annotation disappears during the current run with effective
+  /// `NoDelete=false` (with no RouterOS read gap and no remaining declaration),
+  /// the controller authorizes deleting the managed record
+  /// ([`RecordAction::Delete`]), while all other formerly managed keys are
+  /// reported as [`RecordAction::LeftUnmanaged`] and left untouched.
   /// See [observation lifecycle](../../../architecture.html#observation-lifecycle).
   ///
   /// Each call runs in a `rosddns.cycle` span and is recorded in the cycle metrics;
@@ -1211,8 +1271,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
 
   /// The cycle of [`Self::poll`], inside its span.
   async fn cycle(&mut self, refresh_provider: bool) -> Result<CycleReport, DDNSControllerError> {
-    // Stage every controller field locally so a storage failure, validation
-    // error, or refused strict startup pre-flight leaves `self` unchanged.
+    // 1. Stage mutable controller fields locally so a storage failure,
+    //    validation error, or failed strict pre-flight leaves `self` unchanged.
     let mut annotations = self.annotations.clone();
     let mut invalid_annotations = self.invalid_annotations.clone();
     let mut coverage = self.coverage.clone();
@@ -1221,6 +1281,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     let mut restart_cancelled = self.restart_cancelled.clone();
     let mut annotation_failure = None;
     let mut errors = Vec::new();
+
+    // 2. Read RouterOS `@ddns(...)` annotations (when enabled) and validate
+    //    their provider settings before merging with CLI/environment inputs.
     if self.options.annotations {
       let span = tracing::info_span!(
         "rosddns.router.annotations.read",
@@ -1256,6 +1319,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         }
       }
     }
+
+    // 3. Combine CLI/environment inputs with active annotations, merge
+    //    per-field settings by source priority, and collect configuration errors.
     // The keys of this cycle's annotations, refused ones included, when the
     // read succeeded: the evidence for an observed annotation removal.
     let current_annotations: Option<BTreeSet<RecordKey>> = (self.options.annotations
@@ -1282,6 +1348,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     // each (record, source) is kept, as storage has one row per pair.
     declarations.dedup_by(|later, first| later.key == first.key && later.source == first.source);
     errors.extend(declaration_errors);
+
+    // 4. Verify provider credential coverage and, on the first applying cycle,
+    //    prove write access before sending any real changes.
     self
       .check_credentials(&mut coverage, &mut desired, &mut warnings)
       .await;
@@ -1303,6 +1372,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         }
       ));
     }
+
+    // 5. Read RouterOS interface addresses and populate each desired record's
+    //    IPv4 target (or block it when the interface is unavailable or stale).
     let span = tracing::info_span!(
       "rosddns.router.addresses.read",
       error.type = Empty,
@@ -1360,6 +1432,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       }
     }
 
+    // 6. Compute unmanaged keys, check the periodic request budget, and refresh
+    //    provider observations when scheduled or when declarations/desired state changed.
     let current_keys: BTreeSet<_> = desired.iter().map(|record| record.key.clone()).collect();
     let formerly_managed: BTreeSet<_> = self
       .state
@@ -1491,8 +1565,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         observations.insert(key.clone(), observation);
       }
     }
-    // Classification, adoption and the deletion rules run in one span; no await
-    // happens while it is entered.
+
+    // 7. Plan record actions, detect external edits, adopt unambiguous existing
+    //    records, and evaluate deletion rules synchronously inside `rosddns.plan`.
     let plan = tracing::info_span!(
       "rosddns.plan",
       rosddns.record.count = telemetry::count(keys.len()),
@@ -1576,6 +1651,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     plan.record("rosddns.change.count", telemetry::count(writable.len()));
     drop(planning);
     tracing::Span::current().record("rosddns.cycle.applying", applying);
+
+    // 8. Send all planned creates, updates, and deletes in one provider call
+    //    when writes are enabled and strict pre-flight succeeded.
     if applying && !writable.is_empty() {
       self
         .apply(
@@ -1591,6 +1669,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     errors.extend(write_errors.iter().cloned());
     errors.sort_by(|a, b| (&a.key, &a.message).cmp(&(&b.key, &b.message)));
     errors.dedup();
+
+    // 9. Persist the snapshot (skipping no-op rewrites after initialization),
+    //    append write history, and commit staged controller state.
     if !preflight_failed {
       // Skip rewriting the snapshot when nothing changed after the first cycle:
       // otherwise polling every 5 seconds turns into ~121,000 full delete+insert
@@ -1755,6 +1836,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     write_errors: &mut Vec<UserError>,
     warnings: &mut Vec<String>,
   ) {
+    // 1. Report any unfinished deletions cancelled at startup once a fresh
+    //    provider read confirms whether those records still exist.
     let desired: BTreeSet<RecordKey> = state
       .desired
       .iter()
@@ -1790,6 +1873,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       }
     }
 
+    // 2. Authorize deletions for managed annotations that disappeared during
+    //    this run with `NoDelete=false`, unless a RouterOS read gap occurred.
     let deletion_allowed = |key: &RecordKey| {
       self
         .state
@@ -1827,6 +1912,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         }
       }
     }
+
+    // 3. Cancel pending deletions after a RouterOS read gap or if a declaration
+    //    reappeared, then populate `Change::Delete` for deletions ready to send.
     if gap && cycle.current_annotations.is_some() {
       let cancelled: BTreeSet<RecordKey> = std::mem::take(&mut state.pending_deletions)
         .into_keys()
@@ -1891,6 +1979,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         record.change = Some(Change::Delete(RecordId::new(provider_id)));
       }
     }
+
+    // 4. Release ownership of records that are no longer desired or pending
+    //    deletion once this cycle has a complete declaration set.
     let complete = cycle.current_annotations.is_some() || !self.options.annotations;
     if complete && cycle.applying {
       state
@@ -1960,6 +2051,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     warnings: &mut Vec<String>,
     write_errors: &mut Vec<UserError>,
   ) -> Result<(), DDNSControllerError> {
+    // 1. Send all planned changes in one `Provider::apply` call and normalize
+    //    mismatched outcome counts or outer errors into per-change failures.
     let changes: Vec<Change> = writable
       .iter()
       .filter_map(|&index| records[index].change.clone())
@@ -2007,6 +2100,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       ],
       Err(error) => vec![Err(WriteFailure::from(error)); changes.len()],
     };
+
+    // 2. Reconcile each provider outcome against staged state and its report.
     let now = state::unix_millis(std::time::SystemTime::now());
     for ((&index, change), outcome) in writable.iter().zip(&changes).zip(outcomes) {
       let record = &mut records[index];
@@ -2457,8 +2552,9 @@ fn short_duration(duration: Duration) -> String {
   }
 }
 
-/// Stable key/source/interface ordering keeps persisted inputs and report equality
-/// independent of HashMap iteration order; higher-priority sources appear first.
+/// Sorts declarations by key, source priority (Annotation > CLI > Env), and
+/// interface so persisted state and report comparisons do not depend on map
+/// iteration order.
 fn sort_declarations(declarations: &mut [Declaration]) {
   declarations.sort_by(|a, b| {
     a.key
@@ -2468,25 +2564,33 @@ fn sort_declarations(declarations: &mut [Declaration]) {
   });
 }
 
-/// Validate every declaration and merge the valid ones per key.
+/// Validates all declarations and merges them into one [`DesiredRecord`] per
+/// normalized record key.
 ///
-/// Group by normalized key and collect every capability, IPv4, duplicate,
-/// interface and overlap problem, plus the declarations that the provider
-/// refused (`invalid`). A key with a problem still gets a desired record, but
-/// it is blocked with the reason and its problems become [`UserError`]s: one
-/// invalid declaration never stops the other records. Allowed overlap chooses
-/// each explicit field independently by Annotation > CLI > Env; false and
-/// cleared text settings are supplied values, not omission. Provider defaults
-/// never enter desired fields. NoDelete defaults to true only after merging and
-/// is application policy, not a provider capability. Address provenance names
-/// the declaration selecting the interface; the numerical address is supplied
-/// later by the router observation.
+/// Each declaration is checked for IPv4 support, provider-accepted TTL values,
+/// declared provider settings, duplicates within the same source, competing
+/// router interfaces, and cross-source overlaps (according to
+/// [`CycleOptions::overlap`]). Any declaration already refused by the provider
+/// (`invalid`) is folded into the same per-key problem list.
+///
+/// When cross-source merging is allowed, each explicitly supplied field is
+/// chosen independently by source priority (`Annotation > CLI > Env`). Explicit
+/// `false` and cleared text values (`""`) count as supplied values rather than
+/// omissions; provider creation defaults are never copied into desired fields.
+/// `NoDelete` defaults to `true` only after merging. The `address` entry in
+/// [`DesiredRecord::sources`] records which declaration selected the interface;
+/// the numeric IPv4 address is filled in later from the router snapshot.
+///
+/// A key with configuration problems still gets a [`DesiredRecord`], marked
+/// blocked with `no_delete = true` and reported as [`UserError`]s so one bad
+/// declaration never prevents reconciling unrelated records.
 fn merge_declarations(
   declarations: &[Declaration],
   invalid: &[InvalidDeclaration],
   options: CycleOptions,
   provider: &impl Provider,
 ) -> (Vec<DesiredRecord>, Vec<String>, Vec<UserError>) {
+  // 1. Check each declaration against IPv4 and provider rules and group by key.
   let mut groups: BTreeMap<&RecordKey, Vec<&Declaration>> = BTreeMap::new();
   let mut problems: BTreeMap<RecordKey, Vec<String>> = BTreeMap::new();
   let mut problem = |key: &RecordKey, message: String| {
@@ -2536,6 +2640,9 @@ fn merge_declarations(
   for refused in invalid {
     problem(&refused.key, refused.message.clone());
   }
+
+  // 2. Check within-source duplicates, interface conflicts, and overlap policy,
+  //    then merge explicitly supplied fields by source priority.
   let mut desired = Vec::with_capacity(groups.len());
   let mut warnings = Vec::new();
   for (key, mut declarations) in groups {
@@ -2619,8 +2726,9 @@ fn merge_declarations(
     }
     desired.push(record);
   }
-  // A key whose only declarations the provider refused still needs a record,
-  // so that it is reported as blocked rather than silently missing.
+
+  // 3. Keep keys whose only declarations were refused by the provider so they
+  //    appear as blocked records instead of disappearing silently.
   for refused in invalid {
     if !desired.iter().any(|record| record.key == refused.key) {
       desired.push(
@@ -2634,6 +2742,8 @@ fn merge_declarations(
     }
   }
   desired.sort_by(|a, b| a.key.cmp(&b.key));
+
+  // 4. Mark any key with configuration problems as blocked and emit UserErrors.
   let mut errors = Vec::new();
   for record in &mut desired {
     if let Some(messages) = problems.remove(&record.key) {
@@ -2653,11 +2763,16 @@ fn merge_declarations(
   (desired, warnings, errors)
 }
 
-/// Classify without mutation: unmanaged first, then blocked/failed/unknown evidence,
-/// then successful empty (create) or exactly one matching record (compare).
-/// Multiple matches are ambiguous, never an arbitrary choice. Compare the address
-/// and only explicitly requested provider fields; unspecified fields remain unmanaged.
-/// Create defaults explain a proposal without becoming requests or provenance.
+/// Builds the initial [`RecordReport`] for one key without mutating external
+/// state.
+///
+/// Checks cases in order: unmanaged keys (no desired record), blocked desired
+/// records, failed or missing provider observations, unusable desired
+/// addresses, successful empty provider lookups (proposing [`Change::Create`]
+/// with provider create defaults shown separately), ambiguous multiple provider
+/// records (blocked), and finally a single matching record (comparing only the
+/// address and explicitly requested fields so unspecified settings stay
+/// untouched).
 fn make_report(
   key: RecordKey,
   desired: Option<DesiredRecord>,

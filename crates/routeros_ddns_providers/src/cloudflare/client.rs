@@ -1,11 +1,14 @@
-//! Cloudflare reads with per-read zone lookup, and writes (create, update, delete, batch).
+//! Cloudflare DNS client for exact-name A record reads and create, update,
+//! delete, and batch writes.
 //!
-//! Authentication is either one global email/API-key header set or normalized
-//! zone-to-bearer-token mappings, never both. Token selection uses the longest
-//! label-boundary suffix covering each requested name; there is no credential
-//! fallback when that token lacks access or its zone cannot be discovered.
-//! Zone discovery is deferred until reads so temporary visibility failures become
-//! observations that polling can retry, not construction-time cached absence.
+//! Authentication uses either a single global email and API key or per-zone
+//! bearer tokens, never both. When using tokens, each requested record uses the
+//! token whose configured zone is the longest matching DNS suffix for that
+//! record name; if that token lacks access or its zone cannot be found, the
+//! client does not fall back to another token. Zone IDs are looked up during
+//! reads rather than during client construction, so temporary Cloudflare
+//! visibility or network failures are retried on later polling cycles instead of
+//! being cached as missing zones at startup.
 //!
 //! See [provider-read lifecycle](../../../../../../architecture.html#provider-reads)
 //! and [transport limits](../../../../../../operator-guide.html#transport-security).
@@ -1371,8 +1374,9 @@ impl Provider for CloudFlareClient {
     let mut zone_cache: BTreeMap<String, Option<CFZone>> = BTreeMap::new();
     let mut batchable = true;
 
-    // Group changes by zone while checking that batching cannot change semantics
-    // or make returned records ambiguous.
+    // Group changes by zone while checking that Cloudflare's batch execution order
+    // (deletes, then patches, then posts) cannot alter the outcome or make returned
+    // records ambiguous.
     for (index, change) in changes.iter().enumerate() {
       let zone = match change {
         Change::Create(record) => {
