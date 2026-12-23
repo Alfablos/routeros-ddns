@@ -17,6 +17,7 @@ use routeros_ddns::transport::TransportPolicy;
 use routeros_ddns_providers::cloudflare::{CloudFlareClient, CloudflareAuth};
 use serde_json::json;
 use support::{FakeCloudflare, TestServer};
+use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt;
 
 const TOKEN: &str = "span-test-token-never-export";
@@ -35,8 +36,17 @@ impl Capture {
     let provider = SdkTracerProvider::builder()
       .with_simple_exporter(exporter.clone())
       .build();
-    let subscriber = tracing_subscriber::registry()
-      .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+    let subscriber = tracing_subscriber::registry().with(
+      tracing_opentelemetry::layer()
+        .with_tracer(provider.tracer("test"))
+        .with_error_events_to_status(false)
+        .with_error_events_to_exceptions(false)
+        .with_error_records_to_exceptions(false)
+        .with_error_fields_to_exceptions(false)
+        .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+          metadata.is_span()
+        })),
+    );
     Self {
       exporter,
       _provider: provider,
@@ -44,10 +54,17 @@ impl Capture {
     }
   }
 
-  /// The finished spans, after checking that none holds a secret or a URL query.
+  /// The finished spans, after checking that none holds a secret, a URL query,
+  /// or copied tracing events.
   fn spans(&self) -> Vec<SpanData> {
     let spans = self.exporter.get_finished_spans().expect("finished spans");
     for span in &spans {
+      assert!(
+        span.events.is_empty(),
+        "unexpected span events on {}: {:?}",
+        span.name,
+        span.events
+      );
       let text = format!("{} {:?} {:?}", span.name, span.attributes, span.status);
       for forbidden in [TOKEN, PASSWORD, "Bearer", "Basic", "name.exact", "per_page"] {
         assert!(!text.contains(forbidden), "{forbidden} in {text}");

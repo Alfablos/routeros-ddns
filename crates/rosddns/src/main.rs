@@ -71,10 +71,14 @@ const HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
   let mut telemetry = None;
-  let outcome = run(&mut telemetry).await;
-  // Before the last telemetry is sent: that can take seconds.
+  let mut logging_ready = false;
+  let outcome = run(&mut telemetry, &mut logging_ready).await;
+  // Report before shutting down telemetry: stderr stays immediate even if
+  // flushing takes seconds, and the tracing error reaches OTLP logs before
+  // shutdown drains the log provider.
   if let Err(error) = &outcome {
-    eprintln!("{}", error_report(error.as_ref()));
+    let report = report_fatal_error(error.as_ref(), logging_ready);
+    eprintln!("{report}");
   }
   if let Some(telemetry) = telemetry {
     telemetry.shutdown().await;
@@ -83,6 +87,20 @@ async fn main() -> ExitCode {
     Ok(()) => ExitCode::SUCCESS,
     Err(_) => ExitCode::FAILURE,
   }
+}
+
+/// Format a fatal error for stderr and, once logging is initialized, emit it
+/// through `tracing::error!` so OTLP log backends record the exit reason before
+/// telemetry shuts down.
+fn report_fatal_error(
+  error: &(dyn std::error::Error + 'static),
+  logging_initialized: bool,
+) -> String {
+  let report = error_report(error);
+  if logging_initialized {
+    tracing::error!("{report}");
+  }
+  report
 }
 
 /// A fatal error for the operator: `Error: <message>`, then one
@@ -107,10 +125,12 @@ fn error_report(error: &(dyn std::error::Error + 'static)) -> String {
 
 /// The application: startup, then the polling loop (see [`main`]).
 ///
-/// Puts the running exports in `telemetry`, so that the caller can send the last
-/// data after an error too.
+/// Puts the running exports in `telemetry` and records in `logging_ready` once
+/// `logging::init` succeeds, so that the caller can log fatal errors and send
+/// the last telemetry after an error too.
 async fn run(
   telemetry: &mut Option<telemetry::Telemetry>,
+  logging_ready: &mut bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
   let (config, source_mapping) = configuration::parse(&cli).await?;
@@ -141,6 +161,7 @@ async fn run(
     configuration::root_bundle(&config)?,
   )?);
   logging::init(logging::level(log_level), &extra_targets, telemetry)?;
+  *logging_ready = true;
   for warning in &telemetry.warnings {
     tracing::warn!("{warning}");
   }
@@ -1640,5 +1661,144 @@ password = "database-inline-secret"
       action(&report, "d.example.net"),
       routeros_ddns::ddns::RecordAction::Create
     );
+  }
+
+  #[test]
+  fn fatal_error_is_emitted_to_tracing_only_after_logging_init() {
+    use std::sync::Mutex;
+    use tracing::Subscriber;
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    struct Capture(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+    impl<S: Subscriber> tracing_subscriber::Layer<S> for Capture {
+      fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+      ) {
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+          fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+              self.0.push_str(value);
+            }
+          }
+          fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+              use std::fmt::Write as _;
+              let _ = write!(self.0, "{value:?}");
+            }
+          }
+        }
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        self
+          .0
+          .lock()
+          .unwrap()
+          .push((*event.metadata().level(), message.0));
+      }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let subscriber =
+      tracing_subscriber::registry().with(Capture(Arc::clone(&captured)).with_filter(
+        logging::own_targets(tracing_subscriber::filter::LevelFilter::INFO),
+      ));
+    let error = Layer(
+      "cannot open the database",
+      Some(Box::new(Layer("connection refused", None))),
+    );
+    let expected = "Error: cannot open the database\ncaused by: connection refused";
+
+    tracing::subscriber::with_default(subscriber, || {
+      // Before logging::init, only the stderr report is returned.
+      assert_eq!(report_fatal_error(&error, false), expected);
+      assert!(captured.lock().unwrap().is_empty());
+
+      // After logging::init, the fatal error is also emitted at ERROR level.
+      assert_eq!(report_fatal_error(&error, true), expected);
+    });
+
+    let events = captured.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, tracing::Level::ERROR);
+    assert_eq!(events[0].1, expected);
+  }
+
+  #[cfg(feature = "otlp")]
+  #[tokio::test]
+  async fn fatal_startup_error_after_logging_init_reaches_otlp_logs_before_shutdown() {
+    use opentelemetry::logs::{AnyValue, Severity};
+    use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
+    use opentelemetry_sdk::logs::{InMemoryLogExporter, SdkLoggerProvider};
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::filter::LevelFilter as TracingLevelFilter;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let log_exporter = InMemoryLogExporter::default();
+    let logger_provider = SdkLoggerProvider::builder()
+      .with_simple_exporter(log_exporter.clone())
+      .build();
+    let subscriber = tracing_subscriber::registry().with(
+      OpenTelemetryTracingBridge::new(&logger_provider)
+        .with_filter(logging::otlp_log_targets(TracingLevelFilter::INFO, &[])),
+    );
+
+    // Build a valid CLI/config parse whose startup fails inside `start(...)`
+    // because the database endpoint is an unreachable external WebSocket URL.
+    let cli = CLIConfig::try_parse_from([
+      "rosddns",
+      "--db-type",
+      "external",
+      "--db-endpoint",
+      "ws://127.0.0.1:1",
+      "--db-user",
+      "root",
+    ])
+    .unwrap();
+    let env = |key: &str| match key {
+      "ROSDDNS_DNS_PROVIDER" => Ok("cloudflare".to_owned()),
+      "ROSDDNS_ROUTEROS_ENDPOINT" => Ok("https://router.example".to_owned()),
+      "ROSDDNS_DNS_PROVIDER_CREDENTIALS" => Ok("token:example.com:startup-secret".to_owned()),
+      "ROSDDNS_DATABASE_PASSWORD" => Ok("secret".to_owned()),
+      _ => Err(std::env::VarError::NotPresent),
+    };
+    let (config, source_mapping) = configuration::parse_with_env(&cli, &env).unwrap();
+
+    let report = async {
+      let error = start(&config, source_mapping, false)
+        .await
+        .err()
+        .expect("unreachable database must fail startup");
+      report_fatal_error(error.as_ref(), true)
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    logger_provider.force_flush().unwrap();
+    let logs = log_exporter.get_emitted_logs().unwrap();
+    let fatal_log = logs
+      .iter()
+      .find(|entry| {
+        entry.record.severity_number() == Some(Severity::Error)
+          && matches!(
+            entry.record.body(),
+            Some(AnyValue::String(text)) if text.as_str() == report
+          )
+      })
+      .unwrap_or_else(|| panic!("fatal startup error not found in OTLP logs: {logs:#?}"));
+    assert!(
+      matches!(
+        fatal_log.record.body(),
+        Some(AnyValue::String(text)) if text.as_str().starts_with("Error: ")
+      ),
+      "{:?}",
+      fatal_log.record.body()
+    );
+
+    logger_provider.shutdown().unwrap();
   }
 }

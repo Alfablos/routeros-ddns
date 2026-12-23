@@ -127,3 +127,46 @@ async fn an_unusable_configuration_is_refused_before_any_request() {
   }
   assert_eq!(provider.stored(), 0);
 }
+
+#[tokio::test]
+async fn telemetry_violations_on_failing_calls_are_not_hidden_behind_functional_errors() {
+  for (breakage, promise) in [
+    (Breakage::FailsCreate, conformance::CREATE_THEN_READ_MATCHES),
+    (
+      Breakage::FailsAndLeaksSecretInSpan,
+      conformance::NO_SECRETS_IN_TELEMETRY,
+    ),
+    (
+      Breakage::FailsAndLeaksSecretInEvent,
+      conformance::NO_SECRETS_IN_TELEMETRY,
+    ),
+    (
+      Breakage::FailsAndLeaksSecretInMetric,
+      conformance::NO_SECRETS_IN_TELEMETRY,
+    ),
+    (
+      Breakage::FailsWithUnknownMetricAttribute,
+      conformance::LOW_CARDINALITY_METRICS,
+    ),
+    (
+      Breakage::FailsWithRecordNameInMetric,
+      conformance::LOW_CARDINALITY_METRICS,
+    ),
+    (
+      Breakage::FailsWithSecretInOutputAndUnknownMetricAttribute,
+      conformance::NO_SECRETS_IN_OUTPUT,
+    ),
+  ] {
+    let provider = MemoryProvider::new(breakage);
+    let failure = check(&provider, &config())
+      .await
+      .expect_err(&format!("{breakage:?} passed the suite"));
+    assert_eq!(failure.promise, promise, "{breakage:?}: {failure}");
+    assert_eq!(failure.provider, "memory");
+    assert!(
+      !failure.to_string().contains(MEMORY_SECRET),
+      "the failure repeated the secret: {failure}"
+    );
+    assert_eq!(provider.stored(), 0, "{breakage:?} left records behind");
+  }
+}

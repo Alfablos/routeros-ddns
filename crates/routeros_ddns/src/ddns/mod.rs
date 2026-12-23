@@ -1058,11 +1058,9 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     }
     match checked {
       Ok(WriteCheck::Unsupported) => {
-        let message = format!(
+        warnings.push(format!(
           "Provider {provider} does not support the write check; the first writes show whether writing works"
-        );
-        tracing::warn!("{message}");
-        warnings.push(message);
+        ));
       }
       Ok(WriteCheck::Checked(failures)) => {
         if failures.is_empty() {
@@ -1983,14 +1981,15 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     );
     let started = std::time::Instant::now();
     let applied = self.provider.apply(&changes).instrument(span.clone()).await;
+    let outcome = OperationOutcome::of_apply(&changes, &applied);
     metrics::record_provider_operation(
       provider,
       ProviderOperation::Apply,
-      OperationOutcome::of_apply(&changes, &applied),
+      outcome,
       started.elapsed(),
     );
-    if let Err(error) = &applied {
-      telemetry::record_error(&span, telemetry::provider_error_type(error));
+    if let OperationOutcome::Failed(error_type) = outcome {
+      telemetry::record_error(&span, error_type);
     }
     let outcomes: Vec<Result<Option<crate::provider::ProviderRecord>, WriteFailure>> = match applied
     {

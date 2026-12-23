@@ -429,3 +429,117 @@ fn a_failed_store_operation_has_an_error_type() {
     )])
   );
 }
+
+/// A provider whose `apply` returns `Ok(None)` for creates and updates instead
+/// of returning the written record.
+struct EmptyWriteOutcome {
+  existing: Option<ProviderRecord>,
+}
+
+impl Provider for EmptyWriteOutcome {
+  fn name(&self) -> &str {
+    "empty-outcome"
+  }
+
+  async fn read(&self, names: &[RecordKey]) -> Result<ReadResult, ProviderError> {
+    Ok(ReadResult {
+      records: self
+        .existing
+        .iter()
+        .filter(|record| names.contains(&record.key))
+        .cloned()
+        .collect(),
+      failures: BTreeMap::new(),
+    })
+  }
+
+  async fn create(&self, _: &NewRecord) -> Result<ProviderRecord, ProviderError> {
+    unreachable!("controller writes through apply")
+  }
+
+  async fn update(&self, _: &RecordId, _: &RecordChange) -> Result<ProviderRecord, ProviderError> {
+    unreachable!("controller writes through apply")
+  }
+
+  async fn delete(&self, _: &RecordId) -> Result<(), ProviderError> {
+    unreachable!("controller writes through apply")
+  }
+
+  async fn apply(&self, changes: &[Change]) -> Result<Vec<ChangeOutcome>, ProviderError> {
+    Ok(changes.iter().map(|_| Ok(None)).collect())
+  }
+}
+
+#[tokio::test]
+async fn an_empty_create_or_update_outcome_is_recorded_with_errors_not_completed() {
+  // Create returning Ok(None).
+  {
+    let capture = Capture::start();
+    let mut controller = controller_of(
+      Answer::Valid,
+      EmptyWriteOutcome { existing: None },
+      &["home.example.com"],
+    )
+    .await;
+    controller.sync().await.unwrap();
+    assert_eq!(
+      capture.counts("rosddns.provider.writes"),
+      expected(&[(
+        "rosddns.provider.writes [{change}] error.type=other,rosddns.provider.name=empty-outcome,rosddns.record.action=create,rosddns.write.outcome=failed",
+        1
+      )])
+    );
+    let series = capture.series();
+    assert_eq!(
+      series
+        .get("rosddns.provider.operation.duration [s] rosddns.operation.outcome=completed_with_errors,rosddns.provider.name=empty-outcome,rosddns.provider.operation=apply")
+        .map(|(count, _)| *count),
+      Some(1)
+    );
+    assert!(
+      !series.contains_key(
+        "rosddns.provider.operation.duration [s] rosddns.operation.outcome=completed,rosddns.provider.name=empty-outcome,rosddns.provider.operation=apply"
+      )
+    );
+  }
+
+  // Update returning Ok(None) (adopts existing record with an outdated address).
+  {
+    let capture = Capture::start();
+    let existing = ProviderRecord {
+      id: RecordId::new("rec-1".to_string()),
+      key: RecordKey::new("home.example.com", 4),
+      address: "192.0.2.99".parse().unwrap(),
+      ttl: Some(300),
+      settings: BTreeMap::new(),
+    };
+    let mut controller = controller_of(
+      Answer::Valid,
+      EmptyWriteOutcome {
+        existing: Some(existing),
+      },
+      &["home.example.com"],
+    )
+    .await;
+    controller.sync().await.unwrap();
+    assert_eq!(
+      capture.counts("rosddns.provider.writes"),
+      expected(&[(
+        "rosddns.provider.writes [{change}] error.type=other,rosddns.provider.name=empty-outcome,rosddns.record.action=update,rosddns.write.outcome=failed",
+        1
+      )])
+    );
+    let series = capture.series();
+    assert_eq!(
+      series
+        .get("rosddns.provider.operation.duration [s] rosddns.operation.outcome=completed_with_errors,rosddns.provider.name=empty-outcome,rosddns.provider.operation=apply")
+        .map(|(count, _)| *count),
+      Some(1)
+    );
+    assert!(
+      !series.contains_key(
+        "rosddns.provider.operation.duration [s] rosddns.operation.outcome=completed,rosddns.provider.name=empty-outcome,rosddns.provider.operation=apply"
+      )
+    );
+  }
+}
