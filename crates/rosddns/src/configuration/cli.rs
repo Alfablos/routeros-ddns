@@ -1,7 +1,12 @@
+use super::{
+  ConfigError, RawConfig, RawDatabaseConfig, RawDnsConfig, RawRouterOsAuth, RawTransport, Result,
+  Source,
+};
 use clap::builder::PossibleValue;
-use clap::{Args, ValueEnum};
-use clap::{Parser, Subcommand};
-use config::Map;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use routeros_ddns::ddns::{Interface, Subdomain};
+use routeros_ddns::parser::parse_interface_mapping;
+use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::sync::LazyLock;
 
@@ -19,7 +24,7 @@ pub static VERSION: LazyLock<String> = LazyLock::new(|| {
 /// Command-line options, before merging with the configuration file and
 /// environment variables. `None` means the flag was not given, so a value from
 /// the environment or configuration file can still apply.
-#[derive(Parser)]
+#[derive(Default, Parser)]
 #[command(
   about = "RouterOS-to-Cloudflare DNS reconciliation.",
   long_about = None,
@@ -142,7 +147,7 @@ impl Display for DBLocation {
 /// This group deliberately disables Clap's automatic command descriptions:
 /// these Rustdoc paragraphs describe a Rust input type, not the whole program.
 /// The top-level CLI owns its operator-facing `--help` description.
-#[derive(Args)]
+#[derive(Default, Args)]
 #[command(about = None, long_about = None)]
 pub struct DBConfig {
   /// Where state is stored: `internal` (memory, the default) or `external`.
@@ -176,7 +181,7 @@ pub struct DBConfig {
 
 /// RouterOS options accepted on the command line, before merging with the
 /// configuration file and environment variables.
-#[derive(Args)]
+#[derive(Default, Args)]
 #[group(multiple = true)]
 pub struct RouterOSCliConfig {
   /// RouterOS REST endpoint; HTTPS unless --allow-ros-http is given.
@@ -199,15 +204,59 @@ pub struct RouterOSCliConfig {
   pub ros_ca_cert: Option<String>,
 }
 
-impl From<&RouterOSCliConfig> for Map<String, String> {
-  fn from(value: &RouterOSCliConfig) -> Self {
-    let mut map = Map::new();
-    if let Some(endpoint) = &value.routeros_endpoint {
-      map.insert("routeros_endpoint".into(), endpoint.clone());
-    }
-    if let Some(username) = &value.routeros_user {
-      map.insert("routeros_user".into(), username.clone());
-    }
-    map
-  }
+/// Convert explicit CLI options and CLI record declarations into a raw
+/// configuration layer without reading environment variables or files.
+///
+/// Optional booleans stay `None` when omitted so a missing CLI flag never
+/// overrides a value from the environment or configuration file. Database
+/// choices stay raw until [`super::parse_db_config`] sees the merged values.
+pub fn from_cli(cli: &CLIConfig) -> Result<(RawConfig, HashMap<Interface, Vec<Subdomain>>)> {
+  let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)
+    .map_err(|error| ConfigError::Message(format!("Unable to parse CLI mappings: {error}")))?;
+  let raw = RawConfig {
+    log_level: cli.log_level.map(|level| level.as_str().to_owned()),
+    r#loop: cli.r#loop,
+    strict: cli.strict,
+    skip_write_check: cli.skip_write_check,
+    history_retention: cli.history_retention.clone(),
+    priority_fallback: cli.priority_fallback,
+    annotations_support: cli.ros_config.ignore_annotations.map(|ignore| !ignore),
+    provider_rate_limit: (!cli.provider_rate_limit.is_empty())
+      .then(|| cli.provider_rate_limit.join(",")),
+    provider_read_interval: cli.provider_read_interval.clone(),
+    migrate_db: cli.db_config.migrate_db,
+    routeros_authentication: RawRouterOsAuth {
+      routeros_endpoint: cli.ros_config.routeros_endpoint.clone(),
+      routeros_user: cli.ros_config.routeros_user.clone(),
+      ..Default::default()
+    },
+    routeros_transport: RawTransport {
+      allow_http: cli.ros_config.allow_ros_http,
+      skip_tls_verify: cli.ros_config.skip_ros_tls_verify,
+      ca_cert: cli.ros_config.ros_ca_cert.clone(),
+    },
+    dns: RawDnsConfig {
+      provider: cli.provider.clone(),
+      endpoint: cli.dns_endpoint.clone(),
+      ..Default::default()
+    },
+    provider_transport: RawTransport {
+      allow_http: cli.allow_provider_http,
+      skip_tls_verify: cli.skip_provider_tls_verify,
+      ca_cert: cli.provider_ca_cert.clone(),
+    },
+    database: RawDatabaseConfig {
+      kind: cli.db_config.db_type.as_ref().map(ToString::to_string),
+      endpoint: cli.db_config.db_endpoint.clone(),
+      user: cli.db_config.db_user.clone(),
+      namespace: cli.db_config.db_namespace.clone(),
+      name: cli.db_config.database.clone(),
+      auth_type: cli.db_config.db_auth_type.clone(),
+      ca_cert: cli.db_config.db_ca_cert.clone(),
+      skip_tls_verify: cli.db_config.skip_db_tls_verify,
+      ..Default::default()
+    },
+    ..Default::default()
+  };
+  Ok((raw, mapping))
 }

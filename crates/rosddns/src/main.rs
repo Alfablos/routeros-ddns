@@ -29,10 +29,10 @@
 //! [polling and recovery](../../operator-guide.html#polling-recovery).
 
 use clap::Parser;
-use config::Config;
 use log::LevelFilter;
 use rosddns_config::configuration;
 use rosddns_config::configuration::cli::CLIConfig;
+use rosddns_config::configuration::{AppConfig, RawConfig};
 use routeros_ddns::db;
 use routeros_ddns::db::Store;
 use routeros_ddns::ddns::state::Source;
@@ -44,7 +44,6 @@ use routeros_ddns::telemetry::metrics::{StoreOperation, record_store_operation};
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use std::collections::HashMap;
 use std::process::ExitCode;
-use std::str::FromStr;
 use std::sync::Arc;
 use tokio::time::{Duration, Instant};
 use tracing::Instrument;
@@ -157,11 +156,11 @@ async fn run(
   logging_ready: &mut bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
-  let (config, source_mapping) = configuration::parse(&cli).await?;
+  let (config, source_mapping) = configuration::parse(&cli)?;
   let environment = telemetry::Environment::read()?;
   if let Some(configuration::cli::Cmd::DumpConfig { path }) = &cli.command {
     let text = dump_config(
-      config,
+      config.raw(),
       source_mapping
         .values()
         .flat_map(|interfaces| interfaces.values().flatten()),
@@ -174,16 +173,12 @@ async fn run(
     return Ok(());
   }
 
-  let log_level = LevelFilter::from_str(&config.get_string("log_level")?)?;
-  let extra_targets = match config.get_string("extra_log_targets") {
-    Ok(raw) => logging::parse_extra_targets(&raw, logging::level(log_level))?,
-    Err(config::ConfigError::NotFound(_)) => Vec::new(),
-    Err(error) => return Err(error.into()),
+  let log_level = config.log_level;
+  let extra_targets = match &config.extra_log_targets {
+    Some(raw) => logging::parse_extra_targets(raw, logging::level(log_level))?,
+    None => Vec::new(),
   };
-  let telemetry = telemetry.insert(telemetry::start(
-    &environment,
-    configuration::root_bundle(&config)?,
-  )?);
+  let telemetry = telemetry.insert(telemetry::start(&environment, config.root_bundle.clone())?);
   logging::init(logging::level(log_level), &extra_targets, telemetry)?;
   *logging_ready = true;
   for warning in &telemetry.warnings {
@@ -211,14 +206,14 @@ async fn run(
 /// One cycle, or with `loop` cycles until `stop`. A cycle in progress ends before
 /// the function returns.
 async fn cycles(
-  config: &Config,
+  config: &AppConfig,
   (mut controller, history, retention): Started,
   preview: bool,
   debug: bool,
   stop: &stop::StopSignal,
 ) -> Result<(), Box<dyn std::error::Error>> {
-  let with_loop = config.get_bool("loop")?;
-  let strict = config.get_bool("strict")?;
+  let with_loop = config.with_loop;
+  let strict = config.cycle_options.strict;
   let mut started = false;
   let mut previous: Option<CycleReport> = None;
   let mut previous_error: Option<String> = None;
@@ -290,7 +285,7 @@ type Started = (
 /// `preview`. A failed startup marks the span as failed; the error text stays
 /// out of the span.
 async fn start(
-  config: &Config,
+  config: &AppConfig,
   source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
   preview: bool,
 ) -> Result<Started, Box<dyn std::error::Error>> {
@@ -312,38 +307,32 @@ async fn start(
 /// The steps of [`start`]: clients, storage, the database write check and the
 /// controller. No RouterOS or provider observation is made.
 async fn start_steps(
-  config: &Config,
+  config: &AppConfig,
   source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
   preview: bool,
 ) -> Result<Started, Box<dyn std::error::Error>> {
-  let transport = configuration::ros_transport(config)?;
+  let transport = config.ros_transport.clone();
   let warning = transport.warning("RouterOS");
-  let router = Arc::new(ROSClient::new(configuration::ros_auth(config)?, transport)?);
+  let router = Arc::new(ROSClient::new(config.ros_auth(), transport)?);
   if let Some(warning) = warning {
     tracing::warn!("{warning}");
   }
-  if let Some(warning) = configuration::provider_transport(config)?.warning("The DNS provider API")
-  {
+  if let Some(warning) = config.provider_transport.warning("The DNS provider API") {
     tracing::warn!("{warning}");
   }
-  let db_config: HashMap<String, String> = config
-    .get_table("database")?
-    .into_iter()
-    .map(|(key, value)| (key, value.to_string()))
-    .collect();
   let mut db_options =
-    configuration::database_options(&configuration::parse_db_config(&db_config)?)?;
+    configuration::database_options(&configuration::parse_db_config(&config.database)?)?;
   if let db::DatabaseOptions::External(external) = &mut db_options {
     external.transport = external
       .transport
       .clone()
-      .with_root_bundle(configuration::root_bundle(config)?);
+      .with_root_bundle(config.root_bundle.clone());
   }
   tracing::info!("{}", database_text(&db_options));
   if let Some(warning) = configuration::database_warning(&db_options) {
     tracing::warn!("{warning}");
   }
-  let policy = configuration::migration_policy(config)?;
+  let policy = config.migration_policy;
   let store = Arc::new(if preview {
     db::open_preview(&db_options).await?
   } else {
@@ -380,7 +369,7 @@ async fn start_steps(
     .flatten()
     .collect();
   let history = Arc::clone(&store);
-  let retention = configuration::history_retention(config)?;
+  let retention = config.history_retention;
   let controller = prepare_controller(config, store, router, subdomains, !preview).await?;
   if preview {
     tracing::info!(
@@ -495,24 +484,26 @@ fn database_error(error: db::Error) -> Box<dyn std::error::Error> {
 /// No RouterOS or provider observations are made until the returned controller is polled.
 /// `apply_changes` is true for the normal run and false for `preview`.
 async fn prepare_controller(
-  config: &Config,
+  config: &AppConfig,
   store: Arc<db::SurrealStore>,
   router: Arc<ROSClient>,
   subdomains: Vec<Subdomain>,
   apply_changes: bool,
 ) -> Result<DDNSController<db::SurrealStore, ROSClient, CloudFlareClient>, Box<dyn std::error::Error>>
 {
-  let provider = Arc::new(configuration::provider_from_config(config).await?);
+  let provider = Arc::new(config.build_provider()?);
   // The provider declares its settings, so CLI and environment declarations are
   // checked here, before the stored provider name is touched.
   let (declarations, invalid) = declarations_for(&subdomains, provider.as_ref());
-  let mut options = configuration::cycle_options(config)?;
+  let mut options = config.cycle_options;
   // The periodic provider reads must fit the provider's request limits.
   options.provider_reads_every = Some(
-    configuration::provider_read_interval(config)?.unwrap_or_else(|| provider.read_interval()),
+    config
+      .provider_read_interval
+      .unwrap_or_else(|| provider.read_interval()),
   );
   options.apply_changes = apply_changes;
-  let metadata = configuration::provider_metadata(config)?;
+  let metadata = config.provider_metadata();
   store.check_provider(&metadata).await?;
   Ok(
     DDNSController::new(store, router, provider, options, declarations)
@@ -532,11 +523,11 @@ mod support;
 /// RouterOS annotations and merged desired records are not included because
 /// `dump-config` never connects to RouterOS, the DNS provider, or the database.
 fn dump_config<'a>(
-  config: Config,
+  config: &RawConfig,
   declarations: impl IntoIterator<Item = &'a Subdomain>,
   environment: &telemetry::Environment,
 ) -> anyhow::Result<String> {
-  let mut value = config.try_deserialize::<serde_json::Value>()?;
+  let mut value = serde_json::to_value(config)?;
   redact_config(&mut value);
   let mut by_source: [(&str, Vec<String>); 2] = [("cli", Vec::new()), ("environment", Vec::new())];
   for subdomain in declarations {
@@ -776,7 +767,7 @@ mod tests {
     };
     let (config, mapping) = configuration::parse_with_env(&cli, &env).unwrap();
     let output = dump_config(
-      config,
+      config.raw(),
       mapping
         .values()
         .flat_map(|interfaces| interfaces.values().flatten()),
@@ -829,7 +820,7 @@ password = "database-inline-secret"
     let cli = CLIConfig::parse_from(["rosddns", "--config", path.to_str().unwrap(), "dump-config"]);
     let (config, _) =
       configuration::parse_with_env(&cli, &|_| Err(std::env::VarError::NotPresent)).unwrap();
-    let output = dump_config(config, [], &Default::default()).unwrap();
+    let output = dump_config(config.raw(), [], &Default::default()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     for secret in [
       "router-file-secret",
@@ -859,34 +850,35 @@ password = "database-inline-secret"
       ),
       ("api_token", json!({"example.com": "zone-token-secret"})),
     ] {
-      let config = Config::builder()
-        .add_source(config::File::from_str(
-          &json!({
-            "dns": {
-              "provider": "cloudflare",
-              "endpoint": "https://api.example.com/client/v4",
-              "credentials": support::cloudflare_credentials(method, &credentials)
-            },
-            "routeros_authentication": {
-              "routeros_user": "operator",
-              "routeros_password": "router-password-secret",
-              "routeros_endpoint": "https://url-user:url-password@router.example.com/rest?token=url-token#url-secret"
-            },
-            "database": {
-              "type": "external",
-              "auth_type": "root",
-              "user": "database-user",
-              "password": "database-password-secret",
-              "endpoint": "ws://db-user:db-password@db.example.com:8000?token=db-token#db-secret"
-            },
-            "strict": false,
-            "loop": true
-          }).to_string(),
-          config::FileFormat::Json,
-        ))
-        .build()
-        .unwrap();
-      let output = dump_config(config, [], &Default::default()).unwrap();
+      let config = RawConfig {
+        dns: configuration::RawDnsConfig {
+          provider: Some("cloudflare".into()),
+          endpoint: Some("https://api.example.com/client/v4".into()),
+          credentials: Some(support::cloudflare_credentials(method, &credentials)),
+        },
+        routeros_authentication: configuration::RawRouterOsAuth {
+          routeros_user: Some("operator".into()),
+          routeros_password: Some("router-password-secret".into()),
+          routeros_endpoint: Some(
+            "https://url-user:url-password@router.example.com/rest?token=url-token#url-secret"
+              .into(),
+          ),
+        },
+        database: configuration::RawDatabaseConfig {
+          kind: Some("external".into()),
+          auth_type: Some("root".into()),
+          user: Some("database-user".into()),
+          password: Some("database-password-secret".into()),
+          endpoint: Some(
+            "ws://db-user:db-password@db.example.com:8000?token=db-token#db-secret".into(),
+          ),
+          ..Default::default()
+        },
+        strict: Some(false),
+        r#loop: Some(true),
+        ..Default::default()
+      };
+      let output = dump_config(&config, [], &Default::default()).unwrap();
       for secret in [
         "global-key-secret",
         "zone-token-secret",
@@ -934,25 +926,22 @@ password = "database-inline-secret"
 
   #[test]
   fn configuration_dump_redacts_schemeless_and_malformed_endpoints() {
-    let config = Config::builder()
-      .add_source(config::File::from_str(
-        &json!({
-          "database": {
-            "endpoint": "root:secret@db.example:8000"
-          },
-          "routeros_authentication": {
-            "routeros_endpoint": "not a url secret"
-          },
-          "dns": {
-            "endpoint": "api-user:secret@api.example.com/v4"
-          }
-        })
-        .to_string(),
-        config::FileFormat::Json,
-      ))
-      .build()
-      .unwrap();
-    let output = dump_config(config, [], &Default::default()).unwrap();
+    let config = RawConfig {
+      database: configuration::RawDatabaseConfig {
+        endpoint: Some("root:secret@db.example:8000".into()),
+        ..Default::default()
+      },
+      routeros_authentication: configuration::RawRouterOsAuth {
+        routeros_endpoint: Some("not a url secret".into()),
+        ..Default::default()
+      },
+      dns: configuration::RawDnsConfig {
+        endpoint: Some("api-user:secret@api.example.com/v4".into()),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let output = dump_config(&config, [], &Default::default()).unwrap();
     assert!(!output.contains("secret"), "{output}");
     let redacted: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(redacted["database"]["endpoint"], "[REDACTED]");
@@ -963,25 +952,31 @@ password = "database-inline-secret"
     assert_eq!(redacted["dns"]["endpoint"], "[REDACTED]");
   }
 
-  fn startup_config(endpoint: &str, method: &str, zones: Value) -> Config {
-    Config::builder()
-      .add_source(config::File::from_str(
-        &json!({
-          "dns": {
-            "provider": "cloudflare",
-            "endpoint": format!("{endpoint}/client/v4"),
-            "credentials": support::cloudflare_credentials(method, &zones)
-          },
-          "provider_transport": {"allow_http": true},
-          "strict": true,
-          "priority_fallback": true,
-          "annotations_support": false
-        })
-        .to_string(),
-        config::FileFormat::Json,
-      ))
-      .build()
-      .unwrap()
+  fn startup_raw(endpoint: &str, method: &str, zones: Value) -> RawConfig {
+    RawConfig {
+      routeros_authentication: configuration::RawRouterOsAuth {
+        routeros_endpoint: Some("https://router.example".into()),
+        ..Default::default()
+      },
+      dns: configuration::RawDnsConfig {
+        provider: Some("cloudflare".into()),
+        endpoint: Some(format!("{endpoint}/client/v4")),
+        credentials: Some(support::cloudflare_credentials(method, &zones)),
+      },
+      provider_transport: configuration::RawTransport {
+        allow_http: Some(true),
+        ..Default::default()
+      },
+      strict: Some(true),
+      priority_fallback: Some(true),
+      annotations_support: Some(false),
+      ..Default::default()
+    }
+    .or(RawConfig::defaults(true))
+  }
+
+  fn startup_config(endpoint: &str, method: &str, zones: Value) -> AppConfig {
+    AppConfig::from_raw(startup_raw(endpoint, method, zones)).unwrap()
   }
 
   /// A failed startup is one root span, `rosddns.startup`, marked as failed,
@@ -999,16 +994,20 @@ password = "database-inline-secret"
     let subscriber = tracing_subscriber::registry()
       .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
     let _guard = tracing::subscriber::set_default(subscriber);
-    // No RouterOS endpoint: startup stops at its first step.
-    let config = startup_config(
+    // Unreadable RouterOS CA certificate: startup stops at its first step.
+    let mut config = startup_config(
       "http://127.0.0.1:9",
       "api_token",
       json!({"example.com": "startup-span-token-never-export"}),
     );
+    config.ros_transport = TransportPolicy::Verified {
+      ca_cert: Some("/does-not-exist/router-ca.pem".into()),
+      root_bundle: None,
+    };
     let error = start(&config, HashMap::new(), true)
       .await
       .err()
-      .expect("startup fails without a RouterOS endpoint");
+      .expect("startup fails when the RouterOS CA file cannot be read");
 
     let spans = exporter.get_finished_spans().unwrap();
     let [span] = &spans[..] else {
@@ -1105,22 +1104,25 @@ password = "database-inline-secret"
         )
         .unwrap(),
       );
-      let config = startup_config(&endpoint.base(), "global_api_key", zones);
-      let error = match prepare_controller(
-        &config,
-        Arc::clone(&store),
-        router,
-        vec![Subdomain::new(
-          "home.example.com".into(),
-          "wan".into(),
-          Source::CLI,
-        )],
-        false,
-      )
-      .await
-      {
-        Ok(_) => panic!("startup accepted an invalid secret or a different provider"),
+      let raw = startup_raw(&endpoint.base(), "global_api_key", zones);
+      let error = match AppConfig::from_raw(raw) {
         Err(error) => error.to_string(),
+        Ok(config) => match prepare_controller(
+          &config,
+          Arc::clone(&store),
+          router,
+          vec![Subdomain::new(
+            "home.example.com".into(),
+            "wan".into(),
+            Source::CLI,
+          )],
+          false,
+        )
+        .await
+        {
+          Ok(_) => panic!("startup accepted an invalid secret or a different provider"),
+          Err(error) => error.to_string(),
+        },
       };
       assert!(error.contains(expected), "unexpected error: {error}");
       assert_eq!(store.load().await.unwrap(), retained);
@@ -1147,54 +1149,41 @@ password = "database-inline-secret"
   #[tokio::test]
   async fn provider_client_refuses_http_without_permission_before_any_request() {
     let endpoint = support::TestServer::http(|_| (500, json!({"unexpected": "request"})));
-    let router = Arc::new(
-      ROSClient::new(
-        ROSAuth::new(endpoint.base(), "fixture".into(), "router-secret".into()),
-        TransportPolicy::Http,
-      )
-      .unwrap(),
-    );
-    let store = Arc::new(db::SurrealStore::memory().await.unwrap());
     // Direct library construction must not bypass the check in configuration parsing.
-    for permission in [json!({}), json!({"allow_http": false})] {
-      let config = Config::builder()
-        .add_source(config::File::from_str(
-          &json!({
-            "dns": {
-              "provider": "cloudflare",
-              "endpoint": format!("{}/client/v4", endpoint.base()),
-              "credentials": "global:operator@example.com:provider-secret"
-            },
-            "provider_transport": permission
-          })
+    for permission in [None, Some(false)] {
+      let raw = RawConfig {
+        routeros_authentication: configuration::RawRouterOsAuth {
+          routeros_endpoint: Some("https://router.example".into()),
+          ..Default::default()
+        },
+        dns: configuration::RawDnsConfig {
+          provider: Some("cloudflare".into()),
+          endpoint: Some(format!("{}/client/v4", endpoint.base())),
+          credentials: Some("global:operator@example.com:provider-secret".into()),
+        },
+        provider_transport: configuration::RawTransport {
+          allow_http: permission,
+          ..Default::default()
+        },
+        ..Default::default()
+      }
+      .or(RawConfig::defaults(true));
+      for error in [
+        configuration::provider_from_config(&raw)
+          .err()
+          .expect("provider_from_config accepted http:// without permission")
           .to_string(),
-          config::FileFormat::Json,
-        ))
-        .build()
-        .unwrap();
-      let error = match prepare_controller(
-        &config,
-        Arc::clone(&store),
-        Arc::clone(&router),
-        Vec::new(),
-        false,
-      )
-      .await
-      {
-        Ok(_) => panic!("provider client accepted http:// without permission"),
-        Err(error) => error.to_string(),
-      };
-      assert!(
-        error.contains("http://") && error.contains("--allow-provider-http"),
-        "unexpected error: {error}"
-      );
-      for secret in [
-        "provider-secret",
-        "operator@example.com",
-        "router-secret",
-        "127.0.0.1",
+        AppConfig::from_raw(raw)
+          .expect_err("AppConfig::from_raw accepted http:// without permission")
+          .to_string(),
       ] {
-        assert!(!error.contains(secret), "error exposed {secret}: {error}");
+        assert!(
+          error.contains("http://") && error.contains("--allow-provider-http"),
+          "unexpected error: {error}"
+        );
+        for secret in ["provider-secret", "operator@example.com", "127.0.0.1"] {
+          assert!(!error.contains(secret), "error exposed {secret}: {error}");
+        }
       }
     }
     assert!(endpoint.requests().is_empty());
@@ -1534,25 +1523,28 @@ password = "database-inline-secret"
       }
     }
 
-    fn config(&self, strict: bool) -> Config {
-      Config::builder()
-        .add_source(config::File::from_str(
-          &json!({
-            "dns": {
-              "provider": "cloudflare",
-              "endpoint": format!("{}/client/v4", self.server.base()),
-              "credentials": "token:example.com:com-token,token:example.net:net-token"
-            },
-            "provider_transport": {"allow_http": true},
-            "strict": strict,
-            "priority_fallback": true,
-            "annotations_support": true
-          })
-          .to_string(),
-          config::FileFormat::Json,
-        ))
-        .build()
-        .unwrap()
+    fn config(&self, strict: bool) -> AppConfig {
+      let raw = RawConfig {
+        routeros_authentication: configuration::RawRouterOsAuth {
+          routeros_endpoint: Some("https://router.example".into()),
+          ..Default::default()
+        },
+        dns: configuration::RawDnsConfig {
+          provider: Some("cloudflare".into()),
+          endpoint: Some(format!("{}/client/v4", self.server.base())),
+          credentials: Some("token:example.com:com-token,token:example.net:net-token".into()),
+        },
+        provider_transport: configuration::RawTransport {
+          allow_http: Some(true),
+          ..Default::default()
+        },
+        strict: Some(strict),
+        priority_fallback: Some(true),
+        annotations_support: Some(true),
+        ..Default::default()
+      }
+      .or(RawConfig::defaults(true));
+      AppConfig::from_raw(raw).unwrap()
     }
 
     async fn controller(

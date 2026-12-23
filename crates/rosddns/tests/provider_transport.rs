@@ -235,30 +235,25 @@ fn plain_http_ignores_an_unreadable_root_bundle() {
   assert_no_secrets(&output);
 }
 
-#[tokio::test]
-async fn library_provider_construction_refuses_http_without_permission() {
+#[test]
+fn library_provider_construction_refuses_http_without_permission() {
+  use rosddns_config::configuration::{RawConfig, RawDnsConfig, RawTransport};
+
   let server = TestServer::http(fixture);
-  let config = |permission: Option<bool>| {
-    let mut builder = config::Config::builder()
-      .set_override("dns.provider", "cloudflare")
-      .unwrap()
-      .set_override("dns.endpoint", format!("{}/client/v4", server.base()))
-      .unwrap()
-      .set_override(
-        "dns.credentials",
-        format!("global:operator@example.com:{PROVIDER_SECRET}"),
-      )
-      .unwrap();
-    if let Some(permission) = permission {
-      builder = builder
-        .set_override("provider_transport.allow_http", permission)
-        .unwrap();
-    }
-    builder.build().unwrap()
+  let config = |permission: Option<bool>| RawConfig {
+    dns: RawDnsConfig {
+      provider: Some("cloudflare".into()),
+      endpoint: Some(format!("{}/client/v4", server.base())),
+      credentials: Some(format!("global:operator@example.com:{PROVIDER_SECRET}")),
+    },
+    provider_transport: RawTransport {
+      allow_http: permission,
+      ..Default::default()
+    },
+    ..Default::default()
   };
   for permission in [None, Some(false)] {
-    let error = match rosddns_config::configuration::provider_from_config(&config(permission)).await
-    {
+    let error = match rosddns_config::configuration::provider_from_config(&config(permission)) {
       Ok(_) => panic!("provider construction accepted http:// with {permission:?}"),
       Err(error) => error.to_string(),
     };
@@ -270,11 +265,7 @@ async fn library_provider_construction_refuses_http_without_permission() {
       assert!(!error.contains(secret), "error exposed {secret}: {error}");
     }
   }
-  assert!(
-    rosddns_config::configuration::provider_from_config(&config(Some(true)))
-      .await
-      .is_ok()
-  );
+  assert!(rosddns_config::configuration::provider_from_config(&config(Some(true))).is_ok());
   assert!(server.requests().is_empty());
 }
 
