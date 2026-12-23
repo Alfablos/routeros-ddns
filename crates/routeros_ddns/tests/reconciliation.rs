@@ -382,6 +382,8 @@ impl ProviderTrait for Provider {
 struct SaveFailureStore {
   inner: Arc<SurrealStore>,
   reject: Mutex<bool>,
+  reject_history: Mutex<bool>,
+  saves: Mutex<usize>,
 }
 
 impl SaveFailureStore {
@@ -389,11 +391,21 @@ impl SaveFailureStore {
     Self {
       inner,
       reject: Mutex::new(false),
+      reject_history: Mutex::new(false),
+      saves: Mutex::new(0),
     }
   }
 
   fn reject_saves(&self, reject: bool) {
     *self.reject.lock().unwrap() = reject;
+  }
+
+  fn reject_history(&self, reject: bool) {
+    *self.reject_history.lock().unwrap() = reject;
+  }
+
+  fn save_count(&self) -> usize {
+    *self.saves.lock().unwrap()
   }
 }
 
@@ -403,6 +415,7 @@ impl Store for SaveFailureStore {
   }
 
   async fn save(&self, state: &CurrentState) -> db::Result<()> {
+    *self.saves.lock().unwrap() += 1;
     if *self.reject.lock().unwrap() {
       return Err(db::Error::IncompatibleSchema(
         "test store rejects saves".into(),
@@ -416,6 +429,11 @@ impl Store for SaveFailureStore {
   }
 
   async fn append_history(&self, entries: &[HistoryEntry]) -> db::Result<()> {
+    if *self.reject_history.lock().unwrap() {
+      return Err(db::Error::IncompatibleSchema(
+        "test store rejects history".into(),
+      ));
+    }
     self.inner.append_history(entries).await
   }
 
@@ -2533,7 +2551,13 @@ async fn a_strict_first_cycle_with_a_user_error_writes_nothing() {
       .controller(options, vec![bare(HOME, Source::CLI)])
       .await
       .unwrap();
-    let (report, state) = fixture.cycle(&mut controller).await;
+    let (report, state) = if strict {
+      let report = controller.sync().await.unwrap();
+      let state = fixture.store.load().await.unwrap();
+      (report, state)
+    } else {
+      fixture.cycle(&mut controller).await
+    };
     assert!(!report.errors().is_empty());
     let home = result(&report, HOME);
     assert_eq!(home.action(), RecordAction::Create);
@@ -2542,6 +2566,7 @@ async fn a_strict_first_cycle_with_a_user_error_writes_nothing() {
       assert!(home.reason().unwrap().contains("strict mode"));
       assert!(fixture.writes().is_empty());
       assert!(state.managed().is_empty());
+      assert!(state.desired().is_empty());
       assert!(report.render(None, false).starts_with("Read-only"));
     } else {
       // Without strict mode the error stays confined and the valid record is written.
@@ -2672,7 +2697,13 @@ async fn a_failed_write_check_blocks_its_names_and_a_strict_start_writes_nothing
       )
       .await
       .unwrap();
-    let (report, _) = fixture.cycle(&mut controller).await;
+    let report = if strict {
+      let report = controller.sync().await.unwrap();
+      assert!(fixture.store.load().await.unwrap().desired().is_empty());
+      report
+    } else {
+      fixture.cycle(&mut controller).await.0
+    };
     assert_eq!(
       user_errors(&report),
       format!(
@@ -2810,11 +2841,7 @@ async fn a_managed_record_changed_by_someone_else_is_reported_and_set_back() {
     "WARNING: {HOME} was changed outside this application since the last provider read (address \"{ADDRESS}\" -> \"{OLD_ADDRESS}\"). Is another application or person also managing this record? This application will set it back to the declared values."
   );
   assert_eq!(changed.external_changes(), std::slice::from_ref(&expected));
-  assert!(
-    changed
-      .warnings()
-      .contains(&expected.trim_start_matches("WARNING: ").to_string())
-  );
+  assert!(changed.warnings().contains(&expected));
   assert_eq!(
     result(&changed, HOME).write_status(),
     Some(&WriteStatus::Applied)
@@ -3425,4 +3452,481 @@ async fn a_cycle_that_applies_nothing_records_no_history() {
     .unwrap();
   fixture.cycle(&mut controller).await;
   assert!(history(&fixture).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_config_rejected_declaration_cannot_lower_no_delete_and_authorize_deletion() {
+  let fixture = Fixture::new().await;
+  *fixture.router.addresses.lock().unwrap() =
+    Reply::Value(snapshot(&[("wan1", ADDRESS), ("wan2", OLD_ADDRESS)], &[]));
+  let wan2_protected = declaration(
+    HOME,
+    "wan2",
+    Source::Annotation,
+    None,
+    None,
+    None,
+    Some(true),
+  );
+  fixture.annotations(vec![wan2_protected.clone()]);
+  let mut controller = fixture.controller(applying(), Vec::new()).await.unwrap();
+
+  // Cycle 1: accept HOME on wan2 with NoDelete=true.
+  let (first, state) = fixture.cycle(&mut controller).await;
+  assert_eq!(
+    result(&first, HOME).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  assert!(desired(&state, HOME).no_delete());
+
+  // Cycle 2: add a competing annotation on wan1 with NoDelete=false. Even
+  // though wan1 sorts ahead of wan2, the configuration error must not lower
+  // `no_delete` to `false`.
+  let wan1_unprotected = declaration(
+    HOME,
+    "wan1",
+    Source::Annotation,
+    None,
+    None,
+    None,
+    Some(false),
+  );
+  fixture.annotations(vec![wan2_protected, wan1_unprotected]);
+  let (conflict, state) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&conflict, HOME).action(), RecordAction::Blocked);
+  assert!(!conflict.errors().is_empty());
+  assert!(desired(&state, HOME).no_delete());
+
+  // Cycle 3: remove both annotations; the record must stay unmanaged and never
+  // be deleted because NoDelete=false was never accepted.
+  fixture.annotations(Vec::new());
+  let (removed, state) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&removed, HOME).action(), RecordAction::LeftUnmanaged);
+  assert_eq!(deletes(&fixture), 0);
+  assert!(state.managed().is_empty());
+  assert_eq!(
+    fixture
+      .provider
+      .response
+      .lock()
+      .unwrap()
+      .as_ref()
+      .unwrap()
+      .len(),
+    1
+  );
+}
+
+#[tokio::test]
+async fn an_address_blocked_no_delete_false_record_still_deletes_when_removed() {
+  let fixture = Fixture::new().await;
+  let mut controller = created_by_annotation(&fixture, Some(false)).await;
+
+  // Temporarily lose the interface's IPv4 address: the record is blocked by
+  // runtime availability, not a configuration error, so its NoDelete=false
+  // policy remains intact.
+  *fixture.router.addresses.lock().unwrap() =
+    Reply::Value(snapshot(&[], &[("wan", "Interface wan is disabled")]));
+  let (blocked, state) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&blocked, HOME).action(), RecordAction::Blocked);
+  assert!(blocked.errors().is_empty());
+  assert!(!desired(&state, HOME).no_delete());
+
+  // Removing the annotation still authorizes deletion.
+  fixture.annotations(Vec::new());
+  let (deleted, state) = fixture.cycle(&mut controller).await;
+  assert_eq!(result(&deleted, HOME).action(), RecordAction::Delete);
+  assert_eq!(
+    result(&deleted, HOME).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  assert_eq!(deletes(&fixture), 1);
+  assert!(state.managed().is_empty());
+  assert!(state.pending_deletions().is_empty());
+}
+
+#[tokio::test]
+async fn save_failure_keeps_restart_cancelled_and_write_errors_uncommitted() {
+  // Part 1: a save failure during an applying cycle after provider writes and
+  // restart-cancelled evaluation leaves `restart_cancelled` intact for the next
+  // cycle once storage recovers.
+  let fixture = Fixture::new().await;
+  let mut initial_controller = created_by_annotation(&fixture, Some(false)).await;
+  fixture.refuse(HOME, Refusal::Temporary);
+  fixture.annotations(Vec::new());
+  fixture.cycle(&mut initial_controller).await;
+  fixture.accept(HOME);
+  drop(initial_controller);
+
+  let saved_before_restart = fixture.store.load().await.unwrap();
+  assert!(
+    saved_before_restart
+      .pending_deletions()
+      .contains_key(&RecordKey::new(HOME, 4))
+  );
+
+  let store = Arc::new(SaveFailureStore::new(fixture.store.clone()));
+  let mut controller = DDNSController::new(
+    store.clone(),
+    fixture.router.clone(),
+    fixture.provider.clone(),
+    applying(),
+    vec![bare(OTHER, Source::CLI)],
+  )
+  .await
+  .unwrap();
+
+  store.reject_saves(true);
+  assert!(matches!(
+    controller.sync().await.unwrap_err(),
+    DDNSControllerError::Storage(_)
+  ));
+  // The provider write for OTHER ran before save failed, but storage is untouched.
+  assert_eq!(fixture.store.load().await.unwrap(), saved_before_restart);
+  assert!(
+    fixture
+      .writes()
+      .iter()
+      .any(|change| matches!(change, Change::Create(new) if new.key.name() == OTHER))
+  );
+
+  // Storage recovers: the restart-cancelled warning for HOME must still fire.
+  store.reject_saves(false);
+  let (recovered, state) = fixture.cycle(&mut controller).await;
+  assert!(
+    recovered
+      .warnings()
+      .iter()
+      .any(|warning| warning.contains(&format!("Previous deletion of {HOME}"))),
+    "{:?}",
+    recovered.warnings()
+  );
+  assert!(state.pending_deletions().is_empty());
+  assert_eq!(result(&recovered, OTHER).adopted(), Some(OTHER));
+
+  // Part 2: an uncommitted write_error from a cycle whose save fails must not
+  // leak into a later non-refresh cycle.
+  let fixture = Fixture::new().await;
+  let store = Arc::new(SaveFailureStore::new(fixture.store.clone()));
+  let mut controller = DDNSController::new(
+    store.clone(),
+    fixture.router.clone(),
+    fixture.provider.clone(),
+    applying(),
+    vec![bare(HOME, Source::CLI)],
+  )
+  .await
+  .unwrap();
+  fixture.cycle(&mut controller).await;
+
+  fixture.address(OLD_ADDRESS);
+  fixture.refuse(HOME, Refusal::InvalidSetting);
+  store.reject_saves(true);
+  assert!(matches!(
+    controller.poll(false).await.unwrap_err(),
+    DDNSControllerError::Storage(_)
+  ));
+
+  // Restore the original address and storage without refreshing the provider:
+  // the uncommitted write error from the failed save must not appear.
+  fixture.address(ADDRESS);
+  fixture.accept(HOME);
+  store.reject_saves(false);
+  let quiet = controller.poll(false).await.unwrap();
+  assert!(quiet.errors().is_empty(), "{:?}", quiet.errors());
+}
+
+#[tokio::test]
+async fn append_history_failure_warns_and_retains_saved_state() {
+  let fixture = Fixture::new().await;
+  let store = Arc::new(SaveFailureStore::new(fixture.store.clone()));
+  store.reject_history(true);
+  let mut controller = DDNSController::new(
+    store.clone(),
+    fixture.router.clone(),
+    fixture.provider.clone(),
+    applying(),
+    vec![bare(HOME, Source::CLI)],
+  )
+  .await
+  .unwrap();
+
+  let report = controller.sync().await.unwrap();
+  assert_eq!(
+    result(&report, HOME).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  assert!(
+    report
+      .warnings()
+      .iter()
+      .any(|warning| warning.contains("not recorded in the history")),
+    "{:?}",
+    report.warnings()
+  );
+  let state = fixture.store.load().await.unwrap();
+  assert!(state.managed().contains_key(&RecordKey::new(HOME, 4)));
+  assert!(fixture.store.history().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn strict_preflight_failure_leaves_persisted_state_and_pending_deletions_untouched() {
+  let fixture = Fixture::new().await;
+  // Seed a real SurrealStore with a managed record (OTHER) and a pending
+  // deletion (HOME) from a previous run.
+  fixture.annotations(vec![annotation(HOME, Some(false))]);
+  let mut previous = fixture
+    .controller(applying(), vec![bare(OTHER, Source::CLI)])
+    .await
+    .unwrap();
+  fixture.cycle(&mut previous).await;
+  fixture.refuse(HOME, Refusal::Temporary);
+  fixture.annotations(Vec::new());
+  fixture.cycle(&mut previous).await;
+  fixture.accept(HOME);
+  drop(previous);
+
+  let before = fixture.store.load().await.unwrap();
+  assert!(
+    before
+      .pending_deletions()
+      .contains_key(&RecordKey::new(HOME, 4))
+  );
+  assert!(before.managed().contains_key(&RecordKey::new(OTHER, 4)));
+
+  // Start a strict controller with a configuration UserError so Cycle 1 fails
+  // pre-flight. The database must remain byte-for-byte identical.
+  let invalid = Declaration::new(
+    RecordKey::new("bad.example.com", 4),
+    "wan",
+    Source::Annotation,
+  )
+  .with_settings(
+    None,
+    None,
+    BTreeMap::from([("colour".to_string(), SettingValue::Text("red".into()))]),
+  );
+  fixture.annotations(vec![invalid]);
+  let mut strict_options = applying();
+  strict_options.strict = true;
+  let mut refused = fixture
+    .controller(strict_options, vec![bare(OTHER, Source::CLI)])
+    .await
+    .unwrap();
+  let report = refused.sync().await.unwrap();
+  assert!(!report.errors().is_empty());
+  assert!(!report.is_applying());
+  assert_eq!(fixture.store.load().await.unwrap(), before);
+  drop(refused);
+
+  // A subsequent valid start still sees the preserved pending deletion and
+  // reports that restart cancelled it.
+  fixture.annotations(Vec::new());
+  let mut valid = fixture
+    .controller(strict_options, vec![bare(OTHER, Source::CLI)])
+    .await
+    .unwrap();
+  let (report, after) = fixture.cycle(&mut valid).await;
+  assert!(report.errors().is_empty());
+  assert!(
+    report
+      .warnings()
+      .iter()
+      .any(|warning| warning.contains(&format!("Previous deletion of {HOME}"))),
+    "{:?}",
+    report.warnings()
+  );
+  assert!(after.pending_deletions().is_empty());
+}
+
+#[tokio::test]
+async fn repeated_identical_external_changes_are_rendered_on_consecutive_cycles() {
+  let fixture = Fixture::new().await;
+  let mut controller = fixture
+    .controller(applying(), vec![bare(HOME, Source::CLI)])
+    .await
+    .unwrap();
+  let (first, _) = fixture.cycle(&mut controller).await;
+
+  // Another writer alters HOME before Cycle 2 and again before Cycle 3,
+  // producing two identical reports with the same external-change warning.
+  fixture.records(vec![DNSRecord::new(
+    HOME,
+    OLD_ADDRESS,
+    Some(1),
+    Some(false),
+    None,
+  )]);
+  let (second, _) = fixture.cycle(&mut controller).await;
+  fixture.records(vec![DNSRecord::new(
+    HOME,
+    OLD_ADDRESS,
+    Some(1),
+    Some(false),
+    None,
+  )]);
+  let (third, _) = fixture.cycle(&mut controller).await;
+  assert_eq!(third, second);
+
+  let notice = format!("{HOME} was changed outside this application");
+  for (rendered, label) in [
+    (second.render(Some(&first), false), "cycle 2"),
+    (third.render(Some(&second), false), "cycle 3"),
+  ] {
+    assert!(!rendered.is_empty(), "{label} must not be suppressed");
+    assert_eq!(
+      rendered.matches(&notice).count(),
+      1,
+      "{label} must show the external change once:\n{rendered}"
+    );
+    assert!(
+      !rendered.contains("Warning: WARNING:"),
+      "{label} must not duplicate the warning prefix:\n{rendered}"
+    );
+  }
+}
+
+#[tokio::test]
+async fn a_user_fixable_delete_failure_is_reported_as_a_user_error() {
+  let fixture = Fixture::new().await;
+  let mut controller = created_by_annotation(&fixture, Some(false)).await;
+  fixture.refuse(HOME, Refusal::Denied);
+  fixture.annotations(Vec::new());
+
+  let failed = controller.poll(false).await.unwrap();
+  assert_eq!(result(&failed, HOME).action(), RecordAction::Delete);
+  assert!(matches!(
+    result(&failed, HOME).write_status(),
+    Some(WriteStatus::Failed(_))
+  ));
+  assert_eq!(
+    user_errors(&failed),
+    format!(
+      "Cannot delete {HOME} at provider controlled-provider: access denied: the token cannot write"
+    )
+  );
+  assert_eq!(failed.errors()[0].key(), Some(&RecordKey::new(HOME, 4)));
+
+  // While waiting for the next provider refresh, the user error stays visible
+  // without sending another delete attempt.
+  let waiting = controller.poll(false).await.unwrap();
+  assert_eq!(deletes(&fixture), 1);
+  assert_eq!(
+    user_errors(&waiting),
+    format!(
+      "Cannot delete {HOME} at provider controlled-provider: access denied: the token cannot write"
+    )
+  );
+}
+
+#[tokio::test]
+async fn a_failed_deletion_waits_for_provider_refresh_before_retrying() {
+  let fixture = Fixture::new().await;
+  let store = Arc::new(SaveFailureStore::new(fixture.store.clone()));
+  fixture.annotations(vec![annotation(HOME, Some(false))]);
+  let mut controller = DDNSController::new(
+    store.clone(),
+    fixture.router.clone(),
+    fixture.provider.clone(),
+    applying(),
+    Vec::new(),
+  )
+  .await
+  .unwrap();
+  fixture.cycle(&mut controller).await;
+
+  // Initial deletion attempt runs immediately when the annotation disappears.
+  fixture.refuse(HOME, Refusal::Temporary);
+  fixture.annotations(Vec::new());
+  let failed = controller.poll(false).await.unwrap();
+  assert!(matches!(
+    result(&failed, HOME).write_status(),
+    Some(WriteStatus::Failed(_))
+  ));
+  assert_eq!(deletes(&fixture), 1);
+  let saved_after_failure = fixture.store.load().await.unwrap();
+  let saves_after_failure = store.save_count();
+  assert_eq!(
+    saved_after_failure.pending_deletions()[&RecordKey::new(HOME, 4)].failed_attempts(),
+    1
+  );
+
+  // Subsequent non-refresh cycle must not retry the delete or rewrite the DB.
+  let waiting = controller.poll(false).await.unwrap();
+  assert_eq!(deletes(&fixture), 1);
+  assert_eq!(store.save_count(), saves_after_failure);
+  assert_eq!(fixture.store.load().await.unwrap(), saved_after_failure);
+  assert_eq!(result(&waiting, HOME).action(), RecordAction::Delete);
+  assert_eq!(result(&waiting, HOME).change(), None);
+  assert_eq!(result(&waiting, HOME).write_status(), None);
+
+  // Next periodic provider refresh retries and completes the deletion.
+  fixture.accept(HOME);
+  let retried = controller.poll(true).await.unwrap();
+  assert_eq!(deletes(&fixture), 2);
+  assert_eq!(
+    result(&retried, HOME).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  let final_state = fixture.store.load().await.unwrap();
+  assert!(final_state.pending_deletions().is_empty());
+  assert!(final_state.managed().is_empty());
+}
+
+#[tokio::test]
+async fn a_waiting_failed_deletion_is_cancelled_immediately_by_redeclaration_or_router_failure() {
+  // Case 1: re-declaring the record cancels immediately on a non-refresh poll.
+  let fixture = Fixture::new().await;
+  let mut controller = created_by_annotation(&fixture, Some(false)).await;
+  fixture.refuse(HOME, Refusal::Temporary);
+  fixture.annotations(Vec::new());
+  controller.poll(false).await.unwrap();
+  assert_eq!(deletes(&fixture), 1);
+
+  fixture.accept(HOME);
+  fixture.annotations(vec![annotation(HOME, Some(false))]);
+  let redeclared = controller.poll(false).await.unwrap();
+  assert_eq!(deletes(&fixture), 1);
+  assert_ne!(result(&redeclared, HOME).action(), RecordAction::Delete);
+  assert!(
+    fixture
+      .store
+      .load()
+      .await
+      .unwrap()
+      .pending_deletions()
+      .is_empty()
+  );
+
+  // Case 2: a RouterOS read failure cancels immediately on a non-refresh poll
+  // and clears any retained delete user-error.
+  let fixture = Fixture::new().await;
+  let mut controller = created_by_annotation(&fixture, Some(false)).await;
+  fixture.refuse(HOME, Refusal::Denied);
+  fixture.annotations(Vec::new());
+  let failed = controller.poll(false).await.unwrap();
+  assert!(!failed.errors().is_empty());
+  assert_eq!(deletes(&fixture), 1);
+
+  *fixture.router.addresses.lock().unwrap() = Reply::Read("router offline");
+  let cancelled = controller.poll(false).await.unwrap();
+  assert_eq!(deletes(&fixture), 1);
+  assert!(cancelled.errors().is_empty(), "{:?}", cancelled.errors());
+  assert!(
+    cancelled
+      .warnings()
+      .iter()
+      .any(|warning| warning.contains("pending deletion") && warning.contains("cancelled")),
+    "{:?}",
+    cancelled.warnings()
+  );
+  assert!(
+    fixture
+      .store
+      .load()
+      .await
+      .unwrap()
+      .pending_deletions()
+      .is_empty()
+  );
 }

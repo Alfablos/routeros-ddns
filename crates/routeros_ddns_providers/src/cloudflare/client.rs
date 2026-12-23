@@ -582,7 +582,12 @@ fn duplicate(error: &ProviderError) -> ProviderError {
       zone: zone.clone(),
       detail: detail.clone(),
     },
+    ProviderError::NotFound { id } => ProviderError::NotFound { id: id.clone() },
     ProviderError::InvalidRequest { detail } => ProviderError::InvalidRequest {
+      detail: detail.clone(),
+    },
+    ProviderError::InvalidSetting { key, detail } => ProviderError::InvalidSetting {
+      key: key.clone(),
       detail: detail.clone(),
     },
     ProviderError::Temporary {
@@ -702,6 +707,219 @@ fn patch_body(
     &mut body,
   )?;
   Ok(body)
+}
+
+/// One delete entry queued for a zone batch, with its original index and record identifier.
+struct BatchDelete<'a> {
+  index: usize,
+  record_id: &'a str,
+  body: Value,
+}
+
+/// One patch entry queued for a zone batch, with its original index and record identifier.
+struct BatchPatch<'a> {
+  index: usize,
+  record_id: &'a str,
+  body: Value,
+}
+
+/// One create entry queued for a zone batch, with its original index and normalized DNS name.
+struct BatchPost<'a> {
+  index: usize,
+  key: &'a RecordKey,
+  normalized_name: String,
+  body: Value,
+}
+
+/// Validated changes ready to be sent in one `/zones/{zone_id}/dns_records/batch` call.
+struct PreparedBatch<'a> {
+  deletes: Vec<BatchDelete<'a>>,
+  patches: Vec<BatchPatch<'a>>,
+  posts: Vec<BatchPost<'a>>,
+  /// Indices of the valid changes included in this batch, in caller order.
+  indices: Vec<usize>,
+}
+
+impl PreparedBatch<'_> {
+  fn is_empty(&self) -> bool {
+    self.indices.is_empty()
+  }
+
+  fn request_body(&self) -> Value {
+    serde_json::json!({
+      "deletes": self.deletes.iter().map(|item| &item.body).collect::<Vec<_>>(),
+      "patches": self.patches.iter().map(|item| &item.body).collect::<Vec<_>>(),
+      "posts": self.posts.iter().map(|item| &item.body).collect::<Vec<_>>(),
+    })
+  }
+}
+
+/// Build the batch payload for one zone, recording any per-change build error
+/// directly on its outcome slot without aborting the valid changes in that zone.
+fn prepare_zone_batch<'a>(
+  changes: &'a [Change],
+  indices: &[usize],
+  outcomes: &mut [Option<ChangeOutcome>],
+) -> PreparedBatch<'a> {
+  let (mut deletes, mut patches, mut posts) = (Vec::new(), Vec::new(), Vec::new());
+  let mut batch_indices = Vec::with_capacity(indices.len());
+  for &index in indices {
+    match &changes[index] {
+      Change::Delete(id) => match split_id(id) {
+        Ok((_, record_id)) => {
+          deletes.push(BatchDelete {
+            index,
+            record_id,
+            body: serde_json::json!({"id": record_id}),
+          });
+          batch_indices.push(index);
+        }
+        Err(error) => outcomes[index] = Some(Err(error)),
+      },
+      Change::Update(id, change) => match split_id(id).and_then(|(_, record_id)| {
+        patch_body(change).map(|mut body| {
+          body.insert("id".into(), record_id.into());
+          (record_id, Value::Object(body))
+        })
+      }) {
+        Ok((record_id, body)) => {
+          patches.push(BatchPatch {
+            index,
+            record_id,
+            body,
+          });
+          batch_indices.push(index);
+        }
+        Err(error) => outcomes[index] = Some(Err(error)),
+      },
+      Change::Create(record) => match create_body(record).and_then(|body| {
+        let normalized_name =
+          validators::domains::normalize_domain(record.key.name()).map_err(|_| {
+            ProviderError::InvalidRequest {
+              detail: format!("Invalid Cloudflare record name: {}", record.key.name()),
+            }
+          })?;
+        Ok((normalized_name, body))
+      }) {
+        Ok((normalized_name, body)) => {
+          posts.push(BatchPost {
+            index,
+            key: &record.key,
+            normalized_name,
+            body,
+          });
+          batch_indices.push(index);
+        }
+        Err(error) => outcomes[index] = Some(Err(error)),
+      },
+    }
+  }
+  PreparedBatch {
+    deletes,
+    patches,
+    posts,
+    indices: batch_indices,
+  }
+}
+
+/// Match a Cloudflare batch response back to the requested changes by record
+/// identity (identifier for deletes and patches, normalized name for posts).
+///
+/// Any length mismatch, missing expected entry, duplicate entry, or invalid
+/// identifier/name fails the whole batch cleanly without cross-wiring any record.
+fn decode_batch_result(
+  zone_id: &str,
+  batch: &PreparedBatch<'_>,
+  result: &CFBatchResult,
+) -> std::result::Result<Vec<(usize, ChangeOutcome)>, ProviderError> {
+  let mismatch = |reason: &str| {
+    ProviderError::Other(
+      format!("Cloudflare batch result does not match the request: {reason}").into(),
+    )
+  };
+  if result.deletes.len() != batch.deletes.len()
+    || result.patches.len() != batch.patches.len()
+    || result.posts.len() != batch.posts.len()
+  {
+    return Err(mismatch("response counts differ from the request"));
+  }
+
+  let mut decoded = Vec::with_capacity(batch.indices.len());
+
+  // Verify returned delete identifiers whenever Cloudflare includes them.
+  if result.deletes.iter().any(|deleted| deleted.id.is_some()) {
+    let mut returned_deletes: BTreeSet<&str> = BTreeSet::new();
+    for deleted in &result.deletes {
+      let Some(id) = deleted.id.as_deref().filter(|id| !id.is_empty()) else {
+        return Err(mismatch("missing or empty record identifier in deletes"));
+      };
+      if !returned_deletes.insert(id) {
+        return Err(mismatch("duplicate record identifier in deletes"));
+      }
+    }
+    for expected in &batch.deletes {
+      if !returned_deletes.remove(expected.record_id) {
+        return Err(mismatch("missing expected record identifier in deletes"));
+      }
+    }
+    if !returned_deletes.is_empty() {
+      return Err(mismatch("unexpected record identifier in deletes"));
+    }
+  }
+  for expected in &batch.deletes {
+    decoded.push((expected.index, Ok(None)));
+  }
+
+  // Match patched records by record identifier rather than array position.
+  let mut returned_patches: BTreeMap<&str, &CFRecordResponse> = BTreeMap::new();
+  for record in &result.patches {
+    if record.id().is_empty() || returned_patches.insert(record.id(), record).is_some() {
+      return Err(mismatch(
+        "missing or duplicate record identifier in patches",
+      ));
+    }
+  }
+  for expected in &batch.patches {
+    let Some(record) = returned_patches.remove(expected.record_id) else {
+      return Err(mismatch("missing expected record identifier in patches"));
+    };
+    let normalized = validators::domains::normalize_domain(record.name())
+      .map_err(|_| mismatch("invalid record name in patches"))?;
+    let key = RecordKey::new(normalized, 4);
+    decoded.push((expected.index, record_from(zone_id, &key, record).map(Some)));
+  }
+  if !returned_patches.is_empty() {
+    return Err(mismatch("unexpected record identifier in patches"));
+  }
+
+  // Match created records by normalized DNS name and verify every returned
+  // identifier is present and unique so managed IDs cannot be cross-wired.
+  let mut returned_posts: BTreeMap<String, &CFRecordResponse> = BTreeMap::new();
+  let mut post_ids: BTreeSet<&str> = BTreeSet::new();
+  for record in &result.posts {
+    if record.id().is_empty() || !post_ids.insert(record.id()) {
+      return Err(mismatch("missing or duplicate record identifier in posts"));
+    }
+    let normalized = validators::domains::normalize_domain(record.name())
+      .map_err(|_| mismatch("invalid record name in posts"))?;
+    if returned_posts.insert(normalized, record).is_some() {
+      return Err(mismatch("duplicate record name in posts"));
+    }
+  }
+  for expected in &batch.posts {
+    let Some(record) = returned_posts.remove(&expected.normalized_name) else {
+      return Err(mismatch("missing expected record name in posts"));
+    };
+    decoded.push((
+      expected.index,
+      record_from(zone_id, expected.key, record).map(Some),
+    ));
+  }
+  if !returned_posts.is_empty() {
+    return Err(mismatch("unexpected record name in posts"));
+  }
+
+  Ok(decoded)
 }
 
 impl CloudFlareClient {
@@ -837,19 +1055,96 @@ impl CloudFlareClient {
     Ok(())
   }
 
-  /// Zone and credentials of a new record's name.
+  /// Zone and credentials of a new record's name, reusing `cache` across
+  /// lookups within the same call.
   async fn zone_for_new(
     &self,
     key: &RecordKey,
+    cache: &mut BTreeMap<String, Option<CFZone>>,
   ) -> std::result::Result<(CFZone, HeaderMap), ProviderError> {
     let (configured, headers) = self
       .auth
       .for_name(key.name())
       .map_err(|error| classify(error, None))?;
     let zone = self
-      .zone_for(key.name(), configured, headers, &mut BTreeMap::new())
+      .zone_for(key.name(), configured, headers, cache)
       .await?;
     Ok((zone, headers.clone()))
+  }
+
+  /// Send `POST /zones/{zone_id}/dns_records` with a validated body and decode
+  /// the created record.
+  async fn send_create(
+    &self,
+    zone: &CFZone,
+    headers: &HeaderMap,
+    key: &RecordKey,
+    body: &Value,
+  ) -> std::result::Result<ProviderRecord, ProviderError> {
+    let url = self.records_url(&zone.id, &[])?;
+    let created: CFRecordResponse = self
+      .send(Method::POST, url, headers, Some(body))
+      .await
+      .map_err(|error| classify_write(error, Some(&zone.name), None))?;
+    record_from(&zone.id, key, &created)
+  }
+
+  /// Create an A record while reusing `cache` for zone discovery.
+  async fn create_with_cache(
+    &self,
+    record: &NewRecord,
+    cache: &mut BTreeMap<String, Option<CFZone>>,
+  ) -> std::result::Result<ProviderRecord, ProviderError> {
+    let span = write_span("create");
+    span.record("rosddns.record.name", record.key.name());
+    let result = async {
+      let body = create_body(record)?;
+      let (zone, headers) = self.zone_for_new(&record.key, cache).await?;
+      span.record("rosddns.zone", zone.name.as_str());
+      self.send_create(&zone, &headers, &record.key, &body).await
+    }
+    .instrument(span.clone())
+    .await;
+    record_write_error(&span, &result);
+    result
+  }
+
+  /// Create an A record in an already resolved zone without repeating zone discovery.
+  async fn create_in_zone(
+    &self,
+    record: &NewRecord,
+    zone: &CFZone,
+    headers: &HeaderMap,
+  ) -> std::result::Result<ProviderRecord, ProviderError> {
+    let span = write_span("create");
+    span.record("rosddns.record.name", record.key.name());
+    span.record("rosddns.zone", zone.name.as_str());
+    let result = async {
+      let body = create_body(record)?;
+      self.send_create(zone, headers, &record.key, &body).await
+    }
+    .instrument(span.clone())
+    .await;
+    record_write_error(&span, &result);
+    result
+  }
+
+  /// Run each change as its own request in caller order, sharing `zone_cache`
+  /// across creates in the same zone.
+  async fn apply_sequential(
+    &self,
+    changes: &[Change],
+    zone_cache: &mut BTreeMap<String, Option<CFZone>>,
+  ) -> Vec<ChangeOutcome> {
+    let mut outcomes = Vec::with_capacity(changes.len());
+    for change in changes {
+      outcomes.push(match change {
+        Change::Create(record) => self.create_with_cache(record, zone_cache).await.map(Some),
+        Change::Update(id, change) => self.update(id, change).await.map(Some),
+        Change::Delete(id) => self.delete(id).await.map(|()| None),
+      });
+    }
+    outcomes
   }
 }
 
@@ -944,23 +1239,8 @@ impl Provider for CloudFlareClient {
   /// An omitted TTL lets Cloudflare apply its automatic TTL (1). Settings are
   /// `proxied` and `comment`; a cleared comment is left out, never sent empty.
   async fn create(&self, record: &NewRecord) -> std::result::Result<ProviderRecord, ProviderError> {
-    let span = write_span("create");
-    span.record("rosddns.record.name", record.key.name());
-    let result = async {
-      let body = create_body(record)?;
-      let (zone, headers) = self.zone_for_new(&record.key).await?;
-      span.record("rosddns.zone", zone.name.as_str());
-      let url = self.records_url(&zone.id, &[])?;
-      let created: CFRecordResponse = self
-        .send(Method::POST, url, &headers, Some(&body))
-        .await
-        .map_err(|error| classify_write(error, Some(&zone.name), None))?;
-      record_from(&zone.id, &record.key, &created)
-    }
-    .instrument(span.clone())
-    .await;
-    record_write_error(&span, &result);
-    result
+    let mut cache = BTreeMap::new();
+    self.create_with_cache(record, &mut cache).await
   }
 
   /// Change only the given fields with `PATCH /zones/{zone_id}/dns_records/{id}`.
@@ -1020,12 +1300,14 @@ impl Provider for CloudFlareClient {
   ///
   /// Cloudflare runs a batch in its own order: deletes, then patches, then posts,
   /// whatever the order of `changes`. A batch is used only when that order cannot
-  /// change the result, that is when no record identifier appears twice and every
-  /// new record's zone is known; otherwise the changes run one by one, in order.
+  /// change the result, that is when no record identifier appears twice, no
+  /// created record name appears twice, and every new record's zone is known;
+  /// otherwise the changes run one by one, in order.
   /// Cloudflare applies a batch all or nothing: when one change fails, none is
-  /// applied, and the batch returns the first error. So that one refused value
-  /// does not fail every record of the zone, a batch refused with 400 or 422 is
-  /// sent again one change per request; each change then gets its own outcome,
+  /// applied, and the batch returns the first error. So that one refused value or
+  /// externally deleted record does not fail every record of the zone, a batch
+  /// refused with 400, 404 or 422 is sent again one change per request; each
+  /// change then gets its own outcome (including `NotFound` for missing records),
   /// and the extra requests go through the limiter. Any other failed batch
   /// (401, 403, 429, 5xx, network) reports its error for each of its changes,
   /// and the library re-reads the affected names before writing again.
@@ -1035,15 +1317,29 @@ impl Provider for CloudFlareClient {
     &self,
     changes: &[Change],
   ) -> std::result::Result<Vec<ChangeOutcome>, ProviderError> {
-    let mut seen = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_create_names = BTreeSet::new();
     let mut zones: BTreeMap<String, (CFZone, HeaderMap, Vec<usize>)> = BTreeMap::new();
+    let mut zone_cache: BTreeMap<String, Option<CFZone>> = BTreeMap::new();
     let mut batchable = true;
+
+    // Group changes by zone while checking that batching cannot change semantics
+    // or make returned records ambiguous.
     for (index, change) in changes.iter().enumerate() {
       let zone = match change {
-        Change::Create(record) => self.zone_for_new(&record.key).await.ok(),
-        Change::Update(id, _) | Change::Delete(id) => {
-          if !seen.insert(id.clone()) {
+        Change::Create(record) => {
+          if let Ok(normalized) = validators::domains::normalize_domain(record.key.name())
+            && !seen_create_names.insert(normalized)
+          {
             batchable = false;
+            break;
+          }
+          self.zone_for_new(&record.key, &mut zone_cache).await.ok()
+        }
+        Change::Update(id, _) | Change::Delete(id) => {
+          if !seen_ids.insert(id.clone()) {
+            batchable = false;
+            break;
           }
           split_id(id)
             .and_then(|(zone_id, _)| {
@@ -1066,62 +1362,33 @@ impl Provider for CloudFlareClient {
           .or_insert_with(|| (zone, headers, Vec::new()))
           .2
           .push(index),
-        None => batchable = false,
+        None => {
+          batchable = false;
+          break;
+        }
       }
     }
     if !batchable {
-      let mut outcomes = Vec::with_capacity(changes.len());
-      for change in changes {
-        outcomes.push(match change {
-          Change::Create(record) => self.create(record).await.map(Some),
-          Change::Update(id, change) => self.update(id, change).await.map(Some),
-          Change::Delete(id) => self.delete(id).await.map(|()| None),
-        });
-      }
-      return Ok(outcomes);
+      return Ok(self.apply_sequential(changes, &mut zone_cache).await);
     }
 
     let mut outcomes: Vec<Option<ChangeOutcome>> = changes.iter().map(|_| None).collect();
     for (zone, headers, indices) in zones.into_values() {
-      let (mut deletes, mut patches, mut posts) = (Vec::new(), Vec::new(), Vec::new());
-      let mut built = Ok(());
-      for &index in &indices {
-        match &changes[index] {
-          Change::Delete(id) => deletes.push((index, serde_json::json!({"id": split_id(id)?.1}))),
-          Change::Update(id, change) => match patch_body(change) {
-            Ok(mut body) => {
-              body.insert("id".into(), split_id(id)?.1.into());
-              patches.push((index, Value::Object(body)));
-            }
-            Err(error) => built = Err(error),
-          },
-          Change::Create(record) => match create_body(record) {
-            Ok(body) => posts.push((index, body)),
-            Err(error) => built = Err(error),
-          },
-        }
-      }
-      if let Err(error) = built {
-        let detail = error.to_string();
-        for &index in &indices {
-          outcomes[index] = Some(Err(ProviderError::InvalidRequest {
-            detail: detail.clone(),
-          }));
-        }
+      // Build each change independently so one invalid setting fails only its
+      // own slot while healthy changes in the same zone still run as a batch.
+      let batch = prepare_zone_batch(changes, &indices, &mut outcomes);
+      if batch.is_empty() {
         continue;
       }
-      let body = serde_json::json!({
-        "deletes": deletes.iter().map(|(_, body)| body).collect::<Vec<_>>(),
-        "patches": patches.iter().map(|(_, body)| body).collect::<Vec<_>>(),
-        "posts": posts.iter().map(|(_, body)| body).collect::<Vec<_>>(),
-      });
+
+      let body = batch.request_body();
       let url = self.records_url(&zone.id, &["batch"])?;
       let span = tracing::info_span!(
         "rosddns.provider.batch",
         rosddns.zone = zone.name.as_str(),
-        rosddns.change.creates = telemetry::count(posts.len()),
-        rosddns.change.updates = telemetry::count(patches.len()),
-        rosddns.change.deletes = telemetry::count(deletes.len()),
+        rosddns.change.creates = telemetry::count(batch.posts.len()),
+        rosddns.change.updates = telemetry::count(batch.patches.len()),
+        rosddns.change.deletes = telemetry::count(batch.deletes.len()),
         error.type = Empty,
         otel.status_code = Empty,
       );
@@ -1130,45 +1397,34 @@ impl Provider for CloudFlareClient {
         .instrument(span.clone())
         .await
       {
-        Ok(result)
-          if result.deletes.len() == deletes.len()
-            && result.patches.len() == patches.len()
-            && result.posts.len() == posts.len() =>
-        {
-          for (index, _) in &deletes {
-            outcomes[*index] = Some(Ok(None));
+        Ok(result) => match decode_batch_result(&zone.id, &batch, &result) {
+          Ok(decoded) => {
+            for (index, outcome) in decoded {
+              outcomes[index] = Some(outcome);
+            }
           }
-          for ((index, _), record) in patches.iter().zip(&result.patches) {
-            let key = RecordKey::new(record.name().trim_end_matches('.'), 4);
-            outcomes[*index] = Some(record_from(&zone.id, &key, record).map(Some));
+          Err(error) => {
+            telemetry::record_error(&span, "invalid_response");
+            for &index in &batch.indices {
+              outcomes[index] = Some(Err(duplicate(&error)));
+            }
           }
-          for ((index, _), record) in posts.iter().zip(&result.posts) {
-            let Change::Create(new) = &changes[*index] else {
-              unreachable!("posts are built from creates");
-            };
-            outcomes[*index] = Some(record_from(&zone.id, &new.key, record).map(Some));
-          }
-        }
-        Ok(_) => {
-          telemetry::record_error(&span, "invalid_response");
-          for &index in &indices {
-            outcomes[index] = Some(Err(ProviderError::Other(
-              "Cloudflare batch result does not match the request".into(),
-            )));
-          }
-        }
-        // A refused request (400/422) is usually one bad value. Cloudflare applied
-        // nothing, so the changes go again one by one: the refusal stays with the
-        // change that caused it and the others are applied.
+        },
+        // A 400/422 refusal is usually one bad value, and a 404 means at least
+        // one referenced record was deleted externally. Cloudflare applied
+        // nothing, so the valid batch changes go again one by one: each failure
+        // (including NotFound) stays with its change and the rest are applied.
         Err(DNSClientError::BadStatusCode { status_code, .. })
-          if matches!(status_code.as_u16(), 400 | 422) =>
+          if matches!(status_code.as_u16(), 400 | 404 | 422) =>
         {
           // The batch span ends refused; the writes sent one by one are its children.
           telemetry::record_error(&span, status_code.as_str());
           async {
-            for &index in &indices {
+            for &index in &batch.indices {
               outcomes[index] = Some(match &changes[index] {
-                Change::Create(record) => self.create(record).await.map(Some),
+                Change::Create(record) => {
+                  self.create_in_zone(record, &zone, &headers).await.map(Some)
+                }
                 Change::Update(id, change) => self.update(id, change).await.map(Some),
                 Change::Delete(id) => self.delete(id).await.map(|()| None),
               });
@@ -1180,7 +1436,7 @@ impl Provider for CloudFlareClient {
         Err(error) => {
           let error = classify(error, Some(&zone.name));
           telemetry::record_error(&span, telemetry::provider_error_type(&error));
-          for &index in &indices {
+          for &index in &batch.indices {
             outcomes[index] = Some(Err(duplicate(&error)));
           }
         }
@@ -1316,8 +1572,9 @@ impl Provider for CloudFlareClient {
   ) -> std::result::Result<WriteCheck, ProviderError> {
     let mut failures = BTreeMap::new();
     let mut zones: BTreeMap<String, (CFZone, HeaderMap, Vec<RecordKey>)> = BTreeMap::new();
+    let mut zone_cache: BTreeMap<String, Option<CFZone>> = BTreeMap::new();
     for key in names {
-      match self.zone_for_new(key).await {
+      match self.zone_for_new(key, &mut zone_cache).await {
         Ok((zone, headers)) => {
           zones
             .entry(zone.id.clone())
@@ -1393,11 +1650,15 @@ impl Provider for CloudFlareClient {
       count += 1;
     }
     let mut ids = BTreeSet::new();
+    let mut create_names = BTreeSet::new();
     let mut batchable = true;
     let mut zones = BTreeSet::new();
     for (index, change) in plan.writes.iter().enumerate() {
       match change {
         Change::Create(record) => {
+          if let Ok(normalized) = validators::domains::normalize_domain(record.key.name()) {
+            batchable &= create_names.insert(normalized);
+          }
           let zone = look_up(record.key.name(), &mut count);
           zones.insert(zone.map_or_else(|| format!("new:{index}"), |zone| format!("name:{zone}")));
         }
@@ -1417,5 +1678,69 @@ impl Provider for CloudFlareClient {
       plan.writes.len()
     };
     u32::try_from(count).unwrap_or(u32::MAX)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn duplicate_preserves_every_provider_error_variant() {
+    let id = RecordId::new("zone-1/rec-1");
+    let cases = [
+      ProviderError::CredentialsRejected {
+        detail: "bad token".into(),
+      },
+      ProviderError::AccessDenied {
+        zone: Some("example.com".into()),
+        detail: "forbidden".into(),
+      },
+      ProviderError::NotFound { id: id.clone() },
+      ProviderError::InvalidRequest {
+        detail: "bad payload".into(),
+      },
+      ProviderError::InvalidSetting {
+        key: "comment".into(),
+        detail: "empty comment".into(),
+      },
+      ProviderError::Temporary {
+        detail: "rate limited".into(),
+        retry_after: Some(Duration::from_secs(5)),
+      },
+      ProviderError::Other("unexpected".into()),
+    ];
+
+    assert!(matches!(
+      duplicate(&cases[0]),
+      ProviderError::CredentialsRejected { ref detail } if detail == "bad token"
+    ));
+    assert!(matches!(
+      duplicate(&cases[1]),
+      ProviderError::AccessDenied { zone: Some(ref zone), ref detail }
+        if zone == "example.com" && detail == "forbidden"
+    ));
+    assert!(matches!(
+      duplicate(&cases[2]),
+      ProviderError::NotFound { id: ref got } if got == &id
+    ));
+    assert!(matches!(
+      duplicate(&cases[3]),
+      ProviderError::InvalidRequest { ref detail } if detail == "bad payload"
+    ));
+    assert!(matches!(
+      duplicate(&cases[4]),
+      ProviderError::InvalidSetting { ref key, ref detail }
+        if key == "comment" && detail == "empty comment"
+    ));
+    assert!(matches!(
+      duplicate(&cases[5]),
+      ProviderError::Temporary { ref detail, retry_after: Some(wait) }
+        if detail == "rate limited" && wait == Duration::from_secs(5)
+    ));
+    assert!(matches!(
+      duplicate(&cases[6]),
+      ProviderError::Other(ref message) if message.to_string() == "unexpected"
+    ));
   }
 }

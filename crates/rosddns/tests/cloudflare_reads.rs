@@ -344,3 +344,229 @@ async fn provider_tls_uses_the_transport_policy() {
     assert!(provider_with(&server, transport).is_err());
   }
 }
+
+/// Multi-page record reads follow pagination until `page == total_pages` and
+/// reject inconsistent pagination metadata.
+#[tokio::test]
+async fn paginate_reads_all_pages_and_rejects_inconsistent_metadata() {
+  let server = TestServer::http(|request| {
+    let url = request.url();
+    let query = |key: &str| {
+      url
+        .query_pairs()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.into_owned())
+    };
+    match url.path() {
+      "/client/v4/zones" => (
+        200,
+        cloudflare(json!([{"id": "zone-one", "name": "one.example"}])),
+      ),
+      "/client/v4/zones/zone-one/dns_records" => match query("page").as_deref() {
+        Some("1") => (
+          200,
+          json!({
+            "success": true,
+            "errors": [],
+            "result": [{
+              "id": "rec-page-1",
+              "name": "home.one.example",
+              "type": "A",
+              "content": "192.0.2.10",
+              "ttl": 1,
+              "proxied": false,
+            }],
+            "result_info": {"page": 1, "total_pages": 2},
+          }),
+        ),
+        Some("2") => (
+          200,
+          json!({
+            "success": true,
+            "errors": [],
+            "result": [{
+              "id": "rec-page-2",
+              "name": "home.one.example",
+              "type": "A",
+              "content": "192.0.2.11",
+              "ttl": 1,
+              "proxied": false,
+            }],
+            "result_info": {"page": 2, "total_pages": 2},
+          }),
+        ),
+        _ => (404, json!({"success": false, "errors": [{"code": 7003}]})),
+      },
+      _ => (404, json!({"success": false, "errors": [{"code": 7003}]})),
+    }
+  });
+  let name = RecordKey::new("home.one.example", 4);
+  let result = provider_with(&server, TransportPolicy::Http)
+    .unwrap()
+    .read(std::slice::from_ref(&name))
+    .await
+    .unwrap();
+  assert!(result.failures.is_empty(), "{:?}", result.failures);
+  let ids: Vec<&str> = result
+    .records
+    .iter()
+    .map(|record| record.id.as_str())
+    .collect();
+  assert_eq!(ids, ["zone-one/rec-page-1", "zone-one/rec-page-2"]);
+
+  let pages: Vec<String> = server
+    .requests()
+    .into_iter()
+    .filter(|request| request.path == "/client/v4/zones/zone-one/dns_records")
+    .filter_map(|request| {
+      request
+        .url()
+        .query_pairs()
+        .find(|(key, _)| key == "page")
+        .map(|(_, value)| value.into_owned())
+    })
+    .collect();
+  assert_eq!(pages, ["1", "2"]);
+
+  // Changing `total_pages` mid-read fails the read instead of returning partial results.
+  let inconsistent = TestServer::http(|request| {
+    let url = request.url();
+    let page = url
+      .query_pairs()
+      .find(|(name, _)| name == "page")
+      .map(|(_, value)| value.into_owned());
+    match url.path() {
+      "/client/v4/zones" => (
+        200,
+        cloudflare(json!([{"id": "zone-one", "name": "one.example"}])),
+      ),
+      "/client/v4/zones/zone-one/dns_records" => match page.as_deref() {
+        Some("1") => (
+          200,
+          json!({
+            "success": true,
+            "errors": [],
+            "result": [{
+              "id": "rec-page-1",
+              "name": "home.one.example",
+              "type": "A",
+              "content": "192.0.2.10",
+              "ttl": 1,
+              "proxied": false,
+            }],
+            "result_info": {"page": 1, "total_pages": 2},
+          }),
+        ),
+        _ => (
+          200,
+          json!({
+            "success": true,
+            "errors": [],
+            "result": [],
+            "result_info": {"page": 2, "total_pages": 3},
+          }),
+        ),
+      },
+      _ => (404, json!({"success": false, "errors": [{"code": 7003}]})),
+    }
+  });
+  let result = provider_with(&inconsistent, TransportPolicy::Http)
+    .unwrap()
+    .read(std::slice::from_ref(&name))
+    .await
+    .unwrap();
+  assert!(result.records.is_empty());
+  assert!(
+    matches!(result.failures.get(&name), Some(ProviderError::Other(_))),
+    "{:?}",
+    result.failures
+  );
+}
+
+/// HTTP 200 responses with `success: false` fail with numeric API codes only and
+/// never leak echoed response messages or tokens.
+#[tokio::test]
+async fn http_200_with_success_false_fails_with_safe_diagnostics() {
+  let name = RecordKey::new("home.one.example", 4);
+  let cases = [
+    (
+      json!({
+        "success": false,
+        "errors": [{"code": 10000, "message": "echoed-secret-detail"}],
+        "result": null,
+      }),
+      "Cloudflare API error 10000",
+    ),
+    (
+      json!({
+        "success": false,
+        "errors": [],
+        "result": null,
+      }),
+      "success=false",
+    ),
+  ];
+
+  for (error_body, expected_fragment) in cases {
+    let server = TestServer::http(move |request| match request.path.as_str() {
+      "/client/v4/zones" => (
+        200,
+        cloudflare(json!([{"id": "zone-one", "name": "one.example"}])),
+      ),
+      "/client/v4/zones/zone-one/dns_records" => (200, error_body.clone()),
+      _ => (404, json!({"success": false, "errors": [{"code": 7003}]})),
+    });
+    let result = provider_with(&server, TransportPolicy::Http)
+      .unwrap()
+      .read(std::slice::from_ref(&name))
+      .await
+      .unwrap();
+    assert!(result.records.is_empty());
+    let error = result
+      .failures
+      .get(&name)
+      .expect("expected failure for success=false");
+    assert!(matches!(error, ProviderError::Other(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains(expected_fragment), "{text}");
+    assert!(!text.contains("echoed-secret-detail"), "{text}");
+    assert!(!text.contains(GOOD_TOKEN), "{text}");
+  }
+}
+
+/// Truncated or malformed JSON on a 200 response fails cleanly as an unexpected
+/// response rather than returning empty records or panicking.
+#[tokio::test]
+async fn truncated_or_malformed_json_fails_the_read() {
+  use axum::http::StatusCode;
+  use axum::response::IntoResponse;
+
+  let name = RecordKey::new("home.one.example", 4);
+  for raw_body in [
+    "{\"success\": true, \"result\": [{\"id\": \"rec-1\"",
+    "not json at all",
+  ] {
+    let server = TestServer::http_response(move |request| match request.path.as_str() {
+      "/client/v4/zones" => axum::Json(cloudflare(
+        json!([{"id": "zone-one", "name": "one.example"}]),
+      ))
+      .into_response(),
+      "/client/v4/zones/zone-one/dns_records" => (StatusCode::OK, raw_body).into_response(),
+      _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+    });
+    let result = provider_with(&server, TransportPolicy::Http)
+      .unwrap()
+      .read(std::slice::from_ref(&name))
+      .await
+      .unwrap();
+    assert!(result.records.is_empty());
+    let error = result
+      .failures
+      .get(&name)
+      .expect("expected failure for invalid JSON");
+    assert!(matches!(error, ProviderError::Other(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains("Invalid Cloudflare response JSON"), "{text}");
+    assert!(!text.contains(GOOD_TOKEN), "{text}");
+  }
+}

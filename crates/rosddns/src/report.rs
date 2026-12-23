@@ -9,39 +9,26 @@ use routeros_ddns::ddns::{CycleReport, RecordAction, RecordReport, WriteStatus};
 use routeros_ddns::provider::SettingValue;
 use std::collections::BTreeMap;
 
-/// Emit structured `tracing` events for `report`, applying the same change-only
-/// suppression rules as [`CycleReport::render`].
+/// Emit structured `tracing` events for `report`, using [`CycleReport::diff`]
+/// so change suppression matches [`CycleReport::render`].
 ///
 /// Call this inside the cycle's `rosddns.cycle` span (through
 /// [`DDNSController::poll_with`](routeros_ddns::ddns::DDNSController::poll_with))
 /// so every event carries the cycle's trace and span identifiers.
 pub fn emit(report: &CycleReport, previous: Option<&CycleReport>, full: bool) {
-  let full = full || previous.is_none();
-  let changed: Vec<_> = report
-    .records()
-    .iter()
-    .filter(|record| {
-      full
-        || matches!(record.write_status(), Some(WriteStatus::Failed(_)))
-        || previous.is_none_or(|old| {
-          old.records().iter().find(|prev| prev.key() == record.key()) != Some(*record)
-        })
-    })
-    .collect();
-  let warnings_changed = previous.is_none_or(|old| old.warnings() != report.warnings());
+  let diff = report.diff(previous, full);
+  if diff.is_empty() {
+    return;
+  }
 
   // External changes are emitted on every cycle that detects them, whatever the
   // suppression state, because two writers disagree until one stops.
-  for change in report.external_changes() {
+  for change in diff.external_changes() {
     let message = change.strip_prefix("WARNING: ").unwrap_or(change);
     tracing::warn!(external_change = true, "{message}");
   }
 
-  if !full && changed.is_empty() && !warnings_changed && report.errors().is_empty() {
-    return;
-  }
-
-  for error in report.errors() {
+  for error in diff.errors() {
     let notice = if report.is_strict() {
       " In strict mode, this error will prevent the next start."
     } else {
@@ -51,25 +38,19 @@ pub fn emit(report: &CycleReport, previous: Option<&CycleReport>, full: bool) {
     tracing::error!(record, "{}.{notice}", error.message().trim_end_matches('.'));
   }
 
-  if full || warnings_changed {
-    for warning in report.warnings() {
-      // External changes are already in `warnings()`; do not emit them twice.
-      if report.external_changes().contains(warning) {
-        continue;
-      }
-      let message = warning.strip_prefix("WARNING: ").unwrap_or(warning);
-      tracing::warn!("{message}");
-    }
-    if !full && report.warnings().is_empty() && warnings_changed {
-      tracing::info!("Previous input/read warnings have cleared.");
-    }
+  for warning in diff.warnings() {
+    let message = warning.strip_prefix("WARNING: ").unwrap_or(warning);
+    tracing::warn!("{message}");
+  }
+  if diff.warnings_cleared() {
+    tracing::info!("Previous input/read warnings have cleared.");
   }
 
-  if full && changed.is_empty() {
+  if diff.is_full() && diff.records().is_empty() {
     tracing::info!("No managed or formerly managed records.");
   }
 
-  for record in changed {
+  for record in diff.records() {
     emit_record(record);
   }
 }
@@ -313,9 +294,19 @@ mod tests {
     async fn update(
       &self,
       id: &RecordId,
-      _change: &RecordChange,
+      change: &RecordChange,
     ) -> Result<ReturnedRecord, ProviderError> {
-      Err(ProviderError::NotFound { id: id.clone() })
+      let mut records = self.records.lock().unwrap();
+      let Some(record) = records.values_mut().find(|record| &record.id == id) else {
+        return Err(ProviderError::NotFound { id: id.clone() });
+      };
+      if let Some(address) = change.address {
+        record.address = address;
+      }
+      if let Some(ttl) = change.ttl {
+        record.ttl = Some(ttl);
+      }
+      Ok(record.clone())
     }
 
     async fn delete(&self, _id: &RecordId) -> Result<(), ProviderError> {
@@ -505,5 +496,81 @@ mod tests {
       .unwrap();
     let parents = parents.lock().unwrap().clone();
     assert_eq!(parents, vec![Some("rosddns.cycle".to_string())]);
+  }
+
+  #[tokio::test]
+  async fn external_change_emits_single_warn_event_and_repeats_on_consecutive_cycles() {
+    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let router = Arc::new(FixedRouter {
+      interfaces: vec![("wan", Ok("198.51.100.10"))],
+    });
+    let provider = Arc::new(InMemoryProvider::default());
+    let mut options = CycleOptions::default();
+    options.annotations = false;
+    options.apply_changes = true;
+    options.write_check = false;
+    let key = RecordKey::new("drift.example.com", 4);
+    let mut controller = DDNSController::new(
+      store,
+      router,
+      Arc::clone(&provider),
+      options,
+      vec![Declaration::new(key.clone(), "wan", Source::CLI)],
+    )
+    .await
+    .unwrap();
+
+    let first = controller.poll(true).await.unwrap();
+
+    // Simulate an external writer changing the provider record's address.
+    provider
+      .records
+      .lock()
+      .unwrap()
+      .get_mut(&key)
+      .unwrap()
+      .address = "198.51.100.99".parse().unwrap();
+    let second = controller.poll(true).await.unwrap();
+    let lines = capture(|| emit(&second, Some(&first), false));
+    let external_warns: Vec<_> = lines
+      .iter()
+      .filter(|line| {
+        line.starts_with("WARN  [rosddns::report]")
+          && line.contains("drift.example.com was changed outside this application")
+      })
+      .collect();
+    assert_eq!(
+      external_warns.len(),
+      1,
+      "external change must be logged once, not twice: {lines:#?}"
+    );
+    assert!(
+      external_warns[0].contains("external_change=true"),
+      "{lines:#?}"
+    );
+
+    // A consecutive identical external change still emits exactly one WARN.
+    provider
+      .records
+      .lock()
+      .unwrap()
+      .get_mut(&key)
+      .unwrap()
+      .address = "198.51.100.99".parse().unwrap();
+    let third = controller.poll(true).await.unwrap();
+    assert_eq!(third, second);
+    let repeated = capture(|| emit(&third, Some(&second), false));
+    let repeated_warns: Vec<_> = repeated
+      .iter()
+      .filter(|line| {
+        line.starts_with("WARN  [rosddns::report]")
+          && line.contains("drift.example.com was changed outside this application")
+      })
+      .collect();
+    assert_eq!(repeated_warns.len(), 1, "{repeated:#?}");
+    assert!(
+      repeated_warns[0].contains("external_change=true"),
+      "{repeated:#?}"
+    );
   }
 }
