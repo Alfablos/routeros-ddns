@@ -17,6 +17,11 @@ use routeros_ddns::db::SurrealStore;
 use routeros_ddns::ddns::state::{Declaration, RecordKey, RouterSnapshot, Source};
 use routeros_ddns::ddns::{
   CycleOptions, DDNSController, DDNSControllerError, RouterReadError, RouterReader, Subdomain,
+  WriteStatus,
+};
+use routeros_ddns::provider::{
+  Change, ChangeOutcome, NewRecord, Provider, ProviderError, ProviderRecord, ReadResult,
+  RecordChange, RecordId,
 };
 use std::sync::Mutex;
 use support::{Breakage, MemoryProvider};
@@ -112,12 +117,19 @@ impl RouterReader for Router {
 }
 
 async fn controller(router: Arc<Router>) -> DDNSController<SurrealStore, Router, MemoryProvider> {
+  controller_with_provider(router, MemoryProvider::new(Breakage::None)).await
+}
+
+async fn controller_with_provider<P: Provider>(
+  router: Arc<Router>,
+  provider: P,
+) -> DDNSController<SurrealStore, Router, P> {
   let mut options = CycleOptions::default();
   options.apply_changes = true;
   DDNSController::new(
     Arc::new(SurrealStore::memory().await.unwrap()),
     router,
-    Arc::new(MemoryProvider::new(Breakage::None)),
+    Arc::new(provider),
     options,
     vec![Declaration::new(
       RecordKey::new(NAME, 4),
@@ -259,4 +271,67 @@ async fn a_refused_cycle_marks_the_cycle_span_as_failed() {
 
   failed(span(&spans, "rosddns.router.addresses.read"), "invalid");
   failed(span(&spans, "rosddns.cycle"), "validation");
+}
+
+#[tokio::test]
+async fn an_apply_with_mismatched_outcomes_marks_the_apply_span_as_failed() {
+  let mut controller = controller_with_provider(
+    Arc::new(Router::new()),
+    MemoryProvider::new(Breakage::ApplyDropsOutcome),
+  )
+  .await;
+  let capture = Capture::start();
+  let report = controller.sync().await.unwrap();
+  let spans = capture.spans();
+
+  assert!(matches!(
+    report.records()[0].write_status(),
+    Some(WriteStatus::Failed(_))
+  ));
+  failed(span(&spans, "rosddns.provider.apply"), "other");
+}
+
+/// A provider whose `apply` returns `Ok(None)` for creates instead of a record.
+struct EmptyCreateOutcome;
+
+impl Provider for EmptyCreateOutcome {
+  fn name(&self) -> &str {
+    "empty-outcome"
+  }
+
+  async fn read(&self, _: &[RecordKey]) -> Result<ReadResult, ProviderError> {
+    Ok(ReadResult::default())
+  }
+
+  async fn create(&self, _: &NewRecord) -> Result<ProviderRecord, ProviderError> {
+    unreachable!("controller writes through apply")
+  }
+
+  async fn update(&self, _: &RecordId, _: &RecordChange) -> Result<ProviderRecord, ProviderError> {
+    unreachable!("controller writes through apply")
+  }
+
+  async fn delete(&self, _: &RecordId) -> Result<(), ProviderError> {
+    unreachable!("controller writes through apply")
+  }
+
+  async fn apply(&self, changes: &[Change]) -> Result<Vec<ChangeOutcome>, ProviderError> {
+    Ok(changes.iter().map(|_| Ok(None)).collect())
+  }
+}
+
+#[tokio::test]
+async fn an_empty_create_outcome_fails_the_write_without_marking_the_whole_apply_failed() {
+  let mut controller = controller_with_provider(Arc::new(Router::new()), EmptyCreateOutcome).await;
+  let capture = Capture::start();
+  let report = controller.sync().await.unwrap();
+  let spans = capture.spans();
+
+  assert!(matches!(
+    report.records()[0].write_status(),
+    Some(WriteStatus::Failed(_))
+  ));
+  // Per-change errors leave the outer provider operation span unset, matching
+  // per-change `Err` outcomes in `apply`, `read`, and `write_check`.
+  assert_eq!(span(&spans, "rosddns.provider.apply").status, Status::Unset);
 }

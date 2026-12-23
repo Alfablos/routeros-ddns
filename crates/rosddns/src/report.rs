@@ -573,4 +573,69 @@ mod tests {
       "{repeated:#?}"
     );
   }
+
+  #[tokio::test]
+  async fn unsupported_write_check_emits_a_single_warn_event_through_report_emit() {
+    colored::control::set_override(false);
+    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let router = Arc::new(FixedRouter {
+      interfaces: vec![("wan", Ok("198.51.100.10"))],
+    });
+    let provider = Arc::new(InMemoryProvider::default());
+    let mut options = CycleOptions::default();
+    options.annotations = false;
+    options.apply_changes = true;
+    options.write_check = true;
+    let mut controller = DDNSController::new(
+      store,
+      router,
+      provider,
+      options,
+      vec![Declaration::new(
+        RecordKey::new("write-check.example.com", 4),
+        "wan",
+        Source::CLI,
+      )],
+    )
+    .await
+    .unwrap();
+
+    let buffer = Buffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::registry().with(
+      tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .event_format(LineFormat)
+        .with_writer(move || writer.clone())
+        .with_filter(filter(LevelFilter::INFO, &[])),
+    );
+    let _guard = tracing::subscriber::set_default(subscriber);
+    controller
+      .poll_with(true, |result| {
+        if let Ok(report) = result {
+          emit(report, None, false);
+        }
+      })
+      .await
+      .unwrap();
+
+    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<String> = text
+      .lines()
+      .map(|line| line.split_once(' ').unwrap().1.to_string())
+      .collect();
+    let unsupported_warns: Vec<_> = lines
+      .iter()
+      .filter(|line| line.contains("does not support the write check"))
+      .collect();
+    assert_eq!(
+      unsupported_warns.len(),
+      1,
+      "WriteCheck::Unsupported must emit one WARN event, not two: {lines:#?}"
+    );
+    assert!(
+      unsupported_warns[0].starts_with("WARN  [rosddns::report]"),
+      "{unsupported_warns:#?}"
+    );
+  }
 }

@@ -185,7 +185,7 @@ impl CloudFlareClient {
     loop {
       // There is intentionally no general-purpose request method or mutation body.
       // A GET can always be repeated, so the gate may retry it.
-      let response = self
+      let body = self
         .gate
         .run(true, |attempt| {
           let request = self
@@ -196,7 +196,7 @@ impl CloudFlareClient {
           send_attempt(request, Method::GET, &url, attempt)
         })
         .await?;
-      let response: CFResponse<R> = decode(response).await?;
+      let response: CFResponse<R> = decode(&body)?;
       if !response.success || !response.errors.is_empty() {
         // Error bodies can echo submitted credentials. Numeric API codes are safe to report.
         let mut errors: Vec<String> = response
@@ -390,19 +390,20 @@ impl CloudFlareClient {
   }
 }
 
-/// Send one attempt of a Cloudflare request through the shared HTTP layer and
-/// turn non-success statuses into [`DNSClientError::BadStatusCode`].
+/// Send one attempt of a Cloudflare request through the shared HTTP layer,
+/// read its body in full, and turn non-success statuses into
+/// [`DNSClientError::BadStatusCode`].
 async fn send_attempt(
   request: reqwest::RequestBuilder,
   method: Method,
   url: &Url,
   attempt: u32,
-) -> Result<reqwest::Response> {
+) -> Result<Vec<u8>> {
   let template = url_template(url);
   let response = http::send_attempt(request, &method, url, &template, attempt)
     .await
     .map_err(DNSClientError::HTTPClientError)?;
-  checked(method, url, response).await
+  checked(method, url, response)
 }
 
 /// The span of one record write: `action` is `create`, `update` or `delete`.
@@ -427,6 +428,42 @@ fn record_write_error<T>(span: &tracing::Span, result: &std::result::Result<T, P
   }
 }
 
+/// Emit a failed `rosddns.provider.record.read` span for a name rejected before
+/// any zone read starts (for example an unsupported IP version or an uncovered
+/// zone).
+fn emit_local_read_error(key: &RecordKey, error: &ProviderError) {
+  let record_type = match key.ip_version() {
+    4 => "A",
+    6 => "AAAA",
+    _ => "unknown",
+  };
+  let span = tracing::info_span!(
+    "rosddns.provider.record.read",
+    rosddns.record.name = key.name(),
+    rosddns.record.type = record_type,
+    rosddns.zone = Empty,
+    error.type = Empty,
+    otel.status_code = Empty,
+  );
+  span.in_scope(|| telemetry::record_error(&span, telemetry::provider_error_type(error)));
+}
+
+/// Emit a failed `rosddns.provider.write` span for a change rejected locally
+/// while preparing a zone batch.
+fn emit_local_write_error(
+  action: &'static str,
+  zone_name: &str,
+  record_name: Option<&str>,
+  error: &ProviderError,
+) {
+  let span = write_span(action);
+  span.record("rosddns.zone", zone_name);
+  if let Some(name) = record_name {
+    span.record("rosddns.record.name", name);
+  }
+  span.in_scope(|| telemetry::record_error(&span, telemetry::provider_error_type(error)));
+}
+
 /// The path of a Cloudflare API URL with its identifiers replaced by names, for
 /// example `/client/v4/zones/{zone_id}/dns_records/{dns_record_id}`.
 fn url_template(url: &Url) -> String {
@@ -446,40 +483,28 @@ fn url_template(url: &Url) -> String {
 }
 
 /// Turn an unsuccessful status into [`DNSClientError::BadStatusCode`], with any
-/// `Retry-After` value.
-async fn checked(
-  method: Method,
-  url: &Url,
-  response: reqwest::Response,
-) -> Result<reqwest::Response> {
-  if response.status().is_success() {
-    return Ok(response);
+/// `Retry-After` value and Cloudflare error messages from the body.
+fn checked(method: Method, url: &Url, response: http::HttpResponse) -> Result<Vec<u8>> {
+  if response.status.is_success() {
+    return Ok(response.body);
   }
-  let status_code = response.status();
-  let retry_after = retry_after(response.headers());
-  let messages = match response.bytes().await {
-    Ok(body) => error_messages(&body),
-    Err(_) => Vec::new(),
-  };
+  let retry_after = retry_after(&response.headers);
+  let messages = error_messages(&response.body);
   Err(DNSClientError::BadStatusCode {
     method,
     url: url.to_string(),
-    status_code,
+    status_code: response.status,
     retry_after,
     messages,
   })
 }
 
-/// Decode a successful Cloudflare response. When the JSON does not have the
+/// Decode a successful Cloudflare response body. When the JSON does not have the
 /// expected shape, the error says why (for example ``missing field `name` at
 /// line 1 column 312``). Cloudflare responses carry no credentials, so the
 /// reason can be shown as it is.
-async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
-  let body = response
-    .bytes()
-    .await
-    .map_err(|error| DNSClientError::HTTPClientError(error.without_url()))?;
-  serde_json::from_slice(&body).map_err(|error| {
+fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
+  serde_json::from_slice(body).map_err(|error| {
     DNSClientError::UnexpectedResponse(format!("Invalid Cloudflare response JSON: {error}"))
   })
 }
@@ -570,6 +595,17 @@ fn record_from(
     ttl: record.ttl(),
     settings,
   })
+}
+
+/// Copy a cached `Result<(), ProviderError>` so multiple keys in the same zone
+/// share one write check outcome.
+fn clone_unit_result(
+  result: &std::result::Result<(), ProviderError>,
+) -> std::result::Result<(), ProviderError> {
+  match result {
+    Ok(()) => Ok(()),
+    Err(error) => Err(duplicate(error)),
+  }
 }
 
 /// Copy an error so that every change of a failed batch can report it.
@@ -755,8 +791,10 @@ impl PreparedBatch<'_> {
 }
 
 /// Build the batch payload for one zone, recording any per-change build error
-/// directly on its outcome slot without aborting the valid changes in that zone.
+/// directly on its outcome slot (and on a failed `rosddns.provider.write` span)
+/// without aborting the valid changes in that zone.
 fn prepare_zone_batch<'a>(
+  zone_name: &str,
   changes: &'a [Change],
   indices: &[usize],
   outcomes: &mut [Option<ChangeOutcome>],
@@ -774,7 +812,10 @@ fn prepare_zone_batch<'a>(
           });
           batch_indices.push(index);
         }
-        Err(error) => outcomes[index] = Some(Err(error)),
+        Err(error) => {
+          emit_local_write_error("delete", zone_name, None, &error);
+          outcomes[index] = Some(Err(error));
+        }
       },
       Change::Update(id, change) => match split_id(id).and_then(|(_, record_id)| {
         patch_body(change).map(|mut body| {
@@ -790,7 +831,10 @@ fn prepare_zone_batch<'a>(
           });
           batch_indices.push(index);
         }
-        Err(error) => outcomes[index] = Some(Err(error)),
+        Err(error) => {
+          emit_local_write_error("update", zone_name, None, &error);
+          outcomes[index] = Some(Err(error));
+        }
       },
       Change::Create(record) => match create_body(record).and_then(|body| {
         let normalized_name =
@@ -810,7 +854,10 @@ fn prepare_zone_batch<'a>(
           });
           batch_indices.push(index);
         }
-        Err(error) => outcomes[index] = Some(Err(error)),
+        Err(error) => {
+          emit_local_write_error("create", zone_name, Some(record.key.name()), &error);
+          outcomes[index] = Some(Err(error));
+        }
       },
     }
   }
@@ -937,7 +984,7 @@ impl CloudFlareClient {
     // A POST (create, batch) may have been applied before a timeout or a 5xx, so
     // only PATCH and DELETE are repeated after one; every write is retried on 429.
     let repeatable = method != Method::POST;
-    let response = self
+    let body = self
       .gate
       .run(repeatable, |attempt| {
         let mut request = self
@@ -950,7 +997,7 @@ impl CloudFlareClient {
         send_attempt(request, method.clone(), &url, attempt)
       })
       .await?;
-    let response: CFSingleResponse<R> = decode(response).await?;
+    let response: CFSingleResponse<R> = decode(&body)?;
     if !response.success || !response.errors.is_empty() {
       return Err(DNSClientError::ErrorsInResponse {
         method,
@@ -1167,15 +1214,14 @@ impl Provider for CloudFlareClient {
     let mut groups: BTreeMap<Option<&str>, (&HeaderMap, BTreeSet<RecordKey>)> = BTreeMap::new();
     for key in names {
       if key.ip_version() != 4 {
-        result.failures.insert(
-          key.clone(),
-          ProviderError::InvalidRequest {
-            detail: format!(
-              "Cloudflare reads support IPv4 (A records) only: {}",
-              key.name()
-            ),
-          },
-        );
+        let error = ProviderError::InvalidRequest {
+          detail: format!(
+            "Cloudflare reads support IPv4 (A records) only: {}",
+            key.name()
+          ),
+        };
+        emit_local_read_error(key, &error);
+        result.failures.insert(key.clone(), error);
         continue;
       }
       match self.auth.for_name(key.name()) {
@@ -1187,7 +1233,9 @@ impl Provider for CloudFlareClient {
             .insert(key.clone());
         }
         Err(error) => {
-          result.failures.insert(key.clone(), classify(error, None));
+          let error = classify(error, None);
+          emit_local_read_error(key, &error);
+          result.failures.insert(key.clone(), error);
         }
       }
     }
@@ -1376,13 +1424,12 @@ impl Provider for CloudFlareClient {
     for (zone, headers, indices) in zones.into_values() {
       // Build each change independently so one invalid setting fails only its
       // own slot while healthy changes in the same zone still run as a batch.
-      let batch = prepare_zone_batch(changes, &indices, &mut outcomes);
+      let batch = prepare_zone_batch(&zone.name, changes, &indices, &mut outcomes);
       if batch.is_empty() {
         continue;
       }
 
       let body = batch.request_body();
-      let url = self.records_url(&zone.id, &["batch"])?;
       let span = tracing::info_span!(
         "rosddns.provider.batch",
         rosddns.zone = zone.name.as_str(),
@@ -1392,6 +1439,13 @@ impl Provider for CloudFlareClient {
         error.type = Empty,
         otel.status_code = Empty,
       );
+      let url = match self.records_url(&zone.id, &["batch"]) {
+        Ok(url) => url,
+        Err(error) => {
+          telemetry::record_error(&span, telemetry::provider_error_type(&error));
+          return Err(error);
+        }
+      };
       match self
         .send::<CFBatchResult>(Method::POST, url, &headers, Some(&body))
         .instrument(span.clone())
@@ -1571,33 +1625,67 @@ impl Provider for CloudFlareClient {
     names: &[RecordKey],
   ) -> std::result::Result<WriteCheck, ProviderError> {
     let mut failures = BTreeMap::new();
-    let mut zones: BTreeMap<String, (CFZone, HeaderMap, Vec<RecordKey>)> = BTreeMap::new();
-    let mut zone_cache: BTreeMap<String, Option<CFZone>> = BTreeMap::new();
+    let mut token_groups: BTreeMap<&str, (&HeaderMap, Vec<RecordKey>)> = BTreeMap::new();
+    let mut global_keys: Option<(&HeaderMap, Vec<RecordKey>)> = None;
+
+    // Group names by configured credential before making network calls so
+    // zone lookups and local auth failures run inside their zone span.
     for key in names {
-      match self.zone_for_new(key, &mut zone_cache).await {
-        Ok((zone, headers)) => {
-          zones
-            .entry(zone.id.clone())
-            .or_insert_with(|| (zone, headers, Vec::new()))
-            .2
+      match self.auth.for_name(key.name()) {
+        Ok((Some(configured), headers)) => {
+          token_groups
+            .entry(configured)
+            .or_insert_with(|| (headers, Vec::new()))
+            .1
+            .push(key.clone());
+        }
+        Ok((None, headers)) => {
+          global_keys
+            .get_or_insert_with(|| (headers, Vec::new()))
+            .1
             .push(key.clone());
         }
         Err(error) => {
+          let error = classify(error, None);
+          let span = tracing::info_span!(
+            "rosddns.provider.zone.write_check",
+            rosddns.zone = Empty,
+            error.type = Empty,
+            otel.status_code = Empty,
+          );
+          span.in_scope(|| telemetry::record_error(&span, telemetry::provider_error_type(&error)));
           failures.insert(key.clone(), error);
         }
       }
     }
-    for (zone, headers, keys) in zones.into_values() {
+
+    let mut zone_cache: BTreeMap<String, Option<CFZone>> = BTreeMap::new();
+    let mut checked_zones: BTreeMap<String, std::result::Result<(), ProviderError>> =
+      BTreeMap::new();
+
+    for (configured, (headers, keys)) in token_groups {
+      let Some(first) = keys.first() else {
+        continue;
+      };
       let span = tracing::info_span!(
         "rosddns.provider.zone.write_check",
-        rosddns.zone = zone.name.as_str(),
+        rosddns.zone = configured,
         error.type = Empty,
         otel.status_code = Empty,
       );
-      let checked = self
-        .check_zone_writes(&zone, &headers)
-        .instrument(span.clone())
-        .await;
+      let checked = async {
+        let zone = self
+          .zone_for(first.name(), Some(configured), headers, &mut zone_cache)
+          .await?;
+        if let Some(previous) = checked_zones.get(&zone.id) {
+          return clone_unit_result(previous);
+        }
+        let result = self.check_zone_writes(&zone, headers).await;
+        checked_zones.insert(zone.id.clone(), clone_unit_result(&result));
+        result
+      }
+      .instrument(span.clone())
+      .await;
       if let Err(error) = checked {
         telemetry::record_error(&span, telemetry::provider_error_type(&error));
         for key in keys {
@@ -1605,6 +1693,36 @@ impl Provider for CloudFlareClient {
         }
       }
     }
+
+    if let Some((headers, keys)) = global_keys {
+      for key in keys {
+        let span = tracing::info_span!(
+          "rosddns.provider.zone.write_check",
+          rosddns.zone = Empty,
+          error.type = Empty,
+          otel.status_code = Empty,
+        );
+        let checked = async {
+          let zone = self
+            .zone_for(key.name(), None, headers, &mut zone_cache)
+            .await?;
+          span.record("rosddns.zone", zone.name.as_str());
+          if let Some(previous) = checked_zones.get(&zone.id) {
+            return clone_unit_result(previous);
+          }
+          let result = self.check_zone_writes(&zone, headers).await;
+          checked_zones.insert(zone.id.clone(), clone_unit_result(&result));
+          result
+        }
+        .instrument(span.clone())
+        .await;
+        if let Err(error) = checked {
+          telemetry::record_error(&span, telemetry::provider_error_type(&error));
+          failures.insert(key, error);
+        }
+      }
+    }
+
     Ok(WriteCheck::Checked(failures))
   }
 
@@ -1742,5 +1860,355 @@ mod tests {
       duplicate(&cases[6]),
       ProviderError::Other(ref message) if message.to_string() == "unexpected"
     ));
+  }
+
+  #[derive(Clone, Debug)]
+  struct RecordedSpan {
+    name: &'static str,
+    parent: Option<&'static str>,
+    fields: BTreeMap<String, String>,
+  }
+
+  #[derive(Default)]
+  struct FieldRecorder(BTreeMap<String, String>);
+
+  impl tracing::field::Visit for FieldRecorder {
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+      self.0.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+      self.0.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+      self.0.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+      self
+        .0
+        .insert(field.name().to_string(), format!("{value:?}"));
+    }
+  }
+
+  struct ActiveSpan {
+    name: &'static str,
+    parent: Option<&'static str>,
+    refs: usize,
+    recorder: FieldRecorder,
+  }
+
+  struct SpanCollector {
+    next_id: std::sync::atomic::AtomicU64,
+    active: Mutex<std::collections::HashMap<u64, ActiveSpan>>,
+    stack: Mutex<Vec<u64>>,
+    finished: std::sync::Arc<Mutex<Vec<RecordedSpan>>>,
+  }
+
+  impl SpanCollector {
+    fn new() -> (Self, std::sync::Arc<Mutex<Vec<RecordedSpan>>>) {
+      let finished = std::sync::Arc::new(Mutex::new(Vec::new()));
+      (
+        Self {
+          next_id: std::sync::atomic::AtomicU64::new(1),
+          active: Mutex::new(std::collections::HashMap::new()),
+          stack: Mutex::new(Vec::new()),
+          finished: std::sync::Arc::clone(&finished),
+        },
+        finished,
+      )
+    }
+  }
+
+  impl tracing::Subscriber for SpanCollector {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+      true
+    }
+
+    fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+      let id = self
+        .next_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+      let mut recorder = FieldRecorder::default();
+      attrs.record(&mut recorder);
+      let parent_id = if let Some(parent) = attrs.parent() {
+        Some(parent.into_u64())
+      } else if attrs.is_contextual() {
+        self.stack.lock().unwrap().last().copied()
+      } else {
+        None
+      };
+      let mut active = self.active.lock().unwrap();
+      let parent = parent_id.and_then(|pid| active.get(&pid).map(|span| span.name));
+      active.insert(
+        id,
+        ActiveSpan {
+          name: attrs.metadata().name(),
+          parent,
+          refs: 1,
+          recorder,
+        },
+      );
+      tracing::span::Id::from_u64(id)
+    }
+
+    fn record(&self, span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+      if let Some(entry) = self.active.lock().unwrap().get_mut(&span.into_u64()) {
+        values.record(&mut entry.recorder);
+      }
+    }
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, _event: &tracing::Event<'_>) {}
+
+    fn enter(&self, span: &tracing::span::Id) {
+      self.stack.lock().unwrap().push(span.into_u64());
+    }
+
+    fn exit(&self, span: &tracing::span::Id) {
+      let mut stack = self.stack.lock().unwrap();
+      if let Some(pos) = stack.iter().rposition(|&id| id == span.into_u64()) {
+        stack.remove(pos);
+      }
+    }
+
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+      if let Some(entry) = self.active.lock().unwrap().get_mut(&id.into_u64()) {
+        entry.refs += 1;
+      }
+      id.clone()
+    }
+
+    fn try_close(&self, id: tracing::span::Id) -> bool {
+      let mut active = self.active.lock().unwrap();
+      let key = id.into_u64();
+      if let Some(entry) = active.get_mut(&key) {
+        entry.refs = entry.refs.saturating_sub(1);
+        if entry.refs > 0 {
+          return false;
+        }
+      }
+      if let Some(entry) = active.remove(&key) {
+        self.finished.lock().unwrap().push(RecordedSpan {
+          name: entry.name,
+          parent: entry.parent,
+          fields: entry.recorder.0,
+        });
+      }
+      true
+    }
+  }
+
+  fn test_client(endpoint: &str) -> CloudFlareClient {
+    CloudFlareClient::new(
+      "token:test.example:unit-test-token".parse().unwrap(),
+      Some(endpoint),
+      TransportPolicy::Http,
+    )
+    .unwrap()
+    .with_request_limits(RequestLimits::Off)
+    .unwrap()
+  }
+
+  #[tokio::test]
+  async fn local_read_and_write_validation_failures_record_error_spans() {
+    let client = test_client("http://127.0.0.1:1/client/v4");
+    client
+      .zone_names
+      .lock()
+      .unwrap()
+      .insert("zone-test".into(), "test.example".into());
+
+    let (collector, finished) = SpanCollector::new();
+    let _guard = tracing::subscriber::set_default(collector);
+
+    // 1. Local read failures: unsupported IPv6 and uncovered domain.
+    let read_result = client
+      .read(&[
+        RecordKey::new("v6.test.example", 6),
+        RecordKey::new("other.unconfigured.example", 4),
+      ])
+      .await
+      .unwrap();
+    assert_eq!(read_result.failures.len(), 2);
+
+    // 2. Local batch validation failure inside `apply` (invalid setting on an update).
+    let outcomes = client
+      .apply(&[Change::Update(
+        RecordId::new("zone-test/rec-1"),
+        RecordChange {
+          settings: BTreeMap::from([(
+            "tags".to_string(),
+            SettingChange::Set(SettingValue::Text("bad".into())),
+          )]),
+          ..RecordChange::default()
+        },
+      )])
+      .await
+      .unwrap();
+    assert!(matches!(
+      outcomes[0],
+      Err(ProviderError::InvalidSetting { .. })
+    ));
+
+    // 3. Direct update and delete with malformed record identifiers.
+    assert!(matches!(
+      client
+        .update(&RecordId::new("malformed-id"), &RecordChange::default())
+        .await,
+      Err(ProviderError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+      client.delete(&RecordId::new("malformed-id")).await,
+      Err(ProviderError::InvalidRequest { .. })
+    ));
+
+    let spans = finished.lock().unwrap();
+    let read_spans: Vec<&RecordedSpan> = spans
+      .iter()
+      .filter(|span| span.name == "rosddns.provider.record.read")
+      .collect();
+    assert_eq!(read_spans.len(), 2, "{spans:?}");
+    assert_eq!(
+      read_spans[0].fields.get("error.type").map(String::as_str),
+      Some("invalid_request")
+    );
+    assert_eq!(
+      read_spans[0]
+        .fields
+        .get("otel.status_code")
+        .map(String::as_str),
+      Some("error")
+    );
+    assert_eq!(
+      read_spans[1].fields.get("error.type").map(String::as_str),
+      Some("access_denied")
+    );
+    assert_eq!(
+      read_spans[1]
+        .fields
+        .get("otel.status_code")
+        .map(String::as_str),
+      Some("error")
+    );
+
+    let write_spans: Vec<&RecordedSpan> = spans
+      .iter()
+      .filter(|span| span.name == "rosddns.provider.write")
+      .collect();
+    assert_eq!(write_spans.len(), 3, "{spans:?}");
+    assert_eq!(
+      write_spans[0].fields.get("error.type").map(String::as_str),
+      Some("invalid_setting")
+    );
+    assert_eq!(
+      write_spans[0]
+        .fields
+        .get("rosddns.zone")
+        .map(String::as_str),
+      Some("test.example")
+    );
+    assert_eq!(
+      write_spans[0]
+        .fields
+        .get("otel.status_code")
+        .map(String::as_str),
+      Some("error")
+    );
+    for span in &write_spans[1..] {
+      assert_eq!(
+        span.fields.get("error.type").map(String::as_str),
+        Some("invalid_request")
+      );
+      assert_eq!(
+        span.fields.get("otel.status_code").map(String::as_str),
+        Some("error")
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn check_writes_runs_zone_lookup_inside_zone_span_and_records_errors() {
+    use std::io::{BufRead, BufReader, Write};
+
+    // One-shot server returning HTTP 401 on GET /client/v4/zones so zone_for
+    // fails deterministically without retries.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+      let (mut stream, _) = listener.accept().unwrap();
+      {
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        loop {
+          line.clear();
+          match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if line == "\r\n" || line == "\n" => break,
+            Ok(_) => {}
+          }
+        }
+      }
+      let body = b"{\"success\":false,\"errors\":[{\"code\":10000,\"message\":\"Auth error\"}]}";
+      let response = format!(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+      );
+      stream.write_all(response.as_bytes()).unwrap();
+      stream.write_all(body).unwrap();
+      stream.flush().unwrap();
+    });
+
+    let client = test_client(&format!("http://{addr}/client/v4"));
+    let (collector, finished) = SpanCollector::new();
+    let _guard = tracing::subscriber::set_default(collector);
+
+    let WriteCheck::Checked(failures) = client
+      .check_writes(&[
+        RecordKey::new("a.test.example", 4),
+        RecordKey::new("b.uncovered.example", 4),
+      ])
+      .await
+      .unwrap()
+    else {
+      panic!("Cloudflare supports check_writes");
+    };
+    server.join().unwrap();
+
+    assert_eq!(failures.len(), 2);
+    let spans = finished.lock().unwrap();
+    let http_span = spans
+      .iter()
+      .find(|span| span.name == "http.client.request")
+      .expect("zone lookup HTTP span");
+    assert_eq!(
+      http_span.parent,
+      Some("rosddns.provider.zone.write_check"),
+      "zone lookup HTTP span must run inside rosddns.provider.zone.write_check: {spans:?}"
+    );
+
+    let zone_spans: Vec<&RecordedSpan> = spans
+      .iter()
+      .filter(|span| span.name == "rosddns.provider.zone.write_check")
+      .collect();
+    assert_eq!(zone_spans.len(), 2, "{spans:?}");
+    assert!(
+      zone_spans.iter().any(|span| {
+        span.fields.get("rosddns.zone").map(String::as_str) == Some("test.example")
+          && span.fields.get("error.type").map(String::as_str) == Some("credentials_rejected")
+          && span.fields.get("otel.status_code").map(String::as_str) == Some("error")
+      }),
+      "{zone_spans:?}"
+    );
+    assert!(
+      zone_spans.iter().any(|span| {
+        !span.fields.contains_key("rosddns.zone")
+          && span.fields.get("error.type").map(String::as_str) == Some("access_denied")
+          && span.fields.get("otel.status_code").map(String::as_str) == Some("error")
+      }),
+      "{zone_spans:?}"
+    );
   }
 }

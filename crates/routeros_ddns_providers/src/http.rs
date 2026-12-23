@@ -13,11 +13,11 @@
 //!   `rosddns.limiter.wait.duration`).
 //! - [`send_attempt`] is the only place in this crate that calls
 //!   `reqwest::RequestBuilder::send` (enforced by `clippy.toml`): it opens the
-//!   OpenTelemetry HTTP client span (`http.client.request`) and records
-//!   `http.client.request.duration` for every attempt.
+//!   OpenTelemetry HTTP client span (`http.client.request`), reads the full
+//!   response body, and records `http.client.request.duration` for every attempt.
 
 use reqwest::header::{HeaderMap, HeaderValue, InvalidHeaderValue};
-use reqwest::{Client, Method, Response, Url};
+use reqwest::{Client, Method, StatusCode, Url};
 use routeros_ddns::provider::{RequestLimit, RequestLimits};
 use routeros_ddns::telemetry;
 use routeros_ddns::telemetry::metrics::{self, Explained};
@@ -298,18 +298,29 @@ fn retry_after_deadline(now: Instant, wait: Duration) -> Option<Instant> {
   now.checked_add(wait)
 }
 
-/// Send one attempt of a request in its OpenTelemetry HTTP client span and
-/// record it in `http.client.request.duration`.
+/// A completed HTTP response whose body has been read in full.
+pub(crate) struct HttpResponse {
+  pub(crate) status: StatusCode,
+  pub(crate) headers: HeaderMap,
+  pub(crate) body: Vec<u8>,
+}
+
+/// Send one attempt of a request and read its full response body inside its
+/// OpenTelemetry HTTP client span, recording `http.client.request.duration`.
 ///
 /// `template` is the low-cardinality path template (never a query string or
-/// secret). A transport error has its URL stripped with `without_url()`.
+/// secret). A transport error — before headers arrive or while reading a 2xx
+/// body — is recorded on the span and metric and has its URL stripped with
+/// `without_url()`. When a non-2xx response fails while reading its body, the
+/// HTTP status and headers (including `Retry-After`) are preserved with an
+/// empty body so callers keep status-based classification.
 pub(crate) async fn send_attempt(
   request: reqwest::RequestBuilder,
   method: &Method,
   url: &Url,
   template: &str,
   attempt: u32,
-) -> Result<Response, reqwest::Error> {
+) -> Result<HttpResponse, reqwest::Error> {
   let host = url.host_str().unwrap_or_default();
   let port = url.port_or_known_default();
   let span = telemetry::http_client_span(method.as_str(), host, port, template, attempt);
@@ -318,18 +329,37 @@ pub(crate) async fn send_attempt(
   let mut error_type = None;
   let result = async {
     #[allow(clippy::disallowed_methods)] // This module is the sanctioned HTTP layer for providers.
-    let response = request.send().await;
-    match &response {
-      Ok(response) => {
-        telemetry::record_http_status(&span, response.status().as_u16());
-        status = Some(response.status().as_u16());
-      }
+    let response = match request.send().await {
+      Ok(response) => response,
       Err(error) => {
-        telemetry::record_error(&span, transport_error_type(error));
-        error_type = Some(transport_error_type(error));
+        let kind = transport_error_type(&error);
+        telemetry::record_error(&span, kind);
+        error_type = Some(kind);
+        return Err(error.without_url());
       }
-    }
-    response.map_err(reqwest::Error::without_url)
+    };
+    let response_status = response.status();
+    let headers = response.headers().clone();
+    telemetry::record_http_status(&span, response_status.as_u16());
+    status = Some(response_status.as_u16());
+
+    let body = match response.bytes().await {
+      Ok(bytes) => bytes.to_vec(),
+      Err(error) if response_status.is_success() => {
+        let kind = transport_error_type(&error);
+        telemetry::record_error(&span, kind);
+        error_type = Some(kind);
+        return Err(error.without_url());
+      }
+      // Keep the non-2xx status and headers (such as `Retry-After`) so callers
+      // still classify 401/403/429/5xx accurately when an error body truncates.
+      Err(_) => Vec::new(),
+    };
+    Ok(HttpResponse {
+      status: response_status,
+      headers,
+      body,
+    })
   }
   .instrument(span.clone())
   .await;

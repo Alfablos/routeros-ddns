@@ -312,7 +312,8 @@ impl OperationOutcome {
 
   /// The outcome of a [`Provider::apply`](crate::provider::Provider::apply) call,
   /// judged as the controller judges it: a deletion of a record that is already
-  /// gone worked, and without one outcome per change nothing is known to be applied.
+  /// gone worked, a create or update without a returned record failed, and
+  /// without one outcome per change nothing is known to be applied.
   pub(crate) fn of_apply(
     changes: &[Change],
     applied: &Result<Vec<ChangeOutcome>, ProviderError>,
@@ -326,7 +327,8 @@ impl OperationOutcome {
             .iter()
             .zip(outcomes)
             .any(|(change, outcome)| match outcome {
-              Ok(_) => false,
+              Ok(Some(_)) => false,
+              Ok(None) => !matches!(change, Change::Delete(_)),
               Err(ProviderError::NotFound { .. }) => !matches!(change, Change::Delete(_)),
               Err(_) => true,
             }),
@@ -404,7 +406,9 @@ pub(crate) fn record_write(provider: &str, change: &Change, error_type: Option<&
 #[cfg(test)]
 mod tests {
   use super::OperationOutcome;
-  use crate::provider::{Change, ProviderError, RecordChange, RecordId};
+  use crate::ddns::state::RecordKey;
+  use crate::provider::{Change, NewRecord, ProviderError, RecordChange, RecordId};
+  use std::collections::BTreeMap;
 
   #[test]
   fn a_missing_record_fails_an_update_but_not_a_deletion() {
@@ -419,6 +423,32 @@ mod tests {
         &[Change::Update(id.clone(), RecordChange::default())],
         &missing()
       ),
+      OperationOutcome::CompletedWithErrors
+    );
+  }
+
+  #[test]
+  fn an_empty_outcome_fails_a_create_or_update_but_not_a_deletion() {
+    let id = RecordId::new("rec-1".to_string());
+    let create = Change::Create(NewRecord {
+      key: RecordKey::new("home.example.com", 4),
+      address: "192.0.2.10".parse().unwrap(),
+      ttl: Some(300),
+      settings: BTreeMap::new(),
+    });
+    let update = Change::Update(id.clone(), RecordChange::default());
+    let delete = Change::Delete(id);
+    let empty = || Ok(vec![Ok(None)]);
+    assert_eq!(
+      OperationOutcome::of_apply(&[delete], &empty()),
+      OperationOutcome::Completed
+    );
+    assert_eq!(
+      OperationOutcome::of_apply(&[create], &empty()),
+      OperationOutcome::CompletedWithErrors
+    );
+    assert_eq!(
+      OperationOutcome::of_apply(&[update], &empty()),
       OperationOutcome::CompletedWithErrors
     );
   }
