@@ -2,34 +2,43 @@
 = RouterOS DDNS
 :doc-guides: docs
 
-A DDNS reconciler for RouterOS-managed interfaces and your favorite DNS Provider. It reads record declarations from RouterOS interface annotations (comments), the command line, and the environment, RouterOS interface addresses and provider records and continuously creates and updates the records so that they match in each loop cycle.
+A Dynamic DNS (DDNS) reconciler for MikroTik RouterOS interfaces and supported DNS providers. In each polling cycle, `rosddns` reads your record declarations (from RouterOS interface comments, command-line flags, and environment variables), checks the current IPv4 addresses on your RouterOS interfaces, compares them with the matching records at your DNS provider, and creates or updates DNS records so they stay in sync.
 
 == Provider support
 
 * Cloudflare
 
 == Features
-The program reads a static source (CLI, env) or a dynamic one (RouterOS interface comments containing `@ddns(...)`) to create a desired state configuration and then **discreetly** reads the provider to assess the gap. Lastly, it applies the changes needed to fullfil the desired state.
 
-Most notable features:
+`rosddns` reads record declarations from static sources (command-line flags and environment variables) and, by default, from dynamic RouterOS interface comments containing `@ddns(...)`. It combines those declarations with the current IPv4 address of each named interface to determine the desired DNS records, queries your DNS provider for only those specific record names, and applies the changes required to bring DNS into agreement with your declarations.
 
-* **Adopttion** of single existing records of a declared name, and **update** of managed records.
-* **Conservative policy:**, it **never deletes a record** once its declaration is deleted from annotations, CLI or env **unless** the `NoDelete=false` option is set for the record.
-* **30-day history retention** of changes (configurable with a duration such as `--history-retention=30d`, `12h`, or `90m`).
-* **Preview mode**: preview the changes before the actual run, one-shot or in a loop.
-* **`strict-mode`**: prevents the startup with certains configuration that may be accidental (see xref:docs/operator-guide.adoc#strict-mode[Strict mode])
-* Complete suite of **pre-flight checks** aimed at minimizing authentication/authorization issues
-* Accidental schema migrations prevention for the external database configurations
-* **Transport tuning** for RouterOS, DB and the provider, with custom CAs and TLS verification.
-* **Custom options per provider**
-* **Purpose-built rate limiter for DNS providers** which tries to figure out if the current configuration can work within current limits.
-* **Privacy focused**: provider reads are **ALWAYS against specific records** to prevent the application from getting in touch with data that's out of scope. No `GET /<zone>/records`.
+Key capabilities:
 
-=== Authorizing Zones
+* **Adoption and updates:** Adopts a single existing `A` record when a declared name already exists at the provider, and updates managed records whenever an interface address or declared setting changes.
+* **Conservative deletion policy:** Never deletes a DNS record when you remove its declaration, **unless** you explicitly set `NoDelete=false` for that record and remove its RouterOS `@ddns(...)` annotation while `rosddns` is running.
+* **30-day change history:** Records every attempted create, update, adoption, and deletion in the database, with configurable retention (for example `--history-retention=30d`, `12h`, or `90m`).
+* **Preview mode:** Compares your declarations and live RouterOS addresses against the DNS provider without changing DNS records or your persistent database, either once or in a continuous loop.
+* **Strict mode (default):** Runs the first cycle as a pre-flight check so fixable configuration mistakes (such as typos in settings, overlapping declarations across sources, or rejected credentials) stop startup before anything is written to DNS or saved to the database. See xref:docs/operator-guide.adoc#strict-mode[Strict mode].
+* **Startup write checks:** Verifies write access against each configured DNS zone (with a temporary TXT probe) and against the database at startup, so read-only tokens or database users fail immediately instead of on the first real IP change.
+* **Explicit schema migrations:** Refuses to migrate an older external database unless you opt in to the target schema version with `--migrate-db=<version>`, and never alters incompatible databases.
+* **Transport security and custom CAs:** Verifies HTTPS and `wss://` connections with built-in Mozilla root certificates by default, supports custom Certificate Authorities (CAs) for RouterOS, external SurrealDB, and the DNS provider, and requires explicit opt-in flags for insecure transport modes.
+* **Provider-specific settings:** Supports typed per-record provider options (such as Cloudflare `proxied` and `comment`) while leaving any setting you omit untouched at the provider.
+* **Built-in provider rate limiting:** Uses an exact sliding-window rate limiter to stay within provider API limits and checks at startup whether your declared records and refresh interval fit within the provider's request budget.
+* **Privacy by design:** Queries the DNS provider **only for the exact record names it manages or tracks**, never listing all zones in an account or all records in a zone (no `GET /<zone>/records`).
 
-Auth string are formatted as `$TYPE:$ZONE:$CREDENTIAL`.
+== How it works
 
-Example with 2 PPPoE interfaces (public dynamic IPs) and 3 records in 2 Cloudflare zones. Cloudflare accepts both `token` and `global` as auth type.
+* **Polling and updates:** Each polling cycle reads RouterOS interfaces and IPv4 addresses, refreshes DNS provider observations on schedule (or immediately when an address or declaration changes), compares desired records with observed records, and applies creates, updates, and allowed deletions in one Cloudflare batch request per zone. When the state changes, `rosddns` saves a complete snapshot to the database. A failed write is not retried inside the same cycle; the record is read again before the next attempt.
+* **Structured reporting:** Every record is reported as `created`, `updated`, `deleted`, `create failed`, `update failed`, `delete failed`, `unchanged (matches requested state)`, `blocked`, or `left unmanaged`. Updates show field-level differences, and every create, update, and deletion prints the exact change attempted. Existing single records that `rosddns` takes over are marked as adopted. In `preview`, changes are never applied and are reported as `create (proposed, unapplied)`, `update (proposed, unapplied)`, or `delete (proposed, unapplied)`.
+* **State storage:** By default, `rosddns` keeps its state in an isolated in-memory SurrealDB instance that resets on restart. For state and history that survive restarts, connect to an external SurrealDB server (version 3.3 or later). Fresh databases are initialized automatically; compatible databases are reopened; when a future release changes the schema, older databases migrate only with explicit consent (`--migrate-db=<version>`); incompatible databases are refused without modification.
+
+== Configuration examples
+
+=== Authorizing zones
+
+Credential entries use the format `METHOD:IDENTITY:SECRET`.
+
+The example below uses two PPPoE interfaces with dynamic public IPv4 addresses and three DNS records across two Cloudflare zones. Cloudflare accepts either per-zone API tokens (`token`) or a global API key (`global`).
 
 Records:
 
@@ -37,88 +46,84 @@ Records:
 * `photos.homesweethome.com`
 * `about.myprofessionaldomain.com`
 
-xref:docs/operator-guide.adoc#cli-reference[Via CLI]: **Token mapping is not supported**. Credentials would be exposed in `/proc/<pid>/cmdline` and `ps`. `--provider cloudflare`
+xref:docs/operator-guide.adoc#cli-reference[Via CLI]: **Credentials cannot be passed on the command line**, because command-line arguments are visible to other local users through `/proc/<pid>/cmdline` and `ps`. Select the provider with `--provider cloudflare` and supply credentials through the environment or a configuration file.
 
-xref:docs/operator-guide.adoc#environment-reference[Via env (shell)]:
+xref:docs/operator-guide.adoc#environment-reference[Via environment (shell)]:
 [source,bash]
 ----
 ROSDDNS_DNS_PROVIDER=cloudflare
 ROSDDNS_DNS_PROVIDER_CREDENTIALS=token:homesweethome.com:mYfIrStClOuDfLaReToKeN,token:myprofessionaldomain.com:aNoThErClOuDfLaReToKeN
 ----
 
-xref:docs/quickstart.adoc#configuration[Via env (RouterOS)], assuming the env list is called `rosddns`:
+xref:docs/quickstart.adoc#configuration[Via environment (RouterOS)], assuming the container environment list is named `rosddns`:
 [source,shell]
 ----
 /container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER value=cloudflare
 /container/envs/add list=rosddns key=ROSDDNS_DNS_PROVIDER_CREDENTIALS value="token:homesweethome.com:mYfIrStClOuDfLaReToKeN,token:myprofessionaldomain.com:aNoThErClOuDfLaReToKeN"
 ----
 
-xref:docs/operator-guide.adoc#configuration-file[Via TOML file]:
+xref:docs/operator-guide.adoc#configuration-file[Via TOML configuration file]:
 [source,toml]
 ----
 [provider]
 name = "cloudflare"
 credentials_file = "/run/secrets/cloudflare_zones"
-# or: credentials = "token:homesweethome.com:mYfIrStClOuDfLaReToKeN"
+# or inline: credentials = "token:homesweethome.com:mYfIrStClOuDfLaReToKeN"
 ----
 
-=== Declaring interface mapping
+=== Declaring interface mappings
 
-At the moment the file source cannot accept interface mapping declaration.
+The TOML configuration file does not accept interface mappings; declare them with `--interface-mapping` (`-m`), `ROSDDNS_INTERFACE_MAPPING`, or RouterOS interface comments.
 
-Interface mappings differ between RouterOS and other sources because in the former they're declared on the interface itself.
+Command-line and environment declarations include an `INTERFACE:` prefix, whereas RouterOS interface comments omit it because each comment is already attached to its interface.
 
-Interfaces:
+Interfaces in this example:
 
-* PPPoE1: has the IP you reserve to your home-related stuff.
-* PPPoE2: has the IP you use for hosted professional services.
+* `PPPoE1`: carries the IPv4 address used for home services.
+* `PPPoE2`: carries the IPv4 address used for hosted professional services.
 
 xref:docs/operator-guide.adoc#cli-reference[Via CLI]:
 [source,shell]
 ----
-rosddns \   # ...
-  --interface-mapping "PPPoE1:vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com" \  # not proxied as per Cloudflare default
+rosddns \
+  --interface-mapping "PPPoE1:vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com" \
   -m 'PPPoE2:about.myprofessionaldomain.com<proxied=true;comment=work only!>'
 ----
 
-xref:docs/operator-guide.adoc#environment-reference[Via env (shell)]:
+xref:docs/operator-guide.adoc#environment-reference[Via environment (shell)]:
 [source,bash]
 ----
 ROSDDNS_INTERFACE_MAPPING='PPPoE1:vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com,PPPoE2:about.myprofessionaldomain.com<proxied=true;comment=work only!>'
 ----
 
-xref:docs/quickstart.adoc#configuration[Via env (RouterOS)], assuming again the env list is called `rosddns`:
+xref:docs/quickstart.adoc#configuration[Via environment (RouterOS)], assuming the container environment list is named `rosddns`:
 [source,shell]
 ----
 /container/envs/add list=rosddns key=ROSDDNS_INTERFACE_MAPPING value="PPPoE1:vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com,PPPoE2:about.myprofessionaldomain.com<proxied=true;comment=work only!>"
 ----
 
-xref:docs/operator-guide.adoc#routeros-annotations[Via RouterOS annotations]: Same as above, but enclose the string within `@ddns()`.
+xref:docs/operator-guide.adoc#routeros-annotations[Via RouterOS interface comments]: enclose one or more record specifications inside `@ddns(...)`. Ordinary text outside `@ddns(...)` is ignored by `rosddns`.
 [source,shell]
 ----
 /interface set [find name=PPPoE1] comment="home IP interface, do not route rubbish here. @ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com)"
-/interface set [find name=PPPoE2] comment="It doesn't matter what the rest of the comment says, @ddns(about.myprofessionaldomain.com<proxied=true;comment=work only!>), which is repeatable, only instruct rosddns"
+/interface set [find name=PPPoE2] comment="It doesn't matter what the rest of the comment says, @ddns(about.myprofessionaldomain.com<proxied=true;comment=work only!>), only @ddns(...) blocks are read by rosddns"
 ----
 
-Note: `@ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com)` could have been written as `@ddns(vpn.homesweethome.com<comment=security scans not yet run>) @ddns(photos.homesweethome.com)` as multiple declarations per comment are allowed.
-
-
-* Polling reads RouterOS interfaces/addresses and periodically refreshes Cloudflare observations, compares them with desired state, applies the creates, updates and allowed deletions in one Cloudflare batch request per zone, and persists accepted snapshots. A failed write is not retried in the same cycle; the record is read again first.
-* Results are reported as `created`, `updated`, `deleted`, `create failed`, `update failed`, `delete failed`, `unchanged`, `blocked`, or `left unmanaged`, with field-level differences for updates and the exact write (`Change`) printed for every create, update and deletion. An existing record of a declared name is adopted and reported as such. In `preview`, creates and updates are reported as `create (proposed, unapplied)` and `update (proposed, unapplied)`.
-* State is kept in an isolated in-memory database by default, or in an external SurrealDB database (server 3.3 or later) that survives restarts. Fresh databases are initialized; compatible databases are reopened; when a release changes the schema, older databases are migrated only with explicit consent (`--migrate-db=<version>`; no migration exists yet); incompatible ones are rejected without modification.
-
+NOTE: Multiple `@ddns(...)` blocks are allowed in the same comment, so `@ddns(vpn.homesweethome.com<comment=security scans not yet run>,photos.homesweethome.com)` can also be written as `@ddns(vpn.homesweethome.com<comment=security scans not yet run>) @ddns(photos.homesweethome.com)`.
 
 == Run modes
 
-* loop
-* one-off
-* preview
-* preview-loop
-* strict mode
+`rosddns` supports the following run modes and startup checks:
+
+* **Continuous polling (default, `rosddns`):** Runs in a loop until stopped, polling RouterOS every 5 seconds and refreshing the DNS provider on its configured interval (20 seconds by default for Cloudflare) or immediately whenever an interface address or declaration changes. Applies creates, updates, and allowed deletions. Use this for normal production operation.
+* **One-shot (`rosddns --loop=false`):** Runs a single reconciliation cycle, applies any needed DNS changes, and exits. Use this for scripted updates, manual runs, or scheduled jobs.
+* **Preview (`rosddns preview`):** Runs one read-only cycle by default without changing DNS records or modifying your persistent database. Reports proposed creates, updates, and deletions as unapplied (`(proposed, unapplied)`) so you can verify configuration or annotation changes before applying them.
+* **Continuous preview (`rosddns preview --loop=true`):** Repeats read-only preview cycles in a loop until interrupted. Use this to watch how `rosddns` responds to live RouterOS interface or comment changes without writing to the DNS provider.
+* **Strict mode (`--strict=true`, enabled by default; `--strict=false` to disable):** A startup safety check that works alongside the run modes above. When enabled, the first cycle acts as a pre-flight check: if it finds any fixable user error (such as an invalid setting, a cross-source overlap, or rejected credentials), `rosddns` writes nothing to DNS, leaves the database untouched, lists every problem, and exits with a non-zero status. With `--strict=false`, broken records are blocked while unaffected records continue to reconcile, and overlapping declarations across sources merge field by field when priority fallback is enabled. See xref:docs/operator-guide.adoc#strict-mode[Strict mode].
 
 == Limitations
 
-* **only supports A records**. does **not** currently support **IPv6** (planned).
+* **IPv4 `A` records only:** IPv6 (`AAAA` records) is not currently supported.
 
 [#compatibility]
 == Supported architectures and RouterOS models
@@ -292,5 +297,5 @@ Generate the documentation with `just docs`, which needs `asciidoctor` and `jq`,
 * xref:{doc-guides}/observability.adoc[Observability]: stdout logs, OTLP export, spans, metrics, and example queries.
 * xref:{doc-guides}/contributing/development.adoc[Contributor Guide]: explains the testing strategy, LLM-assisted contribution guidelines, and how to build the guides and Rustdoc as one linked documentation set.
 
-The guides introduce the process and then link to the exact API contracts; Rustdoc repeats useful context and links back. The xref:{doc-guides}/generated/routeros_ddns/index.html[crate documentation] contains the low-level API reference.
+The guides introduce the process and then link to the exact API contracts; Rustdoc repeats useful context and links back. The xref:{doc-guides}/generated/routeros_ddns/index.adoc[crate documentation] contains the low-level API reference.
 
