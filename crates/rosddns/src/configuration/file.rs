@@ -119,9 +119,9 @@ struct DatabaseSection {
   migrate: Option<u32>,
 }
 
-/// The configuration file named by the CLI or the environment, if any.
+/// Return the configuration file path from `--config` or `ROSDDNS_CONFIG`, if either is set.
 ///
-/// Without both, no file is read: startup never looks for one by itself.
+/// When neither is set, no file is read: startup never searches default paths on its own.
 pub(crate) fn path(
   cli: Option<&str>,
   env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,

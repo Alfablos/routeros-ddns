@@ -1,9 +1,12 @@
-//! Configuration code of the `rosddns` executable.
+//! Configuration loading and validation for the `rosddns` executable.
 //!
-//! The executable reads CLI flags and environment variables, merges them, and
-//! turns them into the typed values that the `routeros_ddns` library receives.
-//! This library target exists so that integration tests can call that code; it
-//! is not a public API.
+//! This crate merges defaults, an optional TOML configuration file (including
+//! inline secrets or `*_file` secret paths), environment variables, and
+//! command-line flags, then converts the merged settings into the typed values
+//! expected by `routeros_ddns` and `routeros_ddns_providers`.
+//!
+//! This library target exists so that integration tests can call the
+//! configuration code directly; it is not a public API.
 
 pub mod configuration;
 

@@ -45,18 +45,19 @@ fn sensitive_header(value: &str) -> Result<HeaderValue, DNSProviderError> {
 /// | Method | Example | Meaning |
 /// | --- | --- | --- |
 /// | `global` | `global:operator@example.com:KEY` | One Global API Key for the whole account. |
-/// | `token` | `token:example.com:TOKEN,token:example.net:TOKEN2` | One API token per zone, with Zone Read and DNS Read access. |
+/// | `token` | `token:example.com:TOKEN,token:example.net:TOKEN2` | One API token per zone, with Zone Read and DNS Read access (plus DNS Edit for writes). |
 ///
 /// The two methods cannot be combined, a global key appears once, and each zone
 /// appears once. Every record uses the token of its most specific enclosing zone.
 ///
 /// <div class="warning">
 ///
-/// The value contains secrets. `rosddns` reads it only from the
-/// `ROSDDNS_DNS_PROVIDER_CREDENTIALS` environment variable, never from a command-line flag,
-/// because every local user can read a process's command line. The credentials
-/// are kept in sensitive HTTP headers; `Debug` shows only the method and zones,
-/// and parse errors never repeat the value.
+/// The value contains secrets. `rosddns` reads it from the
+/// `ROSDDNS_DNS_PROVIDER_CREDENTIALS` environment variable or the configuration
+/// file (`provider.credentials` or `provider.credentials_file`), never from a
+/// command-line flag, because every local user can read a process's command
+/// line. The credentials are kept in sensitive HTTP headers; `Debug` shows only
+/// the method and zones, and parse errors never repeat the value.
 ///
 /// </div>
 pub struct CloudflareAuth {

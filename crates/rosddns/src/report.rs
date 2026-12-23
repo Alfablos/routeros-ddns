@@ -10,7 +10,11 @@ use routeros_ddns::provider::SettingValue;
 use std::collections::BTreeMap;
 
 /// Emit structured `tracing` events for `report`, using [`CycleReport::diff`]
-/// so change suppression matches [`CycleReport::render`].
+/// so unchanged cycles are suppressed the same way as in [`CycleReport::render`].
+///
+/// When `full` is `true` or `previous` is `None`, every record is emitted.
+/// Otherwise only records, warnings, and errors whose state or outcome changed
+/// since `previous` are emitted (external-change warnings always repeat).
 ///
 /// Call this inside the cycle's `rosddns.cycle` span (through
 /// [`DDNSController::poll_with`](routeros_ddns::ddns::DDNSController::poll_with))

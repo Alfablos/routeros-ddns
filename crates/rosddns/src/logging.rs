@@ -1,19 +1,21 @@
 //! Log output on stdout: the `tracing` subscriber of the executable.
 //!
-//! Every line keeps the format the application has always printed:
+//! Every line uses the format
 //! `<UTC timestamp> <LEVEL> [<target>] <message>`, for example
 //! `2026-12-11T16:48:19.642Z INFO  [rosddns] rosddns 0.1.0 (database schema 3)`.
-//! The level is padded to five characters and coloured when stdout is a
-//! terminal; `CLICOLOR`, `CLICOLOR_FORCE` and `NO_COLOR` work as before.
-//! Spans are not printed.
+//! The level is padded to five characters and colored when stdout is a
+//! terminal; standard terminal color variables (`CLICOLOR`, `CLICOLOR_FORCE`,
+//! and `NO_COLOR`) are honored. Spans are not printed to stdout.
 //!
-//! The operator's level applies to the crates of this workspace. Other crates
-//! (the database engine, the HTTP and TLS stacks) print only warnings and
+//! The operator's log level applies to the crates of this workspace (plus any
+//! extra targets configured via `ROSDDNS_EXTRA_LOG_TARGETS`). Other crates
+//! (such as the database engine and HTTP/TLS stacks) print only warnings and
 //! errors, and nothing when the operator's level is lower than `warn`.
-//! The same subscriber feeds the OTLP export (`telemetry`), with the events and
-//! spans of this workspace only.
+//! The same subscriber feeds OTLP export (`telemetry`): spans come from this
+//! workspace only, while OTLP logs include this workspace and any extra target
+//! that is not on the OTLP export path.
 //! Crates that log through `log` instead of `tracing` reach the subscriber
-//! through `tracing-log` and follow the same rule.
+//! through `tracing-log` and follow the same filter rules.
 
 use std::fmt::Write as _;
 
@@ -50,10 +52,8 @@ const TIMESTAMP: &[FormatItem<'static>] = time::macros::format_description!(
   "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
 );
 
-/// The `tracing` level of the operator's `--log-level` value.
-///
-/// The option keeps the parser of `log::LevelFilter`, so it accepts and
-/// refuses the same values, with the same message, as before.
+/// Convert a `log::LevelFilter` (parsed by Clap for `--log-level`) into the
+/// matching `tracing` [`LevelFilter`].
 pub fn level(level: log::LevelFilter) -> LevelFilter {
   match level {
     log::LevelFilter::Off => LevelFilter::OFF,
@@ -218,7 +218,7 @@ where
   }
 }
 
-/// The level padded to five characters, coloured as before.
+/// Format the log level padded to five characters with terminal color codes.
 fn level_text(level: Level) -> String {
   let padded = format!("{:<5}", level.to_string());
   match level {

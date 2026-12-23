@@ -15,12 +15,15 @@
 //!
 //! # Parsing is not reconciliation
 //!
-//! [`parse`] reads process environment and the parsed CLI, validates mapping
-//! syntax, selects the supported provider and parses its authentication data.
-//! It returns ordinary configuration plus distinct CLI/environment mappings.
-//! It does not read RouterOS annotations, contact Cloudflare, open a database,
+//! [`parse`] reads the optional TOML configuration file (including any `*_file`
+//! secret files), process environment variables, and the parsed CLI flags. It
+//! validates record-mapping syntax, selects the configured DNS provider, parses
+//! its credentials, and checks transport and rate-limit settings. It returns
+//! the merged settings alongside separate CLI and environment record mappings.
+//! It does not connect to RouterOS, contact Cloudflare, open a database,
 //! resolve current IP addresses, or accept a desired state. Malformed values in
-//! a source are errors even if a later source could override them.
+//! any source return an error even if a higher-priority source could override
+//! them.
 //!
 //! The executable's `dump-config` branch runs after this step but before
 //! [`parse_db_config`] and client construction. A successful redacted dump is
@@ -87,23 +90,28 @@ pub type Result<T> = core::result::Result<T, ConfigError>;
 
 type SourceMappings = HashMap<Source, HashMap<Interface, Vec<Subdomain>>>;
 
-/// Assemble ordinary configuration and retain each startup declaration source.
+/// Assemble configuration from defaults, the optional configuration file,
+/// environment variables, and CLI flags, keeping CLI and environment record
+/// declarations separate by [`Source`].
 ///
 /// CLI values override environment values, and environment values override the
-/// configuration file, only when supplied. Provider
-/// credentials and passwords never come from the command line. Unsupported
-/// providers, malformed credentials and invalid source mappings return errors.
-/// [`check_config`] checks required tables, the effective RouterOS transport and
-/// the provider plain-HTTP permission.
+/// configuration file, only when explicitly supplied. Provider credentials and
+/// passwords never come from the command line. Unsupported providers, malformed
+/// credentials, and invalid source mappings return errors. [`check_config`]
+/// verifies required authentication entries, RouterOS and provider transport
+/// policies, and provider request limits.
 ///
-/// The returned map contains CLI and environment sources, including empty
-/// mappings. An empty current source is authoritative at startup, not a request
-/// to resurrect its stored declarations. Annotations belong to the controller's
-/// current-run reads and are deliberately absent here.
+/// The returned map always includes both CLI and environment sources, even when
+/// a source has no declarations. An empty current source is authoritative at
+/// startup rather than a request to resurrect previously stored declarations.
+/// RouterOS annotations are read later by the controller and are deliberately
+/// absent here.
 ///
-/// Although the signature is async, parsing currently performs no network or
-/// storage I/O. Database-option consistency is a later [`parse_db_config`] step;
-/// desired-state validation and merging belong to the controller.
+/// Although this function is `async`, it performs no network or database I/O;
+/// when a configuration file is named, [`mod@file`] reads the TOML file and
+/// any referenced `*_file` secret files from disk. Database option validation
+/// happens later in [`parse_db_config`], and desired-state merging happens in
+/// the controller.
 pub async fn parse(
   cli: &CLIConfig,
 ) -> Result<(Config, HashMap<Source, HashMap<Interface, Vec<Subdomain>>>)> {
@@ -485,11 +493,12 @@ fn from_env_with(
 ///
 /// # Errors and precondition
 ///
-/// Unknown mode/scope values, explicit-internal conflicts, absent external
-/// credentials and insufficient names return [`ConfigError`]. The merged
-/// input must contain `type`, as installed by [`defaults`]; violating that
-/// caller precondition panics. Endpoint validity and server failures are the
-/// connection layer's responsibility.
+/// Unknown storage modes or authentication scopes, conflicts with an explicit
+/// `internal` storage choice, absent external credentials, and insufficient
+/// names return [`ConfigError`]. The merged input must contain `type`, as
+/// installed by [`defaults`]; violating that caller precondition panics.
+/// Endpoint validity and server failures are the connection layer's
+/// responsibility.
 ///
 /// See the [database guide](../../../operator-guide.html#database-authentication)
 /// for complete root/namespace/database examples and failure cases.
@@ -503,14 +512,13 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
       "Bad value `{db_type}` for the --db-type option or the ROSDDNS_DATABASE_TYPE environment variable, the only supported values are: [ internal, external ]"
     )));
   }
-  // We need to clone because I wouldn't be able to use db_config as mutable otherwise
   let db_endpoint = config.get("endpoint");
   let db_user = config.get("user");
   let db_password = config.get("password");
   let db_name = config.get("name");
   let db_namespace = config.get("namespace");
 
-  // If any of this is true the user should be requesting an external DB config
+  // Any external connection, login, or TLS option implies an external database.
   let auth_type_external_based_on_data = db_endpoint.is_some()
     || db_user.is_some()
     || db_password.is_some()
@@ -523,11 +531,12 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
   if auth_type_external_based_on_data {
     match db_type.as_str() {
       "internal-default" => {
-        /* The user set options for external authentication without specifying database type to be external. Ok. */
+        // External options were supplied without explicitly setting `--db-type`,
+        // so promote the implicit default to external storage.
         db_type = "external".to_string();
       }
       "internal" => return Err(ConfigError::Message("Database type was EXPLICITLY set to internal (embedded) but parameters for external database authentication were passed in. This is not allowed.".to_string())),
-      "external" => { /* Consistent, ok */ }
+      "external" => {}
       _ => unreachable!("There's a check at the beginning of this function!")
     }
   } else if !["internal", "internal-default"].contains(&db_type.as_str()) {
@@ -536,18 +545,19 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
     ));
   }
 
-  // No benefits from having a third option from now on
+  // Collapse the implicit default to `internal` now that external hints have
+  // been checked.
   if db_type == "internal-default" {
-    // auth_type_external_based_on_data  is false
     db_type = "internal".to_string();
   }
 
-  // Update db type
-  // Must clone because the original has immutable reference (.get()) pending that cannot be dropped
+  // Clone the borrowed input map to build the normalized copy we return with
+  // resolved `type` and `auth_type` entries.
   let mut db_config_cloned = config.clone();
   db_config_cloned.insert("type".to_string(), db_type);
 
-  // db_auth_type
+  // Resolve the authentication scope for external databases, ensuring any
+  // explicitly requested scope has the names it requires.
   let db_auth_type: Option<String> = if db_config_cloned.get("type").unwrap().eq("external") {
     let requested = db_config_cloned.get("auth_type");
     let computed = infer_auth_scope(&db_name, &db_namespace, &db_user, &db_password)?;
@@ -558,18 +568,19 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
         )));
       }
 
-      // If equivalent proceed with the user request else ...
       if !(computed.to_string().eq(r)) {
         let fake_as_requested = scope_from_str(r.as_str())
           .expect("Failed to return a valid auth type while generating a fake one. This is a bug!");
-        // If there's not enough data to use the requested method return an error
+        // Narrower scopes sort first on `DBAuthType`, so `requested < computed`
+        // means the user asked for a narrower scope than their supplied names allow.
         if fake_as_requested.cmp(&computed).is_lt() {
           return Err(ConfigError::Message(format!(
             "Provided DB authentication data is not enough to perform requested \"{r}\" authentication type. It only allows for {}",
             computed.as_str()
           )));
         } else {
-          // more info than required so ok
+          // Broader scope than inferred (for example root login with namespace
+          // and database names also supplied) is allowed.
           Some(r.to_string())
         }
       } else {
@@ -579,7 +590,7 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
       Some(computed.to_string())
     }
   } else {
-    None // Only if db_type is internal (internal-default was converted to internal)
+    None // Internal storage needs no authentication scope.
   };
 
   if let Some(db_auth_type) = db_auth_type {
@@ -588,11 +599,12 @@ pub fn parse_db_config(config: &HashMap<String, String>) -> Result<HashMap<Strin
   Ok(db_config_cloned)
 }
 
-/// Require authentication tables and validate the effective RouterOS transport
-/// and the provider plain-HTTP permission.
+/// Require authentication settings and validate the RouterOS transport policy,
+/// the DNS provider transport policy, and the provider request limits.
 ///
-/// Transport errors are fatal regardless of strict mode. This does not load CA
-/// files, call [`parse_db_config`], check credentials remotely, or prove a
+/// These validation errors fail startup regardless of strict mode. This
+/// function does not load CA certificate files from disk, call
+/// [`parse_db_config`], verify credentials remotely, or prove that a
 /// reconciliation cycle can run.
 pub fn check_config(config: &Config) -> Result<()> {
   if config.get_table("routeros_authentication").is_err() {
@@ -657,11 +669,11 @@ fn parse_boolean_env(
   }
 }
 
-// Typed values for the library.
+// Typed values for the `routeros_ddns` and `routeros_ddns_providers` libraries.
 //
-// The library never reads CLI flags, environment variables or files: the
-// functions below turn the merged `Config` into the typed values it receives.
-// They belong to the executable side and move into `rosddns` with this module.
+// Neither library reads CLI flags, environment variables, or configuration
+// files directly; the helpers below translate the merged `Config` into the
+// typed values those crates accept.
 
 /// RouterOS endpoint and credentials from the merged configuration.
 pub fn ros_auth(config: &Config) -> Result<ROSAuth> {
@@ -733,11 +745,13 @@ pub fn root_bundle(config: &Config) -> Result<Option<PathBuf>> {
   }
 }
 
-/// Select the RouterOS transport from effective CLI/environment values before requests.
+/// Select the RouterOS transport policy from the merged configuration (file,
+/// environment, and CLI) before making requests.
 ///
-/// Conflicting or unused options fail independently of reconciliation strictness.
-/// This checks the path value, not its contents; [`routeros_ddns::routeros::ROSClient::new`]
-/// loads the CA file. The executable reports insecure modes once at startup.
+/// Conflicting or unused transport options fail regardless of strict mode.
+/// This checks option combinations and path values, not certificate file
+/// contents; [`routeros_ddns::routeros::ROSClient::new`] loads the CA file.
+/// The executable logs any insecure-transport warning once at startup.
 pub fn ros_transport(config: &Config) -> Result<TransportPolicy> {
   transport_policy(config, &ROUTEROS_TRANSPORT)
 }
@@ -884,13 +898,14 @@ pub fn cycle_options(config: &Config) -> Result<CycleOptions> {
   Ok(options)
 }
 
-/// Migration consent from the `migrate_db` key, set by `--migrate-db=<version>`
-/// or `ROSDDNS_MIGRATE_DB=<version>` (the CLI takes priority).
+/// Migration consent from the `migrate_db` key, set by `--migrate-db=<version>`,
+/// `ROSDDNS_MIGRATE_DB=<version>`, or `[database] migrate` in the configuration
+/// file (CLI over environment over file).
 ///
-/// A missing key refuses migrations. A version is passed on unchanged: the
-/// library accepts only its own schema version and refuses any other, so a
-/// value left in a container's configuration cannot authorize a later
-/// migration to another version.
+/// A missing key refuses migrations. A supplied version is passed through
+/// unchanged: the library accepts only its own current schema version and
+/// refuses any other, so a value left in a container's configuration cannot
+/// silently authorize a future migration to a newer version.
 pub fn migration_policy(config: &Config) -> Result<MigrationPolicy> {
   match config.get::<u32>("migrate_db") {
     Ok(version) => Ok(MigrationPolicy::MigrateTo(version)),
@@ -1071,12 +1086,16 @@ fn selected_provider(config: &Config) -> Result<DNSProvider> {
   DNSProvider::try_from(name).map_err(|error| ConfigError::Message(error.to_string()))
 }
 
-/// Constructs the configured read client without discovering zones or reading DNS.
+/// Construct the configured DNS provider client (handling both reads and
+/// writes) without discovering zones or contacting the provider API.
 ///
-/// The selected provider parses the opaque `ROSDDNS_DNS_PROVIDER_CREDENTIALS` value
-/// (`dns.credentials`) itself; `rosddns` never interprets it. Only Cloudflare is
-/// supported. Configuration, authentication and HTTP-client setup failures stop
-/// startup; zone visibility and record-read failures occur during polling.
+/// The selected provider parses the opaque `dns.credentials` value (supplied
+/// via `ROSDDNS_DNS_PROVIDER_CREDENTIALS` or `[provider] credentials` /
+/// `credentials_file` in the configuration file); `rosddns` never interprets
+/// it. Transport settings and request limits are applied during construction.
+/// Only Cloudflare is supported. Configuration, credential-parsing, and HTTP
+/// client setup errors stop startup; zone visibility, read, and write errors
+/// occur during polling.
 pub async fn provider_from_config(
   config: &Config,
 ) -> std::result::Result<CloudFlareClient, DNSProviderError> {
@@ -1102,15 +1121,18 @@ pub async fn provider_from_config(
   }
 }
 
-/// The provider request limits from `--provider-rate-limit` / `ROSDDNS_PROVIDER_RATE_LIMIT`
-/// (the CLI wins over the environment).
+/// Parse provider request limits from `--provider-rate-limit`,
+/// `ROSDDNS_PROVIDER_RATE_LIMIT`, or `[provider] rate_limit` in the
+/// configuration file (CLI over environment over file).
 ///
-/// No value keeps the limits the provider declares. A value is `off`, or one or
-/// more `REQUESTS/DURATION` limits, repeated on the command line or separated by
-/// commas in the environment; `REQUESTS` is a positive integer and `DURATION` a
-/// positive integer with the unit `ms`, `s`, `m` or `h` (for example `1200/5m`).
-/// They replace every declared limit. There is no way to accept a configuration
-/// over budget: the right number is the fix.
+/// When unset, the provider's own declared limits apply. Otherwise, the value
+/// is either `off` or one or more `REQUESTS/DURATION` entries (repeated on the
+/// command line, comma-separated in the environment, or a string/list in the
+/// configuration file). `REQUESTS` is a positive integer and `DURATION` is a
+/// positive integer with unit `ms`, `s`, `m`, `h`, or `d` (for example
+/// `1200/5m`). Custom limits replace all declared limits. If the resulting
+/// limits are too tight for the declared records and read interval, startup
+/// rejects the configuration rather than ignoring the budget.
 pub fn request_limits(config: &Config) -> Result<RequestLimits> {
   let value = match config.get_string("provider_rate_limit") {
     Ok(value) => value,
