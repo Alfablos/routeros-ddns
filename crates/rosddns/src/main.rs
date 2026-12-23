@@ -238,7 +238,7 @@ async fn cycles(
     }
     let outcome = controller
       .poll_with(refresh_provider, |result| match result {
-        Ok(report) => report::emit(report, previous.as_ref(), debug),
+        Ok(report) => report::emit(report, previous.as_ref(), debug, refresh_provider),
         Err(error @ DDNSControllerError::Validation(_)) if with_loop => {
           let message = error.to_string();
           if debug || previous_error.as_ref() != Some(&message) {
