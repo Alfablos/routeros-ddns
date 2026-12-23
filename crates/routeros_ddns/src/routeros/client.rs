@@ -18,8 +18,7 @@ use crate::telemetry;
 use crate::transport::{TransportError, TransportPolicy};
 use reqwest::{Client as HttpClient, Method};
 use serde::de::DeserializeOwned;
-use std::collections::{BTreeMap, HashMap};
-use std::net::Ipv4Addr;
+use std::collections::HashMap;
 use std::time::Duration;
 use tracing::Instrument;
 
@@ -70,14 +69,7 @@ impl ROSClient {
   /// Index by name only after rejecting duplicates, avoiding arbitrary overwrite.
   async fn get_interfaces(&self) -> Result<HashMap<String, ROSInterface>, Error> {
     let interfaces: Vec<ROSInterface> = self.get(ROS_API_INTERFACE_PATH).await?;
-    let mut by_name = HashMap::with_capacity(interfaces.len());
-    for interface in interfaces {
-      let name = interface.name().to_owned();
-      if by_name.insert(name.clone(), interface).is_some() {
-        return Err(Error::DuplicateInterfaceNameDetectedError(name));
-      }
-    }
-    Ok(by_name)
+    index_interfaces(interfaces)
   }
 
   /// Parses complete interface comments into annotation-source declarations.
@@ -203,53 +195,84 @@ impl RouterReader for ROSClient {
       .get_addresses()
       .await
       .map_err(|error| RouterReadError::Read(error.to_string()))?;
-    let mut snapshot = RouterSnapshot::default();
-    for (name, interface) in &interfaces {
-      let reason = if interface.enabled() {
-        format!("Interface {name} has no IPv4 address")
-      } else {
-        format!("Interface {name} is disabled")
-      };
-      snapshot.unavailable.insert(name.clone(), reason);
+    Ok(classify_addresses(&interfaces, &addresses))
+  }
+}
+
+/// Indexes RouterOS interfaces by name, failing if two rows share a name.
+fn index_interfaces(interfaces: Vec<ROSInterface>) -> Result<HashMap<String, ROSInterface>, Error> {
+  let mut by_name = HashMap::with_capacity(interfaces.len());
+  for interface in interfaces {
+    if by_name.contains_key(interface.name()) {
+      return Err(Error::DuplicateInterfaceNameDetectedError(
+        interface.name().to_owned(),
+      ));
     }
-    let mut counts = BTreeMap::new();
-    for address in addresses {
-      let name = address.interface();
-      let Some(interface) = interfaces.get(name) else {
-        continue;
-      };
-      let count = counts.entry(name.to_owned()).or_insert(0);
-      *count += 1;
-      if *count > 1 {
-        snapshot.addresses.remove(name);
-        snapshot.unavailable.insert(
-          name.to_owned(),
-          format!("Interface {name} has multiple IPv4 addresses; only one is supported"),
-        );
-      } else if !interface.enabled() {
-        continue;
-      } else if !address.enabled() {
-        snapshot.unavailable.insert(
-          name.to_owned(),
-          format!("The IPv4 address on interface {name} is disabled"),
-        );
-      } else {
-        match address.address().parse::<Ipv4Addr>() {
-          Ok(ip) => {
-            snapshot.addresses.insert(name.to_owned(), ip.to_string());
-            snapshot.unavailable.remove(name);
-          }
-          Err(_) => {
-            snapshot.unavailable.insert(
-              name.to_owned(),
-              format!("Interface {name} has an invalid IPv4 address"),
-            );
-          }
+    by_name.insert(interface.name().to_owned(), interface);
+  }
+  Ok(by_name)
+}
+
+/// Classifies RouterOS address rows against known interfaces into a
+/// per-interface availability snapshot.
+///
+/// Every known interface starts as unavailable (disabled or missing an IPv4
+/// address) and moves to `snapshot.addresses` only when it is enabled and has
+/// exactly one enabled row with a valid IPv4 address. Rows for unknown
+/// interfaces are ignored, and multiple rows on one interface always mark it
+/// unavailable even when one of the rows is disabled.
+fn classify_addresses(
+  interfaces: &HashMap<String, ROSInterface>,
+  addresses: &[ROSIpAddress],
+) -> RouterSnapshot {
+  let mut snapshot = RouterSnapshot::default();
+  // Seed every known interface with its default unavailability reason so
+  // interfaces with no matching rows remain explicitly reported.
+  for (name, interface) in interfaces {
+    let reason = if interface.enabled() {
+      format!("Interface {name} has no IPv4 address")
+    } else {
+      format!("Interface {name} is disabled")
+    };
+    snapshot.unavailable.insert(name.clone(), reason);
+  }
+  let mut counts: HashMap<&str, usize> = HashMap::new();
+  for address in addresses {
+    let name = address.interface();
+    let Some(interface) = interfaces.get(name) else {
+      continue;
+    };
+    let count = counts.entry(name).or_insert(0);
+    *count += 1;
+    if *count > 1 {
+      snapshot.addresses.remove(name);
+      snapshot.unavailable.insert(
+        name.to_owned(),
+        format!("Interface {name} has multiple IPv4 addresses; only one is supported"),
+      );
+    } else if !interface.enabled() {
+      continue;
+    } else if !address.enabled() {
+      snapshot.unavailable.insert(
+        name.to_owned(),
+        format!("The IPv4 address on interface {name} is disabled"),
+      );
+    } else {
+      match address.parse_ipv4() {
+        Some(ip) => {
+          snapshot.addresses.insert(name.to_owned(), ip.to_string());
+          snapshot.unavailable.remove(name);
+        }
+        None => {
+          snapshot.unavailable.insert(
+            name.to_owned(),
+            format!("Interface {name} has an invalid IPv4 address"),
+          );
         }
       }
     }
-    Ok(snapshot)
   }
+  snapshot
 }
 
 /// Apply a transport policy to a `reqwest` client builder.
@@ -279,6 +302,96 @@ fn apply_transport(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::collections::BTreeMap;
+  use std::io::{BufRead, BufReader, Write};
+  use std::net::{SocketAddr, TcpListener, TcpStream};
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::thread::{self, JoinHandle};
+
+  /// Minimal loopback HTTP/1.1 server for testing [`ROSClient`] without extra
+  /// dev-dependencies. Each connection closes after one response.
+  struct StubRouterServer {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+  }
+
+  impl StubRouterServer {
+    fn start(interfaces_body: impl Into<String>, addresses_body: impl Into<String>) -> Self {
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let addr = listener.local_addr().unwrap();
+      let shutdown = Arc::new(AtomicBool::new(false));
+      let stop = Arc::clone(&shutdown);
+      let interfaces_body = interfaces_body.into();
+      let addresses_body = addresses_body.into();
+
+      let handle = thread::spawn(move || {
+        for stream in listener.incoming() {
+          if stop.load(Ordering::Acquire) {
+            break;
+          }
+          let Ok(mut stream) = stream else {
+            break;
+          };
+          let mut reader = BufReader::new(&mut stream);
+          let mut request_line = String::new();
+          if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
+            continue;
+          }
+          // Drain request headers before writing the response so the client
+          // does not observe an early TCP reset.
+          let mut line = String::new();
+          loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+              Ok(0) | Err(_) => break,
+              Ok(_) if line == "\r\n" || line == "\n" => break,
+              Ok(_) => {}
+            }
+          }
+          let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+          let (status, body) = match path {
+            ROS_API_INTERFACE_PATH => ("200 OK", interfaces_body.as_str()),
+            ROS_API_ADDRESS_PATH => ("200 OK", addresses_body.as_str()),
+            _ => ("404 Not Found", r#"{"error":"unexpected route"}"#),
+          };
+          let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+          );
+          let _ = stream.write_all(response.as_bytes());
+          let _ = stream.flush();
+        }
+      });
+
+      Self {
+        addr,
+        shutdown,
+        handle: Some(handle),
+      }
+    }
+
+    fn client(&self) -> ROSClient {
+      let auth = ROSAuth::new(
+        format!("http://{}", self.addr),
+        "reader".into(),
+        "test-only-password".into(),
+      );
+      ROSClient::new(auth, TransportPolicy::Http).unwrap()
+    }
+  }
+
+  impl Drop for StubRouterServer {
+    fn drop(&mut self) {
+      self.shutdown.store(true, Ordering::Release);
+      // Wake the blocking `accept()` call so the server thread exits cleanly.
+      let _ = TcpStream::connect(self.addr);
+      if let Some(handle) = self.handle.take() {
+        let _ = handle.join();
+      }
+    }
+  }
 
   #[test]
   fn constructor_rejects_endpoint_credentials_query_and_fragment_without_leaking_them() {
@@ -307,5 +420,224 @@ mod tests {
         );
       }
     }
+  }
+
+  #[tokio::test]
+  async fn empty_and_slash_only_addresses_only_affect_their_own_interface() {
+    let server = StubRouterServer::start(
+      r#"[
+        {".id": "*1", "name": "wan", "disabled": "false"},
+        {".id": "*2", "name": "disabled_if", "disabled": "true"},
+        {".id": "*3", "name": "disabled_row_if", "disabled": "false"},
+        {".id": "*4", "name": "empty_managed", "disabled": "false"},
+        {".id": "*5", "name": "slash_managed", "disabled": "false"}
+      ]"#,
+      r#"[
+        {".id": "*10", "interface": "wan", "address": "198.51.100.10/24", "disabled": "false"},
+        {".id": "*11", "interface": "unrelated_empty", "address": "", "disabled": "false"},
+        {".id": "*12", "interface": "unrelated_slash", "address": "/", "disabled": "false"},
+        {".id": "*13", "interface": "disabled_if", "address": "", "disabled": "false"},
+        {".id": "*14", "interface": "disabled_row_if", "address": "/", "disabled": "true"},
+        {".id": "*15", "interface": "empty_managed", "address": "", "disabled": "false"},
+        {".id": "*16", "interface": "slash_managed", "address": "/", "disabled": "false"}
+      ]"#,
+    );
+
+    let snapshot = server.client().addresses().await.unwrap();
+    assert_eq!(
+      snapshot.addresses(),
+      &BTreeMap::from([("wan".to_owned(), "198.51.100.10".to_owned())])
+    );
+    assert_eq!(
+      snapshot.unavailable(),
+      &BTreeMap::from([
+        (
+          "disabled_if".to_owned(),
+          "Interface disabled_if is disabled".to_owned()
+        ),
+        (
+          "disabled_row_if".to_owned(),
+          "The IPv4 address on interface disabled_row_if is disabled".to_owned()
+        ),
+        (
+          "empty_managed".to_owned(),
+          "Interface empty_managed has an invalid IPv4 address".to_owned()
+        ),
+        (
+          "slash_managed".to_owned(),
+          "Interface slash_managed has an invalid IPv4 address".to_owned()
+        ),
+      ])
+    );
+  }
+
+  #[tokio::test]
+  async fn leading_slash_and_malformed_cidr_values_are_rejected_as_invalid() {
+    let server = StubRouterServer::start(
+      r#"[
+        {".id": "*1", "name": "leading", "disabled": "false"},
+        {".id": "*2", "name": "bad_prefix", "disabled": "false"},
+        {".id": "*3", "name": "empty_prefix", "disabled": "false"},
+        {".id": "*4", "name": "extra_slash", "disabled": "false"},
+        {".id": "*5", "name": "bare_valid", "disabled": "false"}
+      ]"#,
+      r#"[
+        {".id": "*10", "interface": "leading", "address": "/192.0.2.1", "disabled": "false"},
+        {".id": "*11", "interface": "bad_prefix", "address": "192.0.2.1/33", "disabled": "false"},
+        {".id": "*12", "interface": "empty_prefix", "address": "192.0.2.1/", "disabled": "false"},
+        {".id": "*13", "interface": "extra_slash", "address": "192.0.2.1/24/8", "disabled": "false"},
+        {".id": "*14", "interface": "bare_valid", "address": "203.0.113.7", "disabled": "false"}
+      ]"#,
+    );
+
+    let snapshot = server.client().addresses().await.unwrap();
+    assert_eq!(
+      snapshot.addresses(),
+      &BTreeMap::from([("bare_valid".to_owned(), "203.0.113.7".to_owned())])
+    );
+    for name in ["leading", "bad_prefix", "empty_prefix", "extra_slash"] {
+      assert_eq!(
+        snapshot.unavailable().get(name).map(String::as_str),
+        Some(format!("Interface {name} has an invalid IPv4 address").as_str()),
+        "expected invalid IPv4 reason for {name}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn disabled_interfaces_and_missing_or_non_ipv4_rows_are_marked_unavailable() {
+    let server = StubRouterServer::start(
+      r#"[
+        {".id": "*1", "name": "disabled_with_ip", "disabled": "true"},
+        {".id": "*2", "name": "disabled_no_ip", "disabled": "true"},
+        {".id": "*3", "name": "missing_rows", "disabled": "false"},
+        {".id": "*4", "name": "ipv6_only", "disabled": "false"},
+        {".id": "*5", "name": "disabled_addr", "disabled": "false"}
+      ]"#,
+      r#"[
+        {".id": "*10", "interface": "disabled_with_ip", "address": "192.0.2.1/24", "disabled": "false"},
+        {".id": "*11", "interface": "ipv6_only", "address": "2001:db8::1/64", "disabled": "false"},
+        {".id": "*12", "interface": "disabled_addr", "address": "192.0.2.2/24", "disabled": "true"}
+      ]"#,
+    );
+
+    let snapshot = server.client().addresses().await.unwrap();
+    assert!(snapshot.addresses().is_empty());
+    assert_eq!(
+      snapshot.unavailable(),
+      &BTreeMap::from([
+        (
+          "disabled_addr".to_owned(),
+          "The IPv4 address on interface disabled_addr is disabled".to_owned()
+        ),
+        (
+          "disabled_no_ip".to_owned(),
+          "Interface disabled_no_ip is disabled".to_owned()
+        ),
+        (
+          "disabled_with_ip".to_owned(),
+          "Interface disabled_with_ip is disabled".to_owned()
+        ),
+        (
+          "ipv6_only".to_owned(),
+          "Interface ipv6_only has an invalid IPv4 address".to_owned()
+        ),
+        (
+          "missing_rows".to_owned(),
+          "Interface missing_rows has no IPv4 address".to_owned()
+        ),
+      ])
+    );
+  }
+
+  #[tokio::test]
+  async fn multiple_rows_on_one_interface_are_ambiguous_even_when_one_is_disabled() {
+    let server = StubRouterServer::start(
+      r#"[
+        {".id": "*1", "name": "two_active", "disabled": "false"},
+        {".id": "*2", "name": "active_then_disabled", "disabled": "false"},
+        {".id": "*3", "name": "disabled_then_active", "disabled": "false"},
+        {".id": "*4", "name": "healthy", "disabled": "false"}
+      ]"#,
+      r#"[
+        {".id": "*10", "interface": "two_active", "address": "192.0.2.1/24", "disabled": "false"},
+        {".id": "*11", "interface": "two_active", "address": "192.0.2.2/24", "disabled": "false"},
+        {".id": "*12", "interface": "active_then_disabled", "address": "192.0.2.3/24", "disabled": "false"},
+        {".id": "*13", "interface": "active_then_disabled", "address": "192.0.2.4/24", "disabled": "true"},
+        {".id": "*14", "interface": "disabled_then_active", "address": "192.0.2.5/24", "disabled": "true"},
+        {".id": "*15", "interface": "disabled_then_active", "address": "192.0.2.6/24", "disabled": "false"},
+        {".id": "*16", "interface": "healthy", "address": "192.0.2.9/24", "disabled": "false"}
+      ]"#,
+    );
+
+    let snapshot = server.client().addresses().await.unwrap();
+    assert_eq!(
+      snapshot.addresses(),
+      &BTreeMap::from([("healthy".to_owned(), "192.0.2.9".to_owned())])
+    );
+    for name in ["two_active", "active_then_disabled", "disabled_then_active"] {
+      assert_eq!(
+        snapshot.unavailable().get(name).map(String::as_str),
+        Some(
+          format!("Interface {name} has multiple IPv4 addresses; only one is supported").as_str()
+        ),
+        "expected multi-address ambiguity for {name}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn duplicate_interface_names_return_invalid_for_annotations_and_read_error_for_addresses() {
+    let server = StubRouterServer::start(
+      r#"[
+        {".id": "*1", "name": "wan", "disabled": "false", "comment": "@ddns(a.example.com)"},
+        {".id": "*2", "name": "wan", "disabled": "false", "comment": "@ddns(b.example.com)"}
+      ]"#,
+      "[]",
+    );
+    let client = server.client();
+
+    match client.annotations().await {
+      Err(RouterReadError::Invalid(message)) => {
+        assert!(
+          message.contains("Duplicate interface name detected: wan"),
+          "{message}"
+        );
+      }
+      other => panic!("expected RouterReadError::Invalid, got {other:?}"),
+    }
+
+    match client.addresses().await {
+      Err(RouterReadError::Read(message)) => {
+        assert!(
+          message.contains("Duplicate interface name detected: wan"),
+          "{message}"
+        );
+      }
+      other => panic!("expected RouterReadError::Read, got {other:?}"),
+    }
+  }
+
+  #[tokio::test]
+  async fn malformed_json_returns_read_error() {
+    let bad_interfaces = StubRouterServer::start("not-valid-json", "[]");
+    let client = bad_interfaces.client();
+    assert!(matches!(
+      client.annotations().await,
+      Err(RouterReadError::Read(_))
+    ));
+    assert!(matches!(
+      client.addresses().await,
+      Err(RouterReadError::Read(_))
+    ));
+
+    let bad_addresses = StubRouterServer::start(
+      r#"[{".id": "*1", "name": "wan", "disabled": "false"}]"#,
+      "not-valid-json",
+    );
+    assert!(matches!(
+      bad_addresses.client().addresses().await,
+      Err(RouterReadError::Read(_))
+    ));
   }
 }
