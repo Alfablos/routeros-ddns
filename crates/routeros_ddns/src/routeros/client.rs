@@ -48,7 +48,7 @@ impl ROSClient {
     let url =
       url::Url::parse(ros_auth.endpoint()).map_err(|_| invalid(TransportError::InvalidEndpoint))?;
     transport.validate_endpoint(&url).map_err(invalid)?;
-    let endpoint = ros_auth.endpoint().trim_end_matches('/').to_owned();
+    let endpoint = url.as_str().trim_end_matches('/').to_owned();
     crate::transport::install_crypto_provider();
     let builder = HttpClient::builder().timeout(Duration::from_secs(30));
     let client = apply_transport(builder, &transport)
@@ -138,8 +138,10 @@ impl ROSClient {
             telemetry::record_error(&span, kind);
             error_type = Some(kind);
           }
+          // Strip reqwest's internal URL so a redirected target with query
+          // parameters or credentials cannot leak into logs or stored errors.
           Error::HTTPClientError {
-            source,
+            source: source.without_url(),
             url: url.clone(),
             method: Method::GET,
           }
@@ -148,7 +150,7 @@ impl ROSClient {
         telemetry::record_error(&span, "invalid_response");
         error_type = Some("invalid_response");
         Error::ROSApiError {
-          source,
+          source: source.without_url(),
           path: path.to_owned(),
           method: Method::GET,
         }
@@ -272,4 +274,38 @@ fn apply_transport(
       .expect("the default policy verifies TLS"),
   };
   Ok(builder.tls_backend_preconfigured(tls))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn constructor_rejects_endpoint_credentials_query_and_fragment_without_leaking_them() {
+    for endpoint in [
+      "https://admin:secret@192.168.88.1",
+      "https://admin@192.168.88.1",
+      "https://192.168.88.1?token=secret",
+      "https://192.168.88.1#frag",
+      "https://192.168.88.1#frag-secret",
+    ] {
+      let auth = ROSAuth::new(endpoint.into(), "reader".into(), "router-pass".into());
+      let error = ROSClient::new(auth, TransportPolicy::default()).unwrap_err();
+      assert!(matches!(error, Error::TransportConfig(_)), "{error}");
+      let text = error.to_string();
+      for sensitive in [
+        "admin",
+        "secret",
+        "token",
+        "frag-secret",
+        "router-pass",
+        "192.168.88.1",
+      ] {
+        assert!(
+          !text.contains(sensitive),
+          "ROSClient::new error for {endpoint} leaked {sensitive}: {text}"
+        );
+      }
+    }
+  }
 }

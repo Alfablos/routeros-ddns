@@ -1884,6 +1884,12 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         state.pending_deletions.remove(&key);
         state.managed.remove(&key);
         state.provider.remove(&key);
+        // Drop the key from `unmanaged` too: this cycle's `RecordReport` already
+        // reports the completed deletion, and keeping the key in `unmanaged`
+        // would make later cycles treat the deleted record as left unmanaged,
+        // keep reading it from the provider, and keep counting it in the request
+        // budget.
+        state.unmanaged.retain(|unmanaged| unmanaged != &key);
         record.write = Some(WriteStatus::Applied);
         continue;
       }

@@ -24,7 +24,7 @@ use routeros_ddns::telemetry::metrics::{self, Explained};
 use routeros_ddns::transport::{TransportError, TransportPolicy};
 use sliding_log_limiter::RateLimiter;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::Instrument;
@@ -33,6 +33,12 @@ use tracing::Instrument;
 pub(crate) const MAX_ATTEMPTS: u32 = 3;
 /// Wait after the first failed attempt when the response gives no `Retry-After`.
 pub(crate) const BACKOFF: Duration = Duration::from_secs(1);
+/// Longest `Retry-After` delay the gate will wait out inside one request cycle.
+///
+/// A longer value (or one that would overflow `Instant`) skips blocking and
+/// in-process retries so the caller receives the error immediately and polling
+/// and shutdown stay responsive.
+pub(crate) const MAX_RETRY_AFTER_WAIT: Duration = Duration::from_secs(60);
 
 /// Why building the shared HTTP client failed.
 pub(crate) enum ClientBuildError {
@@ -100,6 +106,11 @@ pub(crate) enum Explanation {
 }
 
 /// Limits, `Retry-After` blocks and retries shared by every request of one provider client.
+///
+/// `Retry-After` delays up to [`MAX_RETRY_AFTER_WAIT`] block every later request
+/// on this gate and allow normal retries. Longer delays (or delays that would
+/// overflow `Instant`) are neither waited out nor retried in-process; the gate
+/// returns the error immediately so polling and shutdown stay responsive.
 pub(crate) struct RequestGate {
   provider: &'static str,
   provider_display: &'static str,
@@ -151,10 +162,17 @@ impl RequestGate {
       .unwrap_or_default()
   }
 
+  fn blocked_until_lock(&self) -> MutexGuard<'_, Option<Instant>> {
+    self
+      .blocked_until
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+  }
+
   /// Wait for any `Retry-After` block, then for the limiter.
   async fn wait_turn(&self) {
     loop {
-      let blocked = *self.blocked_until.lock().expect("block lock");
+      let blocked = *self.blocked_until_lock();
       match blocked {
         Some(until) if until > Instant::now() => tokio::time::sleep_until(until).await,
         _ => break,
@@ -169,7 +187,7 @@ impl RequestGate {
 
   /// Send no request before `until`; a later block wins.
   fn block_until(&self, until: Instant) {
-    let mut blocked = self.blocked_until.lock().expect("block lock");
+    let mut blocked = self.blocked_until_lock();
     *blocked = Some(blocked.map_or(until, |current| current.max(until)));
   }
 
@@ -215,6 +233,10 @@ impl RequestGate {
   ///
   /// `repeatable` says whether a timeout, connection failure or 5xx may be retried.
   /// `send` receives the attempt number, from 1, for the span of the request.
+  ///
+  /// A `Retry-After` delay longer than [`MAX_RETRY_AFTER_WAIT`] (or one that
+  /// overflows `Instant`) is not waited out or retried in-process: the error is
+  /// returned immediately without setting a gate block.
   pub(crate) async fn run<T, E, F, Fut>(&self, repeatable: bool, mut send: F) -> Result<T, E>
   where
     E: RequestFailure,
@@ -242,7 +264,13 @@ impl RequestGate {
         metrics::record_throttled(self.provider, explained);
       }
       if let Some(wait) = retry_after {
-        self.block_until(Instant::now() + wait);
+        // Refuse to sleep past `MAX_RETRY_AFTER_WAIT` (or past `Instant`'s ceiling):
+        // skip `block_until` and in-process retries so neither this request nor later
+        // calls in the same cycle stall polling or shutdown.
+        let Some(until) = retry_after_deadline(Instant::now(), wait) else {
+          return Err(error);
+        };
+        self.block_until(until);
       }
       let temporary = match status {
         Some(429) => true,
@@ -259,6 +287,15 @@ impl RequestGate {
       attempt += 1;
     }
   }
+}
+
+/// Compute the deadline for a `Retry-After` wait, returning `None` when `wait`
+/// exceeds [`MAX_RETRY_AFTER_WAIT`] or overflows `Instant`.
+fn retry_after_deadline(now: Instant, wait: Duration) -> Option<Instant> {
+  if wait > MAX_RETRY_AFTER_WAIT {
+    return None;
+  }
+  now.checked_add(wait)
 }
 
 /// Send one attempt of a request in its OpenTelemetry HTTP client span and

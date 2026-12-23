@@ -83,11 +83,17 @@ impl Default for TransportPolicy {
 /// options produced the policy and adds them to its own message.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TransportError {
-  /// The endpoint is not an absolute `http://` or `https://` URL with a host.
-  #[error("the endpoint must be an absolute HTTP or HTTPS URL with a host")]
+  /// The endpoint is not an absolute `http://` or `https://` URL with a host
+  /// and without credentials, query, or fragment.
+  #[error(
+    "the endpoint must be an absolute HTTP or HTTPS URL with a host and without credentials, query, or fragment"
+  )]
   InvalidEndpoint,
-  /// The endpoint is not an absolute `ws://` or `wss://` URL with a host.
-  #[error("the endpoint must be an absolute ws:// or wss:// URL with a host")]
+  /// The endpoint is not an absolute `ws://` or `wss://` URL with a host and
+  /// without credentials, query, or fragment.
+  #[error(
+    "the endpoint must be an absolute ws:// or wss:// URL with a host and without credentials, query, or fragment"
+  )]
   InvalidWebSocketEndpoint,
   /// An `http://` or `ws://` endpoint needs [`TransportPolicy::Http`].
   #[error("a plain http:// or ws:// endpoint requires the explicit plain-transport permission")]
@@ -184,10 +190,25 @@ pub fn install_crypto_provider() {
   let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+/// Returns `true` when an endpoint URL carries embedded credentials, a query
+/// string, or a fragment, which could expose secrets in logs or stored errors.
+fn has_forbidden_endpoint_parts(endpoint: &Url) -> bool {
+  !endpoint.username().is_empty()
+    || endpoint.password().is_some()
+    || endpoint.query().is_some()
+    || endpoint.fragment().is_some()
+}
+
 impl TransportPolicy {
   /// Check that this policy may be used with `endpoint` (the matrix above).
+  ///
+  /// Rejects endpoints with embedded credentials, a query string, or a
+  /// fragment so secrets cannot appear in endpoint URLs or error messages.
   pub fn validate_endpoint(&self, endpoint: &Url) -> Result<(), TransportError> {
-    if endpoint.host_str().is_none() || !matches!(endpoint.scheme(), "http" | "https") {
+    if endpoint.host_str().is_none()
+      || !matches!(endpoint.scheme(), "http" | "https")
+      || has_forbidden_endpoint_parts(endpoint)
+    {
       return Err(TransportError::InvalidEndpoint);
     }
     match (self, endpoint.scheme()) {
@@ -199,8 +220,14 @@ impl TransportPolicy {
 
   /// Check that this policy may be used with a WebSocket `endpoint`: `wss://`
   /// like `https://` and `ws://` like `http://` in the matrix above.
+  ///
+  /// Rejects endpoints with embedded credentials, a query string, or a
+  /// fragment so secrets cannot appear in endpoint URLs or error messages.
   pub fn validate_websocket_endpoint(&self, endpoint: &Url) -> Result<(), TransportError> {
-    if endpoint.host_str().is_none() || !matches!(endpoint.scheme(), "ws" | "wss") {
+    if endpoint.host_str().is_none()
+      || !matches!(endpoint.scheme(), "ws" | "wss")
+      || has_forbidden_endpoint_parts(endpoint)
+    {
       return Err(TransportError::InvalidWebSocketEndpoint);
     }
     match (self, endpoint.scheme()) {
@@ -420,12 +447,52 @@ mod tests {
       check(&TransportPolicy::Http, "wss://db.example"),
       Err(TransportError::HttpPermissionWithHttps)
     );
-    for endpoint in ["https://db.example", "mem://"] {
+    for endpoint in [
+      "https://db.example",
+      "mem://",
+      "wss://user:secret@db.example:8000",
+      "wss://db.example:8000?token=secret",
+      "wss://db.example:8000#frag-secret",
+    ] {
+      let error = check(&verified, endpoint).unwrap_err();
       assert_eq!(
-        check(&verified, endpoint),
-        Err(TransportError::InvalidWebSocketEndpoint),
+        error,
+        TransportError::InvalidWebSocketEndpoint,
         "{endpoint}"
       );
+      let text = error.to_string();
+      assert!(
+        !text.contains("secret") && !text.contains("frag-secret"),
+        "{text}"
+      );
+    }
+  }
+
+  #[test]
+  fn http_endpoints_reject_credentials_query_and_fragment_without_echoing_them() {
+    let verified = TransportPolicy::default();
+    assert_eq!(
+      verified.validate_endpoint(&Url::parse("https://router.example/rest").unwrap()),
+      Ok(())
+    );
+    for endpoint in [
+      "https://admin:secret@192.168.88.1",
+      "https://admin@192.168.88.1",
+      "https://:secret@192.168.88.1",
+      "https://192.168.88.1?token=secret",
+      "https://192.168.88.1#frag-secret",
+    ] {
+      let error = verified
+        .validate_endpoint(&Url::parse(endpoint).unwrap())
+        .unwrap_err();
+      assert_eq!(error, TransportError::InvalidEndpoint, "{endpoint}");
+      let text = error.to_string();
+      for sensitive in ["admin", "secret", "token", "frag-secret", "192.168.88.1"] {
+        assert!(
+          !text.contains(sensitive),
+          "{endpoint} leaked {sensitive} in {text}"
+        );
+      }
     }
   }
 
