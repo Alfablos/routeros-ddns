@@ -1,7 +1,5 @@
 # Code Review Guidelines
 
-> Canonical living version: SilverBullet (`knowledge` space), `projects/agent_collaboration/review_guidelines`.
-
 Reusable, zero-cost code review playbook for repositories with LLM-assisted code. Load this document when planning or conducting a review; do not keep it permanently in the coding prompt.
 
 ## 1. Core principles
@@ -62,6 +60,7 @@ Check explicitly for these patterns in every review, and append new ones as they
 - **Over-engineering (YAGNI):** single-implementation interfaces, redundant DTOs, or heavy wrappers that add indirection without isolating anything.
 - **Legacy `async` and hidden allocations:** `async` functions with no `.await`, eager fallback arguments (`unwrap_or(format!(...))`), and hidden `O(n^2)` loops.
 - **Poor repository ergonomics:** huge files, hard-to-find entry points, or slow/awkward local test loops that discourage human maintenance.
+- **Disproportionate code volume / verbosity:** total lines of production and test code that are inflated relative to what the application actually does (for example, triple-serialized config layers, duplicate domain structs, or verbose test fixtures)—always ask what can be deleted or simplified without sacrificing clarity or safety invariants.
 
 ### Documentation and readability
 - **Lint-driven "polished slop":** doc comments written only to pass `missing_docs = "deny"` that sound formal but rely on undefined internal labels (such as *"semantic state"* or *"reconciliation classifications"*) and fail to explain what the code actually does.

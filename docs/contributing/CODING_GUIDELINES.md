@@ -1,7 +1,5 @@
 # Coding Guidelines
 
-> Canonical living version: SilverBullet (`knowledge` space), `projects/agent_collaboration/coding_guidelines`.
-
 Language-agnostic guidelines for writing maintainable code, comments, documentation, and tests.
 
 ## Structure and complexity

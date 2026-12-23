@@ -1,7 +1,5 @@
 # Rust Coding Guidelines
 
-> Canonical living version: SilverBullet (`knowledge` space), `projects/agent_collaboration/coding_guidelines_rust`.
-
 Rust-specific addendum to `CODING_GUIDELINES.md`.
 
 ## Ownership, borrowing, and allocations
