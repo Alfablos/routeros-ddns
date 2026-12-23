@@ -5,8 +5,7 @@ mod support;
 
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
-use config::Config;
-use rosddns_config::configuration;
+use rosddns_config::configuration::{self, RawConfig, RawDnsConfig, RawTransport};
 use routeros_ddns::db::{Store, SurrealStore};
 use routeros_ddns::ddns::{
   CycleOptions, DDNSController, RecordAction, RouterReadError, RouterReader,
@@ -288,26 +287,23 @@ async fn tls_failure_keeps_last_observation_stale_then_recovers() {
       "result_info": {"page": 1, "total_pages": 1}}),
     )
   });
-  let provider_config = Config::builder()
-    .set_override("dns.provider", "cloudflare")
-    .unwrap()
-    .set_override("dns.endpoint", provider_server.base())
-    .unwrap()
-    .set_override("provider_transport.allow_http", true)
-    .unwrap()
-    .set_override("dns.credentials", "global:reader@example.com:test-only-key")
-    .unwrap()
-    .build()
-    .unwrap();
+  let provider_config = RawConfig {
+    dns: RawDnsConfig {
+      provider: Some("cloudflare".into()),
+      endpoint: Some(provider_server.base()),
+      credentials: Some("global:reader@example.com:test-only-key".into()),
+    },
+    provider_transport: RawTransport {
+      allow_http: Some(true),
+      ..Default::default()
+    },
+    ..Default::default()
+  };
   let store = Arc::new(SurrealStore::memory().await.unwrap());
   let mut controller = DDNSController::new(
     store.clone(),
     Arc::new(ROSClient::new(auth(&router_server), trusted_transport()).unwrap()),
-    Arc::new(
-      configuration::provider_from_config(&provider_config)
-        .await
-        .unwrap(),
-    ),
+    Arc::new(configuration::provider_from_config(&provider_config).unwrap()),
     CycleOptions::default(),
     Vec::new(),
   )

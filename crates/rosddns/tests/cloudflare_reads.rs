@@ -5,8 +5,7 @@
 
 mod support;
 
-use config::Config;
-use rosddns_config::configuration;
+use rosddns_config::configuration::{self, RawConfig, RawDnsConfig, RawTransport};
 use routeros_ddns::ddns::state::RecordKey;
 use routeros_ddns::provider::{Provider, ProviderError};
 use routeros_ddns::transport::TransportPolicy;
@@ -77,23 +76,20 @@ fn fixture(request: Request) -> (u16, Value) {
   }
 }
 
-async fn provider(server: &TestServer, method: &str, zones: Value) -> CloudFlareClient {
-  let config = Config::builder()
-    .add_source(config::File::from_str(
-      &json!({
-        "dns": {
-          "provider": "cloudflare",
-          "endpoint": format!("{}/client/v4", server.base()),
-          "credentials": support::cloudflare_credentials(method, &zones)
-        },
-        "provider_transport": {"allow_http": true}
-      })
-      .to_string(),
-      config::FileFormat::Json,
-    ))
-    .build()
-    .unwrap();
-  configuration::provider_from_config(&config).await.unwrap()
+fn provider(server: &TestServer, method: &str, zones: Value) -> CloudFlareClient {
+  let config = RawConfig {
+    dns: RawDnsConfig {
+      provider: Some("cloudflare".into()),
+      endpoint: Some(format!("{}/client/v4", server.base())),
+      credentials: Some(support::cloudflare_credentials(method, &zones)),
+    },
+    provider_transport: RawTransport {
+      allow_http: Some(true),
+      ..Default::default()
+    },
+    ..Default::default()
+  };
+  configuration::provider_from_config(&config).unwrap()
 }
 
 /// Privacy rule: a global API key finds zones by name and never lists the account.
@@ -104,8 +100,7 @@ async fn global_key_looks_zones_up_by_name_and_never_lists_them() {
     &server,
     "global_api_key",
     json!({"global": format!("operator@example.com:{GLOBAL_KEY}")}),
-  )
-  .await;
+  );
   let names = [
     RecordKey::new("home.one.example", 4),
     RecordKey::new("other.one.example", 4),
@@ -151,8 +146,7 @@ async fn a_rejected_token_fails_only_the_names_of_its_zone() {
     &server,
     "api_token",
     json!({"one.example": REVOKED_TOKEN, "two.example": GOOD_TOKEN}),
-  )
-  .await;
+  );
   let one = RecordKey::new("home.one.example", 4);
   let two = RecordKey::new("home.two.example", 4);
   let uncovered = RecordKey::new("home.three.example", 4);
@@ -186,7 +180,7 @@ async fn a_rejected_token_fails_only_the_names_of_its_zone() {
 #[tokio::test]
 async fn cloudflare_ttl_rules_are_checked_by_the_provider() {
   let server = TestServer::http(fixture);
-  let provider = provider(&server, "api_token", json!({"one.example": GOOD_TOKEN})).await;
+  let provider = provider(&server, "api_token", json!({"one.example": GOOD_TOKEN}));
   for ttl in [1, 60, 300, 86400] {
     assert!(provider.validate_ttl(ttl).is_ok(), "refused {ttl}");
   }

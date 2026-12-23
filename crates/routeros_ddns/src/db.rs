@@ -8,10 +8,11 @@
 //! settings, marks observations stale, and computes reports. Storage preserves
 //! those decisions; it does not resolve priorities or contact a DNS provider.
 //!
-//! There are two different kinds of authentication here. [`DBAuthType`] signs in
-//! to **SurrealDB**. **DNS provider** credentials are not checked here: the
-//! provider decides access on every call. [`ProviderMetadata`] is compared only by
-//! provider name, so a retained database is not reused with a different provider.
+//! There are two different kinds of authentication here. [`AuthScope`] chooses
+//! how [`open`] signs in to **SurrealDB**. **DNS provider** credentials are not
+//! checked here: the provider decides access on every call. [`ProviderMetadata`]
+//! is compared only by provider name, so a retained database is not reused with
+//! a different provider.
 //!
 //! The [database authentication guide](../../../operator-guide.html#database-authentication)
 //! gives the selection table and complete commands. The
@@ -192,16 +193,9 @@ fn supported_server(major: u64, minor: u64) -> bool {
 /// Storage operations return errors to the caller; they never exit the process.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// SurrealDB login scope and the borrowed credentials needed for that scope.
-///
-/// Equality and ordering compare **scope only**, not usernames or passwords.
-/// The order is database < namespace < root < memory: narrower scopes need more
-/// names. Configuration validation uses it to reject a requested scope when
-/// those names are missing. This is not an ordering of credential trust.
+/// SurrealDB login scope paired with the credentials needed to sign in.
 #[derive(Clone)]
-pub enum DBAuthType {
-  /// Embedded storage needs no sign-in and returns no authentication token.
-  Memory,
+enum DBAuthType {
   /// Server-level credentials; namespace and database selection happen afterward.
   Root(Root),
   /// Credentials scoped to a database within a namespace.
@@ -211,59 +205,14 @@ pub enum DBAuthType {
 }
 
 impl DBAuthType {
-  /// Configuration spelling of the scope, without exposing credential values.
-  pub fn as_str(&self) -> &str {
+  /// Sign in using this scope. Namespace and database are selected separately
+  /// by [`connect`].
+  async fn authenticate<C: Connection>(self, db: Arc<Surreal<C>>) -> surrealdb::Result<Token> {
     match self {
-      Self::Memory => "memory",
-      Self::Root(_) => "root",
-      Self::Namespace(_) => "namespace",
-      Self::Database(_) => "database",
+      Self::Root(auth) => db.signin(auth).await,
+      Self::Namespace(auth) => db.signin(auth).await,
+      Self::Database(auth) => db.signin(auth).await,
     }
-  }
-  /// Sign in using this scope, or skip sign-in for embedded memory storage.
-  ///
-  /// The namespace and database are selected separately by [`open`].
-  pub async fn authenticate<C: Connection>(
-    self,
-    db: Arc<Surreal<C>>,
-  ) -> surrealdb::Result<Option<Token>> {
-    match self {
-      Self::Memory => Ok(None),
-      Self::Root(auth) => db.signin(auth).await.map(Some),
-      Self::Namespace(auth) => db.signin(auth).await.map(Some),
-      Self::Database(auth) => db.signin(auth).await.map(Some),
-    }
-  }
-  /// Scope comparison order used by `Eq` and `Ord`; credential contents are ignored.
-  fn rank(&self) -> u8 {
-    match self {
-      Self::Database(_) => 0,
-      Self::Namespace(_) => 1,
-      Self::Root(_) => 2,
-      Self::Memory => 3,
-    }
-  }
-}
-
-impl Display for DBAuthType {
-  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    f.write_str(self.as_str())
-  }
-}
-impl PartialEq for DBAuthType {
-  fn eq(&self, other: &Self) -> bool {
-    self.rank() == other.rank()
-  }
-}
-impl Eq for DBAuthType {}
-impl PartialOrd for DBAuthType {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-impl Ord for DBAuthType {
-  fn cmp(&self, other: &Self) -> Ordering {
-    self.rank().cmp(&other.rank())
   }
 }
 
@@ -1144,6 +1093,12 @@ pub struct ExternalDatabase {
 }
 
 /// Level at which a SurrealDB user is defined.
+///
+/// Ordering compares scope specificity: `Database < Namespace < Root`.
+/// Narrower scopes require more location names (a database user needs both a
+/// namespace and a database; a namespace user needs a namespace; a root user
+/// needs neither). Configuration validation compares requested scope against
+/// the narrowest scope supported by the supplied names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthScope {
   /// A server-level user.
@@ -1152,6 +1107,58 @@ pub enum AuthScope {
   Namespace,
   /// A user defined on [`ExternalDatabase::database`] inside the namespace.
   Database,
+}
+
+impl AuthScope {
+  /// Configuration spelling of this login scope (`"root"`, `"namespace"`, or
+  /// `"database"`).
+  pub fn as_str(&self) -> &'static str {
+    match self {
+      Self::Root => "root",
+      Self::Namespace => "namespace",
+      Self::Database => "database",
+    }
+  }
+
+  /// Specificity rank used by [`Ord`]: narrower scopes need more location names.
+  fn rank(self) -> u8 {
+    match self {
+      Self::Database => 0,
+      Self::Namespace => 1,
+      Self::Root => 2,
+    }
+  }
+}
+
+impl Display for AuthScope {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+
+impl PartialOrd for AuthScope {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for AuthScope {
+  fn cmp(&self, other: &Self) -> Ordering {
+    self.rank().cmp(&other.rank())
+  }
+}
+
+impl std::str::FromStr for AuthScope {
+  type Err = &'static str;
+
+  fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+    match value {
+      "root" => Ok(Self::Root),
+      "namespace" => Ok(Self::Namespace),
+      "database" => Ok(Self::Database),
+      _ => Err("Unknown database authentication method"),
+    }
+  }
 }
 
 /// Open the configured store.

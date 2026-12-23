@@ -33,21 +33,15 @@
 //!
 //! See the [operator guide](../../../operator-guide.html#configuration-file).
 
-use config::{Config, ConfigError};
+use super::{
+  ConfigError, RawConfig, RawDatabaseConfig, RawDnsConfig, RawRouterOsAuth, RawTransport, Result,
+  env,
+};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 /// Environment variable that names the configuration file.
 pub const CONFIG_ENV: &str = "ROSDDNS_CONFIG";
-
-/// The ordinary configuration from the file, plus the provider credentials,
-/// which the caller merges as a whole value (the environment replaces them).
-pub(crate) struct FileConfig {
-  /// File values under the internal configuration keys.
-  pub config: Config,
-  /// `credentials` or the contents of `credentials_file`, if the file has one.
-  pub credentials: Option<String>,
-}
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -124,19 +118,11 @@ struct DatabaseSection {
 /// When neither is set, no file is read: startup never searches default paths on its own.
 pub(crate) fn path(
   cli: Option<&str>,
-  env: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
-) -> Result<Option<PathBuf>, ConfigError> {
+  lookup: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+) -> Result<Option<PathBuf>> {
   let named = match cli {
     Some(path) => Some(path.to_owned()),
-    None => match env(CONFIG_ENV) {
-      Ok(path) => Some(path),
-      Err(std::env::VarError::NotPresent) => None,
-      Err(_) => {
-        return Err(ConfigError::Message(format!(
-          "{CONFIG_ENV} is not valid Unicode"
-        )));
-      }
-    },
+    None => env::read_env(CONFIG_ENV, lookup)?,
   };
   match named {
     Some(path) if path.trim().is_empty() => Err(ConfigError::Message(format!(
@@ -147,14 +133,15 @@ pub(crate) fn path(
   }
 }
 
-/// Read and check the configuration file at `path`.
+/// Read and check the configuration file at `path` into a raw configuration layer.
 ///
 /// A missing or unreadable file, invalid TOML, an unknown key (record
 /// declarations included), a secret given both in place and by file, an
-/// unreadable secret file and an empty path are errors. Error messages name
+/// unreadable secret file, and an empty path are errors. Error messages name
 /// the file and the key, never a secret value.
-pub(crate) fn load(path: &Path) -> Result<FileConfig, ConfigError> {
+pub(crate) fn load(path: &Path) -> Result<RawConfig> {
   let shown = path.display();
+  // Read and deserialize the TOML document strictly (unknown keys fail).
   let text = std::fs::read_to_string(path).map_err(|error| {
     ConfigError::Message(format!(
       "cannot read the configuration file {shown}: {}",
@@ -173,8 +160,10 @@ pub(crate) fn load(path: &Path) -> Result<FileConfig, ConfigError> {
       None => format!("invalid configuration file {shown}: {}", error.message()),
     })
   })?;
+
+  // Resolve relative certificate and secret paths against the config file's directory.
   let base = path.parent().unwrap_or(Path::new("."));
-  let resolve = |key: &str, value: Option<String>| -> Result<Option<String>, ConfigError> {
+  let resolve = |key: &str, value: Option<String>| -> Result<Option<String>> {
     match value {
       Some(value) if value.trim().is_empty() => Err(ConfigError::Message(format!(
         "{key} in the configuration file {shown} must not be empty"
@@ -183,10 +172,7 @@ pub(crate) fn load(path: &Path) -> Result<FileConfig, ConfigError> {
       None => Ok(None),
     }
   };
-  let secret = |key: &str,
-                value: Option<String>,
-                file: Option<String>|
-   -> Result<Option<String>, ConfigError> {
+  let secret = |key: &str, value: Option<String>, file: Option<String>| -> Result<Option<String>> {
     match (value, resolve(&format!("{key}_file"), file)?) {
       (Some(_), Some(_)) => Err(ConfigError::Message(format!(
         "{key} and {key}_file in the configuration file {shown} conflict; keep one"
@@ -207,85 +193,63 @@ pub(crate) fn load(path: &Path) -> Result<FileConfig, ConfigError> {
   let routeros = root.routeros;
   let provider = root.provider;
   let database = root.database;
-  let config = Config::builder()
-    .set_override_option("log_level", root.log_level)?
-    .set_override_option("loop", root.r#loop)?
-    .set_override_option("strict", root.strict)?
-    .set_override_option("skip_write_check", root.skip_write_check)?
-    .set_override_option("history_retention", root.history_retention)?
-    .set_override_option("priority_fallback", root.priority_fallback)?
-    .set_override_option(
-      "routeros_authentication.routeros_endpoint",
-      routeros.endpoint,
-    )?
-    .set_override_option("routeros_authentication.routeros_user", routeros.user)?
-    .set_override_option(
-      "routeros_authentication.routeros_password",
-      secret(
+  Ok(RawConfig {
+    log_level: root.log_level,
+    r#loop: root.r#loop,
+    strict: root.strict,
+    skip_write_check: root.skip_write_check,
+    history_retention: root.history_retention,
+    priority_fallback: root.priority_fallback,
+    annotations_support: routeros.ignore_annotations.map(|ignore| !ignore),
+    provider_rate_limit: provider.rate_limit.map(|limit| match limit {
+      RateLimit::One(limit) => limit,
+      RateLimit::Many(limits) => limits.join(","),
+    }),
+    provider_read_interval: provider.read_interval,
+    migrate_db: database.migrate,
+    routeros_authentication: RawRouterOsAuth {
+      routeros_endpoint: routeros.endpoint,
+      routeros_user: routeros.user,
+      routeros_password: secret(
         "routeros.password",
         routeros.password,
         routeros.password_file,
       )?,
-    )?
-    .set_override_option("routeros_transport.allow_http", routeros.allow_http)?
-    .set_override_option(
-      "routeros_transport.skip_tls_verify",
-      routeros.skip_tls_verify,
-    )?
-    .set_override_option(
-      "routeros_transport.ca_cert",
-      resolve("routeros.ca_cert", routeros.ca_cert)?,
-    )?
-    .set_override_option(
-      "annotations_support",
-      routeros.ignore_annotations.map(|ignore| !ignore),
-    )?
-    .set_override_option("dns.provider", provider.name)?
-    .set_override_option("dns.endpoint", provider.endpoint)?
-    .set_override_option("provider_transport.allow_http", provider.allow_http)?
-    .set_override_option(
-      "provider_transport.skip_tls_verify",
-      provider.skip_tls_verify,
-    )?
-    .set_override_option(
-      "provider_transport.ca_cert",
-      resolve("provider.ca_cert", provider.ca_cert)?,
-    )?
-    .set_override_option(
-      "provider_rate_limit",
-      provider.rate_limit.map(|limit| match limit {
-        RateLimit::One(limit) => limit,
-        RateLimit::Many(limits) => limits.join(","),
-      }),
-    )?
-    .set_override_option("provider_read_interval", provider.read_interval)?
-    .set_override_option("database.type", database.kind)?
-    .set_override_option("database.endpoint", database.endpoint)?
-    .set_override_option("database.user", database.user)?
-    .set_override_option(
-      "database.password",
-      secret(
+    },
+    routeros_transport: RawTransport {
+      allow_http: routeros.allow_http,
+      skip_tls_verify: routeros.skip_tls_verify,
+      ca_cert: resolve("routeros.ca_cert", routeros.ca_cert)?,
+    },
+    dns: RawDnsConfig {
+      provider: provider.name,
+      endpoint: provider.endpoint,
+      credentials: secret(
+        "provider.credentials",
+        provider.credentials,
+        provider.credentials_file,
+      )?,
+    },
+    provider_transport: RawTransport {
+      allow_http: provider.allow_http,
+      skip_tls_verify: provider.skip_tls_verify,
+      ca_cert: resolve("provider.ca_cert", provider.ca_cert)?,
+    },
+    database: RawDatabaseConfig {
+      kind: database.kind,
+      endpoint: database.endpoint,
+      user: database.user,
+      password: secret(
         "database.password",
         database.password,
         database.password_file,
       )?,
-    )?
-    .set_override_option("database.namespace", database.namespace)?
-    .set_override_option("database.name", database.name)?
-    .set_override_option("database.auth_type", database.auth_type)?
-    .set_override_option(
-      "database.ca_cert",
-      resolve("database.ca_cert", database.ca_cert)?,
-    )?
-    .set_override_option("database.skip_tls_verify", database.skip_tls_verify)?
-    .set_override_option("migrate_db", database.migrate)?
-    .build()?;
-  Ok(FileConfig {
-    config,
-    credentials: secret(
-      "provider.credentials",
-      provider.credentials,
-      provider.credentials_file,
-    )?,
+      namespace: database.namespace,
+      name: database.name,
+      auth_type: database.auth_type,
+      ca_cert: resolve("database.ca_cert", database.ca_cert)?,
+      skip_tls_verify: database.skip_tls_verify,
+    },
+    ..Default::default()
   })
 }

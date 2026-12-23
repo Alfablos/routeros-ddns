@@ -47,7 +47,6 @@ required-features = ["cloudflare"]
 routeros_ddns = { path = "../routeros_ddns" }
 routeros_ddns_providers = { path = "../routeros_ddns_providers" }
 clap = { version = "4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "suggestions"] }
-config = { version = "0.15", default-features = false, features = ["convert-case", "preserve_order"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # stdout log lines (src/logging.rs): the fmt layer, and `log` records of other crates.
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "registry", "tracing-log"] }
@@ -64,7 +63,6 @@ anyhow = { version = "1", default-features = false, features = ["std"] }
 secrecy = "0.10"
 thiserror = { version = "2", default-features = false, features = ["std"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
-surrealdb = { version = "4.1.0", default-features = false, features = ["kv-mem", "protocol-ws", "rustls"] }
 # OTLP export (feature `otlp`). gRPC and HTTP with our own TLS settings; aws-lc is the
 # cryptography of the whole program.
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"], optional = true }
@@ -78,8 +76,7 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 [dev-dependencies]
 # Run the provider conformance suite against Cloudflare and the fake API.
 routeros_ddns = { path = "../routeros_ddns", features = ["conformance"] }
-# Configurations written as JSON in the tests.
-config = { version = "0.15", default-features = false, features = ["json"] }
+surrealdb = { version = "4.1.0", default-features = false, features = ["kv-mem", "protocol-ws", "rustls"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 axum-server = { version = "0.8", default-features = false, features = ["tls-rustls"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "time"] }

@@ -4,8 +4,7 @@
 
 mod support;
 
-use config::Config;
-use rosddns_config::configuration;
+use rosddns_config::configuration::{self, RawConfig, RawDnsConfig, RawTransport};
 use routeros_ddns::db::{Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{Declaration, RecordKey};
@@ -112,22 +111,22 @@ impl Endpoint {
         format!("operator@example.com:{GLOBAL_KEY}"),
       )
     };
-    let config = Config::builder()
-      .add_source(config::File::from_str(
-        &json!({
-          "dns": {
-            "provider": "cloudflare",
-            "endpoint": format!("{}/client/v4", self.server.base()),
-            "credentials": support::cloudflare_credentials(method, &json!({zone: credential}))
-          },
-          "provider_transport": {"allow_http": true}
-        })
-        .to_string(),
-        config::FileFormat::Json,
-      ))
-      .build()
-      .unwrap();
-    let provider = Arc::new(configuration::provider_from_config(&config).await.unwrap());
+    let config = RawConfig {
+      dns: RawDnsConfig {
+        provider: Some("cloudflare".into()),
+        endpoint: Some(format!("{}/client/v4", self.server.base())),
+        credentials: Some(support::cloudflare_credentials(
+          method,
+          &json!({zone: credential}),
+        )),
+      },
+      provider_transport: RawTransport {
+        allow_http: Some(true),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let provider = Arc::new(configuration::provider_from_config(&config).unwrap());
     let router = Arc::new(
       ROSClient::new(
         ROSAuth::new(self.server.base(), "fixture".into(), ROUTER_PASSWORD.into()),

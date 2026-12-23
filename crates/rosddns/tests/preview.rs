@@ -5,8 +5,7 @@
 
 mod support;
 
-use config::Config;
-use rosddns_config::configuration;
+use rosddns_config::configuration::{self, RawConfig, RawDnsConfig, RawTransport};
 use routeros_ddns::db::{Store, SurrealStore};
 use routeros_ddns::ddns::state::Source;
 use routeros_ddns::ddns::state::{CurrentState, Declaration, RecordKey};
@@ -107,21 +106,19 @@ impl Endpoint {
     self.server.base()
   }
 
-  fn config(&self, secret: &str) -> Config {
-    Config::builder()
-      .set_override("dns.provider", "cloudflare")
-      .unwrap()
-      .set_override("dns.endpoint", format!("{}/client/v4", self.base()))
-      .unwrap()
-      .set_override("provider_transport.allow_http", true)
-      .unwrap()
-      .set_override(
-        "dns.credentials",
-        format!("global:operator@example.com:{secret}"),
-      )
-      .unwrap()
-      .build()
-      .unwrap()
+  fn config(&self, secret: &str) -> RawConfig {
+    RawConfig {
+      dns: RawDnsConfig {
+        provider: Some("cloudflare".into()),
+        endpoint: Some(format!("{}/client/v4", self.base())),
+        credentials: Some(format!("global:operator@example.com:{secret}")),
+      },
+      provider_transport: RawTransport {
+        allow_http: Some(true),
+        ..Default::default()
+      },
+      ..Default::default()
+    }
   }
 
   async fn controller(
@@ -136,11 +133,8 @@ impl Endpoint {
       )
       .unwrap(),
     );
-    let provider = Arc::new(
-      configuration::provider_from_config(&self.config("provider-secret"))
-        .await
-        .unwrap(),
-    );
+    let provider =
+      Arc::new(configuration::provider_from_config(&self.config("provider-secret")).unwrap());
     DDNSController::new(
       store,
       router,
@@ -552,21 +546,19 @@ async fn a_normal_cycle_sends_one_batch_and_preview_only_reads() {
   for apply in [false, true] {
     let fake = support::FakeCloudflare::new(&[("zone-example", "example.com")]);
     let server = writable_endpoint(&fake);
-    let config = Config::builder()
-      .set_override("dns.provider", "cloudflare")
-      .unwrap()
-      .set_override("dns.endpoint", format!("{}/client/v4", server.base()))
-      .unwrap()
-      .set_override("provider_transport.allow_http", true)
-      .unwrap()
-      .set_override(
-        "dns.credentials",
-        "global:operator@example.com:provider-secret",
-      )
-      .unwrap()
-      .build()
-      .unwrap();
-    let provider = Arc::new(configuration::provider_from_config(&config).await.unwrap());
+    let config = RawConfig {
+      dns: RawDnsConfig {
+        provider: Some("cloudflare".into()),
+        endpoint: Some(format!("{}/client/v4", server.base())),
+        credentials: Some("global:operator@example.com:provider-secret".into()),
+      },
+      provider_transport: RawTransport {
+        allow_http: Some(true),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let provider = Arc::new(configuration::provider_from_config(&config).unwrap());
     let router = Arc::new(
       ROSClient::new(
         ROSAuth::new(server.base(), "fixture".into(), "router-secret".into()),

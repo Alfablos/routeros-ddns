@@ -2,8 +2,7 @@
 //! reopen, schema migrations with consent, refusal of unknown or newer schemas,
 //! atomic snapshots, and the provider check.
 
-use config::{Config, File, FileFormat};
-use rosddns_config::configuration;
+use rosddns_config::configuration::{self, RawConfig, RawDnsConfig};
 use routeros_ddns::db::{
   self, DatabaseOptions, Error, MigrationPolicy, SCHEMA_VERSION, Store, SurrealStore,
 };
@@ -15,7 +14,7 @@ use routeros_ddns::ddns::state::{
 };
 use routeros_ddns::provider::SettingValue;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use surrealdb::{
   Surreal,
@@ -113,13 +112,14 @@ fn credentials(provider: &str, method: &str, zones: Value) -> ProviderMetadata {
       .collect::<Vec<_>>()
       .join(","),
   };
-  let config = Config::builder()
-    .add_source(File::from_str(
-      &json!({"dns": {"provider": provider, "credentials": value}}).to_string(),
-      FileFormat::Json,
-    ))
-    .build()
-    .unwrap();
+  let config = RawConfig {
+    dns: RawDnsConfig {
+      provider: Some(provider.into()),
+      credentials: Some(value),
+      ..Default::default()
+    },
+    ..Default::default()
+  };
   configuration::provider_metadata(&config).unwrap()
 }
 
@@ -633,45 +633,6 @@ async fn preview_of_existing_empty_database_preserves_authentication_definitions
   assert_eq!(preview.load().await.unwrap(), CurrentState::default());
   preview.save(&state()).await.unwrap();
   assert_eq!(database_catalogs(&db).await, before);
-}
-
-#[tokio::test]
-async fn invalid_connection_options_are_rejected_before_any_store_opens() {
-  for options in [
-    HashMap::from([("type".into(), "unsupported".into())]),
-    HashMap::from([("type".into(), "external".into())]),
-    HashMap::from([
-      ("type".into(), "external".into()),
-      ("user".into(), "user".into()),
-      ("password".into(), "password".into()),
-      ("auth_type".into(), "namespace".into()),
-    ]),
-    HashMap::from([
-      ("type".into(), "external".into()),
-      ("user".into(), "user".into()),
-      ("password".into(), "password".into()),
-      ("namespace".into(), "storage_test".into()),
-      ("auth_type".into(), "database".into()),
-    ]),
-    HashMap::from([
-      ("type".into(), "external".into()),
-      ("user".into(), "user".into()),
-      ("password".into(), "password".into()),
-      ("auth_type".into(), "unsupported".into()),
-    ]),
-    HashMap::from([
-      ("type".into(), "external".into()),
-      ("user".into(), "user".into()),
-      ("password".into(), "password".into()),
-    ]),
-  ] {
-    // Normal and preview stores open the same typed value, so one rejection here
-    // covers both: neither opener can receive an invalid combination.
-    assert!(
-      configuration::database_options(&options).is_err(),
-      "invalid connection options were accepted: {options:?}"
-    );
-  }
 }
 
 #[tokio::test]
