@@ -62,8 +62,9 @@ pub enum Error {
 
 /// The error and every cause under it, joined by `: `. reqwest's own text stops
 /// at "error sending request", which hides why: a refused connection, a TLS
-/// handshake failure or a timeout. No cause contains the password, because
-/// reqwest never puts request headers in its errors.
+/// handshake failure or a timeout. No cause contains the password or a
+/// redirected URL, because reqwest never puts request headers in its errors and
+/// [`ROSClient`] strips request URLs with `without_url()`.
 fn with_causes(error: &reqwest::Error) -> String {
   let mut text = error.to_string();
   let mut cause = std::error::Error::source(error);

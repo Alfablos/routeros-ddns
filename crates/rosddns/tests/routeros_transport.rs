@@ -244,6 +244,34 @@ async fn https_redirects_never_send_credentials_to_plain_http() {
   assert_eq!(origin.requests().len(), 2);
 }
 
+/// Redirected status and JSON-decoding errors strip reqwest's internal URL so
+/// query tokens from a redirect target cannot leak into error messages.
+#[tokio::test]
+async fn redirected_status_and_decode_errors_strip_redirect_url_secrets() {
+  for (path, status, body) in [
+    ("/status-fail", StatusCode::INTERNAL_SERVER_ERROR, "error"),
+    ("/decode-fail", StatusCode::OK, "not-valid-json"),
+  ] {
+    let server = TestServer::https_response(Certificate::Valid, move |request| {
+      if request.path == "/rest/ip/address" {
+        (
+          StatusCode::FOUND,
+          [(header::LOCATION, format!("{path}?token=redirect-secret"))],
+        )
+          .into_response()
+      } else {
+        (status, body).into_response()
+      }
+    });
+    let client = ROSClient::new(auth(&server), trusted_transport()).unwrap();
+    let error = client.get_addresses().await.unwrap_err().to_string();
+    assert!(
+      !error.contains("redirect-secret"),
+      "RouterOS error for {path} leaked redirect query secret: {error}"
+    );
+  }
+}
+
 #[tokio::test]
 async fn tls_failure_keeps_last_observation_stale_then_recovers() {
   let router_server = TestServer::https(Certificate::Valid, router_reply);

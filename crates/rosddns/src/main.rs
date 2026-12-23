@@ -539,8 +539,9 @@ fn declaration_text(subdomain: &Subdomain) -> String {
 }
 
 /// Redact known credential-key patterns recursively, including the complete auth
-/// zones mapping. Parseable endpoint URLs lose userinfo, query and fragment so
-/// embedded credentials cannot appear in the dump. This is not schema validation.
+/// zones mapping. Endpoint values lose userinfo, query, and fragment when they
+/// parse as URLs with a host, and fail closed to `[REDACTED]` when they do not.
+/// This is not schema validation.
 fn redact_config(value: &mut serde_json::Value) {
   match value {
     serde_json::Value::Object(fields) => {
@@ -555,14 +556,10 @@ fn redact_config(value: &mut serde_json::Value) {
         {
           *value = serde_json::Value::String("[REDACTED]".into());
         } else if key.contains("endpoint") {
-          if let Some(endpoint) = value.as_str()
-            && let Ok(mut endpoint) = url::Url::parse(endpoint)
-          {
-            let _ = endpoint.set_username("");
-            let _ = endpoint.set_password(None);
-            endpoint.set_query(None);
-            endpoint.set_fragment(None);
-            *value = serde_json::Value::String(endpoint.into());
+          if let Some(endpoint) = value.as_str() {
+            *value = serde_json::Value::String(telemetry::redacted_endpoint(endpoint));
+          } else if !value.is_null() {
+            *value = serde_json::Value::String("[REDACTED]".into());
           }
         } else {
           redact_config(value);
@@ -886,6 +883,37 @@ password = "database-inline-secret"
       assert_eq!(redacted["strict"], false);
       assert_eq!(redacted["loop"], true);
     }
+  }
+
+  #[test]
+  fn configuration_dump_redacts_schemeless_and_malformed_endpoints() {
+    let config = Config::builder()
+      .add_source(config::File::from_str(
+        &json!({
+          "database": {
+            "endpoint": "root:secret@db.example:8000"
+          },
+          "routeros_authentication": {
+            "routeros_endpoint": "not a url secret"
+          },
+          "dns": {
+            "endpoint": "api-user:secret@api.example.com/v4"
+          }
+        })
+        .to_string(),
+        config::FileFormat::Json,
+      ))
+      .build()
+      .unwrap();
+    let output = dump_config(config, [], &Default::default()).unwrap();
+    assert!(!output.contains("secret"), "{output}");
+    let redacted: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(redacted["database"]["endpoint"], "[REDACTED]");
+    assert_eq!(
+      redacted["routeros_authentication"]["routeros_endpoint"],
+      "[REDACTED]"
+    );
+    assert_eq!(redacted["dns"]["endpoint"], "[REDACTED]");
   }
 
   fn startup_config(endpoint: &str, method: &str, zones: Value) -> Config {

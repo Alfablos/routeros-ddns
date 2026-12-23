@@ -707,12 +707,18 @@ fn routeros_transport_uses_parsed_scheme_without_exposing_credentials() {
   );
   assert!(
     TransportPolicy::default()
-      .validate_endpoint(
-        &url::Url::parse("https://user:secret@router.example.com/rest?query=value#fragment")
-          .unwrap()
-      )
+      .validate_endpoint(&url::Url::parse("https://router.example.com/rest").unwrap())
       .is_ok()
   );
+  let invalid = TransportPolicy::default()
+    .validate_endpoint(
+      &url::Url::parse("https://user:secret@router.example.com/rest?query=value#fragment").unwrap(),
+    )
+    .unwrap_err()
+    .to_string();
+  assert!(!invalid.contains("user"), "{invalid}");
+  assert!(!invalid.contains("secret"), "{invalid}");
+  assert!(!invalid.contains("value"), "{invalid}");
   let error = TransportPolicy::Http
     .validate_endpoint(&url::Url::parse("https://user:secret@router.example.com").unwrap())
     .unwrap_err()

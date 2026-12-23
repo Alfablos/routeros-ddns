@@ -94,13 +94,15 @@ impl<const N: usize> From<[(&str, &str); N]> for Environment {
   }
 }
 
-/// `value` without credentials. A text that is not a URL with a host is redacted
-/// as a whole, because a user and a password could be anywhere in it.
+/// `value` without credentials, query, or fragment. A text that is not a URL
+/// with a host, or whose credentials cannot be cleared, fails closed to
+/// `[REDACTED]`, because a user and a password could be anywhere in it.
 pub fn redacted_endpoint(value: &str) -> String {
   match url::Url::parse(value) {
     Ok(mut endpoint) if endpoint.has_host() => {
-      let _ = endpoint.set_username("");
-      let _ = endpoint.set_password(None);
+      if endpoint.set_username("").is_err() || endpoint.set_password(None).is_err() {
+        return REDACTED.to_string();
+      }
       endpoint.set_query(None);
       endpoint.set_fragment(None);
       endpoint.into()
