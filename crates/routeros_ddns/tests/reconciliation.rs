@@ -182,6 +182,7 @@ struct Provider {
   writes: Mutex<Vec<Change>>,
   refusals: Mutex<BTreeMap<&'static str, Refusal>>,
   reads: Mutex<usize>,
+  read_names: Mutex<Vec<Vec<RecordKey>>>,
   supports_write_check: Mutex<bool>,
 }
 
@@ -232,8 +233,9 @@ impl ProviderTrait for Provider {
     "controlled-provider"
   }
 
-  async fn read(&self, _names: &[RecordKey]) -> Result<ReadResult, ProviderError> {
+  async fn read(&self, names: &[RecordKey]) -> Result<ReadResult, ProviderError> {
     *self.reads.lock().unwrap() += 1;
+    self.read_names.lock().unwrap().push(names.to_vec());
     match self.response.lock().unwrap().clone() {
       Ok(records) => Ok(ReadResult {
         records: records.iter().map(DNSRecord::to_provider_record).collect(),
@@ -456,6 +458,7 @@ impl Fixture {
         writes: Mutex::new(Vec::new()),
         refusals: Mutex::new(BTreeMap::new()),
         reads: Mutex::new(0),
+        read_names: Mutex::new(Vec::new()),
         supports_write_check: Mutex::new(false),
       }),
     }
@@ -464,6 +467,18 @@ impl Fixture {
   /// Every write the provider received, in order.
   fn writes(&self) -> Vec<Change> {
     self.provider.writes.lock().unwrap().clone()
+  }
+
+  /// Number of provider read calls that requested `name`.
+  fn reads_for(&self, name: &str) -> usize {
+    self
+      .provider
+      .read_names
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|batch| batch.iter().any(|key| key.name() == name))
+      .count()
   }
 
   fn refuse(&self, name: &'static str, refusal: Refusal) {
@@ -1042,6 +1057,7 @@ async fn unsupported_explicit_false_and_empty_are_rejected_but_policy_is_not_a_c
     writes: Mutex::new(Vec::new()),
     refusals: Mutex::new(BTreeMap::new()),
     reads: Mutex::new(0),
+    read_names: Mutex::new(Vec::new()),
     supports_write_check: Mutex::new(false),
   });
   for (field, declaration) in [
@@ -2085,6 +2101,7 @@ async fn periodic_reads_over_the_request_budget_fail_startup_and_name_the_minimu
     writes: Mutex::new(Vec::new()),
     refusals: Mutex::new(BTreeMap::new()),
     reads: Mutex::new(0),
+    read_names: Mutex::new(Vec::new()),
     supports_write_check: Mutex::new(false),
   });
   let names = vec![
@@ -2551,6 +2568,7 @@ async fn startup_checks_the_budget_with_every_declared_name_written() {
     writes: Mutex::new(Vec::new()),
     refusals: Mutex::new(BTreeMap::new()),
     reads: Mutex::new(0),
+    read_names: Mutex::new(Vec::new()),
     supports_write_check: Mutex::new(false),
   });
   let names: Vec<_> = ["a.example.com", "b.example.com", "c.example.com"]
@@ -3071,6 +3089,148 @@ async fn a_record_already_gone_counts_as_deleted() {
   );
   assert!(state.managed().is_empty());
   assert!(state.pending_deletions().is_empty());
+}
+
+/// Verify that once a `Change::Delete` completes (either confirmed by the
+/// provider or returning `NotFound`), the deletion cycle still reports the
+/// deletion cleanly while subsequent non-refresh cycles, refresh cycles,
+/// restarts, and request-budget checks treat the deleted key as gone.
+async fn verify_completed_deletion_clears_unmanaged(refusal: Option<Refusal>) {
+  use std::num::NonZeroU32;
+  use std::time::Duration;
+
+  let mut fixture = Fixture::new().await;
+  // Two requests per minute fits exactly one declared record (1 read + 1 worst-case
+  // write). If a deleted key stayed in `state.unmanaged`, declaring a replacement
+  // record would need 2 reads + 1 write = 3 requests and fail the budget check.
+  fixture.provider = Arc::new(Provider {
+    response: Mutex::new(Ok(Vec::new())),
+    fields: &["ttl", "proxied", "comment"],
+    budget: vec![RequestLimit {
+      requests: NonZeroU32::new(2).unwrap(),
+      per: Duration::from_secs(60),
+    }],
+    writes: Mutex::new(Vec::new()),
+    refusals: Mutex::new(BTreeMap::new()),
+    reads: Mutex::new(0),
+    read_names: Mutex::new(Vec::new()),
+    supports_write_check: Mutex::new(false),
+  });
+  let mut options = applying();
+  options.provider_reads_every = Some(Duration::from_secs(60));
+
+  fixture.annotations(vec![annotation(HOME, Some(false))]);
+  let mut controller = fixture.controller(options, Vec::new()).await.unwrap();
+  let created = controller.poll(false).await.unwrap();
+  assert_eq!(
+    result(&created, HOME).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+
+  if let Some(refusal) = refusal {
+    fixture.refuse(HOME, refusal);
+  }
+  fixture.annotations(Vec::new());
+
+  // The deletion cycle itself reports the completed deletion cleanly and removes
+  // the deleted key from persisted state, including `unmanaged`.
+  let deleted = controller.poll(false).await.unwrap();
+  let home = result(&deleted, HOME);
+  assert_eq!(home.action(), RecordAction::Delete);
+  assert_eq!(home.write_status(), Some(&WriteStatus::Applied));
+  assert_eq!(home.change(), Some(&Change::Delete(RecordId::new(HOME))));
+  let rendered_delete = deleted.render(Some(&created), false);
+  assert!(
+    rendered_delete.contains(&format!("{HOME} IPv4: deleted\n")),
+    "{rendered_delete}"
+  );
+  assert!(
+    rendered_delete.contains(&format!("Applied change: delete {HOME}\n")),
+    "{rendered_delete}"
+  );
+  let home_key = RecordKey::new(HOME, 4);
+  let state = fixture.store.load().await.unwrap();
+  assert!(!state.unmanaged().contains(&home_key));
+  assert!(state.unmanaged().is_empty());
+  assert!(!state.managed().contains_key(&home_key));
+  assert!(state.pending_deletions().is_empty());
+  assert!(!state.provider().contains_key(&home_key));
+
+  let reads_after_delete = fixture.reads_for(HOME);
+
+  // Next non-refresh cycle: silent diff, no `left unmanaged`, no provider read.
+  let quiet = controller.poll(false).await.unwrap();
+  assert!(quiet.records().is_empty(), "{:?}", quiet.records());
+  assert!(quiet.render(Some(&deleted), false).is_empty());
+  assert!(!quiet.render(None, false).contains("left unmanaged"));
+  assert_eq!(fixture.reads_for(HOME), reads_after_delete);
+
+  // Periodic refresh cycle: still no `left unmanaged`, and zero reads for HOME.
+  let refreshed = controller.poll(true).await.unwrap();
+  assert!(refreshed.records().is_empty(), "{:?}", refreshed.records());
+  assert!(!refreshed.render(None, false).contains("left unmanaged"));
+  assert_eq!(fixture.reads_for(HOME), reads_after_delete);
+
+  // Restart a new controller on the same store: HOME stays gone and unread.
+  drop(controller);
+  let mut restarted = fixture.controller(options, Vec::new()).await.unwrap();
+  let after_restart = restarted.poll(true).await.unwrap();
+  assert!(
+    after_restart.records().is_empty(),
+    "{:?}",
+    after_restart.records()
+  );
+  assert!(!after_restart.render(None, false).contains("left unmanaged"));
+  assert_eq!(fixture.reads_for(HOME), reads_after_delete);
+  let persisted = fixture.store.load().await.unwrap();
+  assert!(!persisted.unmanaged().contains(&home_key));
+
+  // Declaring a new record fits the tight 2-request budget both during a cycle
+  // and at startup after another restart, proving `check_request_budget` no
+  // longer counts the deleted key.
+  fixture.annotations(vec![annotation(OTHER, Some(false))]);
+  let replacement = restarted.poll(false).await.unwrap();
+  assert_eq!(
+    result(&replacement, OTHER).write_status(),
+    Some(&WriteStatus::Applied)
+  );
+  assert!(
+    replacement
+      .records()
+      .iter()
+      .all(|record| record.key() != &home_key)
+  );
+  assert_eq!(fixture.reads_for(HOME), reads_after_delete);
+
+  drop(restarted);
+  fixture.annotations(Vec::new());
+  let mut restarted_with_budget = fixture
+    .controller(options, vec![bare(OTHER, Source::CLI)])
+    .await
+    .unwrap();
+  let startup_refresh = restarted_with_budget.poll(true).await.unwrap();
+  assert!(
+    startup_refresh
+      .records()
+      .iter()
+      .all(|record| record.key() != &home_key)
+  );
+  assert!(
+    !startup_refresh
+      .render(None, false)
+      .contains("left unmanaged")
+  );
+  assert_eq!(fixture.reads_for(HOME), reads_after_delete);
+}
+
+#[tokio::test]
+async fn a_completed_deletion_clears_unmanaged_on_later_cycles_and_restart() {
+  verify_completed_deletion_clears_unmanaged(None).await;
+}
+
+#[tokio::test]
+async fn a_not_found_deletion_clears_unmanaged_on_later_cycles_and_restart() {
+  verify_completed_deletion_clears_unmanaged(Some(Refusal::Vanished)).await;
 }
 
 #[tokio::test]
