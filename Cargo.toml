@@ -2,6 +2,29 @@
 resolver = "3"
 members = ["crates/*"]
 
+[workspace.dependencies]
+axum = { version = "0.8", default-features = false }
+axum-server = { version = "0.8", default-features = false }
+opentelemetry = { version = "0.33.1", default-features = false }
+opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
+opentelemetry-instrumentation-process = "0.3.0"
+opentelemetry-otlp = { version = "0.33.1", default-features = false }
+opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false }
+opentelemetry_sdk = { version = "0.33.1", default-features = false }
+reqwest = { version = "0.13", default-features = false }
+rustls = { version = "0.23", default-features = false }
+secrecy = "0.10"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1", default-features = false }
+surrealdb = { version = "4.1.0", default-features = false }
+thiserror = { version = "2", default-features = false, features = ["std"] }
+time = { version = "0.3.47", default-features = false }
+tokio = { version = "1.53", default-features = false }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
+tracing-subscriber = { version = "0.3.23", default-features = false }
+url = { version = "2.5", default-features = false }
+
 [workspace.lints.rust]
 # Every public item is documented (definition of done).
 missing_docs = "deny"

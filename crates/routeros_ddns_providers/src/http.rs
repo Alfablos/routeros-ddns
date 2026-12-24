@@ -22,7 +22,7 @@ use routeros_ddns::provider::{RequestLimit, RequestLimits};
 use routeros_ddns::telemetry;
 use routeros_ddns::telemetry::metrics::{self, Explained};
 use routeros_ddns::transport::{TransportError, TransportPolicy};
-use sliding_log_limiter::RateLimiter;
+use sliding_log_limiter::{Limit, RateLimiter};
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -149,10 +149,16 @@ impl RequestGate {
     };
     let mode = match limits.iter().map(|limit| limit.per).max() {
       None => LimiterMode::Off(Mutex::new(None)),
-      Some(longest) => LimiterMode::Active(
-        RateLimiter::with_history(limits, longest + timeout)
-          .map_err(|error| format!("invalid {provider_display} request limit: {error}"))?,
-      ),
+      Some(longest) => {
+        let limiter_limits = limits.into_iter().map(|limit| Limit {
+          requests: limit.requests,
+          per: limit.per,
+        });
+        LimiterMode::Active(
+          RateLimiter::with_history(limiter_limits, longest + timeout)
+            .map_err(|error| format!("invalid {provider_display} request limit: {error}"))?,
+        )
+      }
     };
     Ok(Self {
       provider,
@@ -165,7 +171,14 @@ impl RequestGate {
   /// The limits this gate enforces; empty when the limiter is off.
   pub(crate) fn limits(&self) -> Vec<RequestLimit> {
     match &self.mode {
-      LimiterMode::Active(limiter) => limiter.limits().to_vec(),
+      LimiterMode::Active(limiter) => limiter
+        .limits()
+        .iter()
+        .map(|limit| RequestLimit {
+          requests: limit.requests,
+          per: limit.per,
+        })
+        .collect(),
       LimiterMode::Off(_) => Vec::new(),
     }
   }
@@ -217,7 +230,7 @@ impl RequestGate {
     let LimiterMode::Active(limiter) = &self.mode else {
       return Explanation::NoCount;
     };
-    let mut longest: Option<(RequestLimit, usize)> = None;
+    let mut longest: Option<(Limit, usize)> = None;
     for limit in limiter.limits() {
       let Ok(sent) = limiter.admitted_within(limit.per + self.timeout) else {
         return Explanation::NoCount;

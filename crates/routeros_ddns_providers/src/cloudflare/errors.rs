@@ -6,17 +6,11 @@ use thiserror::Error;
 /// Result of a Cloudflare API call; errors must never be treated as an absent record.
 pub type Result<T> = core::result::Result<T, DNSClientError>;
 
-/// Why a DNS provider could not be selected or built at startup.
+/// Why the Cloudflare DNS provider client could not be built at startup.
 ///
 /// Every variant stops startup; none happens during polling.
 #[derive(Debug, Error)]
 pub enum DNSProviderError {
-  /// The configuration names no provider.
-  #[error("No DNS provider was specified in the configuration")]
-  NoProviderSpecified,
-  /// The configuration names a provider this build does not have.
-  #[error("Provider `{0}` is not supported")]
-  NoSuchProvider(String),
   /// A value failed validation, for example the account email of a global key.
   #[error("Validation error: {0}")]
   ParseError(#[from] routeros_ddns::validators::ValidationError),

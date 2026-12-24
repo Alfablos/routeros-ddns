@@ -10,28 +10,27 @@ name = "routeros_ddns"
 path = "src/lib.rs"
 
 [dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["json", "query", "http2", "rustls"] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
-sliding_log_limiter = { path = "../sliding_log_limiter" }
+reqwest = { workspace = true, features = ["json", "query", "http2", "rustls"] }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
 # Mozilla roots built into the binary, for connections configured through
 # `TransportPolicy::rustls_config`.
 webpki-roots = "1"
-url = { version = "2.5", default-features = false }
-serde_json = { version = "1", default-features = false }
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+url = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
 # Metrics: the API only, without dependencies; it records nothing until a program
 # installs a meter provider.
-opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"] }
+opentelemetry = { workspace = true, features = ["metrics"] }
 # Attribute names of the OpenTelemetry conventions (constants only, no dependencies);
 # `url.template` is still experimental.
-opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false, features = ["semconv_experimental"] }
+opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
 regex = { version = "1.13", default-features = false }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { workspace = true }
 # The conformance suite observes the spans and events of the provider under test.
 tracing-core = { version = "0.1.36", default-features = false, features = ["std"], optional = true }
-surrealdb = { version = "4.1.0", default-features = false, features = ["kv-mem", "protocol-ws", "rustls"] }
-thiserror = { version = "2", default-features = false, features = ["std"] }
-secrecy = "0.10"
+surrealdb = { workspace = true, features = ["kv-mem", "protocol-ws", "rustls"], optional = true }
+thiserror = { workspace = true }
+secrecy = { workspace = true }
 
 [[example]]
 # The provider guide's worked example. `test = true` runs its conformance test
@@ -40,19 +39,22 @@ name = "custom_provider"
 test = true
 
 [features]
+default = ["surrealdb"]
+# Built-in SurrealDB storage backend (`db::SurrealStore`, `db::open`, `db::open_preview`).
+surrealdb = ["dep:surrealdb"]
 # Public provider conformance suite (unstable until 1.0).
 conformance = ["dep:tracing-core"]
 
 [dev-dependencies]
 # The integration tests run the conformance suite against MemoryProvider.
 routeros_ddns = { path = ".", features = ["conformance"] }
-tokio = { version = "1", default-features = false, features = ["rt", "macros", "time"] }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
 # tests/spans.rs and tests/metrics.rs: observe a cycle through in-memory exporters.
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry"] }
-tracing-opentelemetry = { version = "0.34.0", default-features = false }
-opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
-opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "testing"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["std", "registry"] }
+tracing-opentelemetry = { workspace = true }
+opentelemetry = { workspace = true, features = ["trace"] }
+opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "testing"] }
 
 [lints]
 workspace = true
