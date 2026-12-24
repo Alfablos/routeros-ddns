@@ -3731,7 +3731,6 @@ checksum = "4e27ee8bb91ca0adcf0ecb116293afa12d393f9c2b9b9cd54d33e8078fe19839"
 name = "rosddns"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "axum",
  "axum-server",
  "clap",
@@ -3773,7 +3772,6 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "sliding_log_limiter",
  "surrealdb",
  "thiserror 2.0.21",
  "tokio",

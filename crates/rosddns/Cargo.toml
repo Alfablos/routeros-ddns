@@ -47,45 +47,44 @@ required-features = ["cloudflare"]
 routeros_ddns = { path = "../routeros_ddns" }
 routeros_ddns_providers = { path = "../routeros_ddns_providers" }
 clap = { version = "4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "suggestions"] }
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing = { workspace = true }
 # stdout log lines (src/logging.rs): the fmt layer, and `log` records of other crates.
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "registry", "tracing-log"] }
+tracing-subscriber = { workspace = true, features = ["std", "fmt", "registry", "tracing-log"] }
 # Same level colours and timestamp format as the former simple_logger output.
 colored = "3"
-time = { version = "0.3.47", default-features = false, features = ["std", "formatting", "macros"] }
+time = { workspace = true, features = ["std", "formatting", "macros"] }
 # `--log-level` keeps the values and messages of `log::LevelFilter`.
 log = "0.4.34"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1", default-features = false }
-url = { version = "2.5", default-features = false }
-tokio = { version = "1", default-features = false, features = ["rt", "macros", "signal", "sync", "time"] }
-anyhow = { version = "1", default-features = false, features = ["std"] }
-secrecy = "0.10"
-thiserror = { version = "2", default-features = false, features = ["std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }
+secrecy = { workspace = true }
+thiserror = { workspace = true }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 # OTLP export (feature `otlp`). gRPC and HTTP with our own TLS settings; aws-lc is the
 # cryptography of the whole program.
-opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"], optional = true }
-opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "internal-logs"], optional = true }
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "grpc-tonic", "http-proto", "http-json", "reqwest-blocking-client", "tls-aws-lc", "internal-logs"], optional = true }
-opentelemetry-appender-tracing = { version = "0.33.1", default-features = false, optional = true }
-opentelemetry-instrumentation-process = { version = "0.3.0", optional = true }
-tracing-opentelemetry = { version = "0.34.0", default-features = false, optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"], optional = true }
+opentelemetry = { workspace = true, features = ["trace", "metrics", "logs"], optional = true }
+opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "logs", "internal-logs"], optional = true }
+opentelemetry-otlp = { workspace = true, features = ["trace", "metrics", "logs", "grpc-tonic", "http-proto", "http-json", "reqwest-blocking-client", "tls-aws-lc", "internal-logs"], optional = true }
+opentelemetry-appender-tracing = { workspace = true, optional = true }
+opentelemetry-instrumentation-process = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["blocking", "rustls"], optional = true }
 
 [dev-dependencies]
 # Run the provider conformance suite against Cloudflare and the fake API.
 routeros_ddns = { path = "../routeros_ddns", features = ["conformance"] }
-surrealdb = { version = "4.1.0", default-features = false, features = ["kv-mem", "protocol-ws", "rustls"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-axum-server = { version = "0.8", default-features = false, features = ["tls-rustls"] }
-tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "time"] }
+surrealdb = { workspace = true, features = ["kv-mem", "protocol-ws", "rustls"] }
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
+axum-server = { workspace = true, features = ["tls-rustls"] }
+tokio = { workspace = true, features = ["rt", "net", "sync", "time"] }
 # Raw requests of the live Cloudflare cost measurement (tests/cloudflare_live.rs).
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+reqwest = { workspace = true, features = ["json", "rustls"] }
 # tests/spans.rs and tests/metrics.rs: observe the clients through in-memory exporters.
-tracing-opentelemetry = { version = "0.34.0", default-features = false }
-opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
-opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "testing"] }
+tracing-opentelemetry = { workspace = true }
+opentelemetry = { workspace = true, features = ["trace", "metrics"] }
+opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "testing"] }
 
 [lints]
 workspace = true

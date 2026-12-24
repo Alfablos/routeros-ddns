@@ -72,6 +72,7 @@ use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::future::Future;
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 /// Opaque identifier of one record at the provider, chosen by the provider.
@@ -398,9 +399,25 @@ pub enum WriteCheck {
 
 /// One request limit: at most `requests` requests in any window of length `per`.
 ///
-/// This is [`sliding_log_limiter::Limit`]; a provider can pass it straight to a
-/// [`sliding_log_limiter::RateLimiter`].
-pub use sliding_log_limiter::Limit as RequestLimit;
+/// Providers report their effective limits through [`Provider::request_budget`]
+/// and enforce them with a rate limiter of their choice (for example,
+/// `sliding_log_limiter::RateLimiter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RequestLimit {
+  /// Maximum number of requests allowed in any window of length `per`.
+  pub requests: NonZeroU32,
+  /// Length of the sliding window.
+  pub per: Duration,
+}
+
+impl RequestLimit {
+  /// Create a request limit of at most `requests` requests in any window of
+  /// length `per`.
+  #[must_use]
+  pub const fn new(requests: NonZeroU32, per: Duration) -> Self {
+    Self { requests, per }
+  }
+}
 
 /// The requests one cycle would send, for [`Provider::estimate_requests`].
 #[derive(Clone, Copy, Debug)]

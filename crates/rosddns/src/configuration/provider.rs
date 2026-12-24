@@ -31,18 +31,18 @@ impl Display for DNSProvider {
 }
 
 impl TryFrom<&str> for DNSProvider {
-  type Error = DNSProviderError;
+  type Error = ConfigError;
 
   fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
     match value.to_ascii_lowercase().as_str() {
       "cloudflare" => Ok(Self::CloudFlare),
-      other => Err(DNSProviderError::NoSuchProvider(other.to_owned())),
+      other => Err(ConfigError::NoSuchProvider(other.to_owned())),
     }
   }
 }
 
 impl TryFrom<String> for DNSProvider {
-  type Error = DNSProviderError;
+  type Error = ConfigError;
 
   fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
     Self::try_from(value.as_str())
@@ -51,8 +51,8 @@ impl TryFrom<String> for DNSProvider {
 
 /// Parse the configured DNS provider name.
 pub(crate) fn parse_provider(name: Option<&str>) -> Result<DNSProvider> {
-  let name = name.ok_or_else(|| ConfigError::Message("No DNS provider was specified".into()))?;
-  DNSProvider::try_from(name).map_err(|error| ConfigError::Message(error.to_string()))
+  let name = name.ok_or(ConfigError::NoProviderSpecified)?;
+  DNSProvider::try_from(name)
 }
 
 /// Validate that opaque provider credentials are present and parse cleanly
@@ -82,7 +82,7 @@ pub fn provider_metadata(config: &RawConfig) -> Result<ProviderMetadata> {
     .dns
     .provider
     .as_deref()
-    .ok_or_else(|| ConfigError::Message("No DNS provider was specified".into()))?;
+    .ok_or(ConfigError::NoProviderSpecified)?;
   Ok(ProviderMetadata::new(name))
 }
 
@@ -91,37 +91,32 @@ pub fn provider_metadata(config: &RawConfig) -> Result<ProviderMetadata> {
 ///
 /// Validates the provider name, opaque credentials, provider transport policy,
 /// and request limits before creating the HTTP client.
-pub fn provider_from_config(
-  config: &RawConfig,
-) -> std::result::Result<CloudFlareClient, DNSProviderError> {
+pub fn provider_from_config(config: &RawConfig) -> Result<CloudFlareClient> {
   let provider = config
     .dns
     .provider
     .as_deref()
-    .ok_or(DNSProviderError::NoProviderSpecified)
+    .ok_or(ConfigError::NoProviderSpecified)
     .and_then(DNSProvider::try_from)?;
-  let invalid = DNSProviderError::NotEnoughData;
-  let credentials = config
-    .dns
-    .credentials
-    .as_deref()
-    .ok_or_else(|| invalid("ROSDDNS_DNS_PROVIDER_CREDENTIALS is required".into()))?;
-  let root_bundle = root_bundle_from_raw(config).map_err(|error| invalid(error.to_string()))?;
+  let credentials = config.dns.credentials.as_deref().ok_or_else(|| {
+    ConfigError::Provider(DNSProviderError::NotEnoughData(
+      "ROSDDNS_DNS_PROVIDER_CREDENTIALS is required".into(),
+    ))
+  })?;
+  let root_bundle = root_bundle_from_raw(config)?;
   let transport = transport::resolve_provider_transport(
     config.dns.endpoint.as_deref(),
     &config.provider_transport,
     root_bundle,
-  )
-  .map_err(|error| invalid(error.to_string()))?;
-  let limits = parse_request_limits(config.provider_rate_limit.as_deref())
-    .map_err(|error| invalid(error.to_string()))?;
-  build_provider(
+  )?;
+  let limits = parse_request_limits(config.provider_rate_limit.as_deref())?;
+  Ok(build_provider(
     provider,
     &SecretString::from(credentials.to_owned()),
     config.dns.endpoint.as_deref(),
     transport,
     limits,
-  )
+  )?)
 }
 
 /// Build the DNS provider client from already-validated configuration fields.

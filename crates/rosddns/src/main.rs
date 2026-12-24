@@ -517,7 +517,7 @@ fn dump_config<'a>(
   config: &RawConfig,
   declarations: impl IntoIterator<Item = &'a Subdomain>,
   environment: &telemetry::Environment,
-) -> anyhow::Result<String> {
+) -> serde_json::Result<String> {
   let mut value = serde_json::to_value(config)?;
   redact_config(&mut value);
   let mut by_source: [(&str, Vec<String>); 2] = [("cli", Vec::new()), ("environment", Vec::new())];
@@ -538,7 +538,7 @@ fn dump_config<'a>(
     fields.insert("declarations".into(), sources.into());
     fields.insert("opentelemetry".into(), environment.redacted().into());
   }
-  Ok(serde_json::to_string_pretty(&value)?)
+  serde_json::to_string_pretty(&value)
 }
 
 /// Format one record declaration in the mapping syntax, for example

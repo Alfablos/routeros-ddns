@@ -22,6 +22,8 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::process::ExitCode;
 
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
   match run().await {
@@ -35,7 +37,7 @@ async fn main() -> ExitCode {
 }
 
 /// `false` when something could not be done, so the caller sees it.
-async fn run() -> anyhow::Result<bool> {
+async fn run() -> Result<bool> {
   let args: Vec<String> = std::env::args().skip(1).collect();
   let client = client()?;
   match args
@@ -59,12 +61,15 @@ async fn run() -> anyhow::Result<bool> {
     ["set-address", name, address] => {
       let result = client.read(&[RecordKey::new(*name, 4)]).await?;
       if let Some(error) = result.failures.values().next() {
-        anyhow::bail!("{name}: not read: {error}");
+        return Err(format!("{name}: not read: {error}").into());
       }
       let [record] = result.records.as_slice() else {
-        anyhow::bail!(
-          "{name}: expected one A record, found {}",
-          result.records.len()
+        return Err(
+          format!(
+            "{name}: expected one A record, found {}",
+            result.records.len()
+          )
+          .into(),
         );
       };
       let change = RecordChange {
@@ -75,13 +80,13 @@ async fn run() -> anyhow::Result<bool> {
       println!("{name}: address {} -> {}", record.address, stored.address);
       Ok(true)
     }
-    _ => anyhow::bail!("usage: delete NAME... | create NAME ADDRESS | set-address NAME ADDRESS"),
+    _ => Err("usage: delete NAME... | create NAME ADDRESS | set-address NAME ADDRESS".into()),
   }
 }
 
-fn client() -> anyhow::Result<CloudFlareClient> {
+fn client() -> Result<CloudFlareClient> {
   let credentials = std::env::var("ROSDDNS_DNS_PROVIDER_CREDENTIALS")
-    .map_err(|_| anyhow::anyhow!("ROSDDNS_DNS_PROVIDER_CREDENTIALS is not set"))?;
+    .map_err(|_| "ROSDDNS_DNS_PROVIDER_CREDENTIALS is not set")?;
   let auth: CloudflareAuth = credentials.parse()?;
   let endpoint = std::env::var("ROSDDNS_DNS_ENDPOINT").ok();
   Ok(CloudFlareClient::new(
@@ -93,7 +98,7 @@ fn client() -> anyhow::Result<CloudFlareClient> {
 
 /// Delete every record found for the names; `false` when a name could not be
 /// read or a deletion failed, so the caller sees that something is left.
-async fn delete(client: &CloudFlareClient, names: &[&str]) -> anyhow::Result<bool> {
+async fn delete(client: &CloudFlareClient, names: &[&str]) -> Result<bool> {
   let keys: Vec<RecordKey> = names.iter().map(|name| RecordKey::new(*name, 4)).collect();
   let result = client.read(&keys).await?;
   let mut complete = true;

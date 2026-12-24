@@ -48,7 +48,7 @@ pub use provider::{DNSProvider, provider_from_config, provider_metadata};
 pub use routeros_ddns::ddns::state::Source;
 pub use transport::RawTransport;
 
-/// Configuration parsing or validation error.
+/// Configuration parsing, provider selection, or validation error.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
   /// A validation or parsing error with an operator-facing message.
@@ -57,6 +57,15 @@ pub enum ConfigError {
   /// A required configuration field was missing.
   #[error("configuration property {0:?} not found")]
   NotFound(String),
+  /// The configuration names no DNS provider.
+  #[error("No DNS provider was specified in the configuration")]
+  NoProviderSpecified,
+  /// The configuration names a DNS provider this build does not support.
+  #[error("Provider `{0}` is not supported")]
+  NoSuchProvider(String),
+  /// The selected DNS provider client could not be constructed.
+  #[error(transparent)]
+  Provider(#[from] DNSProviderError),
 }
 
 /// Result of configuration parsing and validation.

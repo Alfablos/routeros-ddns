@@ -31,45 +31,16 @@
 //! [`SCHEMA_VERSION`](super::SCHEMA_VERSION). Keep every earlier version
 //! unchanged: they describe databases that already exist. The unit tests check
 //! that the versions are contiguous and that every step produces its version.
-use super::{Error, Result, SCHEMA, SchemaMigration, TABLES, take};
-use std::collections::{BTreeMap, BTreeSet};
-use surrealdb::engine::any::{self, Any};
+use super::rows::take;
+use super::schema::{
+  SCHEMA, TABLES, definitions, expected_definitions, info_query, memory_db, schema_info,
+};
+use super::{Error, Result, SchemaMigration};
+use std::collections::BTreeSet;
+use surrealdb::Surreal;
+use surrealdb::engine::any::Any;
 use surrealdb::method::Transaction;
 use surrealdb::types::Value;
-use surrealdb::{IndexedResults, Surreal};
-
-/// Decoded `INFO FOR DB` / `INFO FOR TABLE` metadata, not application rows.
-///
-/// The outer key is a definition category (e.g. `tables`, `fields`, `indexes`,
-/// `events`); each inner map associates a definition name with its formatted
-/// SurrealQL definition. [`inspect`] compares these definitions with a
-/// version's schema to detect structural drift that the stored version number
-/// cannot reveal.
-type SchemaInfo = BTreeMap<String, BTreeMap<String, String>>;
-
-/// The entries of `INFO` that hold no definitions, only in SurrealDB 4: the
-/// compatibility level of the database, and the state of `MIGRATE EXISTING ROWS`,
-/// a statement that no schema version uses. A SurrealDB 3 server does not send them.
-const NOT_DEFINITIONS: [&str; 2] = ["compatibility", "migrations"];
-
-/// Read one `INFO` result. An entry of unknown shape is an error, so that a
-/// future kind of definition cannot pass the schema check unseen.
-fn schema_info(response: &mut IndexedResults, index: usize) -> Result<SchemaInfo> {
-  let info: Option<BTreeMap<String, serde_json::Value>> = take(response, index)?;
-  info
-    .ok_or_else(|| Error::IncompatibleSchema("schema introspection returned no result".into()))?
-    .into_iter()
-    .filter(|(kind, _)| !NOT_DEFINITIONS.contains(&kind.as_str()))
-    .map(
-      |(kind, definitions)| match serde_json::from_value(definitions) {
-        Ok(definitions) => Ok((kind, definitions)),
-        Err(_) => Err(Error::IncompatibleSchema(format!(
-          "unrecognized {kind} in the schema introspection"
-        ))),
-      },
-    )
-    .collect()
-}
 
 /// One schema version: its complete definitions and how to reach it.
 pub(super) struct Version {
@@ -169,56 +140,16 @@ pub(super) async fn inspect(db: &Surreal<Any>, versions: &[Version]) -> Result<S
     ));
   }
   // Checking just names and version would miss edited fields, dropped indexes, or added events.
-  let actual = definitions(db.query(info_query(expected)).await?.check()?, expected)?;
-  if actual != expected_definitions(expected).await? {
+  let actual = definitions(
+    db.query(info_query(expected.tables)).await?.check()?,
+    expected.tables.len(),
+  )?;
+  if actual != expected_definitions(expected.tables, expected.schema).await? {
     return Err(Error::IncompatibleSchema(format!(
       "actual table definitions do not match schema version {number}"
     )));
   }
   Ok(Stored::At(number))
-}
-
-/// `INFO FOR DB` followed by `INFO FOR TABLE` for each of `version`'s tables.
-///
-/// The query contains no transaction statement, so it runs unchanged on a
-/// connection or inside a [`Transaction`], and result `i + 1` is table `i`.
-fn info_query(version: &Version) -> String {
-  std::iter::once("INFO FOR DB;".to_owned())
-    .chain(
-      version
-        .tables
-        .iter()
-        .map(|table| format!("INFO FOR TABLE {table};")),
-    )
-    .collect::<Vec<_>>()
-    .join("\n")
-}
-
-/// Every table, field, index and event definition in the result of [`info_query`].
-fn definitions(mut response: IndexedResults, version: &Version) -> Result<BTreeSet<String>> {
-  let mut definitions = BTreeSet::new();
-  for index in 0..=version.tables.len() {
-    let info = schema_info(&mut response, index)?;
-    if index == 0 {
-      // Only the table definitions; users and accesses are not ours.
-      definitions.extend(
-        info
-          .get("tables")
-          .into_iter()
-          .flat_map(|tables| tables.values().cloned()),
-      );
-    } else {
-      definitions.extend(info.into_values().flat_map(BTreeMap::into_values));
-    }
-  }
-  Ok(definitions)
-}
-
-/// The definitions `version`'s schema produces in a fresh embedded database.
-async fn expected_definitions(version: &Version) -> Result<BTreeSet<String>> {
-  let db = memory().await?;
-  db.query(version.schema).await?.check()?;
-  definitions(db.query(info_query(version)).await?.check()?, version)
 }
 
 /// Create `version`'s definitions and marker in an empty database, atomically.
@@ -293,10 +224,13 @@ async fn run(
     .check()?;
   let target = latest(versions);
   let actual = definitions(
-    transaction.query(info_query(target)).await?.check()?,
-    target,
+    transaction
+      .query(info_query(target.tables))
+      .await?
+      .check()?,
+    target.tables.len(),
   )?;
-  if actual != expected_definitions(target).await? {
+  if actual != expected_definitions(target.tables, target.schema).await? {
     return Err(Error::IncompatibleSchema(format!(
       "the migration steps from schema version {} do not produce schema version {}; \
        this is an application bug",
@@ -308,11 +242,7 @@ async fn run(
 
 /// A fresh, empty embedded database with the default namespace and database selected.
 pub(super) async fn memory() -> Result<Surreal<Any>> {
-  let db = any::connect("memory").await?;
-  db.use_ns(super::DEFAULT_NAMESPACE)
-    .use_db(super::DEFAULT_DATABASE)
-    .await?;
-  Ok(db)
+  memory_db().await
 }
 
 /// Copy a database that [`inspect`] found at `version` into a fresh in-memory

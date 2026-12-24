@@ -757,10 +757,11 @@ fn a_normalized_duplicate_shows_both_declarations_as_written() {
 fn unsupported_provider_log_level_and_malformed_booleans_fail() {
   let mut cli = auth_cli();
   cli.provider = Some("unsupported-provider".into());
-  assert_message(
-    parse_env(&cli, &[("ROSDDNS_DNS_PROVIDER", "cloudflare")]),
-    &["unsupported-provider"],
-  );
+  match parse_env(&cli, &[("ROSDDNS_DNS_PROVIDER", "cloudflare")]) {
+    Err(ConfigError::NoSuchProvider(name)) => assert_eq!(name, "unsupported-provider"),
+    Err(other) => panic!("expected ConfigError::NoSuchProvider, got {other}"),
+    Ok(_) => panic!("unsupported provider was accepted"),
+  }
   err_env(&[("ROSDDNS_LOG_LEVEL", "loud")], &["log level", "loud"]);
   for key in [
     "ROSDDNS_LOOP",
