@@ -181,8 +181,9 @@ async fn run(
   let preview = matches!(cli.command, Some(configuration::cli::Cmd::Preview));
   let stop = stop::StopSignal::listen()?;
   let started = tokio::select! {
-    started = start(&config, subdomains, preview) => started?,
+    biased;
     () = stop.received() => return Ok(()),
+    started = start(&config, subdomains, preview) => started?,
   };
   tokio::select! {
     outcome = cycles(&config, started, preview, log_level >= LevelFilter::Debug, &stop) => outcome,
@@ -260,8 +261,9 @@ async fn cycles(
       return Ok(());
     }
     tokio::select! {
-      () = tokio::time::sleep(ROUTER_POLL_INTERVAL) => {}
+      biased;
       () = stop.received() => return Ok(()),
+      () = tokio::time::sleep(ROUTER_POLL_INTERVAL) => {}
     }
   }
 }
