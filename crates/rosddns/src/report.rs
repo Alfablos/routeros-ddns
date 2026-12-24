@@ -8,6 +8,7 @@ use routeros_ddns::ddns::state::ProviderRecord;
 use routeros_ddns::ddns::{CycleReport, RecordAction, RecordReport, WriteStatus};
 use routeros_ddns::provider::SettingValue;
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 /// Emit structured `tracing` events for `report`, using [`CycleReport::diff`]
 /// so unchanged cycles are suppressed the same way as in [`CycleReport::render`].
@@ -77,9 +78,7 @@ fn emit_record(record: &RecordReport) {
   let write = record.write_status().map(write_name);
   let desired = record.desired();
   let interface = desired.map(|desired| desired.interface());
-  let address = desired
-    .and_then(|desired| desired.address())
-    .map(ToString::to_string);
+  let address = desired.and_then(|desired| desired.address());
   let ttl = desired.and_then(|desired| desired.ttl());
   let no_delete = desired.map(|desired| desired.no_delete());
   let settings = desired
@@ -100,7 +99,7 @@ fn emit_record(record: &RecordReport) {
       action,
       write,
       interface,
-      address = address.as_deref(),
+      address,
       ttl,
       no_delete,
       settings = settings.as_deref(),
@@ -118,7 +117,7 @@ fn emit_record(record: &RecordReport) {
       action,
       write,
       interface,
-      address = address.as_deref(),
+      address,
       ttl,
       no_delete,
       settings = settings.as_deref(),
@@ -136,7 +135,7 @@ fn emit_record(record: &RecordReport) {
       action,
       write,
       interface,
-      address = address.as_deref(),
+      address,
       ttl,
       no_delete,
       settings = settings.as_deref(),
@@ -178,45 +177,58 @@ fn record_error(record: &RecordReport) -> Option<&str> {
 }
 
 fn settings_summary(settings: &BTreeMap<String, SettingValue>) -> String {
-  settings
-    .iter()
-    .map(|(key, value)| format!("{key}={value}"))
-    .collect::<Vec<_>>()
-    .join(", ")
+  let mut output = String::new();
+  for (index, (key, value)) in settings.iter().enumerate() {
+    if index > 0 {
+      output.push_str(", ");
+    }
+    write!(output, "{key}={value}").expect("writing to String cannot fail");
+  }
+  output
 }
 
 fn sources_summary(sources: &BTreeMap<String, routeros_ddns::ddns::state::Source>) -> String {
-  sources
-    .iter()
-    .map(|(field, source)| format!("{field}<-{source}"))
-    .collect::<Vec<_>>()
-    .join(", ")
+  let mut output = String::new();
+  for (index, (field, source)) in sources.iter().enumerate() {
+    if index > 0 {
+      output.push_str(", ");
+    }
+    write!(output, "{field}<-{source}").expect("writing to String cannot fail");
+  }
+  output
 }
 
 fn observed_summary(record: &RecordReport) -> String {
   match record.observed().value() {
     Some(records) if records.is_empty() => "none".to_string(),
-    Some(records) => records
-      .iter()
-      .map(format_observed_record)
-      .collect::<Vec<_>>()
-      .join("; "),
+    Some(records) => {
+      let mut output = String::new();
+      for (index, observed) in records.iter().enumerate() {
+        if index > 0 {
+          output.push_str("; ");
+        }
+        write_observed_record(&mut output, observed);
+      }
+      output
+    }
     None => "unavailable".to_string(),
   }
 }
 
-fn format_observed_record(record: &ProviderRecord) -> String {
-  let mut parts = vec![
-    format!("id={}", record.provider_id()),
-    format!("address={}", record.address()),
-  ];
+fn write_observed_record(output: &mut String, record: &ProviderRecord) {
+  write!(
+    output,
+    "id={}, address={}",
+    record.provider_id(),
+    record.address()
+  )
+  .expect("writing to String cannot fail");
   if let Some(ttl) = record.ttl() {
-    parts.push(format!("ttl={ttl}"));
+    write!(output, ", ttl={ttl}").expect("writing to String cannot fail");
   }
   for (key, value) in record.settings() {
-    parts.push(format!("{key}={value}"));
+    write!(output, ", {key}={value}").expect("writing to String cannot fail");
   }
-  parts.join(", ")
 }
 
 #[cfg(test)]
