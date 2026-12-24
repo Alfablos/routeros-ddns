@@ -8,8 +8,12 @@
 
 mod api;
 mod auth;
+mod batch;
 mod client;
 mod errors;
+mod request;
+mod wire;
+mod zones;
 pub use auth::CloudflareAuth;
 pub use client::CloudFlareClient;
 pub use errors::{AuthError, DNSClientError, DNSProviderError};
