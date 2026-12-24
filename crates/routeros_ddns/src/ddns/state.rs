@@ -35,12 +35,14 @@
 //!
 //! # Presence is part of the request
 //!
-//! Declarations and desired records hold `ttl` and a map of provider settings.
+//! Declarations and desired records hold `ttl` and a map of provider settings
+//! ([`SettingChange`]).
 //! A key absent from the map, like a `None` TTL, means "do not choose this setting
-//! here". A present key is a request: `proxied: false` disables proxying, and an
-//! empty text value `comment: ""` requests **removal** of the current value
-//! (never an empty value). For an existing provider record, a setting omitted by
-//! all declarations is preserved, not overwritten with a local default.
+//! here". A present key is a request: `SettingChange::Set(SettingValue::Bool(false))`
+//! disables proxying, and `SettingChange::Remove` (written `comment=` or bare
+//! `comment`) requests **removal** of the current value (never an empty value).
+//! For an existing provider record, a setting omitted by all declarations is
+//! preserved, not overwritten with a local default.
 //!
 //! The provider declares which settings exist and their kinds
 //! ([`crate::provider::Provider::settings`]); [`Declaration::from_subdomain`]
@@ -95,9 +97,11 @@
 //!
 use crate::ddns::Subdomain;
 use crate::provider::{Provider, SettingKind, SettingValue};
+pub use crate::provider::{ProviderRecord, SettingChange};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 /// Declaration priority: Annotation > CLI > Env.
 ///
@@ -183,6 +187,7 @@ impl RecordKey {
   /// This does not trim whitespace, validate DNS labels, or restrict the version
   /// to 4 or 6. Callers must validate input before treating the key as supported.
   /// Deserializing a key does not call this constructor or normalize its fields.
+  #[must_use]
   pub fn new(name: impl Into<String>, ip_version: u8) -> Self {
     Self {
       name: name.into().trim_end_matches('.').to_ascii_lowercase(),
@@ -190,10 +195,12 @@ impl RecordKey {
     }
   }
   /// Stored name; normalized only when constructed through [`Self::new`].
+  #[must_use]
   pub fn name(&self) -> &str {
     &self.name
   }
   /// Stored IP family number; inspect caller validation before assuming support.
+  #[must_use]
   pub fn ip_version(&self) -> u8 {
     self.ip_version
   }
@@ -207,7 +214,7 @@ impl RecordKey {
 /// within a source and rejects competing interfaces across sources.
 ///
 /// `None`, or a key absent from `settings`, means the source did not supply that
-/// setting. In particular, a cleared text setting (`""`), `proxied=false`, and
+/// setting. In particular, [`SettingChange::Remove`], `proxied=false`, and
 /// `NoDelete=false` are not omissions. No defaults are applied here; see
 /// [`DesiredRecord`] for the effective merged result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,8 +229,8 @@ pub struct Declaration {
   pub(crate) ttl: Option<u32>,
   /// Explicit application policy; omission is resolved only after source merging.
   pub(crate) no_delete: Option<bool>,
-  /// Explicit provider settings by key; an empty text value means "clear".
-  pub(crate) settings: BTreeMap<String, SettingValue>,
+  /// Explicit provider settings by key, either setting a value or removing it.
+  pub(crate) settings: BTreeMap<String, SettingChange>,
 }
 
 impl Declaration {
@@ -231,6 +238,7 @@ impl Declaration {
   ///
   /// Nothing is checked against a provider; user input goes through
   /// [`Self::from_subdomain`].
+  #[must_use]
   pub fn new(key: RecordKey, interface: impl Into<String>, source: Source) -> Self {
     Self {
       key,
@@ -242,11 +250,12 @@ impl Declaration {
     }
   }
   /// Replace the explicit TTL, deletion policy and provider settings, unchecked.
+  #[must_use]
   pub fn with_settings(
     mut self,
     ttl: Option<u32>,
     no_delete: Option<bool>,
-    settings: BTreeMap<String, SettingValue>,
+    settings: BTreeMap<String, SettingChange>,
   ) -> Self {
     self.ttl = ttl;
     self.no_delete = no_delete;
@@ -264,8 +273,8 @@ impl Declaration {
   /// | --- | --- | --- | --- | --- |
   /// | omitted | no change | no change | no change | no change |
   /// | `key=value` | [`Provider::parse_setting`] | [`Provider::parse_setting`] | [`Provider::parse_setting`] | [`Provider::parse_setting`] |
-  /// | bare `key` | `true` | error | cleared (`""`) | error |
-  /// | `key=` | error | error | cleared (`""`) | error |
+  /// | bare `key` | `true` | error | [`SettingChange::Remove`] | error |
+  /// | `key=` | error | error | [`SettingChange::Remove`] | error |
   ///
   /// A key the provider does not declare is an error that names the provider.
   /// Errors are configuration errors; the controller reports them all at once.
@@ -291,34 +300,40 @@ impl Declaration {
     Ok(Self {
       key: RecordKey::new(subdomain.name(), 4),
       interface: subdomain.interface().into(),
-      source: *subdomain.source(),
-      ttl: config.and_then(|config| *config.ttl()),
-      no_delete: config.and_then(|config| config.no_delete()),
+      source: subdomain.source(),
+      ttl: config.and_then(crate::ddns::SubdomainConfig::ttl),
+      no_delete: config.and_then(crate::ddns::SubdomainConfig::no_delete),
       settings,
     })
   }
   /// The normalized name and IP version this declaration requests.
+  #[must_use]
   pub fn key(&self) -> &RecordKey {
     &self.key
   }
   /// The interface whose IPv4 address the record should carry.
+  #[must_use]
   pub fn interface(&self) -> &str {
     &self.interface
   }
   /// Where the declaration came from: annotation, CLI or environment.
+  #[must_use]
   pub fn source(&self) -> Source {
     self.source
   }
   /// Explicit TTL, if supplied by this source; not a provider or default TTL.
+  #[must_use]
   pub fn ttl(&self) -> Option<u32> {
     self.ttl
   }
   /// Explicit deletion-policy value, before the effective default is resolved.
+  #[must_use]
   pub fn no_delete(&self) -> Option<bool> {
     self.no_delete
   }
-  /// Explicit provider settings; an empty text value requests clearing.
-  pub fn settings(&self) -> &BTreeMap<String, SettingValue> {
+  /// Explicit provider settings, either setting a value or requesting removal.
+  #[must_use]
+  pub fn settings(&self) -> &BTreeMap<String, SettingChange> {
     &self.settings
   }
 }
@@ -329,7 +344,7 @@ fn declared_setting(
   provider: &impl Provider,
   key: &str,
   raw: Option<&str>,
-) -> Result<SettingValue, String> {
+) -> Result<SettingChange, String> {
   let Some(spec) = provider.settings().iter().find(|spec| spec.key == key) else {
     return Err(format!(
       "Field {key} is unsupported by provider {}",
@@ -343,17 +358,18 @@ fn declared_setting(
     )
   };
   match (raw, spec.kind) {
-    (None, SettingKind::Bool) => Ok(SettingValue::Bool(true)),
-    (None | Some(""), SettingKind::Text { clearable: true }) => {
-      Ok(SettingValue::Text(String::new()))
-    }
+    (None, SettingKind::Bool) => Ok(SettingChange::Set(SettingValue::Bool(true))),
+    (None | Some(""), SettingKind::Text { clearable: true }) => Ok(SettingChange::Remove),
     (None | Some(""), _) => Err(not_clearable()),
-    (Some(raw), _) => provider.parse_setting(key, raw).map_err(|error| {
-      format!(
-        "Field {key} is invalid for provider {}: {error}",
-        provider.name()
-      )
-    }),
+    (Some(raw), _) => provider
+      .parse_setting(key, raw)
+      .map(SettingChange::Set)
+      .map_err(|error| {
+        format!(
+          "Field {key} is invalid for provider {}: {error}",
+          provider.name()
+        )
+      }),
   }
 }
 
@@ -380,15 +396,15 @@ pub struct DesiredRecord {
   /// Resolved interface; source priority is not interface failover.
   pub(crate) interface: String,
   /// Current usable IPv4 address from the router, absent when this record is blocked.
-  pub(crate) address: Option<String>,
+  pub(crate) address: Option<IpAddr>,
   /// Requested TTL after merging, still absent if no declaration supplies it.
   pub(crate) ttl: Option<u32>,
   /// Effective deletion-protection policy (`true` when every declaration omits
   /// `NoDelete`; `false` allows deletion if the annotation is removed during a run).
   pub(crate) no_delete: bool,
-  /// Requested provider settings after merging, per key; an empty text value
+  /// Requested provider settings after merging, per key; [`SettingChange::Remove`]
   /// requests clearing, and an absent key leaves the provider value alone.
-  pub(crate) settings: BTreeMap<String, SettingValue>,
+  pub(crate) settings: BTreeMap<String, SettingChange>,
   /// Effective field name to supplying source; implicit defaults have no entry.
   pub(crate) sources: BTreeMap<String, Source>,
   /// Reason this record cannot be reconciled from current inputs or router state
@@ -402,6 +418,7 @@ impl DesiredRecord {
   /// Initializes the effective policy to `no_delete=true`. The absence of a
   /// blocked reason here does not mean resolution succeeded: this is a starting
   /// value for callers to populate, not an accepted reconciliation result.
+  #[must_use]
   pub fn new(key: RecordKey, interface: impl Into<String>) -> Self {
     Self {
       key,
@@ -414,8 +431,9 @@ impl DesiredRecord {
       blocked: None,
     }
   }
-  /// Replace the target address without parsing it or changing the blocked reason.
-  pub fn with_address(mut self, address: Option<String>) -> Self {
+  /// Replace the target address without changing the blocked reason.
+  #[must_use]
+  pub fn with_address(mut self, address: Option<IpAddr>) -> Self {
     self.address = address;
     self
   }
@@ -423,10 +441,11 @@ impl DesiredRecord {
   ///
   /// This is not a priority merge: `None` replaces the previous value. The caller
   /// must resolve declarations and keep [`Self::sources`] consistent separately.
+  #[must_use]
   pub fn with_settings(
     mut self,
     ttl: Option<u32>,
-    settings: BTreeMap<String, SettingValue>,
+    settings: BTreeMap<String, SettingChange>,
     no_delete: bool,
   ) -> Self {
     self.ttl = ttl;
@@ -435,33 +454,40 @@ impl DesiredRecord {
     self
   }
   /// Replace per-field source attribution without validating field names or values.
+  #[must_use]
   pub fn with_sources(mut self, sources: BTreeMap<String, Source>) -> Self {
     self.sources = sources;
     self
   }
   /// Replace the block reason without clearing the address automatically.
+  #[must_use]
   pub fn with_blocked(mut self, blocked: Option<String>) -> Self {
     self.blocked = blocked;
     self
   }
   /// The normalized name and IP version of the record.
+  #[must_use]
   pub fn key(&self) -> &RecordKey {
     &self.key
   }
   /// The interface chosen by the merged declarations.
+  #[must_use]
   pub fn interface(&self) -> &str {
     &self.interface
   }
   /// Target address, not a provider observation or evidence of synchronization.
-  pub fn address(&self) -> Option<&str> {
-    self.address.as_deref()
+  #[must_use]
+  pub fn address(&self) -> Option<IpAddr> {
+    self.address
   }
   /// Merged TTL requirement; `None` leaves the provider value unspecified.
+  #[must_use]
   pub fn ttl(&self) -> Option<u32> {
     self.ttl
   }
-  /// Merged provider settings; an empty text value requests clearing.
-  pub fn settings(&self) -> &BTreeMap<String, SettingValue> {
+  /// Merged provider settings, either setting a value or requesting removal.
+  #[must_use]
+  pub fn settings(&self) -> &BTreeMap<String, SettingChange> {
     &self.settings
   }
   /// Effective deletion-protection policy (`true` by default when omitted).
@@ -470,6 +496,7 @@ impl DesiredRecord {
   /// removing the record's RouterOS annotation during the current run can
   /// authorize deleting the managed DNS record at the provider if no other
   /// declaration still requires it.
+  #[must_use]
   pub fn no_delete(&self) -> bool {
     self.no_delete
   }
@@ -481,6 +508,7 @@ impl DesiredRecord {
   /// For `address`, the source names the declaration that chose the router
   /// interface; the numeric IP itself comes from RouterOS. Implicit defaults,
   /// such as an omitted `NoDelete`, have no entry.
+  #[must_use]
   pub fn sources(&self) -> &BTreeMap<String, Source> {
     &self.sources
   }
@@ -488,94 +516,9 @@ impl DesiredRecord {
   /// (for example a configuration error, missing credentials, or an unavailable
   /// interface address). Provider-read failures are tracked separately in
   /// [`Observation::error`].
+  #[must_use]
   pub fn blocked(&self) -> Option<&str> {
     self.blocked.as_deref()
-  }
-}
-
-/// A DNS record returned by the provider, storing the fields needed for
-/// comparison and reporting.
-///
-/// The provider-assigned ID is stored separately from [`RecordKey`]. Multiple
-/// provider records can share a key, so observations hold a vector rather than
-/// choosing one or overwriting duplicates in a map. The controller can report
-/// that ambiguity instead of silently picking a record.
-///
-/// Settings here describe what the provider reported, not what a user requested.
-/// An absent key must not be interpreted as an instruction to clear a field or
-/// substitute a desired value. Application policies such as `NoDelete` are not
-/// stored on observed provider records.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderRecord {
-  /// Normalized DNS name and IP version used to associate this record with a lookup.
-  pub(crate) key: RecordKey,
-  /// Opaque provider-assigned ID, useful even when multiple records share a key.
-  pub(crate) provider_id: String,
-  /// Observed IP address string returned by the provider, not the desired address.
-  pub(crate) address: String,
-  /// Observed TTL when exposed by the provider adapter.
-  pub(crate) ttl: Option<u32>,
-  /// Declared settings the provider reported for this record.
-  pub(crate) settings: BTreeMap<String, SettingValue>,
-}
-
-impl ProviderRecord {
-  /// Assemble an observed record with no optional settings populated.
-  ///
-  /// Does not validate content as an IP address or look up the provider ID.
-  pub fn new(key: RecordKey, provider_id: impl Into<String>, address: impl Into<String>) -> Self {
-    Self {
-      key,
-      provider_id: provider_id.into(),
-      address: address.into(),
-      ttl: None,
-      settings: BTreeMap::new(),
-    }
-  }
-  /// Attach the provider's optional field values without applying desired settings.
-  pub fn with_settings(
-    mut self,
-    ttl: Option<u32>,
-    settings: BTreeMap<String, SettingValue>,
-  ) -> Self {
-    self.ttl = ttl;
-    self.settings = settings;
-    self
-  }
-  /// The normalized name and IP version of the observed record.
-  pub fn key(&self) -> &RecordKey {
-    &self.key
-  }
-  /// Opaque identity assigned by the provider, not the logical reconciliation key.
-  pub fn provider_id(&self) -> &str {
-    &self.provider_id
-  }
-  /// Observed IP address string exactly as supplied to the model.
-  pub fn address(&self) -> &str {
-    &self.address
-  }
-  /// TTL in seconds, when the provider reports one.
-  pub fn ttl(&self) -> Option<u32> {
-    self.ttl
-  }
-  /// Settings the provider reported for this record.
-  pub fn settings(&self) -> &BTreeMap<String, SettingValue> {
-    &self.settings
-  }
-}
-
-/// Copy a record returned by a [`crate::provider::Provider`] into the stored
-/// observation model.
-///
-/// The provider identifier, address, TTL and every reported setting are copied.
-impl From<&crate::provider::ProviderRecord> for ProviderRecord {
-  fn from(record: &crate::provider::ProviderRecord) -> Self {
-    Self::new(
-      record.key.clone(),
-      record.id.as_str(),
-      record.address.to_string(),
-    )
-    .with_settings(record.ttl, record.settings.clone())
   }
 }
 
@@ -617,6 +560,7 @@ impl<T> Observation<T> {
   /// Record a successful read and clear any prior error.
   ///
   /// An empty collection is still a successful observation, not a failure.
+  #[must_use]
   pub fn success(value: T) -> Self {
     Self {
       value: Some(value),
@@ -627,6 +571,7 @@ impl<T> Observation<T> {
   ///
   /// This neither fetches nor validates a cached value. Passing `None` means no
   /// successful value is available; passing a value makes it stale with this error.
+  #[must_use]
   pub fn failed(previous_value: Option<T>, error: impl Into<String>) -> Self {
     Self {
       value: previous_value,
@@ -634,10 +579,12 @@ impl<T> Observation<T> {
     }
   }
   /// Last successful value, which may be stale when [`Self::error`] is present.
+  #[must_use]
   pub fn value(&self) -> Option<&T> {
     self.value.as_ref()
   }
   /// Recorded read failure; `None` alone does not imply a value was ever read.
+  #[must_use]
   pub fn error(&self) -> Option<&str> {
     self.error.as_deref()
   }
@@ -652,33 +599,36 @@ impl<T> Observation<T> {
 ///
 /// This model holds at most one address per interface. The RouterOS reader
 /// rejects unsupported multiple-address input rather than selecting a winner.
-/// Construction does not enforce valid IPv4 strings or disjoint maps; if both
-/// maps contain an interface, the controller gives `unavailable` precedence.
+/// Construction does not enforce disjoint maps; if both maps contain an
+/// interface, the controller gives `unavailable` precedence.
 ///
 /// An empty snapshot is legitimate successful emptiness only when wrapped in
 /// [`Observation::success`]. A request failure belongs in [`Observation::failed`]
 /// and must not be represented by silently replacing the snapshot with empty maps.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterSnapshot {
-  /// Interface name to usable address string from the reader.
-  pub(crate) addresses: BTreeMap<String, String>,
+  /// Interface name to usable IP address from the reader.
+  pub(crate) addresses: BTreeMap<String, IpAddr>,
   /// Interface name to explanation of why its address cannot be used.
   pub(crate) unavailable: BTreeMap<String, String>,
 }
 
 impl RouterSnapshot {
   /// Assemble reader-provided maps without validation, fallback, or network I/O.
-  pub fn new(addresses: BTreeMap<String, String>, unavailable: BTreeMap<String, String>) -> Self {
+  #[must_use]
+  pub fn new(addresses: BTreeMap<String, IpAddr>, unavailable: BTreeMap<String, String>) -> Self {
     Self {
       addresses,
       unavailable,
     }
   }
   /// Addresses from this snapshot, not historical fallback targets.
-  pub fn addresses(&self) -> &BTreeMap<String, String> {
+  #[must_use]
+  pub fn addresses(&self) -> &BTreeMap<String, IpAddr> {
     &self.addresses
   }
   /// Explicit unavailability reasons, taking precedence over addresses in conflicts.
+  #[must_use]
   pub fn unavailable(&self) -> &BTreeMap<String, String> {
     &self.unavailable
   }
@@ -736,6 +686,7 @@ impl CurrentState {
   ///
   /// Callers must supply a consistent accepted state. Vectors retain the order
   /// supplied, so reordering them changes equality even if their contents match.
+  #[must_use]
   pub fn new(
     declarations: Vec<Declaration>,
     desired: Vec<DesiredRecord>,
@@ -754,11 +705,13 @@ impl CurrentState {
     }
   }
   /// Replace the managed records; see [`Self::managed`].
+  #[must_use]
   pub fn with_managed(mut self, managed: BTreeMap<RecordKey, ManagedRecord>) -> Self {
     self.managed = managed;
     self
   }
   /// Replace the pending deletions; see [`Self::pending_deletions`].
+  #[must_use]
   pub fn with_pending_deletions(
     mut self,
     pending_deletions: BTreeMap<RecordKey, PendingDeletion>,
@@ -767,14 +720,17 @@ impl CurrentState {
     self
   }
   /// All retained declarations, not just those supplying an effective field.
+  #[must_use]
   pub fn declarations(&self) -> &[Declaration] {
     &self.declarations
   }
   /// Current requirements, not provider observations or a pending-write list.
+  #[must_use]
   pub fn desired(&self) -> &[DesiredRecord] {
     &self.desired
   }
   /// Latest router read state (unknown, successful, or failed with a stale value).
+  #[must_use]
   pub fn router(&self) -> &Observation<RouterSnapshot> {
     &self.router
   }
@@ -782,16 +738,19 @@ impl CurrentState {
   ///
   /// A missing key is not confirmed provider absence; inspect each observation's
   /// value and error to distinguish successful empty results from failed reads.
+  #[must_use]
   pub fn provider(&self) -> &BTreeMap<RecordKey, Observation<Vec<ProviderRecord>>> {
     &self.provider
   }
   /// Formerly managed keys that are no longer requested and are left untouched.
+  #[must_use]
   pub fn unmanaged(&self) -> &[RecordKey] {
     &self.unmanaged
   }
   /// Records the application owns, by key, with the provider identifier that
   /// links each one to the provider record (ownership by identifier).
   /// Only these records are updated or deleted; other records are never touched.
+  #[must_use]
   pub fn managed(&self) -> &BTreeMap<RecordKey, ManagedRecord> {
     &self.managed
   }
@@ -800,6 +759,7 @@ impl CurrentState {
   /// declaration requires the key). Authorization ends at restart: a stored
   /// entry records unfinished work so the next startup can warn, never
   /// permission to delete after a restart.
+  #[must_use]
   pub fn pending_deletions(&self) -> &BTreeMap<RecordKey, PendingDeletion> {
     &self.pending_deletions
   }
@@ -849,6 +809,7 @@ mod keyed_map {
 ///
 /// An integer keeps the stored value exact and comparable in queries (for
 /// example history pruning) without a date library.
+#[must_use]
 pub fn unix_millis(time: std::time::SystemTime) -> u64 {
   time
     .duration_since(std::time::UNIX_EPOCH)
@@ -880,6 +841,7 @@ pub struct ManagedRecord {
 impl ManagedRecord {
   /// A record owned since `since` (milliseconds since the Unix epoch, see
   /// [`unix_millis`]).
+  #[must_use]
   pub fn new(provider_id: impl Into<String>, origin: Origin, since: u64) -> Self {
     Self {
       provider_id: provider_id.into(),
@@ -888,14 +850,17 @@ impl ManagedRecord {
     }
   }
   /// The provider's identifier of the record ([`crate::provider::RecordId`] text).
+  #[must_use]
   pub fn provider_id(&self) -> &str {
     &self.provider_id
   }
   /// Whether the application created or adopted the record.
+  #[must_use]
   pub fn origin(&self) -> Origin {
     self.origin
   }
   /// When ownership started, in milliseconds since the Unix epoch.
+  #[must_use]
   pub fn since(&self) -> u64 {
     self.since
   }
@@ -921,6 +886,7 @@ pub struct PendingDeletion {
 impl PendingDeletion {
   /// A deletion of `provider_id` authorized at `authorized_at` (milliseconds
   /// since the Unix epoch), with no failed attempt yet.
+  #[must_use]
   pub fn new(provider_id: impl Into<String>, authorized_at: u64) -> Self {
     Self {
       provider_id: provider_id.into(),
@@ -930,24 +896,29 @@ impl PendingDeletion {
     }
   }
   /// Record one more failed attempt and its error (never a secret).
+  #[must_use]
   pub fn with_failure(mut self, error: impl Into<String>) -> Self {
     self.failed_attempts = self.failed_attempts.saturating_add(1);
     self.last_error = Some(error.into());
     self
   }
   /// The provider's identifier of the record to delete.
+  #[must_use]
   pub fn provider_id(&self) -> &str {
     &self.provider_id
   }
   /// When the deletion was authorized, in milliseconds since the Unix epoch.
+  #[must_use]
   pub fn authorized_at(&self) -> u64 {
     self.authorized_at
   }
   /// How many delete attempts failed so far.
+  #[must_use]
   pub fn failed_attempts(&self) -> u32 {
     self.failed_attempts
   }
   /// The error of the last failed attempt, if any.
+  #[must_use]
   pub fn last_error(&self) -> Option<&str> {
     self.last_error.as_deref()
   }
@@ -996,6 +967,7 @@ impl HistoryEntry {
   /// An entry at `at` (milliseconds since the Unix epoch); `change` is the
   /// change as the report prints it, and `detail` an error or note without
   /// secrets.
+  #[must_use]
   pub fn new(
     at: u64,
     key: RecordKey,
@@ -1014,26 +986,32 @@ impl HistoryEntry {
     }
   }
   /// When the write was attempted, in milliseconds since the Unix epoch.
+  #[must_use]
   pub fn at(&self) -> u64 {
     self.at
   }
   /// The record the write concerned.
+  #[must_use]
   pub fn key(&self) -> &RecordKey {
     &self.key
   }
   /// What was attempted.
+  #[must_use]
   pub fn action(&self) -> HistoryAction {
     self.action
   }
   /// The change, as the report prints it.
+  #[must_use]
   pub fn change(&self) -> &str {
     &self.change
   }
   /// Whether the provider accepted it.
+  #[must_use]
   pub fn outcome(&self) -> HistoryOutcome {
     self.outcome
   }
   /// The error of a failed write, or a note.
+  #[must_use]
   pub fn detail(&self) -> Option<&str> {
     self.detail.as_deref()
   }
@@ -1058,12 +1036,14 @@ impl ProviderMetadata {
   /// Assemble metadata, lowercasing the provider name.
   ///
   /// Normal startup in `rosddns` uses its `configuration::provider_metadata`.
+  #[must_use]
   pub fn new(provider: impl Into<String>) -> Self {
     Self {
       provider: provider.into().to_ascii_lowercase(),
     }
   }
   /// Provider identity compared by the provider check.
+  #[must_use]
   pub fn provider(&self) -> &str {
     &self.provider
   }

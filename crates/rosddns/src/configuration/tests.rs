@@ -594,14 +594,18 @@ fn declarations_keep_source_and_omission_until_runtime_merging() {
   )
   .unwrap();
   let sorted = |source| {
-    let mut records: Vec<_> = mappings[&source].values().flatten().cloned().collect();
+    let mut records: Vec<_> = mappings
+      .iter()
+      .filter(|record| record.source() == source)
+      .cloned()
+      .collect();
     records.sort_by(|a: &Subdomain, b| a.name().cmp(b.name()));
     records
   };
   let fields = |record: &Subdomain| {
     let c = record.config();
     (
-      c.and_then(|c| *c.ttl()),
+      c.and_then(routeros_ddns::ddns::SubdomainConfig::ttl),
       c.map(|c| c.settings().clone()).unwrap_or_default(),
       c.and_then(|c| c.no_delete()),
     )
@@ -625,7 +629,7 @@ fn declarations_keep_source_and_omission_until_runtime_merging() {
     assert!(
       records
         .iter()
-        .all(|d| *d.source() == source && d.interface() == "wan")
+        .all(|d| d.source() == source && d.interface() == "wan")
     );
     assert_eq!(fields(&records[0]), (None, Default::default(), None));
   }
@@ -645,9 +649,13 @@ fn declarations_keep_source_and_omission_until_runtime_merging() {
       Some(true)
     )
   );
-  assert!(!mappings.contains_key(&Source::Annotation));
+  assert!(
+    !mappings
+      .iter()
+      .any(|record| record.source() == Source::Annotation)
+  );
   let (_, empty) = parse_with_env(&auth_cli(), &env(&[])).unwrap();
-  assert!(empty[&Source::CLI].is_empty() && empty[&Source::Env].is_empty());
+  assert!(empty.is_empty());
 }
 
 #[test]
@@ -1193,18 +1201,18 @@ fn migration_consent_rate_limits_durations_and_write_check_validate() {
     );
   }
 
-  assert!(env_cfg(&[]).cycle_options.write_check);
+  assert!(env_cfg(&[]).cycle_options.should_write_check());
   assert!(
     !env_cfg(&[("ROSDDNS_SKIP_WRITE_CHECK", "true")])
       .cycle_options
-      .write_check
+      .should_write_check()
   );
   let mut cli = auth_cli();
   cli.skip_write_check = Some(false);
   assert!(
     cfg(&cli, &[("ROSDDNS_SKIP_WRITE_CHECK", "true")])
       .cycle_options
-      .write_check
+      .should_write_check()
   );
 }
 
@@ -1311,7 +1319,7 @@ fn file_values_apply_below_the_environment_and_the_command_line() {
     transport_of(&database_options(&resolved).unwrap()),
     &verified(Some("/etc/ddns/db-ca.pem"), None)
   );
-  assert!(mappings.values().all(HashMap::is_empty));
+  assert!(mappings.is_empty());
 
   let overrides = [
     ("ROSDDNS_ROUTEROS_USER", "env-user"),

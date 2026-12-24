@@ -15,14 +15,13 @@
 
 use routeros_ddns::db::MigrationPolicy;
 use routeros_ddns::ddns::state::ProviderMetadata;
-use routeros_ddns::ddns::{CycleOptions, Interface, OverlapPolicy, Subdomain};
+use routeros_ddns::ddns::{CycleOptions, OverlapPolicy, Subdomain};
 use routeros_ddns::provider::RequestLimits;
 use routeros_ddns::routeros::ROSAuth;
 use routeros_ddns::transport::TransportPolicy;
 use routeros_ddns_providers::cloudflare::{CloudFlareClient, DNSProviderError};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
-use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -63,8 +62,9 @@ pub enum ConfigError {
 /// Result of configuration parsing and validation.
 pub type Result<T> = core::result::Result<T, ConfigError>;
 
-/// Record declarations grouped by their input source and RouterOS interface.
-pub type SourceMappings = HashMap<Source, HashMap<Interface, Vec<Subdomain>>>;
+/// Parsed CLI and environment record declarations; each [`Subdomain`] carries
+/// its own [`Source`] and RouterOS interface name.
+pub type SourceMappings = Vec<Subdomain>;
 
 /// RouterOS endpoint and login fields before validation.
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]
@@ -447,10 +447,9 @@ pub fn parse_with_env(
 
   // 3. Validate once into the typed application configuration.
   let config = AppConfig::from_raw(merged)?;
-  Ok((
-    config,
-    HashMap::from([(Source::CLI, cli_mapping), (Source::Env, env_mapping)]),
-  ))
+  let mut mappings = cli_mapping;
+  mappings.extend(env_mapping);
+  Ok((config, mappings))
 }
 
 /// Build [`CycleOptions`] from a [`RawConfig`]'s `strict`, `priority_fallback`,
@@ -465,18 +464,19 @@ pub fn cycle_options(raw: &RawConfig) -> Result<CycleOptions> {
   let annotations = raw
     .annotations_support
     .ok_or_else(|| ConfigError::NotFound("annotations_support".into()))?;
-  // `CycleOptions` is `#[non_exhaustive]`: construct from its default and set fields.
-  #[allow(clippy::field_reassign_with_default)]
-  let mut options = CycleOptions::default();
-  options.overlap = if !strict && priority_fallback {
+  let overlap = if !strict && priority_fallback {
     OverlapPolicy::MergeByPriority
   } else {
     OverlapPolicy::Reject
   };
-  options.annotations = annotations;
-  options.strict = strict;
-  options.write_check = !raw.skip_write_check.unwrap_or(false);
-  Ok(options)
+  let write_check = !raw.skip_write_check.unwrap_or(false);
+  Ok(
+    CycleOptions::default()
+      .with_overlap_policy(overlap)
+      .with_annotations(annotations)
+      .with_strict(strict)
+      .applying(write_check),
+  )
 }
 
 /// Validate the optional `SSL_CERT_FILE` root bundle path from a raw layer.

@@ -35,14 +35,13 @@ use rosddns_config::configuration::cli::CLIConfig;
 use rosddns_config::configuration::{AppConfig, RawConfig};
 use routeros_ddns::db;
 use routeros_ddns::db::Store;
-use routeros_ddns::ddns::state::Source;
-use routeros_ddns::ddns::{CycleReport, DDNSController, DDNSControllerError, declarations_for};
-use routeros_ddns::ddns::{Interface, Subdomain};
+use routeros_ddns::ddns::{
+  ApplyMode, CycleReport, DDNSController, DDNSControllerError, Subdomain, declarations_for,
+};
 use routeros_ddns::provider::Provider;
 use routeros_ddns::routeros::ROSClient;
 use routeros_ddns::telemetry::metrics::{StoreOperation, record_store_operation};
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
-use std::collections::HashMap;
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::time::{Duration, Instant};
@@ -156,16 +155,10 @@ async fn run(
   logging_ready: &mut bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
   let cli = CLIConfig::parse();
-  let (config, source_mapping) = configuration::parse(&cli)?;
+  let (config, subdomains) = configuration::parse(&cli)?;
   let environment = telemetry::Environment::read()?;
   if let Some(configuration::cli::Cmd::DumpConfig { path }) = &cli.command {
-    let text = dump_config(
-      config.raw(),
-      source_mapping
-        .values()
-        .flat_map(|interfaces| interfaces.values().flatten()),
-      &environment,
-    )?;
+    let text = dump_config(config.raw(), &subdomains, &environment)?;
     match path {
       None => println!("{text}"),
       Some(path) => tokio::fs::write(path, text).await?,
@@ -188,7 +181,7 @@ async fn run(
   let preview = matches!(cli.command, Some(configuration::cli::Cmd::Preview));
   let stop = stop::StopSignal::listen()?;
   let started = tokio::select! {
-    started = start(&config, source_mapping, preview) => started?,
+    started = start(&config, subdomains, preview) => started?,
     () = stop.received() => return Ok(()),
   };
   tokio::select! {
@@ -286,7 +279,7 @@ type Started = (
 /// out of the span.
 async fn start(
   config: &AppConfig,
-  source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
+  subdomains: Vec<Subdomain>,
   preview: bool,
 ) -> Result<Started, Box<dyn std::error::Error>> {
   let span = tracing::info_span!(
@@ -295,7 +288,7 @@ async fn start(
     error.type = Empty,
     otel.status_code = Empty,
   );
-  let outcome = start_steps(config, source_mapping, preview)
+  let outcome = start_steps(config, subdomains, preview)
     .instrument(span.clone())
     .await;
   if outcome.is_err() {
@@ -308,7 +301,7 @@ async fn start(
 /// controller. No RouterOS or provider observation is made.
 async fn start_steps(
   config: &AppConfig,
-  source_mapping: HashMap<Source, HashMap<Interface, Vec<Subdomain>>>,
+  subdomains: Vec<Subdomain>,
   preview: bool,
 ) -> Result<Started, Box<dyn std::error::Error>> {
   let transport = config.ros_transport.clone();
@@ -363,11 +356,6 @@ async fn start_steps(
       )
     })?;
   }
-  let subdomains = source_mapping
-    .into_values()
-    .flat_map(HashMap::into_values)
-    .flatten()
-    .collect();
   let history = Arc::clone(&store);
   let retention = config.history_retention;
   let controller = prepare_controller(config, store, router, subdomains, !preview).await?;
@@ -495,14 +483,15 @@ async fn prepare_controller(
   // The provider declares its settings, so CLI and environment declarations are
   // checked here, before the stored provider name is touched.
   let (declarations, invalid) = declarations_for(&subdomains, provider.as_ref());
-  let mut options = config.cycle_options;
-  // The periodic provider reads must fit the provider's request limits.
-  options.provider_reads_every = Some(
-    config
-      .provider_read_interval
-      .unwrap_or_else(|| provider.read_interval()),
-  );
-  options.apply_changes = apply_changes;
+  let interval = config
+    .provider_read_interval
+    .unwrap_or_else(|| provider.read_interval());
+  let mut options = config
+    .cycle_options
+    .with_provider_reads_every(Some(interval));
+  if !apply_changes {
+    options = options.with_apply_mode(ApplyMode::DryRun);
+  }
   let metadata = config.provider_metadata();
   store.check_provider(&metadata).await?;
   Ok(
@@ -765,15 +754,8 @@ mod tests {
       "ROSDDNS_INTERFACE_MAPPING" => Ok("wan:env.example.com<comment=from env>".to_owned()),
       _ => Err(std::env::VarError::NotPresent),
     };
-    let (config, mapping) = configuration::parse_with_env(&cli, &env).unwrap();
-    let output = dump_config(
-      config.raw(),
-      mapping
-        .values()
-        .flat_map(|interfaces| interfaces.values().flatten()),
-      &Default::default(),
-    )
-    .unwrap();
+    let (config, subdomains) = configuration::parse_with_env(&cli, &env).unwrap();
+    let output = dump_config(config.raw(), &subdomains, &Default::default()).unwrap();
     assert!(!output.contains("dump-token-secret"), "{output}");
     let dump: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(
@@ -1004,7 +986,7 @@ password = "database-inline-secret"
       ca_cert: Some("/does-not-exist/router-ca.pem".into()),
       root_bundle: None,
     };
-    let error = start(&config, HashMap::new(), true)
+    let error = start(&config, Vec::new(), true)
       .await
       .err()
       .expect("startup fails when the RouterOS CA file cannot be read");
@@ -1043,12 +1025,18 @@ password = "database-inline-secret"
     let declaration = Declaration::new(RecordKey::new("home.example.com", 4), "wan", Source::CLI);
     let retained = CurrentState::new(
       vec![declaration.clone()],
-      vec![DesiredRecord::new(key.clone(), "wan").with_address(Some("192.0.2.10".into()))],
+      vec![
+        DesiredRecord::new(key.clone(), "wan").with_address(Some("192.0.2.10".parse().unwrap())),
+      ],
       Observation::default(),
       std::collections::BTreeMap::from([(
         key.clone(),
         Observation::failed(
-          Some(vec![ProviderRecord::new(key, "record-home", "192.0.2.20")]),
+          Some(vec![ProviderRecord::new(
+            key,
+            "record-home",
+            "192.0.2.20".parse().unwrap(),
+          )]),
           "provider unavailable",
         ),
       )]),
@@ -1314,7 +1302,7 @@ password = "database-inline-secret"
     assert_eq!(record.observed().value(), retained.provider()[&key].value());
     assert_eq!(
       record.observed().value().unwrap()[0].address(),
-      "192.0.2.20"
+      "192.0.2.20".parse::<std::net::IpAddr>().unwrap()
     );
     assert!(record.observed().error().is_some());
     let saved = store.load().await.unwrap();
@@ -1359,11 +1347,17 @@ password = "database-inline-secret"
     let declaration = Declaration::new(RecordKey::new("home.example.com", 4), "wan", Source::CLI);
     let retained = CurrentState::new(
       vec![declaration.clone()],
-      vec![DesiredRecord::new(key.clone(), "wan").with_address(Some("192.0.2.10".into()))],
+      vec![
+        DesiredRecord::new(key.clone(), "wan").with_address(Some("192.0.2.10".parse().unwrap())),
+      ],
       Observation::default(),
       std::collections::BTreeMap::from([(
         key.clone(),
-        Observation::success(vec![ProviderRecord::new(key, "record-home", "192.0.2.20")]),
+        Observation::success(vec![ProviderRecord::new(
+          key,
+          "record-home",
+          "192.0.2.20".parse().unwrap(),
+        )]),
       )]),
       Vec::new(),
     );

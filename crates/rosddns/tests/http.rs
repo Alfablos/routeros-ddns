@@ -1,6 +1,6 @@
 //! Full cycles over real HTTP against fake RouterOS and Cloudflare servers:
 //! authentication, drift, failure and recovery, and proof that invalid
-//! declarations never reach the provider and that a cycle without `apply_changes` sends only reads.
+//! declarations never reach the provider and that a `DryRun` cycle sends only reads.
 
 mod support;
 
@@ -11,7 +11,7 @@ use routeros_ddns::ddns::state::{Declaration, RecordKey};
 use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, OverlapPolicy, RecordAction, RecordReport,
 };
-use routeros_ddns::provider::SettingValue;
+use routeros_ddns::provider::{SettingChange, SettingValue};
 use routeros_ddns::routeros::{ROSAuth, ROSClient, TransportPolicy};
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use serde_json::{Value, json};
@@ -190,8 +190,11 @@ fn declaration(name: &str, interface: &str, explicit: bool) -> Declaration {
       Some(60),
       Some(false),
       BTreeMap::from([
-        ("proxied".into(), SettingValue::Bool(false)),
-        ("comment".into(), SettingValue::Text(String::new())),
+        (
+          "proxied".into(),
+          SettingChange::Set(SettingValue::Bool(false)),
+        ),
+        ("comment".into(), SettingChange::Remove),
       ]),
     )
   } else {
@@ -278,7 +281,7 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   assert_eq!(result(&drift, HOME).action(), RecordAction::Update);
   assert_eq!(
     result(&drift, HOME).observed().value().unwrap()[0].address(),
-    "198.51.100.9"
+    "198.51.100.9".parse::<std::net::IpAddr>().unwrap()
   );
   endpoint.assert_reads_since(start, &[HOME]);
 
@@ -333,7 +336,7 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   assert_eq!(result(&recovered, HOME).action(), RecordAction::Unchanged);
   assert_eq!(
     result(&recovered, HOME).desired().unwrap().address(),
-    Some(TARGET)
+    Some(TARGET.parse().unwrap())
   );
   assert!(store.load().await.unwrap().router().error().is_none());
   endpoint.assert_reads_since(start, &[HOME]);
@@ -351,9 +354,7 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
 }
 
 fn merge_by_priority() -> CycleOptions {
-  let mut options = CycleOptions::default();
-  options.overlap = OverlapPolicy::MergeByPriority;
-  options
+  CycleOptions::default().with_overlap_policy(OverlapPolicy::MergeByPriority)
 }
 
 #[tokio::test]

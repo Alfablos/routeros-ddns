@@ -3,6 +3,7 @@
 //! errors, and errors confined to the affected records.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -26,6 +27,10 @@ const HOME: &str = "home.example.com";
 const OTHER: &str = "other.example.com";
 const ADDRESS: &str = "192.0.2.10";
 const OLD_ADDRESS: &str = "192.0.2.20";
+
+fn ip(text: &str) -> IpAddr {
+  text.parse().unwrap()
+}
 
 #[derive(Clone)]
 enum Reply<T> {
@@ -64,11 +69,12 @@ impl RouterReader for Router {
 fn as_written(declaration: &Declaration) -> Subdomain {
   let config = declaration.settings().iter().fold(
     SubdomainConfig::new(declaration.ttl(), declaration.no_delete()),
-    |config, (key, value)| {
-      let text = match value {
-        SettingValue::Bool(value) => value.to_string(),
-        SettingValue::Int(value) => value.to_string(),
-        SettingValue::Text(value) => value.clone(),
+    |config, (key, change)| {
+      let text = match change {
+        SettingChange::Set(SettingValue::Bool(value)) => value.to_string(),
+        SettingChange::Set(SettingValue::Int(value)) => value.to_string(),
+        SettingChange::Set(SettingValue::Text(value)) => value.clone(),
+        SettingChange::Remove => String::new(),
         other => panic!("unexpected setting kind {other:?}"),
       };
       config.with_setting(key.clone(), Some(text.as_str()))
@@ -84,32 +90,40 @@ fn as_written(declaration: &Declaration) -> Subdomain {
 
 /// Read the Cloudflare-style settings these tests use.
 trait Settings {
-  fn all(&self) -> &BTreeMap<String, SettingValue>;
+  fn proxied(&self) -> Option<bool>;
+  fn comment(&self) -> Option<&str>;
+}
 
+impl Settings for DesiredRecord {
   fn proxied(&self) -> Option<bool> {
-    match self.all().get("proxied") {
+    match self.settings().get("proxied") {
+      Some(SettingChange::Set(SettingValue::Bool(value))) => Some(*value),
+      _ => None,
+    }
+  }
+
+  fn comment(&self) -> Option<&str> {
+    match self.settings().get("comment") {
+      Some(SettingChange::Set(SettingValue::Text(value))) => Some(value),
+      Some(SettingChange::Remove) => Some(""),
+      _ => None,
+    }
+  }
+}
+
+impl Settings for routeros_ddns::ddns::state::ProviderRecord {
+  fn proxied(&self) -> Option<bool> {
+    match self.settings().get("proxied") {
       Some(SettingValue::Bool(value)) => Some(*value),
       _ => None,
     }
   }
 
   fn comment(&self) -> Option<&str> {
-    match self.all().get("comment") {
+    match self.settings().get("comment") {
       Some(SettingValue::Text(value)) => Some(value),
       _ => None,
     }
-  }
-}
-
-impl Settings for DesiredRecord {
-  fn all(&self) -> &BTreeMap<String, SettingValue> {
-    self.settings()
-  }
-}
-
-impl Settings for routeros_ddns::ddns::state::ProviderRecord {
-  fn all(&self) -> &BTreeMap<String, SettingValue> {
-    self.settings()
   }
 }
 
@@ -569,7 +583,7 @@ fn snapshot(addresses: &[(&str, &str)], unavailable: &[(&str, &str)]) -> RouterS
   RouterSnapshot::new(
     addresses
       .iter()
-      .map(|(name, address)| ((*name).into(), (*address).into()))
+      .map(|(name, address)| ((*name).into(), ip(address)))
       .collect(),
     unavailable
       .iter()
@@ -589,10 +603,18 @@ fn declaration(
 ) -> Declaration {
   let mut settings = BTreeMap::new();
   if let Some(proxied) = proxied {
-    settings.insert("proxied".into(), SettingValue::Bool(proxied));
+    settings.insert(
+      "proxied".into(),
+      SettingChange::Set(SettingValue::Bool(proxied)),
+    );
   }
   if let Some(comment) = comment {
-    settings.insert("comment".into(), SettingValue::Text(comment.into()));
+    let change = if comment.is_empty() {
+      SettingChange::Remove
+    } else {
+      SettingChange::Set(SettingValue::Text(comment.into()))
+    };
+    settings.insert("comment".into(), change);
   }
   Declaration::new(RecordKey::new(name, 4), interface, source)
     .with_settings(ttl, no_delete, settings)
@@ -603,9 +625,7 @@ fn bare(name: &str, source: Source) -> Declaration {
 }
 
 fn fallback() -> CycleOptions {
-  let mut options = CycleOptions::default();
-  options.overlap = OverlapPolicy::MergeByPriority;
-  options
+  CycleOptions::default().with_overlap_policy(OverlapPolicy::MergeByPriority)
 }
 
 fn result<'a>(report: &'a CycleReport, name: &str) -> &'a RecordReport {
@@ -785,7 +805,7 @@ async fn repeated_interface_domains_keep_independent_omitted_and_matching_settin
   for name in [HOME, OTHER] {
     assert_eq!(result(&report, name).action(), RecordAction::Unchanged);
     assert!(result(&report, name).differences().is_empty());
-    assert_eq!(desired(&state, name).address(), Some(ADDRESS));
+    assert_eq!(desired(&state, name).address(), Some(ip(ADDRESS)));
   }
   let omitted = desired(&state, HOME);
   assert_eq!(
@@ -935,8 +955,8 @@ async fn updates_report_each_requested_difference_and_remain_unapplied() {
     .unwrap()
     .value()
     .unwrap();
-  assert_eq!(observed[0].address(), OLD_ADDRESS);
-  assert_eq!(desired(&second_state, HOME).address(), Some(ADDRESS));
+  assert_eq!(observed[0].address(), ip(OLD_ADDRESS));
+  assert_eq!(desired(&second_state, HOME).address(), Some(ip(ADDRESS)));
 }
 
 #[tokio::test]
@@ -980,7 +1000,7 @@ async fn manual_provider_drift_is_detected_without_router_changes() {
     .unwrap();
   assert_eq!(
     (observed[0].address(), observed[0].ttl()),
-    (OLD_ADDRESS, Some(300))
+    (ip(OLD_ADDRESS), Some(300))
   );
 }
 
@@ -1185,7 +1205,7 @@ async fn unavailable_and_missing_addresses_recover_without_stopping_strict_mode_
     Reply::Value(snapshot(&[("wan", OLD_ADDRESS), ("backup", ADDRESS)], &[]));
   let (recovered, state) = fixture.cycle(&mut controller).await;
   assert_eq!(result(&recovered, HOME).action(), RecordAction::Update);
-  assert_eq!(desired(&state, HOME).address(), Some(OLD_ADDRESS));
+  assert_eq!(desired(&state, HOME).address(), Some(ip(OLD_ADDRESS)));
   assert!(desired(&state, HOME).blocked().is_none());
   assert_eq!(result(&recovered, OTHER).action(), RecordAction::Unchanged);
   let output = recovered.render(Some(&repeated), false);
@@ -1262,7 +1282,7 @@ async fn provider_failures_are_not_absence_and_keep_the_last_successful_observat
   assert_eq!(result(&failed, HOME).action(), RecordAction::Blocked);
   assert_eq!(result(&failed, HOME).observed().value(), Some(&successful));
   assert!(result(&failed, HOME).observed().error().is_some());
-  assert_eq!(desired(&state, HOME).address(), Some(ADDRESS));
+  assert_eq!(desired(&state, HOME).address(), Some(ip(ADDRESS)));
 
   fixture.records(Vec::new());
   let (absent, state) = fixture.cycle(&mut controller).await;
@@ -1390,7 +1410,7 @@ async fn save_failure_keeps_previous_cycle_data() {
   assert_eq!(accepted_record.declarations(), accepted.declarations());
   assert_eq!(accepted_record.desired(), Some(desired(&accepted, HOME)));
   assert_eq!(desired(&accepted, HOME).ttl(), Some(300));
-  assert_eq!(desired(&accepted, HOME).address(), Some(ADDRESS));
+  assert_eq!(desired(&accepted, HOME).address(), Some(ip(ADDRESS)));
   assert_eq!(
     accepted.router().value(),
     Some(&snapshot(&[("wan", ADDRESS)], &[]))
@@ -1399,7 +1419,7 @@ async fn save_failure_keeps_previous_cycle_data() {
   assert_eq!(accepted_record.observed(), &accepted.provider()[&key]);
   let accepted_dns = accepted_record.observed().value().unwrap();
   assert_eq!(accepted_dns.len(), 1);
-  assert_eq!(accepted_dns[0].address(), ADDRESS);
+  assert_eq!(accepted_dns[0].address(), ip(ADDRESS));
   assert_eq!(accepted_dns[0].ttl(), Some(300));
   assert!(accepted_record.observed().error().is_none());
 
@@ -1458,7 +1478,7 @@ async fn save_failure_keeps_previous_cycle_data() {
   );
   let stale_dns = stale_record.observed().value().unwrap();
   assert_eq!(stale_dns.len(), 1);
-  assert_eq!(stale_dns[0].address(), ADDRESS);
+  assert_eq!(stale_dns[0].address(), ip(ADDRESS));
   assert_eq!(stale_dns[0].ttl(), Some(300));
   assert!(stale_record.observed().error().is_some());
   assert!(stale.unmanaged().is_empty());
@@ -1802,16 +1822,10 @@ async fn silent_reports_do_not_stop_polling_or_saving_router_observations() {
   assert!(quiet.render(Some(&first), false).is_empty());
   let saved = fixture.store.load().await.unwrap();
   assert_eq!(
-    saved
-      .router()
-      .value()
-      .unwrap()
-      .addresses()
-      .get("lan")
-      .map(String::as_str),
-    Some("192.0.2.99")
+    saved.router().value().unwrap().addresses().get("lan"),
+    Some(&ip("192.0.2.99"))
   );
-  assert_eq!(desired(&saved, HOME).address(), Some(ADDRESS));
+  assert_eq!(desired(&saved, HOME).address(), Some(ip(ADDRESS)));
 
   // A later scheduled provider read must still find a manually created record.
   fixture.records(vec![DNSRecord::new(HOME, OLD_ADDRESS, None, None, None)]);
@@ -1820,7 +1834,7 @@ async fn silent_reports_do_not_stop_polling_or_saving_router_observations() {
   assert!(drift.render(Some(&quiet), false).contains(OLD_ADDRESS));
   assert_eq!(
     saved.provider()[&RecordKey::new(HOME, 4)].value().unwrap()[0].address(),
-    OLD_ADDRESS
+    ip(OLD_ADDRESS)
   );
 
   // Router address changes are read even between scheduled provider refreshes.
@@ -1829,7 +1843,7 @@ async fn silent_reports_do_not_stop_polling_or_saving_router_observations() {
   assert_eq!(result(&changed, HOME).action(), RecordAction::Unchanged);
   assert!(changed.render(Some(&drift), false).contains(HOME));
   let saved = fixture.store.load().await.unwrap();
-  assert_eq!(desired(&saved, HOME).address(), Some(OLD_ADDRESS));
+  assert_eq!(desired(&saved, HOME).address(), Some(ip(OLD_ADDRESS)));
   assert!(
     !saved
       .router()
@@ -1919,7 +1933,7 @@ async fn save_failure_on_first_cycle_does_not_activate_rejected_annotations() {
   );
   assert_eq!(result(&failed_read, OTHER).action(), RecordAction::Update);
   assert_eq!(state.desired().len(), 1);
-  assert_eq!(desired(&state, OTHER).address(), Some(ADDRESS));
+  assert_eq!(desired(&state, OTHER).address(), Some(ip(ADDRESS)));
   assert!(!state.provider().contains_key(&home));
   assert!(state.unmanaged().is_empty());
   assert!(result(&failed_read, OTHER).observed().value().is_some());
@@ -2028,20 +2042,16 @@ impl ProviderTrait for EveryKind {
 }
 
 /// Parse one annotation and type it through the provider.
-fn typed(annotation: &str) -> Result<BTreeMap<String, SettingValue>, String> {
-  let subdomain = routeros_ddns::parser::DomainParser::parse_domain_spec(
-    annotation,
-    "wan".into(),
-    Source::Annotation,
-  )
-  .unwrap();
+fn typed(annotation: &str) -> Result<BTreeMap<String, SettingChange>, String> {
+  let subdomain =
+    routeros_ddns::parser::parse_domain_spec(annotation, "wan", Source::Annotation).unwrap();
   Declaration::from_subdomain(&subdomain, &EveryKind)
     .map(|declaration| declaration.settings().clone())
 }
 
 #[test]
 fn generic_setting_rules_apply_to_every_kind() {
-  let settings = |pairs: &[(&str, SettingValue)]| {
+  let settings = |pairs: &[(&str, SettingChange)]| {
     pairs
       .iter()
       .map(|(key, value)| (key.to_string(), value.clone()))
@@ -2053,23 +2063,26 @@ fn generic_setting_rules_apply_to_every_kind() {
   assert_eq!(
     typed("home.example.com<proxied=false;weight=-5;comment=hi;label=a>"),
     Ok(settings(&[
-      ("proxied", SettingValue::Bool(false)),
-      ("weight", SettingValue::Int(-5)),
-      ("comment", SettingValue::Text("hi".into())),
-      ("label", SettingValue::Text("a".into())),
+      ("proxied", SettingChange::Set(SettingValue::Bool(false))),
+      ("weight", SettingChange::Set(SettingValue::Int(-5))),
+      (
+        "comment",
+        SettingChange::Set(SettingValue::Text("hi".into()))
+      ),
+      ("label", SettingChange::Set(SettingValue::Text("a".into()))),
     ]))
   );
   // A bare Bool means true; a bare or empty clearable Text means "clear".
   assert_eq!(
     typed("home.example.com<proxied;comment>"),
     Ok(settings(&[
-      ("proxied", SettingValue::Bool(true)),
-      ("comment", SettingValue::Text(String::new())),
+      ("proxied", SettingChange::Set(SettingValue::Bool(true))),
+      ("comment", SettingChange::Remove),
     ]))
   );
   assert_eq!(
     typed("home.example.com<comment=>"),
-    Ok(settings(&[("comment", SettingValue::Text(String::new()))]))
+    Ok(settings(&[("comment", SettingChange::Remove)]))
   );
   // Configuration errors: unknown key (names the provider), bare or empty
   // non-clearable keys, and values the kind refuses.
@@ -2165,9 +2178,7 @@ async fn periodic_reads_over_the_request_budget_fail_startup_and_name_the_minimu
 
 /// Options of the normal `rosddns` run: changes are applied.
 fn applying() -> CycleOptions {
-  let mut options = CycleOptions::default();
-  options.apply_changes = true;
-  options
+  CycleOptions::default().applying(true)
 }
 
 #[tokio::test]
@@ -2190,7 +2201,7 @@ async fn a_new_declaration_is_created_once_stored_and_owned() {
   let observed = state.provider()[&key].value().unwrap();
   assert_eq!(observed.len(), 1);
   assert_eq!(observed[0].provider_id(), HOME);
-  assert_eq!(observed[0].address(), ADDRESS);
+  assert_eq!(observed[0].address(), ip(ADDRESS));
   let output = first.render(None, false);
   assert!(
     output.contains("creates and updates are applied"),
@@ -2241,7 +2252,7 @@ async fn an_address_change_updates_only_the_address() {
   let key = RecordKey::new(HOME, 4);
   assert_eq!(
     state.provider()[&key].value().unwrap()[0].address(),
-    OLD_ADDRESS
+    ip(OLD_ADDRESS)
   );
   // An update keeps the ownership the create stored.
   assert_eq!(state.managed(), created.managed());
@@ -2542,7 +2553,10 @@ async fn a_strict_first_cycle_with_a_user_error_writes_nothing() {
       .with_settings(
         None,
         None,
-        BTreeMap::from([("colour".to_string(), SettingValue::Text("red".into()))]),
+        BTreeMap::from([(
+          "colour".to_string(),
+          SettingChange::Set(SettingValue::Text("red".into())),
+        )]),
       );
     fixture.annotations(vec![invalid]);
     let mut options = applying();
@@ -2667,11 +2681,10 @@ async fn a_provider_without_the_write_check_gets_a_warning_in_the_first_cycle_on
   let (second, _) = fixture.cycle(&mut controller).await;
   assert!(!second.warnings().iter().any(|text| text == warning));
   // Turned off, or in a run that applies nothing, there is no check and no warning.
-  for options in [CycleOptions::default(), {
-    let mut options = applying();
-    options.write_check = false;
-    options
-  }] {
+  for options in [
+    CycleOptions::default(),
+    CycleOptions::default().applying(false),
+  ] {
     let fixture = Fixture::new().await;
     let mut controller = fixture
       .controller(options, vec![bare(HOME, Source::CLI)])
@@ -2737,7 +2750,7 @@ fn external_change_compares_id_address_ttl_and_declared_settings() {
   use std::collections::BTreeSet;
   let declared: BTreeSet<&str> = ["proxied", "comment"].into();
   let record = |id: &str, address: &str, ttl: Option<u32>, settings: &[(&str, SettingValue)]| {
-    ProviderRecord::new(RecordKey::new(HOME, 4), id, address).with_settings(
+    ProviderRecord::new(RecordKey::new(HOME, 4), id, ip(address)).with_settings(
       ttl,
       settings
         .iter()
@@ -3017,8 +3030,7 @@ async fn an_annotation_removed_with_the_default_no_delete_only_ends_management()
 async fn a_record_still_required_by_another_declaration_is_not_deleted() {
   let fixture = Fixture::new().await;
   fixture.annotations(vec![annotation(HOME, Some(false))]);
-  let mut options = fallback();
-  options.apply_changes = true;
+  let options = fallback().applying(true);
   let mut controller = fixture
     .controller(options, vec![bare(HOME, Source::CLI)])
     .await
@@ -3704,7 +3716,10 @@ async fn strict_preflight_failure_leaves_persisted_state_and_pending_deletions_u
   .with_settings(
     None,
     None,
-    BTreeMap::from([("colour".to_string(), SettingValue::Text("red".into()))]),
+    BTreeMap::from([(
+      "colour".to_string(),
+      SettingChange::Set(SettingValue::Text("red".into())),
+    )]),
   );
   fixture.annotations(vec![invalid]);
   let mut strict_options = applying();

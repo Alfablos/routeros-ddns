@@ -64,8 +64,7 @@
 //!     "ether1",
 //!     Source::CLI,
 //!   )];
-//!   let mut options = CycleOptions::default();
-//!   options.apply_changes = true;
+//!   let options = CycleOptions::default().applying(true);
 //!
 //!   // Create the controller, run one cycle with a fresh provider read, and
 //!   // render the full report.

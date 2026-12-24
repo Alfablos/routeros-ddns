@@ -465,7 +465,10 @@ impl routeros_ddns::ddns::RouterReader for ScriptedRouter {
     &self,
   ) -> Result<routeros_ddns::ddns::state::RouterSnapshot, routeros_ddns::ddns::RouterReadError> {
     Ok(routeros_ddns::ddns::state::RouterSnapshot::new(
-      BTreeMap::from([("wan".to_string(), self.address.lock().unwrap().clone())]),
+      BTreeMap::from([(
+        "wan".to_string(),
+        self.address.lock().unwrap().parse().unwrap(),
+      )]),
       BTreeMap::new(),
     ))
   }
@@ -516,8 +519,7 @@ async fn full_write_cycle(
     annotations: std::sync::Mutex::new(vec![(cycle_key.name().to_string(), Some(false))]),
     address: std::sync::Mutex::new("192.0.2.60".into()),
   });
-  let mut options = CycleOptions::default();
-  options.apply_changes = true;
+  let options = CycleOptions::default().applying(true);
   let mut controller = DDNSController::new(
     store.clone(),
     router.clone(),

@@ -74,7 +74,7 @@ pub(crate) fn adopt(
     let Some([observed]) = record.observed.value.as_deref() else {
       continue;
     };
-    let id = &observed.provider_id;
+    let id = observed.provider_id();
     if managed
       .get(&record.key)
       .is_some_and(|existing| existing.provider_id() == id)
@@ -103,11 +103,11 @@ pub(crate) fn adopt(
     if applying {
       managed.to_mut().insert(
         record.key.clone(),
-        ManagedRecord::new(id.clone(), Origin::Adopted, now),
+        ManagedRecord::new(id, Origin::Adopted, now),
       );
-      owners.insert(id.clone(), record.key.clone());
+      owners.insert(id.to_owned(), record.key.clone());
     }
-    record.adopted = Some(id.clone());
+    record.adopted = Some(id.to_owned());
   }
 }
 

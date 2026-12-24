@@ -13,7 +13,6 @@ use std::fmt::{Display, Formatter};
 pub struct Subdomain {
   name: String,
   interface: String,
-  enabled: bool,
   source: Source,
   config: Option<SubdomainConfig>,
 }
@@ -21,17 +20,18 @@ pub struct Subdomain {
 impl Subdomain {
   /// Creates a declaration without a settings block. Callers should pass a
   /// normalized DNS name (see [`crate::validators::domains::normalize_domain`]).
+  #[must_use]
   pub fn new(name: String, interface: String, source: Source) -> Self {
     Self {
       name,
       interface,
-      enabled: true,
       source,
       config: None,
     }
   }
 
   /// Creates a declaration with a settings block (`name<...>`), which may be empty.
+  #[must_use]
   pub fn with_config(
     name: String,
     interface: String,
@@ -45,23 +45,27 @@ impl Subdomain {
   }
 
   /// The DNS name.
+  #[must_use]
   pub fn name(&self) -> &str {
     &self.name
   }
 
   /// The interface whose IPv4 address the record should carry.
+  #[must_use]
   pub fn interface(&self) -> &str {
     &self.interface
   }
 
   /// The settings block, or `None` when the declaration had none.
+  #[must_use]
   pub fn config(&self) -> Option<&SubdomainConfig> {
     self.config.as_ref()
   }
 
   /// Where the declaration came from: annotation, CLI or environment.
-  pub fn source(&self) -> &Source {
-    &self.source
+  #[must_use]
+  pub fn source(&self) -> Source {
+    self.source
   }
 }
 
@@ -69,7 +73,7 @@ impl Display for Subdomain {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     write!(f, "{}", self.name)?;
     if let Some(config) = &self.config {
-      write!(f, "{}", config)?;
+      write!(f, "{config}")?;
     }
     Ok(())
   }
@@ -90,6 +94,7 @@ pub struct SubdomainConfig {
 
 impl SubdomainConfig {
   /// Settings block with the two keys the library owns, `ttl` and `NoDelete`.
+  #[must_use]
   pub fn new(ttl: Option<u32>, no_delete: Option<bool>) -> Self {
     Self {
       ttl,
@@ -100,22 +105,26 @@ impl SubdomainConfig {
 
   /// Add a provider setting as written: `Some("x")` for `key=x`, `Some("")` for
   /// `key=`, `None` for a bare `key`.
+  #[must_use]
   pub fn with_setting(mut self, key: impl Into<String>, value: Option<&str>) -> Self {
     self.settings.insert(key.into(), value.map(str::to_owned));
     self
   }
 
   /// The `ttl` written in the block, in seconds, if any.
-  pub fn ttl(&self) -> &Option<u32> {
-    &self.ttl
+  #[must_use]
+  pub fn ttl(&self) -> Option<u32> {
+    self.ttl
   }
 
   /// The `NoDelete` value written in the block, if any; a bare `NoDelete` is `true`.
+  #[must_use]
   pub fn no_delete(&self) -> Option<bool> {
     self.no_delete
   }
 
   /// Provider settings as written, before validation against the provider.
+  #[must_use]
   pub fn settings(&self) -> &BTreeMap<String, Option<String>> {
     &self.settings
   }
@@ -137,43 +146,5 @@ impl Display for SubdomainConfig {
       fields.push(format!("NoDelete={no_delete}"));
     }
     write!(f, "<{}>", fields.join(";"))
-  }
-}
-
-/// An interface named by declarations of one source, used to group them.
-///
-/// It is a name only; whether the interface exists and has an address comes
-/// from the RouterOS snapshot of each cycle.
-#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq, Hash)]
-pub struct Interface {
-  name: String,
-  enabled: bool,
-  source: Source,
-}
-
-impl Interface {
-  /// The interface `name` as declared by `source`.
-  pub fn new(name: String, source: Source) -> Self {
-    Self {
-      name,
-      enabled: true,
-      source,
-    }
-  }
-
-  /// The interface name as written; not lowercased.
-  pub fn name(&self) -> &str {
-    &self.name
-  }
-
-  /// The source whose declarations name this interface.
-  pub fn source(&self) -> &Source {
-    &self.source
-  }
-}
-
-impl Display for Interface {
-  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}", self.name)
   }
 }

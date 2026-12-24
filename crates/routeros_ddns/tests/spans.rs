@@ -95,7 +95,7 @@ impl Router {
   fn new() -> Self {
     Self {
       addresses: Mutex::new(Ok(RouterSnapshot::new(
-        BTreeMap::from([("wan".to_string(), "192.0.2.10".to_string())]),
+        BTreeMap::from([("wan".to_string(), "192.0.2.10".parse().unwrap())]),
         BTreeMap::new(),
       ))),
     }
@@ -112,6 +112,7 @@ impl RouterReader for Router {
       Ok(snapshot) => Ok(snapshot.clone()),
       Err(RouterReadError::Read(error)) => Err(RouterReadError::Read(error.clone())),
       Err(RouterReadError::Invalid(error)) => Err(RouterReadError::Invalid(error.clone())),
+      Err(other) => Err(RouterReadError::Read(other.to_string())),
     }
   }
 }
@@ -124,8 +125,7 @@ async fn controller_with_provider<P: Provider>(
   router: Arc<Router>,
   provider: P,
 ) -> DDNSController<SurrealStore, Router, P> {
-  let mut options = CycleOptions::default();
-  options.apply_changes = true;
+  let options = CycleOptions::default().applying(true);
   DDNSController::new(
     Arc::new(SurrealStore::memory().await.unwrap()),
     router,

@@ -9,168 +9,164 @@
 //! [source merging](../../../operator-guide.html#source-merging).
 
 use crate::ddns::state::Source;
-use crate::ddns::{Interface, Subdomain, SubdomainConfig};
+use crate::ddns::{Subdomain, SubdomainConfig};
 use crate::validators;
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 const DDNS_ANNOTATION_TAG_START_STR: &str = "@ddns(";
 
-/// Parses declaration syntax without converting it into effective desired state.
-pub struct DomainParser;
-
-impl DomainParser {
-  /// Scans every `@ddns(...)` tag in a RouterOS interface comment, ignoring
-  /// surrounding ordinary text.
-  ///
-  /// An unclosed `@ddns(` tag, a malformed domain specification, or a repeated
-  /// normalized DNS name fails the entire comment. Every returned declaration is
-  /// tagged as [`Source::Annotation`] for `interface`; a comment with no tags
-  /// returns an empty vector.
-  pub fn parse_comment(comment: &str, interface: String) -> Result<Vec<Subdomain>, ParseError> {
-    let mut domains = Vec::new();
-    let mut seen = HashMap::new();
-    let mut remaining = comment;
-    while let Some(start) = remaining.find(DDNS_ANNOTATION_TAG_START_STR) {
-      remaining = &remaining[start + DDNS_ANNOTATION_TAG_START_STR.len()..];
-      let end = remaining
-        .find(')')
-        .ok_or_else(|| ParseError::DomainInvalidSpec(comment.to_string()))?;
-      for spec in split_domain_specs(&remaining[..end])? {
-        let domain = Self::parse_domain_spec(spec, interface.clone(), Source::Annotation)?;
-        if let Some(previous) = seen.insert(domain.name().to_string(), domain.to_string()) {
-          return Err(ParseError::DuplicateRecord {
-            name: domain.name().to_string(),
-            first: format!("{interface}:{previous}"),
-            second: format!("{interface}:{domain}"),
-          });
-        }
-        domains.push(domain);
+/// Scans every `@ddns(...)` tag in a RouterOS interface comment, ignoring
+/// surrounding ordinary text.
+///
+/// An unclosed `@ddns(` tag, a malformed domain specification, or a repeated
+/// normalized DNS name fails the entire comment. Every returned declaration is
+/// tagged as [`Source::Annotation`] for `interface`; a comment with no tags
+/// returns an empty vector.
+pub fn parse_comment(comment: &str, interface: &str) -> Result<Vec<Subdomain>, ParseError> {
+  let mut domains = Vec::new();
+  let mut seen = HashMap::new();
+  let mut remaining = comment;
+  while let Some(start) = remaining.find(DDNS_ANNOTATION_TAG_START_STR) {
+    remaining = &remaining[start + DDNS_ANNOTATION_TAG_START_STR.len()..];
+    let end = remaining
+      .find(')')
+      .ok_or_else(|| ParseError::DomainInvalidSpec(comment.to_string()))?;
+    for spec in split_domain_specs(&remaining[..end])? {
+      let domain = parse_domain_spec(spec, interface, Source::Annotation)?;
+      if let Some(previous) = seen.insert(domain.name().to_string(), domain.to_string()) {
+        return Err(ParseError::DuplicateRecord {
+          name: domain.name().to_string(),
+          first: format!("{interface}:{previous}"),
+          second: format!("{interface}:{domain}"),
+        });
       }
-      remaining = &remaining[end + 1..];
+      domains.push(domain);
     }
-    Ok(domains)
+    remaining = &remaining[end + 1..];
   }
+  Ok(domains)
+}
 
-  /// Parses `DOMAIN` or `DOMAIN<field=value;...>` with optional matching outer quotes.
-  ///
-  /// Names are validated and normalized by the shared domain validator. Settings
-  /// require one closed, non-nested angle-bracket block. Omitted fields remain
-  /// unset, including `NoDelete`; explicit `false` and empty text values (`key=`)
-  /// are preserved as explicit values.
-  ///
-  /// This function checks only syntax and basic value types (`ttl` as `u32` and
-  /// `NoDelete` as `bool`). Cross-source overlap, competing interfaces, IPv4
-  /// support, and provider-specific settings are checked later by the controller.
-  pub fn parse_domain_spec(
-    domain_config: &str,
-    interface: String,
-    source: Source,
-  ) -> Result<Subdomain, ParseError> {
-    let spec = domain_config.trim();
-    let spec = if let Some(inner) = spec.strip_prefix('"') {
-      inner.strip_suffix('"')
-    } else if let Some(inner) = spec.strip_prefix('\'') {
-      inner.strip_suffix('\'')
-    } else {
-      Some(spec)
+/// Parses `DOMAIN` or `DOMAIN<field=value;...>` with optional matching outer quotes.
+///
+/// Names are validated and normalized by the shared domain validator. Settings
+/// require one closed, non-nested angle-bracket block. Omitted fields remain
+/// unset, including `NoDelete`; explicit `false` and empty text values (`key=`)
+/// are preserved as explicit values.
+///
+/// This function checks only syntax and basic value types (`ttl` as `u32` and
+/// `NoDelete` as `bool`). Cross-source overlap, competing interfaces, IPv4
+/// support, and provider-specific settings are checked later by the controller.
+pub fn parse_domain_spec(
+  domain_config: &str,
+  interface: impl Into<String>,
+  source: Source,
+) -> Result<Subdomain, ParseError> {
+  let spec = domain_config.trim();
+  let spec = if let Some(inner) = spec.strip_prefix('"') {
+    inner.strip_suffix('"')
+  } else if let Some(inner) = spec.strip_prefix('\'') {
+    inner.strip_suffix('\'')
+  } else {
+    Some(spec)
+  }
+  .ok_or_else(|| ParseError::DomainInvalidSpec(domain_config.to_string()))?;
+
+  let (name, config) = if let Some((name, rest)) = spec.split_once('<') {
+    let config = rest
+      .strip_suffix('>')
+      .filter(|value| !value.contains(['<', '>']))
+      .ok_or_else(|| ParseError::DomainInvalidSpec(domain_config.to_string()))?;
+    (name, Some(config))
+  } else {
+    (spec, None)
+  };
+  let name = validators::domains::normalize_domain(name).map_err(|source| {
+    ParseError::DomainValidationError {
+      domain_string: name.to_string(),
+      source,
     }
-    .ok_or_else(|| ParseError::DomainInvalidSpec(domain_config.to_string()))?;
+  })?;
 
-    let (name, config) = if let Some((name, rest)) = spec.split_once('<') {
-      let config = rest
-        .strip_suffix('>')
-        .filter(|value| !value.contains(['<', '>']))
-        .ok_or_else(|| ParseError::DomainInvalidSpec(domain_config.to_string()))?;
-      (name, Some(config))
-    } else {
-      (spec, None)
+  let interface = interface.into();
+  match config {
+    Some(config) => {
+      let config = parse_domain_config(&name, config)?;
+      Ok(Subdomain::with_config(name, interface, config, source))
+    }
+    None => Ok(Subdomain::new(name, interface, source)),
+  }
+}
+
+/// Keys are case-sensitive. The library owns `ttl` (a u32, not a provider-specific
+/// range) and `NoDelete` (bare means true); every other key is a provider setting,
+/// kept as written: `key=text` or a bare `key`. The provider's declared settings
+/// are checked later, when the declaration meets the provider, so an unknown key
+/// still fails with a message that names the provider. Repeated keys and keys
+/// that are not identifiers are rejected here, so typos never disappear.
+/// Values are not generally trimmed or escaped, and semicolons always split fields.
+/// An empty block preserves all omissions; a trailing empty field is invalid.
+fn parse_domain_config(domain: &str, config: &str) -> Result<SubdomainConfig, ParseError> {
+  let mut ttl = None;
+  let mut no_delete = None;
+  let mut settings = Vec::new();
+  let mut seen = HashSet::new();
+  if config.trim().is_empty() {
+    return Ok(SubdomainConfig::default());
+  }
+  for field in config.split(';') {
+    let field = field.trim();
+    let (key, value) = match field.split_once('=') {
+      Some((key, value)) => (key.trim(), Some(value)),
+      None => (field, None),
     };
-    let name = validators::domains::normalize_domain(name).map_err(|source| {
-      ParseError::DomainValidationError {
-        domain_string: name.to_string(),
-        source,
+    if !key.starts_with(|first: char| first.is_ascii_alphabetic())
+      || !key
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+    {
+      return Err(ParseError::InvalidFieldName {
+        domain: domain.to_string(),
+        field: key.to_string(),
+      });
+    }
+    if !seen.insert(key) {
+      return Err(ParseError::RepeatedField {
+        domain: domain.to_string(),
+        field: key.to_string(),
+      });
+    }
+    match key {
+      "ttl" => {
+        let value = value.unwrap_or_default();
+        ttl = Some(
+          value
+            .parse()
+            .map_err(|_| ParseError::DomainInvalidTTLValue {
+              domain: domain.to_string(),
+              ttl: value.to_string(),
+            })?,
+        );
       }
-    })?;
-
-    match config {
-      Some(config) => {
-        let config = Self::parse_domain_config(&name, config)?;
-        Ok(Subdomain::with_config(name, interface, config, source))
+      "NoDelete" => {
+        let value = value.unwrap_or("true");
+        no_delete = Some(
+          value
+            .parse()
+            .map_err(|_| ParseError::DomainInvalidNoDeleteValue {
+              domain: domain.to_string(),
+              no_delete: value.to_string(),
+            })?,
+        );
       }
-      None => Ok(Subdomain::new(name, interface, source)),
+      _ => settings.push((key, value)),
     }
   }
-
-  /// Keys are case-sensitive. The library owns `ttl` (a u32, not a provider-specific
-  /// range) and `NoDelete` (bare means true); every other key is a provider setting,
-  /// kept as written: `key=text` or a bare `key`. The provider's declared settings
-  /// are checked later, when the declaration meets the provider, so an unknown key
-  /// still fails with a message that names the provider. Repeated keys and keys
-  /// that are not identifiers are rejected here, so typos never disappear.
-  /// Values are not generally trimmed or escaped, and semicolons always split fields.
-  /// An empty block preserves all omissions; a trailing empty field is invalid.
-  fn parse_domain_config(domain: &str, config: &str) -> Result<SubdomainConfig, ParseError> {
-    let mut ttl = None;
-    let mut no_delete = None;
-    let mut settings = Vec::new();
-    let mut seen = HashSet::new();
-    if config.trim().is_empty() {
-      return Ok(SubdomainConfig::default());
-    }
-    for field in config.split(';') {
-      let field = field.trim();
-      let (key, value) = match field.split_once('=') {
-        Some((key, value)) => (key.trim(), Some(value)),
-        None => (field, None),
-      };
-      if !key.starts_with(|first: char| first.is_ascii_alphabetic())
-        || !key
-          .chars()
-          .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
-      {
-        return Err(ParseError::InvalidFieldName {
-          domain: domain.to_string(),
-          field: key.to_string(),
-        });
-      }
-      if !seen.insert(key) {
-        return Err(ParseError::RepeatedField {
-          domain: domain.to_string(),
-          field: key.to_string(),
-        });
-      }
-      match key {
-        "ttl" => {
-          let value = value.unwrap_or_default();
-          ttl = Some(
-            value
-              .parse()
-              .map_err(|_| ParseError::DomainInvalidTTLValue {
-                domain: domain.to_string(),
-                ttl: value.to_string(),
-              })?,
-          );
-        }
-        "NoDelete" => {
-          let value = value.unwrap_or("true");
-          no_delete = Some(
-            value
-              .parse()
-              .map_err(|_| ParseError::DomainInvalidNoDeleteValue {
-                domain: domain.to_string(),
-                no_delete: value.to_string(),
-              })?,
-          );
-        }
-        _ => settings.push((key, value)),
-      }
-    }
-    Ok(settings.into_iter().fold(
-      SubdomainConfig::new(ttl, no_delete),
-      |config, (key, value)| config.with_setting(key, value),
-    ))
-  }
+  Ok(settings.into_iter().fold(
+    SubdomainConfig::new(ttl, no_delete),
+    |config, (key, value)| config.with_setting(key, value),
+  ))
 }
 
 // A comma separates records, except inside a record's `<...>` settings block.
@@ -217,8 +213,8 @@ fn split_domain_specs(input: &str) -> Result<Vec<&str>, ParseError> {
 pub fn parse_interface_mapping(
   mappings: &[String],
   source: Source,
-) -> Result<HashMap<Interface, Vec<Subdomain>>, ParseError> {
-  let mut result: HashMap<Interface, Vec<Subdomain>> = HashMap::new();
+) -> Result<Vec<Subdomain>, ParseError> {
+  let mut result = Vec::new();
   let mut seen = HashMap::new();
   for mapping in mappings {
     let mut current_interface = None;
@@ -246,7 +242,7 @@ pub fn parse_interface_mapping(
           "Missing interface in mapping `{spec}`; expected INTERFACE:DOMAIN"
         ))
       })?;
-      let domain = DomainParser::parse_domain_spec(domain_spec, interface.to_string(), source)
+      let domain = parse_domain_spec(domain_spec, interface, source)
         .map_err(|e| ParseError::Mapping(e.to_string()))?;
       // As written, not normalized: two spellings of one name must both be visible.
       let declaration = format!("{interface}:{}", domain_spec.trim());
@@ -256,10 +252,7 @@ pub fn parse_interface_mapping(
           domain.name()
         )));
       }
-      result
-        .entry(Interface::new(interface.to_string(), source))
-        .or_default()
-        .push(domain);
+      result.push(domain);
     }
   }
   Ok(result)
@@ -269,6 +262,7 @@ pub fn parse_interface_mapping(
 ///
 /// This represents invalid declaration input, not a network or storage error.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ParseError {
   /// A CLI or environment mapping is malformed; the text explains why.
   #[error("{0}")]
