@@ -32,6 +32,7 @@ pub struct InvalidDeclaration {
 ///
 /// Callers outside the library (for example `rosddns` for CLI and environment
 /// mappings) use the same rules through [`Declaration::from_subdomain`].
+#[must_use]
 pub fn declarations_for(
   subdomains: &[Subdomain],
   provider: &impl Provider,
@@ -44,7 +45,7 @@ pub fn declarations_for(
       Err(message) => invalid.push(InvalidDeclaration {
         key: RecordKey::new(subdomain.name(), 4),
         interface: subdomain.interface().into(),
-        source: *subdomain.source(),
+        source: subdomain.source(),
         message,
       }),
     }
@@ -142,7 +143,7 @@ pub(crate) fn worst_case_writes<'a>(
   options: CycleOptions,
   declared: impl Iterator<Item = &'a RecordKey>,
 ) -> Vec<Change> {
-  if !options.apply_changes {
+  if !options.is_applying() {
     return Vec::new();
   }
   declared.map(diff::placeholder_create).collect()

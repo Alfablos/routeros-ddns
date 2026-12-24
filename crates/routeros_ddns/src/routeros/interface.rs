@@ -1,8 +1,5 @@
-use std::collections::HashMap;
-
-use crate::ddns::state::Source;
-use crate::ddns::{Interface, Subdomain};
-use crate::parser::{DomainParser, ParseError};
+use crate::ddns::Subdomain;
+use crate::parser::{ParseError, parse_comment};
 use crate::utils::de_bool_from_str;
 use serde::{Deserialize, Serialize};
 
@@ -33,17 +30,10 @@ impl ROSInterface {
   /// Declarations are parsed even when the interface is disabled so that the
   /// controller still reports the affected records as blocked instead of
   /// dropping them silently.
-  pub fn parse_domains(self) -> Result<Option<HashMap<Interface, Vec<Subdomain>>>, ParseError> {
-    let Some(comment) = self.comment else {
-      return Ok(None);
+  pub fn parse_domains(&self) -> Result<Vec<Subdomain>, ParseError> {
+    let Some(comment) = &self.comment else {
+      return Ok(Vec::new());
     };
-    let subdomains = DomainParser::parse_comment(&comment, self.name.clone())?;
-    if subdomains.is_empty() {
-      return Ok(None);
-    }
-    Ok(Some(HashMap::from([(
-      Interface::new(self.name, Source::Annotation),
-      subdomains,
-    )])))
+    parse_comment(comment, &self.name)
   }
 }

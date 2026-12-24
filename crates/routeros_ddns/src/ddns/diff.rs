@@ -17,10 +17,9 @@ use crate::provider::{Change, NewRecord, Provider, RecordChange, SettingChange, 
 /// The fields of a managed record that differ between its last stored
 /// observation (`previous`) and the current read (`current`).
 ///
-/// Compared fields and normalization:
-/// - `provider_id`: exact text, so a record deleted and created again differs;
-/// - `address`: parsed as an IP address, so `192.0.2.1` and another textual
-///   form of the same address are equal;
+/// Compared fields:
+/// - `id`: exact provider identifier, so a record deleted and created again differs;
+/// - `address`: typed [`IpAddr`] equality;
 /// - `ttl`: the number; absent and present differ;
 /// - `settings`: only the keys in `declared` (the provider's settings), with
 ///   [`SettingValue`] equality; a key present in one observation and missing in
@@ -28,28 +27,25 @@ use crate::provider::{Change, NewRecord, Provider, RecordChange, SettingChange, 
 ///
 /// In each [`FieldDifference`], `observed` is the previous value and
 /// `requested` the current one.
+#[must_use]
 pub fn external_change(
   previous: &ProviderRecord,
   current: &ProviderRecord,
   declared: &BTreeSet<&str>,
 ) -> Vec<FieldDifference> {
-  let text = |value: &str| FieldValue::Text(value.to_string());
   let mut differences = Vec::new();
-  if previous.provider_id != current.provider_id {
+  if previous.id != current.id {
     differences.push(FieldDifference {
       field: "id".into(),
-      observed: text(&previous.provider_id),
-      requested: text(&current.provider_id),
+      observed: FieldValue::Text(previous.id.as_str().to_string()),
+      requested: FieldValue::Text(current.id.as_str().to_string()),
     });
   }
-  let address = |value: &str| value.parse::<IpAddr>().ok();
-  if address(&previous.address) != address(&current.address)
-    || (address(&previous.address).is_none() && previous.address != current.address)
-  {
+  if previous.address != current.address {
     differences.push(FieldDifference {
       field: "address".into(),
-      observed: text(&previous.address),
-      requested: text(&current.address),
+      observed: FieldValue::Text(previous.address.to_string()),
+      requested: FieldValue::Text(current.address.to_string()),
     });
   }
   if previous.ttl != current.ttl {
@@ -163,8 +159,8 @@ pub(crate) fn create_record(
   };
   // A cleared setting is left out of a new record: an empty value is never sent.
   let mut settings = defaults.settings.clone();
-  for (key, value) in &desired.settings {
-    if *value != SettingValue::Text(String::new()) {
+  for (key, requested) in &desired.settings {
+    if let SettingChange::Set(value) = requested {
       settings.insert(key.clone(), value.clone());
     }
   }
@@ -185,7 +181,7 @@ pub(crate) fn desired_change(
   address: IpAddr,
 ) -> RecordChange {
   let mut change = RecordChange::default();
-  if observed.address.parse::<IpAddr>().ok() != Some(address) {
+  if observed.address != address {
     change.address = Some(address);
   }
   if let Some(ttl) = desired.ttl
@@ -195,15 +191,22 @@ pub(crate) fn desired_change(
   }
   for (key, requested) in &desired.settings {
     let current = observed.settings.get(key);
-    if *requested == SettingValue::Text(String::new()) {
-      // Clearing: a record without the value, or with an empty one, already matches.
-      if current.is_some_and(|value| *value != SettingValue::Text(String::new())) {
-        change.settings.insert(key.clone(), SettingChange::Remove);
+    match requested {
+      SettingChange::Remove => {
+        // Clearing: a record without the value, or with an empty one, already matches.
+        if current
+          .is_some_and(|value| !matches!(value, SettingValue::Text(text) if text.is_empty()))
+        {
+          change.settings.insert(key.clone(), SettingChange::Remove);
+        }
       }
-    } else if current != Some(requested) {
-      change
-        .settings
-        .insert(key.clone(), SettingChange::Set(requested.clone()));
+      SettingChange::Set(value) => {
+        if current != Some(value) {
+          change
+            .settings
+            .insert(key.clone(), SettingChange::Set(value.clone()));
+        }
+      }
     }
   }
   change
@@ -219,7 +222,7 @@ pub(crate) fn field_differences(
   if let Some(address) = change.address {
     differences.push(FieldDifference {
       field: "address".into(),
-      observed: FieldValue::Text(observed.address.clone()),
+      observed: FieldValue::Text(observed.address.to_string()),
       requested: FieldValue::Text(address.to_string()),
     });
   }

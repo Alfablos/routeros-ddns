@@ -12,9 +12,10 @@ use routeros_ddns::ddns::state::{
   ManagedRecord, Observation, Origin, PendingDeletion, ProviderMetadata, ProviderRecord, RecordKey,
   RouterSnapshot,
 };
-use routeros_ddns::provider::SettingValue;
+use routeros_ddns::provider::{SettingChange, SettingValue};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use surrealdb::{
   Surreal,
@@ -31,12 +32,33 @@ async fn connection() -> Arc<Surreal<Any>> {
   db
 }
 
-/// Cloudflare-style `proxied` and `comment` settings.
-fn settings(proxied: bool, comment: &str) -> BTreeMap<String, SettingValue> {
+/// Cloudflare-style `proxied` and `comment` settings for declarations and desired records.
+fn requested_settings(proxied: bool, comment: Option<&str>) -> BTreeMap<String, SettingChange> {
+  BTreeMap::from([
+    (
+      "proxied".into(),
+      SettingChange::Set(SettingValue::Bool(proxied)),
+    ),
+    (
+      "comment".into(),
+      match comment {
+        Some(text) => SettingChange::Set(SettingValue::Text(text.into())),
+        None => SettingChange::Remove,
+      },
+    ),
+  ])
+}
+
+/// Cloudflare-style observed `proxied` and `comment` settings.
+fn observed_settings(proxied: bool, comment: &str) -> BTreeMap<String, SettingValue> {
   BTreeMap::from([
     ("proxied".into(), SettingValue::Bool(proxied)),
     ("comment".into(), SettingValue::Text(comment.into())),
   ])
+}
+
+fn ip(text: &str) -> IpAddr {
+  text.parse().unwrap()
 }
 
 fn state() -> CurrentState {
@@ -50,20 +72,20 @@ fn state() -> CurrentState {
     Declaration::new(RecordKey::new("home.example.com", 4), "ether1", Source::CLI).with_settings(
       Some(120),
       Some(false),
-      settings(false, ""),
+      requested_settings(false, None),
     ),
   ];
   let desired = DesiredRecord::new(key.clone(), "ether1")
-    .with_address(Some("192.0.2.2".into()))
-    .with_settings(Some(120), settings(false, ""), false)
+    .with_address(Some(ip("192.0.2.2")))
+    .with_settings(Some(120), requested_settings(false, None), false)
     .with_sources(BTreeMap::from([("ttl".into(), Source::CLI)]));
-  let observed = ProviderRecord::new(key.clone(), "provider-record-id", "192.0.2.1")
-    .with_settings(Some(300), settings(true, "provider comment"));
+  let observed = ProviderRecord::new(key.clone(), "provider-record-id", ip("192.0.2.1"))
+    .with_settings(Some(300), observed_settings(true, "provider comment"));
   CurrentState::new(
     declarations,
     vec![desired],
     Observation::success(RouterSnapshot::new(
-      BTreeMap::from([("ether1".into(), "192.0.2.2".into())]),
+      BTreeMap::from([("ether1".into(), ip("192.0.2.2"))]),
       BTreeMap::new(),
     )),
     BTreeMap::from([
@@ -204,7 +226,10 @@ async fn fresh_and_compatible_reopen_preserve_distinct_snapshot_values() {
   assert_eq!(loaded, expected);
   // An omitted setting, an explicit false and a cleared comment stay distinct.
   assert!(loaded.declarations()[0].settings().is_empty());
-  assert_eq!(loaded.declarations()[1].settings(), &settings(false, ""));
+  assert_eq!(
+    loaded.declarations()[1].settings(),
+    &requested_settings(false, None)
+  );
   assert_ne!(
     loaded.desired()[0].address(),
     loaded.provider().values().find_map(|observation| {
@@ -640,7 +665,22 @@ async fn every_setting_kind_an_omission_a_cleared_value_and_per_key_provenance_r
   let db = connection().await;
   let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
   let key = RecordKey::new("kinds.example.com", 4);
-  let typed = BTreeMap::from([
+  let typed_changes = BTreeMap::from([
+    (
+      "proxied".to_string(),
+      SettingChange::Set(SettingValue::Bool(false)),
+    ),
+    (
+      "weight".to_string(),
+      SettingChange::Set(SettingValue::Int(-7)),
+    ),
+    (
+      "label".to_string(),
+      SettingChange::Set(SettingValue::Text("blue".into())),
+    ),
+    ("comment".to_string(), SettingChange::Remove),
+  ]);
+  let typed_observed = BTreeMap::from([
     ("proxied".to_string(), SettingValue::Bool(false)),
     ("weight".to_string(), SettingValue::Int(-7)),
     ("label".to_string(), SettingValue::Text("blue".into())),
@@ -650,17 +690,20 @@ async fn every_setting_kind_an_omission_a_cleared_value_and_per_key_provenance_r
     Declaration::new(key.clone(), "ether1", Source::Annotation).with_settings(
       None,
       None,
-      BTreeMap::from([("weight".to_string(), SettingValue::Int(-7))]),
+      BTreeMap::from([(
+        "weight".to_string(),
+        SettingChange::Set(SettingValue::Int(-7)),
+      )]),
     ),
     Declaration::new(key.clone(), "ether1", Source::CLI).with_settings(
       Some(60),
       None,
-      typed.clone(),
+      typed_changes.clone(),
     ),
     Declaration::new(key.clone(), "ether1", Source::Env),
   ];
   let desired = DesiredRecord::new(key.clone(), "ether1")
-    .with_settings(Some(60), typed.clone(), true)
+    .with_settings(Some(60), typed_changes, true)
     .with_sources(BTreeMap::from([
       ("ttl".into(), Source::CLI),
       ("weight".into(), Source::Annotation),
@@ -668,7 +711,8 @@ async fn every_setting_kind_an_omission_a_cleared_value_and_per_key_provenance_r
       ("label".into(), Source::CLI),
       ("comment".into(), Source::CLI),
     ]));
-  let observed = ProviderRecord::new(key.clone(), "id", "192.0.2.1").with_settings(Some(1), typed);
+  let observed =
+    ProviderRecord::new(key.clone(), "id", ip("192.0.2.1")).with_settings(Some(1), typed_observed);
   let expected = CurrentState::new(
     declarations,
     vec![desired],
@@ -709,6 +753,77 @@ async fn every_setting_kind_an_omission_a_cleared_value_and_per_key_provenance_r
       .check()
       .is_err()
   );
+}
+
+#[tokio::test]
+async fn schema_v1_rows_with_string_ips_and_empty_string_clears_load_into_typed_models() {
+  let db = connection().await;
+  let store = SurrealStore::open(Arc::clone(&db)).await.unwrap();
+  // Insert raw schema v1 rows directly (matching databases written before typed
+  // IpAddr/RecordId/SettingChange changes) and verify `load` decodes them cleanly.
+  db.query(
+    r#"
+    CREATE declarations:{ key: { name: 'legacy.example.com', ip_version: 4 }, source: 'CLI' }
+      CONTENT {
+        position: 0,
+        key: { name: 'legacy.example.com', ip_version: 4 },
+        interface: 'wan',
+        source: 'CLI',
+        ttl: 300,
+        no_delete: false,
+        settings: { proxied: true, comment: '' }
+      };
+    CREATE desired:{ name: 'legacy.example.com', ip_version: 4 }
+      CONTENT {
+        position: 0,
+        key: { name: 'legacy.example.com', ip_version: 4 },
+        interface: 'wan',
+        address: '198.51.100.10',
+        ttl: 300,
+        no_delete: false,
+        settings: { proxied: true, comment: '' },
+        sources: { interface: 'CLI', address: 'CLI', ttl: 'CLI', proxied: 'CLI', comment: 'CLI' }
+      };
+    CREATE router_observation:current
+      CONTENT {
+        value: { addresses: { wan: '198.51.100.10' }, unavailable: {} }
+      };
+    CREATE provider_observations:{ name: 'legacy.example.com', ip_version: 4 }
+      CONTENT {
+        key: { name: 'legacy.example.com', ip_version: 4 },
+        value: [{
+          key: { name: 'legacy.example.com', ip_version: 4 },
+          provider_id: 'zone-1/rec-1',
+          address: '198.51.100.10',
+          ttl: 300,
+          settings: { proxied: true }
+        }]
+      };
+    "#,
+  )
+  .await
+  .unwrap()
+  .check()
+  .unwrap();
+
+  let loaded = store.load().await.unwrap();
+  let key = RecordKey::new("legacy.example.com", 4);
+  assert_eq!(
+    loaded.declarations()[0].settings().get("comment"),
+    Some(&SettingChange::Remove)
+  );
+  assert_eq!(loaded.desired()[0].address(), Some(ip("198.51.100.10")));
+  assert_eq!(
+    loaded.desired()[0].settings().get("comment"),
+    Some(&SettingChange::Remove)
+  );
+  assert_eq!(
+    loaded.router().value().unwrap().addresses().get("wan"),
+    Some(&ip("198.51.100.10"))
+  );
+  let observed = &loaded.provider()[&key].value().unwrap()[0];
+  assert_eq!(observed.provider_id(), "zone-1/rec-1");
+  assert_eq!(observed.address(), ip("198.51.100.10"));
 }
 
 #[tokio::test]

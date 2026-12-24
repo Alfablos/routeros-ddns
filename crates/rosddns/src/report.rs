@@ -6,7 +6,7 @@
 
 use routeros_ddns::ddns::state::ProviderRecord;
 use routeros_ddns::ddns::{CycleReport, RecordAction, RecordReport, WriteStatus};
-use routeros_ddns::provider::SettingValue;
+use routeros_ddns::provider::SettingChange;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -78,7 +78,9 @@ fn emit_record(record: &RecordReport) {
   let write = record.write_status().map(write_name);
   let desired = record.desired();
   let interface = desired.map(|desired| desired.interface());
-  let address = desired.and_then(|desired| desired.address());
+  let address = desired
+    .and_then(|desired| desired.address())
+    .map(|address| address.to_string());
   let ttl = desired.and_then(|desired| desired.ttl());
   let no_delete = desired.map(|desired| desired.no_delete());
   let settings = desired
@@ -99,7 +101,7 @@ fn emit_record(record: &RecordReport) {
       action,
       write,
       interface,
-      address,
+      address = address.as_deref(),
       ttl,
       no_delete,
       settings = settings.as_deref(),
@@ -117,7 +119,7 @@ fn emit_record(record: &RecordReport) {
       action,
       write,
       interface,
-      address,
+      address = address.as_deref(),
       ttl,
       no_delete,
       settings = settings.as_deref(),
@@ -135,7 +137,7 @@ fn emit_record(record: &RecordReport) {
       action,
       write,
       interface,
-      address,
+      address = address.as_deref(),
       ttl,
       no_delete,
       settings = settings.as_deref(),
@@ -176,7 +178,7 @@ fn record_error(record: &RecordReport) -> Option<&str> {
   }
 }
 
-fn settings_summary(settings: &BTreeMap<String, SettingValue>) -> String {
+fn settings_summary(settings: &BTreeMap<String, SettingChange>) -> String {
   let mut output = String::new();
   for (index, (key, value)) in settings.iter().enumerate() {
     if index > 0 {
@@ -262,7 +264,7 @@ mod tests {
       for (name, status) in &self.interfaces {
         match status {
           Ok(address) => {
-            addresses.insert((*name).to_string(), (*address).to_string());
+            addresses.insert((*name).to_string(), address.parse().unwrap());
           }
           Err(reason) => {
             unavailable.insert((*name).to_string(), (*reason).to_string());
@@ -382,10 +384,9 @@ mod tests {
       ],
     });
     let provider = Arc::new(InMemoryProvider::default());
-    let mut options = CycleOptions::default();
-    options.annotations = false;
-    options.apply_changes = true;
-    options.write_check = false;
+    let options = CycleOptions::default()
+      .with_annotations(false)
+      .applying(false);
     let declarations = vec![
       Declaration::new(RecordKey::new("ok.example.com", 4), "wan", Source::CLI),
       Declaration::new(
@@ -442,10 +443,9 @@ mod tests {
       fail_writes: true,
       ..Default::default()
     });
-    let mut options = CycleOptions::default();
-    options.annotations = false;
-    options.apply_changes = true;
-    options.write_check = false;
+    let options = CycleOptions::default()
+      .with_annotations(false)
+      .applying(false);
     let declarations = vec![Declaration::new(
       RecordKey::new("fail.example.com", 4),
       "wan",
@@ -499,10 +499,9 @@ mod tests {
       interfaces: vec![("wan", Ok("198.51.100.10"))],
     });
     let provider = Arc::new(InMemoryProvider::default());
-    let mut options = CycleOptions::default();
-    options.annotations = false;
-    options.apply_changes = true;
-    options.write_check = false;
+    let options = CycleOptions::default()
+      .with_annotations(false)
+      .applying(false);
     let declarations = vec![Declaration::new(
       RecordKey::new("span.example.com", 4),
       "wan",
@@ -534,10 +533,9 @@ mod tests {
       interfaces: vec![("wan", Ok("198.51.100.10"))],
     });
     let provider = Arc::new(InMemoryProvider::default());
-    let mut options = CycleOptions::default();
-    options.annotations = false;
-    options.apply_changes = true;
-    options.write_check = false;
+    let options = CycleOptions::default()
+      .with_annotations(false)
+      .applying(false);
     let key = RecordKey::new("drift.example.com", 4);
     let mut controller = DDNSController::new(
       store,
@@ -611,10 +609,9 @@ mod tests {
       interfaces: vec![("wan", Ok("198.51.100.10"))],
     });
     let provider = Arc::new(InMemoryProvider::default());
-    let mut options = CycleOptions::default();
-    options.annotations = false;
-    options.apply_changes = true;
-    options.write_check = true;
+    let options = CycleOptions::default()
+      .with_annotations(false)
+      .applying(true);
     let mut controller = DDNSController::new(
       store,
       router,
@@ -684,7 +681,7 @@ mod tests {
 
       async fn addresses(&self) -> Result<RouterSnapshot, RouterReadError> {
         Ok(RouterSnapshot::new(
-          BTreeMap::from([("wan".to_string(), "198.51.100.10".to_string())]),
+          BTreeMap::from([("wan".to_string(), "198.51.100.10".parse().unwrap())]),
           BTreeMap::new(),
         ))
       }
@@ -695,11 +692,10 @@ mod tests {
       annotation_error: Mutex::new(None),
     });
     let provider = Arc::new(InMemoryProvider::default());
-    let mut options = CycleOptions::default();
-    options.annotations = true;
-    options.apply_changes = true;
-    options.write_check = false;
-    options.strict = true;
+    let options = CycleOptions::default()
+      .with_annotations(true)
+      .with_strict(true)
+      .applying(false);
     let mut controller = DDNSController::new(
       store,
       Arc::clone(&router),

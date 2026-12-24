@@ -2,11 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter, Write};
-use std::net::IpAddr;
 
 use super::diff;
 use super::state::{Declaration, DesiredRecord, Observation, ProviderRecord, RecordKey};
-use crate::provider::{Change, Provider, RecordId, SettingValue};
+use crate::provider::{Change, Provider, SettingValue};
 
 /// Planned action for one DNS record after comparing desired state with
 /// provider observations.
@@ -54,9 +53,9 @@ impl Display for RecordAction {
 /// `created`, or `create failed`, and the same forms for an update or delete.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteStatus {
-  /// Not applied: the cycle does not apply changes ([`super::CycleOptions::apply_changes`]
-  /// is off, for example in `preview`), or a strict first cycle found a problem
-  /// the user must fix ([`RecordReport::reason`] says so).
+  /// Not applied: the cycle is in [`super::ApplyMode::DryRun`] (for example in
+  /// `preview`), or a strict first cycle found a problem the user must fix
+  /// ([`RecordReport::reason`] says so).
   Proposed,
   /// The provider applied the change; the stored observation is the record it
   /// returned.
@@ -120,16 +119,19 @@ pub struct FieldDifference {
 
 impl FieldDifference {
   /// The field name: `address`, `ttl` or a provider setting key.
+  #[must_use]
   pub fn field(&self) -> &str {
     &self.field
   }
 
   /// The value the provider reports now.
+  #[must_use]
   pub fn observed(&self) -> &FieldValue {
     &self.observed
   }
 
   /// The value the declarations request.
+  #[must_use]
   pub fn requested(&self) -> &FieldValue {
     &self.requested
   }
@@ -145,11 +147,13 @@ pub struct CreateDefaults {
 
 impl CreateDefaults {
   /// TTL from [`Provider::default_ttl`], when no declaration requests one.
+  #[must_use]
   pub fn ttl(&self) -> Option<u32> {
     self.ttl
   }
 
   /// `create_default` of each setting no declaration requests.
+  #[must_use]
   pub fn settings(&self) -> &BTreeMap<String, SettingValue> {
     &self.settings
   }
@@ -187,11 +191,13 @@ impl RecordReport {
   /// [`Change::Update`] with only the changed fields for an update,
   /// [`Change::Delete`] for a deletion the rules allow, `None` otherwise. The
   /// report's differences and text are derived from it.
+  #[must_use]
   pub fn change(&self) -> Option<&Change> {
     self.change.as_ref()
   }
 
   /// What the cycle did with [`Self::change`]; `None` when there is no change.
+  #[must_use]
   pub fn write_status(&self) -> Option<&WriteStatus> {
     self.write.as_ref()
   }
@@ -200,21 +206,25 @@ impl RecordReport {
   /// would adopt in a cycle that applies nothing: the declared name had exactly
   /// one record and no ownership yet. An adopted record is updated like one the
   /// application created.
+  #[must_use]
   pub fn adopted(&self) -> Option<&str> {
     self.adopted.as_deref()
   }
 
   /// The normalized name and IP version this report is about.
+  #[must_use]
   pub fn key(&self) -> &RecordKey {
     &self.key
   }
 
   /// The planned action for this record.
+  #[must_use]
   pub fn action(&self) -> RecordAction {
     self.action
   }
 
   /// The merged requested state; `None` for a record left unmanaged.
+  #[must_use]
   pub fn desired(&self) -> Option<&DesiredRecord> {
     self.desired.as_ref()
   }
@@ -223,40 +233,47 @@ impl RecordReport {
   /// observation is stale or unknown. This is the evidence the cycle compared,
   /// read before any write; after an applied change the stored observation is
   /// the record the provider returned.
+  #[must_use]
   pub fn observed(&self) -> &Observation<Vec<ProviderRecord>> {
     &self.observed
   }
 
   /// The requested fields that differ from the observation; empty unless the
   /// action is [`RecordAction::Update`].
+  #[must_use]
   pub fn differences(&self) -> &[FieldDifference] {
     &self.differences
   }
 
   /// The provider defaults a proposed creation would receive; only for
   /// [`RecordAction::Create`].
+  #[must_use]
   pub fn create_defaults(&self) -> Option<&CreateDefaults> {
     self.create_defaults.as_ref()
   }
 
   /// Why the record is blocked, why it is left unmanaged, or why its change is
   /// not applied.
+  #[must_use]
   pub fn reason(&self) -> Option<&str> {
     self.reason.as_deref()
   }
 
   /// Every declaration that contributed to the desired state, from all sources.
+  #[must_use]
   pub fn declarations(&self) -> &[Declaration] {
     &self.declarations
   }
 
   /// Short outcome text for this record, combining its planned action and write
   /// status (for example `created`, `update failed`, or `create (proposed, unapplied)`).
+  #[must_use]
   pub fn action_summary(&self) -> String {
     action_text(self).to_string()
   }
 
   /// One-line description of [`Self::change`], when the record has a change.
+  #[must_use]
   pub fn change_summary(&self) -> Option<String> {
     self.change.as_ref().map(|change| change_text(self, change))
   }
@@ -295,11 +312,13 @@ pub struct UserError {
 
 impl UserError {
   /// The record concerned, when the problem is about one record.
+  #[must_use]
   pub fn key(&self) -> Option<&RecordKey> {
     self.key.as_ref()
   }
 
   /// What is wrong and what the user can do, naming the provider when relevant.
+  #[must_use]
   pub fn message(&self) -> &str {
     &self.message
   }
@@ -330,6 +349,7 @@ pub struct CycleReportDiff<'a> {
 
 impl<'a> CycleReportDiff<'a> {
   /// Whether this cycle has nothing new or urgent to display.
+  #[must_use]
   pub fn is_empty(&self) -> bool {
     !self.full
       && self.external_changes.is_empty()
@@ -341,6 +361,7 @@ impl<'a> CycleReportDiff<'a> {
 
   /// Whether all records and warnings were selected (either `full` was
   /// requested or there was no previous cycle to compare against).
+  #[must_use]
   pub fn is_full(&self) -> bool {
     self.full
   }
@@ -349,28 +370,33 @@ impl<'a> CycleReportDiff<'a> {
   ///
   /// Always populated when present so callers report ongoing external edits on
   /// every cycle.
+  #[must_use]
   pub fn external_changes(&self) -> &'a [String] {
     self.external_changes
   }
 
   /// Problems the user can fix, always included on every cycle.
+  #[must_use]
   pub fn errors(&self) -> &'a [UserError] {
     self.errors
   }
 
   /// Non-external warnings to show in this cycle (excluding
   /// [`Self::external_changes`], which are returned separately).
+  #[must_use]
   pub fn warnings(&self) -> &[&'a str] {
     &self.warnings
   }
 
   /// Whether earlier non-external input or read warnings are now completely gone.
+  #[must_use]
   pub fn warnings_cleared(&self) -> bool {
     self.warnings_cleared
   }
 
   /// Records to display in this cycle: all records when [`Self::is_full`] is
   /// `true`, otherwise records whose state changed or whose write failed.
+  #[must_use]
   pub fn records(&self) -> &[&'a RecordReport] {
     &self.records
   }
@@ -378,17 +404,20 @@ impl<'a> CycleReportDiff<'a> {
 
 impl CycleReport {
   /// Problems the user can fix, found in this cycle, in a stable order.
+  #[must_use]
   pub fn errors(&self) -> &[UserError] {
     &self.errors
   }
 
   /// One report per record key, sorted by key.
+  #[must_use]
   pub fn records(&self) -> &[RecordReport] {
     &self.records
   }
 
   /// Conditions worth printing that are not user errors, for example a stale
   /// router read or a merged overlap.
+  #[must_use]
   pub fn warnings(&self) -> &[String] {
     &self.warnings
   }
@@ -397,16 +426,19 @@ impl CycleReport {
   /// `WARNING: ...` line per record (see [`super::external_change`]). They are also in
   /// [`Self::warnings`]; unlike those, a caller should print them in every cycle
   /// that finds them, because the change repeats while two writers disagree.
+  #[must_use]
   pub fn external_changes(&self) -> &[String] {
     &self.external_changes
   }
 
   /// Whether strict mode was active for this cycle.
+  #[must_use]
   pub fn is_strict(&self) -> bool {
     self.strict
   }
 
   /// Whether this cycle applied changes at the provider (`false` in `preview`).
+  #[must_use]
   pub fn is_applying(&self) -> bool {
     self.applying
   }
@@ -432,6 +464,7 @@ impl CycleReport {
   /// warning. Otherwise unchanged records and unchanged non-external warnings
   /// are omitted, while external changes, user errors, failed writes, and
   /// cleared input or read warnings remain visible.
+  #[must_use]
   pub fn diff<'a>(&'a self, previous: Option<&Self>, full: bool) -> CycleReportDiff<'a> {
     let full = full || previous.is_none();
     let records: Vec<&RecordReport> = self
@@ -478,6 +511,7 @@ impl CycleReport {
   /// error, failed write, or cleared warning needs attention. Recovery after a
   /// rejected cycle is owned by the caller: pass `None` to force a full report
   /// even if the state matches the last accepted cycle.
+  #[must_use]
   pub fn render(&self, previous: Option<&Self>, full: bool) -> String {
     // 1. Select only the items that changed or need ongoing attention.
     let diff = self.diff(previous, full);
@@ -632,7 +666,9 @@ fn render_observed(output: &mut String, observation: &Observation<Vec<ProviderRe
         write!(
           output,
           "  Observed: id={:?}, address={:?}, ttl={:?}",
-          observed.provider_id, observed.address, observed.ttl,
+          observed.id.as_str(),
+          observed.address,
+          observed.ttl,
         )
         .expect("writing to String cannot fail");
         write_settings(output, &observed.settings);
@@ -644,7 +680,7 @@ fn render_observed(output: &mut String, observation: &Observation<Vec<ProviderRe
 }
 
 /// Appends `, key=value` for each setting, in key order; writes nothing when empty.
-fn write_settings(output: &mut String, settings: &BTreeMap<String, SettingValue>) {
+fn write_settings<V: Display>(output: &mut String, settings: &BTreeMap<String, V>) {
   for (key, value) in settings {
     write!(output, ", {key}={value}").expect("writing to String cannot fail");
   }
@@ -768,11 +804,7 @@ pub(crate) fn make_report(
     report.reason = Some("No successful current provider observation".into());
     return report;
   };
-  let Some(address) = desired
-    .address
-    .as_deref()
-    .and_then(|address| address.parse::<IpAddr>().ok())
-  else {
+  let Some(address) = desired.address else {
     report.reason = Some("No usable current IPv4 address".into());
     return report;
   };
@@ -790,10 +822,7 @@ pub(crate) fn make_report(
         report.action = RecordAction::Unchanged;
       } else {
         report.action = RecordAction::Update;
-        report.change = Some(Change::Update(
-          RecordId::new(single.provider_id.clone()),
-          change,
-        ));
+        report.change = Some(Change::Update(single.id.clone(), change));
       }
     }
     multiple => {

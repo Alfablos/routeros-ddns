@@ -3,7 +3,6 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -35,10 +34,11 @@ const STRICT_PREFLIGHT: &str = "Not applied: in strict mode the first cycle writ
 /// Stateful reconciliation controller linking RouterOS reads, a DNS provider,
 /// and persisted snapshot storage.
 ///
-/// RouterOS is read-only and never mutated. When [`CycleOptions::apply_changes`]
-/// is `true`, each accepted cycle sends creates, updates, and authorized deletes
-/// to the DNS provider before saving the updated snapshot; when `false`, the
-/// controller runs in read-only preview mode and only proposes changes.
+/// RouterOS is read-only and never mutated. When [`CycleOptions::apply_mode`]
+/// is [`super::ApplyMode::Apply`], each accepted cycle sends creates, updates,
+/// and authorized deletes to the DNS provider before saving the updated
+/// snapshot; when [`super::ApplyMode::DryRun`], the controller runs in
+/// read-only preview mode and only proposes changes.
 ///
 /// Failed validation or storage leaves the controller's in-memory state and
 /// annotation baseline intact, though provider writes sent before a storage
@@ -252,6 +252,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   }
 
   /// The options this controller was built with.
+  #[must_use]
   pub fn options(&self) -> &CycleOptions {
     &self.options
   }
@@ -259,6 +260,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   /// CLI or environment declarations that the provider refused
   /// ([`declarations_for`]). Their records are blocked and reported as
   /// [`UserError`]s in every cycle, while the valid declarations are reconciled.
+  #[must_use]
   pub fn with_invalid_inputs(mut self, invalid: Vec<InvalidDeclaration>) -> Self {
     self.invalid_inputs = invalid;
     self
@@ -279,8 +281,8 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
   /// declarations, check provider credentials (and run the one-time write
   /// probe on the first applying cycle), read RouterOS addresses, refresh
   /// provider observations if needed, plan record actions and deletions, apply
-  /// writes (only when [`CycleOptions::apply_changes`] is `true`), then save
-  /// the snapshot and write history.
+  /// writes (only when [`CycleOptions::apply_mode`] is [`super::ApplyMode::Apply`]),
+  /// then save the snapshot and write history.
   ///
   /// Adoption: a declared name with exactly one provider record and no ownership
   /// yet adopts that record (stored in `managed` with origin `adopted`), unless
@@ -414,7 +416,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     if let Some((_, coverage_errors)) = updated_coverage.as_ref().unwrap_or(&self.coverage) {
       errors.extend(coverage_errors.iter().cloned());
     }
-    if self.options.apply_changes && self.options.write_check && !self.initialized {
+    if self.options.should_write_check() && !self.initialized {
       self
         .check_writes(&mut desired, &mut warnings, &mut errors)
         .await;
@@ -623,7 +625,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       Ok(current) => {
         if current
           .iter()
-          .any(|subdomain| *subdomain.source() != Source::Annotation)
+          .any(|subdomain| subdomain.source() != Source::Annotation)
         {
           return Err(DDNSControllerError::Validation(
             "Router annotations must identify their source as Annotation".into(),
@@ -917,13 +919,14 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
       } else if let Some(snapshot) = &router.value {
         if let Some(reason) = snapshot.unavailable.get(&record.interface) {
           blocked.push(reason.clone());
-        } else if let Some(address) = snapshot.addresses.get(&record.interface) {
-          match address.parse::<Ipv4Addr>() {
-            Ok(address) => record.address = Some(address.to_string()),
-            Err(_) => blocked.push(format!(
+        } else if let Some(&address) = snapshot.addresses.get(&record.interface) {
+          if address.is_ipv4() {
+            record.address = Some(address);
+          } else {
+            blocked.push(format!(
               "Interface {} has an invalid IPv4 address",
               record.interface
-            )),
+            ));
           }
         } else {
           blocked.push(format!(
@@ -1109,8 +1112,10 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     let mut found_by_key: BTreeMap<RecordKey, Vec<ProviderRecord>> = BTreeMap::new();
     for record in found {
       if record.address.is_ipv4() {
-        let mapped = ProviderRecord::from(&record);
-        found_by_key.entry(record.key).or_default().push(mapped);
+        found_by_key
+          .entry(record.key.clone())
+          .or_default()
+          .push(record);
       }
     }
 
@@ -1128,12 +1133,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
           fresh.insert(borrowed_key);
           let mut records = found_by_key.remove(&owned_key).unwrap_or_default();
           records.sort_by(|a, b| {
-            (&a.provider_id, &a.address, a.ttl, &a.settings).cmp(&(
-              &b.provider_id,
-              &b.address,
-              b.ttl,
-              &b.settings,
-            ))
+            (&a.id, a.address, a.ttl, &a.settings).cmp(&(&b.id, b.address, b.ttl, &b.settings))
           });
           Observation::success(records)
         }
@@ -1215,7 +1215,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
     // controller state untouched, and the caller refuses to start.
     let preflight_failed =
       self.options.strict && !self.initialized && !(errors.is_empty() && read_errors.is_empty());
-    let applying = self.options.apply_changes && !preflight_failed;
+    let applying = self.options.is_applying() && !preflight_failed;
     lifecycle::adopt(managed, &mut records, applying);
     lifecycle::plan_deletions(
       desired,
@@ -1246,7 +1246,7 @@ impl<S: Store, R: RouterReader, P: Provider> DDNSController<S, R, P> {
         continue;
       }
       record.write = Some(WriteStatus::Proposed);
-      if self.options.apply_changes && preflight_failed {
+      if self.options.is_applying() && preflight_failed {
         record.reason = Some(STRICT_PREFLIGHT.into());
       }
       writable.push(index);
@@ -1558,10 +1558,10 @@ fn record_upsert_outcome(
           ManagedRecord::new(written.id.as_str(), Origin::Created, now),
         );
       }
-      state.provider.to_mut().insert(
-        key.clone(),
-        Observation::success(vec![ProviderRecord::from(&written)]),
-      );
+      state
+        .provider
+        .to_mut()
+        .insert(key.clone(), Observation::success(vec![written]));
       record.write = Some(WriteStatus::Applied);
     }
     Err(failure) => {

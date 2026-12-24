@@ -24,6 +24,7 @@ pub use client::ROSClient;
 ///
 /// No message contains the RouterOS password.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
   /// The endpoint, the transport policy or the CA file cannot be used; found in
   /// [`ROSClient::new`], before any request.

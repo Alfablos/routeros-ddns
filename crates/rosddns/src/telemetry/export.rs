@@ -730,7 +730,7 @@ mod tests {
     ) -> Result<routeros_ddns::ddns::state::RouterSnapshot, routeros_ddns::ddns::RouterReadError>
     {
       let mut addresses = std::collections::BTreeMap::new();
-      addresses.insert("wan".to_string(), "198.51.100.10".to_string());
+      addresses.insert("wan".to_string(), "198.51.100.10".parse().unwrap());
       Ok(routeros_ddns::ddns::state::RouterSnapshot::new(
         addresses,
         std::collections::BTreeMap::new(),
@@ -838,10 +838,7 @@ mod tests {
     let provider = Arc::new(RefusingProvider {
       remote_error: REMOTE_ERROR,
     });
-    let mut options = CycleOptions::default();
-    options.annotations = false;
-    options.apply_changes = false;
-    options.write_check = false;
+    let options = CycleOptions::default().with_annotations(false);
     let declarations = vec![Declaration::new(
       RecordKey::new("blocked.example.com", 4),
       "wan",

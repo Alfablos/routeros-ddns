@@ -221,6 +221,7 @@ impl DBAuthType {
 /// Schema mismatches are refusals, not requests to reset the database.
 /// Configuration diagnostics intentionally omit the supplied secrets.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
   /// A SurrealDB connection, sign-in, query or transaction failure.
   #[error("Database error: {0}")]
@@ -698,6 +699,7 @@ impl SurrealStore {
   }
 
   /// The migration that opening or previewing this store performed, if any.
+  #[must_use]
   pub fn migration(&self) -> Option<SchemaMigration> {
     self.migration
   }
@@ -1112,6 +1114,7 @@ pub enum AuthScope {
 impl AuthScope {
   /// Configuration spelling of this login scope (`"root"`, `"namespace"`, or
   /// `"database"`).
+  #[must_use]
   pub fn as_str(&self) -> &'static str {
     match self {
       Self::Root => "root",

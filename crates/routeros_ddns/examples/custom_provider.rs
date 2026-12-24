@@ -14,7 +14,7 @@
 
 use routeros_ddns::ddns::declarations_for;
 use routeros_ddns::ddns::state::RecordKey;
-use routeros_ddns::parser::DomainParser;
+use routeros_ddns::parser::parse_comment;
 use routeros_ddns::provider::{
   NewRecord, Provider, ProviderError, ProviderRecord, ReadResult, RecordChange, RecordId,
   SettingChange, SettingKind, SettingSpec, SettingValue,
@@ -190,13 +190,13 @@ async fn main() {
   // Declarations: `note` is declared, so the default `parse_setting` accepts it;
   // `proxied` is not, so that declaration is refused and names the provider.
   let comment = "Uplink @ddns(home.example.com<ttl=300;note=router>,lab.example.com<proxied>)";
-  let subdomains = DomainParser::parse_comment(comment, "pppoe1".into()).unwrap();
+  let subdomains = parse_comment(comment, "pppoe1").unwrap();
   let (accepted, refused) = declarations_for(&subdomains, &provider);
   assert_eq!(accepted.len(), 1);
   assert_eq!(accepted[0].ttl(), Some(300));
   assert_eq!(
     accepted[0].settings().get("note"),
-    Some(&SettingValue::Text("router".into()))
+    Some(&SettingChange::Set(SettingValue::Text("router".into())))
   );
   assert_eq!(refused.len(), 1);
   assert!(refused[0].message.contains("homedns"));

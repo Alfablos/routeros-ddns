@@ -138,7 +138,7 @@ impl RouterReader for Router {
     match self.0 {
       Answer::InvalidAddresses => Err(RouterReadError::Invalid("not an address".into())),
       _ => Ok(RouterSnapshot::new(
-        BTreeMap::from([("wan".to_string(), "192.0.2.10".to_string())]),
+        BTreeMap::from([("wan".to_string(), "192.0.2.10".parse().unwrap())]),
         BTreeMap::new(),
       )),
     }
@@ -157,8 +157,7 @@ async fn controller_of<P: Provider>(
   provider: P,
   names: &[&str],
 ) -> DDNSController<SurrealStore, Router, P> {
-  let mut options = CycleOptions::default();
-  options.apply_changes = true;
+  let options = CycleOptions::default().applying(true);
   DDNSController::new(
     Arc::new(SurrealStore::memory().await.unwrap()),
     Arc::new(Router(answer)),

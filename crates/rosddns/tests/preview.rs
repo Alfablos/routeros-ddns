@@ -188,10 +188,18 @@ fn declaration(
 ) -> Declaration {
   let mut settings = BTreeMap::new();
   if let Some(proxied) = proxied {
-    settings.insert("proxied".into(), SettingValue::Bool(proxied));
+    settings.insert(
+      "proxied".into(),
+      SettingChange::Set(SettingValue::Bool(proxied)),
+    );
   }
   if let Some(comment) = comment {
-    settings.insert("comment".into(), SettingValue::Text(comment.into()));
+    let value = if comment.is_empty() {
+      SettingChange::Remove
+    } else {
+      SettingChange::Set(SettingValue::Text(comment.into()))
+    };
+    settings.insert("comment".into(), value);
   }
   Declaration::new(RecordKey::new(name, 4), "wan", Source::CLI).with_settings(
     ttl,
@@ -432,7 +440,10 @@ async fn preview_matches_normal_blocking_for_unavailable_addresses_and_failed_pr
   assert_eq!(failed, normal.sync().await.unwrap());
   let home = result(&failed, "home.example.com");
   assert_eq!(home.action(), RecordAction::Blocked);
-  assert_eq!(home.desired().unwrap().address(), Some(ADDRESS));
+  assert_eq!(
+    home.desired().unwrap().address(),
+    Some(ADDRESS.parse().unwrap())
+  );
   assert!(home.reason().is_some());
   assert!(home.differences().is_empty());
   assert_ne!(
@@ -446,7 +457,10 @@ async fn preview_matches_normal_blocking_for_unavailable_addresses_and_failed_pr
   );
   let retained = home.observed().value().unwrap();
   assert_eq!(retained.len(), 1);
-  assert_eq!(retained[0].address(), OLD_ADDRESS);
+  assert_eq!(
+    retained[0].address(),
+    OLD_ADDRESS.parse::<std::net::IpAddr>().unwrap()
+  );
   assert_eq!(source.load().await.unwrap(), before);
   endpoint.assert_read_only();
 }
@@ -566,8 +580,11 @@ async fn a_normal_cycle_sends_one_batch_and_preview_only_reads() {
       )
       .unwrap(),
     );
-    let mut options = CycleOptions::default();
-    options.apply_changes = apply;
+    let options = if apply {
+      CycleOptions::default().applying(true)
+    } else {
+      CycleOptions::default()
+    };
     let mut controller = DDNSController::new(
       Arc::new(SurrealStore::memory().await.unwrap()),
       router,

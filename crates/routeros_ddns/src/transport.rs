@@ -82,6 +82,7 @@ impl Default for TransportPolicy {
 /// Messages name no option and no endpoint value: the caller knows which
 /// options produced the policy and adds them to its own message.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransportError {
   /// The endpoint is not an absolute `http://` or `https://` URL with a host
   /// and without credentials, query, or fragment.
@@ -153,11 +154,13 @@ impl ClientIdentity {
   }
 
   /// The PEM certificate chain, for a client that takes PEM.
+  #[must_use]
   pub fn certificate_pem(&self) -> &[u8] {
     &self.certificate
   }
 
   /// The PEM private key, for a client that takes PEM.
+  #[must_use]
   pub fn key_pem(&self) -> &SecretSlice<u8> {
     &self.key
   }
@@ -328,6 +331,7 @@ impl TransportPolicy {
   /// This policy with `root_bundle` as the root bundle of
   /// [`TransportPolicy::Verified`]; the other policies verify nothing, so they
   /// stay as they are.
+  #[must_use]
   pub fn with_root_bundle(self, root_bundle: Option<PathBuf>) -> Self {
     match self {
       Self::Verified { ca_cert, .. } => Self::Verified {
@@ -342,6 +346,7 @@ impl TransportPolicy {
   ///
   /// `peer` names the server, for example `RouterOS` or `The DNS provider API`.
   /// The library never prints; the caller decides where the warning goes.
+  #[must_use]
   pub fn warning(&self, peer: &str) -> Option<String> {
     match self {
       Self::Verified { .. } => None,

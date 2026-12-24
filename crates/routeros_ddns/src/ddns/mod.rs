@@ -4,11 +4,11 @@
 //! annotations are the inputs; stored observations are evidence, never
 //! replacement configuration. Each accepted cycle builds a complete snapshot,
 //! applies creates, updates, and authorized deletes when
-//! [`CycleOptions::apply_changes`] is set, saves the snapshot, publishes it in
-//! memory, and returns a [`CycleReport`]. A record is deleted only when its
-//! RouterOS annotation is removed during the current run with effective
-//! `NoDelete=false`, no RouterOS read gap occurred, and no other declaration
-//! still requires it.
+//! [`CycleOptions::apply_mode`] is [`ApplyMode::Apply`], saves the snapshot,
+//! publishes it in memory, and returns a [`CycleReport`]. A record is deleted
+//! only when its RouterOS annotation is removed during the current run with
+//! effective `NoDelete=false`, no RouterOS read gap occurred, and no other
+//! declaration still requires it.
 //!
 //! See the [cycle walkthrough](../../../architecture.html#cycle),
 //! [source-merging examples](../../../operator-guide.html#source-merging) and
@@ -31,7 +31,7 @@ pub mod state;
 pub use controller::DDNSController;
 pub use diff::external_change;
 pub use merge::{InvalidDeclaration, check_request_budget, declarations_for};
-pub use model::{Interface, Subdomain, SubdomainConfig};
+pub use model::{Subdomain, SubdomainConfig};
 pub use report::{
   CreateDefaults, CycleReport, CycleReportDiff, FieldDifference, FieldValue, RecordAction,
   RecordReport, UserError, WriteStatus,
@@ -68,6 +68,7 @@ pub trait RouterReader: Send + Sync {
 /// the entire cycle fails with [`DDNSControllerError::Validation`] before saving
 /// or publishing.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RouterReadError {
   #[error("{0}")]
   /// Transport, HTTP status, or decoding failure; never treated as proof that
@@ -99,20 +100,55 @@ pub enum OverlapPolicy {
   MergeByPriority,
 }
 
+/// Whether reconciliation cycles only report proposed changes or apply them at
+/// the DNS provider.
+///
+/// Encoding the write-permission probe inside [`Self::Apply`] prevents
+/// combining dry-run mode with a write probe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ApplyMode {
+  /// Read, compare, and report without writing to the DNS provider.
+  #[default]
+  DryRun,
+  /// Apply planned creates, updates, and authorized deletions.
+  Apply {
+    /// Run the one-time provider write-permission probe before applying
+    /// ([`crate::provider::Provider::check_writes`]).
+    write_check: bool,
+  },
+}
+
+impl ApplyMode {
+  /// Returns `true` when this mode writes changes to the DNS provider.
+  #[must_use]
+  pub const fn is_applying(self) -> bool {
+    matches!(self, Self::Apply { .. })
+  }
+
+  /// Returns `true` when this mode runs the one-time provider write probe
+  /// before applying changes.
+  #[must_use]
+  pub const fn write_check(self) -> bool {
+    matches!(self, Self::Apply { write_check: true })
+  }
+}
+
 /// Options for each reconciliation cycle, built by the caller.
 ///
 /// The library never reads CLI flags, environment variables or files: the
 /// caller fills this value. It is `#[non_exhaustive]` so that a new option is not
-/// a breaking change; outside this crate, start from [`Default`] and set fields:
+/// a breaking change; start from [`Default`] and chain builder methods:
 ///
 /// ```
 /// use routeros_ddns::ddns::{CycleOptions, OverlapPolicy};
 ///
-/// let mut options = CycleOptions::default();
-/// options.overlap = OverlapPolicy::MergeByPriority;
-/// assert!(options.annotations);
+/// let options = CycleOptions::default()
+///   .with_overlap_policy(OverlapPolicy::MergeByPriority)
+///   .applying(true);
+/// assert!(options.annotations());
+/// assert!(options.is_applying());
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CycleOptions {
   /// Treatment of a record declared by more than one source.
@@ -129,29 +165,110 @@ pub struct CycleOptions {
   /// cycle check that these periodic reads fit the provider's request limits
   /// (see [`check_request_budget`]); `None` skips the check.
   pub provider_reads_every: Option<Duration>,
-  /// Whether each cycle applies its creates, updates, and authorized deletes at
-  /// the DNS provider ([`crate::provider::Provider::apply`]). `false` (the default)
-  /// only reports them as proposals, so a library user opts in to writes.
-  /// `rosddns` sets it for a normal run and leaves it off for `preview`.
-  pub apply_changes: bool,
-  /// Whether the first cycle that applies changes asks the provider to prove
-  /// write access first ([`crate::provider::Provider::check_writes`]). Default
-  /// `true`; `rosddns` turns it off with `--skip-write-check`.
-  pub write_check: bool,
+  /// Whether each cycle only proposes changes ([`ApplyMode::DryRun`], the
+  /// default) or applies creates, updates, and authorized deletes at the DNS
+  /// provider ([`ApplyMode::Apply`]).
+  pub apply_mode: ApplyMode,
 }
 
 impl Default for CycleOptions {
   /// Rejects cross-source overlaps, reads annotations, skips the budget check
-  /// and applies nothing.
+  /// and runs in [`ApplyMode::DryRun`].
   fn default() -> Self {
     Self {
       overlap: OverlapPolicy::Reject,
       annotations: true,
       strict: false,
       provider_reads_every: None,
-      apply_changes: false,
-      write_check: true,
+      apply_mode: ApplyMode::DryRun,
     }
+  }
+}
+
+impl CycleOptions {
+  /// Sets how cross-source overlapping declarations are handled.
+  #[must_use]
+  pub const fn with_overlap_policy(mut self, overlap: OverlapPolicy) -> Self {
+    self.overlap = overlap;
+    self
+  }
+
+  /// Sets whether RouterOS `@ddns(...)` interface annotations are read.
+  #[must_use]
+  pub const fn with_annotations(mut self, annotations: bool) -> Self {
+    self.annotations = annotations;
+    self
+  }
+
+  /// Enables or disables strict first-cycle pre-flight checking.
+  #[must_use]
+  pub const fn with_strict(mut self, strict: bool) -> Self {
+    self.strict = strict;
+    self
+  }
+
+  /// Sets the periodic provider read interval used for request-budget checks.
+  #[must_use]
+  pub const fn with_provider_reads_every(mut self, interval: Option<Duration>) -> Self {
+    self.provider_reads_every = interval;
+    self
+  }
+
+  /// Sets whether cycles dry-run or apply changes at the DNS provider.
+  #[must_use]
+  pub const fn with_apply_mode(mut self, apply_mode: ApplyMode) -> Self {
+    self.apply_mode = apply_mode;
+    self
+  }
+
+  /// Enables applying changes at the DNS provider, optionally running the
+  /// one-time write-permission probe before applying.
+  #[must_use]
+  pub const fn applying(mut self, write_check: bool) -> Self {
+    self.apply_mode = ApplyMode::Apply { write_check };
+    self
+  }
+
+  /// The configured cross-source overlap policy.
+  #[must_use]
+  pub const fn overlap(&self) -> OverlapPolicy {
+    self.overlap
+  }
+
+  /// Whether RouterOS `@ddns(...)` interface annotations are read.
+  #[must_use]
+  pub const fn annotations(&self) -> bool {
+    self.annotations
+  }
+
+  /// Whether strict first-cycle pre-flight checking is enabled.
+  #[must_use]
+  pub const fn strict(&self) -> bool {
+    self.strict
+  }
+
+  /// The periodic provider read interval used for request-budget checks.
+  #[must_use]
+  pub const fn provider_reads_every(&self) -> Option<Duration> {
+    self.provider_reads_every
+  }
+
+  /// The configured dry-run or apply mode.
+  #[must_use]
+  pub const fn apply_mode(&self) -> ApplyMode {
+    self.apply_mode
+  }
+
+  /// Returns `true` when cycles apply creates, updates, and authorized deletes.
+  #[must_use]
+  pub const fn is_applying(&self) -> bool {
+    self.apply_mode.is_applying()
+  }
+
+  /// Returns `true` when the first applying cycle runs the provider write probe.
+  #[must_use]
+  pub const fn should_write_check(&self) -> bool {
+    self.apply_mode.write_check()
   }
 }
 
@@ -160,6 +277,7 @@ impl Default for CycleOptions {
 /// Validation can be retried by a loop-mode caller; storage failure is propagated
 /// separately so it cannot be mistaken for stale network evidence.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum DDNSControllerError {
   /// Loading or saving state failed; the cycle's snapshot was not accepted.
   #[error("Storage error: {0}")]

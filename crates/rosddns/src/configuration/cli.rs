@@ -4,9 +4,8 @@ use super::{
 };
 use clap::builder::PossibleValue;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use routeros_ddns::ddns::{Interface, Subdomain};
+use routeros_ddns::ddns::Subdomain;
 use routeros_ddns::parser::parse_interface_mapping;
-use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::sync::LazyLock;
 
@@ -210,7 +209,7 @@ pub struct RouterOSCliConfig {
 /// Optional booleans stay `None` when omitted so a missing CLI flag never
 /// overrides a value from the environment or configuration file. Database
 /// choices stay raw until [`super::parse_db_config`] sees the merged values.
-pub fn from_cli(cli: &CLIConfig) -> Result<(RawConfig, HashMap<Interface, Vec<Subdomain>>)> {
+pub fn from_cli(cli: &CLIConfig) -> Result<(RawConfig, Vec<Subdomain>)> {
   let mapping = parse_interface_mapping(&cli.interface_mapping, Source::CLI)
     .map_err(|error| ConfigError::Message(format!("Unable to parse CLI mappings: {error}")))?;
   let raw = RawConfig {

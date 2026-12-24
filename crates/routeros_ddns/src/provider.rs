@@ -36,7 +36,8 @@
 //!
 //! [`Provider::create`], [`Provider::update`], [`Provider::delete`] and
 //! [`Provider::apply`] define the write contract. When
-//! [`crate::ddns::CycleOptions::apply_changes`] is set, each cycle passes all its
+//! [`crate::ddns::CycleOptions::apply_mode`] is [`crate::ddns::ApplyMode::Apply`],
+//! each cycle passes all its
 //! changes to **one** [`Provider::apply`] call; the reports show the same
 //! [`Change`] values ([`crate::ddns::RecordReport::change`]). The library relies
 //! on these rules:
@@ -86,17 +87,40 @@ use std::time::Duration;
 /// contain a secret, because it is stored and printed in reports.
 ///
 /// </div>
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+  Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct RecordId(String);
 
 impl RecordId {
   /// Wrap the provider's identifier.
+  #[must_use]
   pub fn new(id: impl Into<String>) -> Self {
     Self(id.into())
   }
 
   /// The identifier as text, exactly as the provider created it.
+  #[must_use]
   pub fn as_str(&self) -> &str {
+    &self.0
+  }
+}
+
+impl From<String> for RecordId {
+  fn from(id: String) -> Self {
+    Self(id)
+  }
+}
+
+impl From<&str> for RecordId {
+  fn from(id: &str) -> Self {
+    Self(id.to_owned())
+  }
+}
+
+impl AsRef<str> for RecordId {
+  fn as_ref(&self) -> &str {
     &self.0
   }
 }
@@ -136,9 +160,9 @@ pub enum SettingKind {
 /// Value of a provider setting.
 ///
 /// Stored as a native SurrealDB `bool`, `int` or `string` (untagged), so the
-/// kinds stay distinct without a `{kind, value}` wrapper. Inside the library an
-/// empty [`Self::Text`] in a declaration or desired record means "cleared"; it is
-/// never sent to a provider.
+/// kinds stay distinct without a `{kind, value}` wrapper. Clearing a setting in
+/// a declaration, desired record, or update is represented explicitly by
+/// [`SettingChange::Remove`] rather than an empty string.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 #[non_exhaustive]
@@ -173,12 +197,18 @@ pub struct SettingSpec {
   pub create_default: Option<SettingValue>,
 }
 
-/// Change to one setting in [`RecordChange`].
+/// Requested state of one setting in a declaration, desired record, or
+/// [`RecordChange`].
+///
+/// For SurrealDB schema v1 compatibility, [`Self::Set`] serializes as its
+/// native [`SettingValue`] (`bool`, `int`, or `string`) and [`Self::Remove`]
+/// serializes as an empty string (`""`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingChange {
   /// Set this value. Never holds an empty [`SettingValue::Text`].
   Set(SettingValue),
-  /// Remove the current value (the user wrote `key=` for a clearable key).
+  /// Remove the current value (the user wrote `key=` or bare `key` for a
+  /// clearable key).
   ///
   /// <div class="warning">
   ///
@@ -188,19 +218,122 @@ pub enum SettingChange {
   Remove,
 }
 
-/// One record as the provider returned it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl Display for SettingChange {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Set(value) => Display::fmt(value, f),
+      Self::Remove => f.write_str("removed"),
+    }
+  }
+}
+
+impl serde::Serialize for SettingChange {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    match self {
+      Self::Set(value) => value.serialize(serializer),
+      // SurrealDB schema v1 stores cleared settings as an empty string in
+      // `settings.*` (`bool | int | string`).
+      Self::Remove => serializer.serialize_str(""),
+    }
+  }
+}
+
+impl<'de> serde::Deserialize<'de> for SettingChange {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    match SettingValue::deserialize(deserializer)? {
+      SettingValue::Text(text) if text.is_empty() => Ok(Self::Remove),
+      value => Ok(Self::Set(value)),
+    }
+  }
+}
+
+/// One DNS record as the provider returned it, used directly for comparison,
+/// reporting, and persistence.
+///
+/// The provider-assigned [`Self::id`] is stored separately from [`RecordKey`]
+/// (serialized under `"provider_id"` to match SurrealDB schema v1). Multiple
+/// provider records can share a key, so observations hold a vector rather than
+/// choosing one or overwriting duplicates in a map.
+///
+/// Settings here describe what the provider reported, not what a user requested.
+/// An absent key must not be interpreted as an instruction to clear a field or
+/// substitute a desired value. Application policies such as `NoDelete` are not
+/// stored on observed provider records.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProviderRecord {
-  /// The provider's identifier for this record.
-  pub id: RecordId,
   /// Normalized name and IP version.
   pub key: RecordKey,
+  /// The provider's identifier for this record.
+  #[serde(rename = "provider_id")]
+  pub id: RecordId,
   /// Address the record points to.
   pub address: IpAddr,
   /// TTL in seconds, when the provider reports one.
   pub ttl: Option<u32>,
   /// Declared settings the provider reports for this record; other keys are left out.
   pub settings: BTreeMap<String, SettingValue>,
+}
+
+impl ProviderRecord {
+  /// Assemble an observed record with no optional settings populated.
+  #[must_use]
+  pub fn new(key: RecordKey, id: impl Into<RecordId>, address: IpAddr) -> Self {
+    Self {
+      key,
+      id: id.into(),
+      address,
+      ttl: None,
+      settings: BTreeMap::new(),
+    }
+  }
+
+  /// Attach the provider's optional field values without applying desired settings.
+  #[must_use]
+  pub fn with_settings(
+    mut self,
+    ttl: Option<u32>,
+    settings: BTreeMap<String, SettingValue>,
+  ) -> Self {
+    self.ttl = ttl;
+    self.settings = settings;
+    self
+  }
+
+  /// The normalized name and IP version of the observed record.
+  #[must_use]
+  pub fn key(&self) -> &RecordKey {
+    &self.key
+  }
+
+  /// Opaque identity assigned by the provider, not the logical reconciliation key.
+  #[must_use]
+  pub fn id(&self) -> &RecordId {
+    &self.id
+  }
+
+  /// Opaque provider-assigned identifier as text.
+  #[must_use]
+  pub fn provider_id(&self) -> &str {
+    self.id.as_str()
+  }
+
+  /// Observed IP address returned by the provider.
+  #[must_use]
+  pub fn address(&self) -> IpAddr {
+    self.address
+  }
+
+  /// TTL in seconds, when the provider reports one.
+  #[must_use]
+  pub fn ttl(&self) -> Option<u32> {
+    self.ttl
+  }
+
+  /// Settings the provider reported for this record.
+  #[must_use]
+  pub fn settings(&self) -> &BTreeMap<String, SettingValue> {
+    &self.settings
+  }
 }
 
 /// Result of [`Provider::read`] when at least one name could be read.

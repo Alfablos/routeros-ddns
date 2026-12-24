@@ -9,7 +9,7 @@
 
 use super::{ROS_API_ADDRESS_PATH, ROS_API_INTERFACE_PATH};
 use crate::ddns::state::RouterSnapshot;
-use crate::ddns::{Interface, RouterReadError, RouterReader, Subdomain};
+use crate::ddns::{RouterReadError, RouterReader, Subdomain};
 use crate::routeros::Error;
 use crate::routeros::address::ROSIpAddress;
 use crate::routeros::auth::ROSAuth;
@@ -19,6 +19,7 @@ use crate::transport::{TransportError, TransportPolicy};
 use reqwest::{Client as HttpClient, Method};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::time::Duration;
 use tracing::Instrument;
 
@@ -82,16 +83,12 @@ impl ROSClient {
   /// annotation returns an error rather than silently dropping requested
   /// records. Merging with CLI or environment declarations and validating
   /// provider settings happen later in the controller.
-  pub async fn get_annotated_interface_mapping(
-    &self,
-  ) -> Result<HashMap<Interface, Vec<Subdomain>>, Error> {
-    let mut mapping = HashMap::new();
-    for interface in self.get_interfaces().await?.into_values() {
-      if let Some(declarations) = interface.parse_domains().map_err(Error::ParseError)? {
-        mapping.extend(declarations);
-      }
+  pub async fn get_annotated_interface_mapping(&self) -> Result<Vec<Subdomain>, Error> {
+    let mut declarations = Vec::new();
+    for interface in self.get_interfaces().await?.values() {
+      declarations.extend(interface.parse_domains().map_err(Error::ParseError)?);
     }
-    Ok(mapping)
+    Ok(declarations)
   }
 
   /// Keep the network operation GET-only; status and JSON failures remain errors
@@ -176,7 +173,6 @@ impl RouterReader for ROSClient {
     self
       .get_annotated_interface_mapping()
       .await
-      .map(|mapping| mapping.into_values().flatten().collect())
       .map_err(|error| match error {
         Error::ParseError(_) | Error::DuplicateInterfaceNameDetectedError(_) => {
           RouterReadError::Invalid(error.to_string())
@@ -268,7 +264,7 @@ fn classify_addresses(
     } else {
       match address.parse_ipv4() {
         Some(ip) => {
-          snapshot.addresses.insert(name.to_owned(), ip.to_string());
+          snapshot.addresses.insert(name.to_owned(), IpAddr::V4(ip));
           snapshot.unavailable.remove(name);
         }
         None => {
@@ -454,7 +450,7 @@ mod tests {
     let snapshot = server.client().addresses().await.unwrap();
     assert_eq!(
       snapshot.addresses(),
-      &BTreeMap::from([("wan".to_owned(), "198.51.100.10".to_owned())])
+      &BTreeMap::from([("wan".to_owned(), "198.51.100.10".parse().unwrap())])
     );
     assert_eq!(
       snapshot.unavailable(),
@@ -501,7 +497,7 @@ mod tests {
     let snapshot = server.client().addresses().await.unwrap();
     assert_eq!(
       snapshot.addresses(),
-      &BTreeMap::from([("bare_valid".to_owned(), "203.0.113.7".to_owned())])
+      &BTreeMap::from([("bare_valid".to_owned(), "203.0.113.7".parse().unwrap())])
     );
     for name in ["leading", "bad_prefix", "empty_prefix", "extra_slash"] {
       assert_eq!(
@@ -581,7 +577,7 @@ mod tests {
     let snapshot = server.client().addresses().await.unwrap();
     assert_eq!(
       snapshot.addresses(),
-      &BTreeMap::from([("healthy".to_owned(), "192.0.2.9".to_owned())])
+      &BTreeMap::from([("healthy".to_owned(), "192.0.2.9".parse().unwrap())])
     );
     for name in ["two_active", "active_then_disabled", "disabled_then_active"] {
       assert_eq!(

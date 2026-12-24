@@ -5,9 +5,8 @@ use super::{
   ConfigError, RawConfig, RawDatabaseConfig, RawDnsConfig, RawRouterOsAuth, RawTransport, Result,
   Source,
 };
-use routeros_ddns::ddns::{Interface, Subdomain};
+use routeros_ddns::ddns::Subdomain;
 use routeros_ddns::parser::parse_interface_mapping;
-use std::collections::HashMap;
 use std::env::VarError;
 
 /// Read supported process environment variables and environment record
@@ -19,7 +18,7 @@ use std::env::VarError;
 ///
 /// Tests call the same reader with a local lookup function so they do not
 /// mutate process-global environment variables.
-pub fn from_env() -> Result<(RawConfig, HashMap<Interface, Vec<Subdomain>>)> {
+pub fn from_env() -> Result<(RawConfig, Vec<Subdomain>)> {
   from_env_with(&|key| std::env::var(key))
 }
 
@@ -88,7 +87,7 @@ fn read_schema_version(
 /// declarations separate from ordinary options.
 pub(crate) fn from_env_with(
   env: &impl Fn(&str) -> std::result::Result<String, VarError>,
-) -> Result<(RawConfig, HashMap<Interface, Vec<Subdomain>>)> {
+) -> Result<(RawConfig, Vec<Subdomain>)> {
   // Parse record declarations first so malformed environment mappings report
   // this source immediately.
   let mapping = match read_env("ROSDDNS_INTERFACE_MAPPING", env)? {
@@ -97,7 +96,7 @@ pub(crate) fn from_env_with(
         "Unable to parse ROSDDNS_INTERFACE_MAPPING: {error}"
       ))
     })?,
-    None => HashMap::new(),
+    None => Vec::new(),
   };
 
   let raw = RawConfig {
