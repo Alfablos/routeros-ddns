@@ -1042,7 +1042,7 @@ This serves the checkout locally; it is not a deployment or hosting configuratio
 `cargo doc --no-deps --document-private-items --open` is still useful while editing an API comment. `--document-private-items` includes the merging and reporting helpers, parser, and database serialization adapters that maintainers need to understand.
 Backlinks to guides use the `docs/generated/` layout produced by `just docs`; an API-only Cargo build neither copies that output nor renders AsciiDoc.
 
-The crate landing page links into the implementation modules. Examples of useful detailed entry points are link:../generated/rosddns_config/configuration/fn.parse_db_config.html[database option selection], link:../generated/routeros_ddns/ddns/fn.merge_declarations.html[source merging], link:../generated/routeros_ddns/ddns/struct.CycleReport.html#method.render[report rendering], and link:../generated/routeros_ddns/db/struct.SurrealStore.html[storage].
+The crate landing page links into the implementation modules. Examples of useful detailed entry points are link:../generated/rosddns_config/configuration/fn.parse_db_config.html[database option selection], link:../generated/routeros_ddns/ddns/merge/fn.merge_declarations.html[source merging], link:../generated/routeros_ddns/ddns/struct.CycleReport.html#method.render[report rendering], and link:../generated/routeros_ddns/db/struct.SurrealStore.html[storage].
 The executable has its own link:../generated/rosddns/index.html[Rustdoc page] for startup, polling, dump redaction and output recovery.
 
 === Authoring and verification rules

@@ -92,7 +92,7 @@ Saving before publishing keeps the controller's in-memory state aligned with the
 
 Replacing the full snapshot in one transaction is intentionally simpler than maintaining a second diffing algorithm inside SQL. Because `Store::save` runs only on the first cycle or when the snapshot actually changes, quiet polls do not rewrite the database; meanwhile, log suppression controls only stdout/OTLP output and never skips polling or required persistence.
 
-Read link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`] for the call contract, link:generated/routeros_ddns/ddns/fn.merge_declarations.html[`merge_declarations`] for validation and field selection, and link:generated/routeros_ddns/ddns/fn.make_report.html[`make_report`] for record classification. The link:flow.svg[sequence diagram] summarizes this order; link:basic_flow.md[its Mermaid source] lives beside the guides.
+Read link:generated/routeros_ddns/ddns/struct.DDNSController.html#method.poll[`DDNSController::poll`] for the call contract, link:generated/routeros_ddns/ddns/merge/fn.merge_declarations.html[`merge_declarations`] for validation and field selection, and link:generated/routeros_ddns/ddns/report/fn.make_report.html[`make_report`] for record classification. The link:flow.svg[sequence diagram] summarizes this order; link:basic_flow.md[its Mermaid source] lives beside the guides.
 
 [#validation]
 == Validation errors are not unavailable observations
