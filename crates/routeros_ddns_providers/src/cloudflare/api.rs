@@ -16,7 +16,7 @@ pub(super) struct CFPaginationInfo {
   pub total_pages: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct CFZone {
   pub id: String,
   pub name: String,
@@ -51,16 +51,16 @@ impl CFRecordResponse {
     self.ttl
   }
 
-  pub(super) fn proxied(&self) -> &Option<bool> {
-    &self.proxied
+  pub(super) fn proxied(&self) -> Option<bool> {
+    self.proxied
   }
 
-  pub(super) fn r#type(&self) -> &String {
+  pub(super) fn r#type(&self) -> &str {
     &self.r#type
   }
 
-  pub(super) fn comment(&self) -> Option<&String> {
-    self.comment.as_ref()
+  pub(super) fn comment(&self) -> Option<&str> {
+    self.comment.as_deref()
   }
 }
 

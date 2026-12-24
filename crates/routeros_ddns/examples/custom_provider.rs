@@ -21,7 +21,8 @@ use routeros_ddns::provider::{
 };
 use routeros_ddns::transport::TransportPolicy;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use url::Url;
 
 // tag::settings[]
@@ -69,7 +70,7 @@ fn classify(
 struct HomeDns {
   endpoint: Url,
   records: Mutex<BTreeMap<RecordId, ProviderRecord>>,
-  next_id: Mutex<u64>,
+  next_id: AtomicU64,
 }
 
 impl HomeDns {
@@ -85,8 +86,12 @@ impl HomeDns {
     Ok(Self {
       endpoint,
       records: Mutex::new(BTreeMap::new()),
-      next_id: Mutex::new(0),
+      next_id: AtomicU64::new(1),
     })
+  }
+
+  fn lock_records(&self) -> MutexGuard<'_, BTreeMap<RecordId, ProviderRecord>> {
+    self.records.lock().unwrap_or_else(PoisonError::into_inner)
   }
 }
 // end::construction[]
@@ -98,7 +103,7 @@ impl Provider for HomeDns {
 
   // tag::read[]
   async fn read(&self, names: &[RecordKey]) -> Result<ReadResult, ProviderError> {
-    let records = self.records.lock().unwrap();
+    let records = self.lock_records();
     Ok(ReadResult {
       // Only the requested names, never the whole store (privacy rule).
       records: records
@@ -113,8 +118,7 @@ impl Provider for HomeDns {
   // end::read[]
 
   async fn create(&self, record: &NewRecord) -> Result<ProviderRecord, ProviderError> {
-    let mut next_id = self.next_id.lock().unwrap();
-    *next_id += 1;
+    let next_id = self.next_id.fetch_add(1, Ordering::Relaxed);
     // Stable, and free of secrets: the database stores it and reports print it.
     let created = ProviderRecord {
       id: RecordId::new(format!("r-{next_id}")),
@@ -124,9 +128,7 @@ impl Provider for HomeDns {
       settings: record.settings.clone(),
     };
     self
-      .records
-      .lock()
-      .unwrap()
+      .lock_records()
       .insert(created.id.clone(), created.clone());
     Ok(created)
   }
@@ -137,7 +139,7 @@ impl Provider for HomeDns {
     id: &RecordId,
     change: &RecordChange,
   ) -> Result<ProviderRecord, ProviderError> {
-    let mut records = self.records.lock().unwrap();
+    let mut records = self.lock_records();
     // The HTTP version gets 404 here, and `classify` returns the same error.
     let record = records
       .get_mut(id)
@@ -165,7 +167,8 @@ impl Provider for HomeDns {
   // end::update[]
 
   async fn delete(&self, id: &RecordId) -> Result<(), ProviderError> {
-    match self.records.lock().unwrap().remove(id) {
+    let removed = self.lock_records().remove(id);
+    match removed {
       Some(_) => Ok(()),
       None => Err(ProviderError::NotFound { id: id.clone() }),
     }
