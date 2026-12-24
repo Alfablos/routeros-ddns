@@ -1,0 +1,34 @@
+[package]
+name = "test_support"
+version = "0.1.0"
+edition = "2024"
+description = "Shared dev-only test harnesses for OpenTelemetry capture and local HTTP/HTTPS fixtures"
+publish = false
+
+[features]
+default = []
+# Local HTTP/HTTPS fixture server and reusable fake Cloudflare and RouterOS endpoints.
+http = [
+  "dep:axum",
+  "dep:axum-server",
+  "dep:rustls",
+  "dep:serde_json",
+  "dep:tokio",
+  "dep:url",
+]
+
+[dependencies]
+opentelemetry = { workspace = true, features = ["trace", "metrics"] }
+opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "testing"] }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["std", "registry"] }
+axum = { workspace = true, features = ["http1", "json", "tokio"], optional = true }
+axum-server = { workspace = true, features = ["tls-rustls"], optional = true }
+rustls = { workspace = true, features = ["aws-lc-rs"], optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "net", "sync", "time"], optional = true }
+url = { workspace = true, optional = true }
+
+[lints]
+workspace = true

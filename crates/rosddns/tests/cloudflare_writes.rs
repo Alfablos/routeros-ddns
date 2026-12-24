@@ -5,18 +5,24 @@
 //! reading of Cloudflare's documentation; only a live test can show that this
 //! reading is right.
 
-mod support;
-
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
 use routeros_ddns::conformance::{ConformanceConfig, check};
-use routeros_ddns::ddns::state::RecordKey;
+use routeros_ddns::ddns::check_request_budget;
+use routeros_ddns::ddns::state::{Declaration, RecordKey, Source};
+use routeros_ddns::parser::parse_domain_spec;
 use routeros_ddns::provider::{
-  Change, NewRecord, Provider, ProviderError, RecordChange, RecordId, SettingChange, SettingValue,
+  Change, NewRecord, Provider, ProviderError, RecordChange, RecordId, RequestLimit, RequestLimits,
+  RequestPlan, SettingChange, SettingValue, WriteCheck,
 };
 use routeros_ddns::transport::TransportPolicy;
 use routeros_ddns_providers::cloudflare::{CloudFlareClient, CloudflareAuth};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use support::{FakeCloudflare, Request, TestServer};
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use test_support::http::{FakeCloudflare, Request, TestServer};
 
 const TOKEN: &str = "write-test-token-never-log";
 const GLOBAL_KEY: &str = "write-test-global-key-never-log";
@@ -322,8 +328,6 @@ async fn changes_to_the_same_record_run_one_by_one_in_order() {
 
 #[test]
 fn cloudflare_declares_proxied_and_a_clearable_comment_and_refuses_other_keys() {
-  use routeros_ddns::ddns::state::{Declaration, Source};
-  use routeros_ddns::parser::parse_domain_spec;
   let (_fake, server) = fake();
   let cloudflare = token_client(&server);
   let typed = |annotation: &str| {
@@ -349,12 +353,9 @@ fn cloudflare_declares_proxied_and_a_clearable_comment_and_refuses_other_keys() 
 
 #[tokio::test]
 async fn a_429_with_retry_after_is_waited_out_and_retried_also_with_the_limiter_off() {
-  use axum::http::{StatusCode, header};
-  use axum::response::IntoResponse;
-  use routeros_ddns::provider::RequestLimits;
-  use std::sync::atomic::{AtomicBool, Ordering};
-  use std::time::{Duration, Instant};
-  for limits in [RequestLimits::Declared, RequestLimits::Off] {
+  // Run both limiter modes concurrently so the real 1-second Retry-After wait
+  // happens once in wall-clock time instead of twice sequentially.
+  let check_mode = |limits: RequestLimits| async move {
     let fake = FakeCloudflare::new(&[("zone-test", "test.example")]);
     let handler = fake.handler();
     let refused = AtomicBool::new(false);
@@ -386,14 +387,15 @@ async fn a_429_with_retry_after_is_waited_out_and_retried_also_with_the_limiter_
       .filter(|request| request.url().path().ends_with("/zones"))
       .count();
     assert_eq!(lookups, 2);
-  }
+  };
+  tokio::join!(
+    check_mode(RequestLimits::Declared),
+    check_mode(RequestLimits::Off),
+  );
 }
 
 #[test]
 fn cloudflare_declares_its_limits_and_estimates_lookups_and_batches() {
-  use routeros_ddns::provider::{RequestLimit, RequestLimits, RequestPlan};
-  use std::num::NonZeroU32;
-  use std::time::Duration;
   let (_fake, server) = fake();
   let limit = |requests, seconds| RequestLimit {
     requests: NonZeroU32::new(requests).unwrap(),
@@ -448,7 +450,7 @@ fn cloudflare_declares_its_limits_and_estimates_lookups_and_batches() {
     .unwrap();
   assert_eq!(custom.request_budget(), [limit(600, 300)]);
   let off = token_client(&server)
-    .with_request_limits(routeros_ddns::provider::RequestLimits::Off)
+    .with_request_limits(RequestLimits::Off)
     .unwrap();
   assert!(off.request_budget().is_empty());
 }
@@ -554,8 +556,6 @@ fn a_comment_over_the_free_plan_limit_or_with_a_line_break_is_refused() {
 
 #[test]
 fn a_20_second_read_interval_fits_what_5_seconds_could_not() {
-  use routeros_ddns::ddns::check_request_budget;
-  use std::time::Duration;
   let (_fake, server) = fake();
   let cloudflare = token_client(&server);
   assert_eq!(cloudflare.read_interval(), Duration::from_secs(20));
@@ -593,7 +593,6 @@ fn write_lines(server: &TestServer) -> Vec<String> {
 
 #[tokio::test]
 async fn the_write_check_creates_and_deletes_one_txt_probe_per_zone() {
-  use routeros_ddns::provider::WriteCheck;
   let (fake, server) = fake();
   let provider = token_client(&server);
   let names = [
@@ -639,7 +638,6 @@ async fn the_write_check_creates_and_deletes_one_txt_probe_per_zone() {
 
 #[tokio::test]
 async fn a_leftover_probe_is_only_deleted() {
-  use routeros_ddns::provider::WriteCheck;
   let (fake, server) = fake();
   fake.add_record(
     "zone-test",
@@ -661,7 +659,6 @@ async fn a_leftover_probe_is_only_deleted() {
 
 #[tokio::test]
 async fn a_token_that_cannot_write_fails_the_names_of_its_zone() {
-  use routeros_ddns::provider::WriteCheck;
   let (fake, server) = fake();
   fake.deny_writes();
   let provider = token_client(&server);
@@ -689,7 +686,6 @@ async fn a_token_that_cannot_write_fails_the_names_of_its_zone() {
 
 #[tokio::test]
 async fn a_write_check_reports_a_failure_when_zone_lookup_fails() {
-  use routeros_ddns::provider::WriteCheck;
   // Closed local port: Cloudflare is unreachable during zone lookup.
   let provider = CloudFlareClient::new(
     "token:test.example:write-test-token".parse().unwrap(),
@@ -697,7 +693,7 @@ async fn a_write_check_reports_a_failure_when_zone_lookup_fails() {
     TransportPolicy::Http,
   )
   .unwrap()
-  .with_request_limits(routeros_ddns::provider::RequestLimits::Off)
+  .with_request_limits(RequestLimits::Off)
   .unwrap();
   let key = RecordKey::new("a.test.example", 4);
   let WriteCheck::Checked(failures) = provider
@@ -794,7 +790,6 @@ async fn long_and_many_messages_are_cut() {
 
 #[tokio::test]
 async fn a_body_that_is_not_cloudflares_envelope_shows_only_the_status() {
-  use axum::response::IntoResponse;
   let server = TestServer::http_response(|request| {
     if request.method == "GET" && request.path == "/client/v4/zones" {
       return axum::Json(json!({"success": true, "errors": [], "messages": [],
@@ -1177,8 +1172,6 @@ async fn a_batch_with_an_externally_deleted_record_falls_back_per_change() {
 
 #[tokio::test]
 async fn apply_and_check_writes_share_one_zone_lookup_per_zone() {
-  use routeros_ddns::provider::WriteCheck;
-
   // 1. Batchable apply with 3 creates in one zone issues only 1 GET /zones.
   let (_fake, server) = fake();
   let provider = token_client(&server);

@@ -148,7 +148,17 @@ fn routeros_and_provider_transport_matrices_enforce_every_combination() {
             };
             match expected {
               Some(policy) => assert_eq!(result.unwrap().ros_transport, policy),
-              None => assert!(result.is_err(), "accepted {scheme} {allow} {skip} {ca}"),
+              None => {
+                let subjects: &[&str] = match (scheme, allow, skip, ca) {
+                  (_, true, true, _) => &["allow-ros-http", "skip-ros-tls-verify"],
+                  (_, true, false, true) => &["allow-ros-http", "ros-ca-cert"],
+                  (_, false, true, true) => &["skip-ros-tls-verify", "ros-ca-cert"],
+                  ("http", false, _, _) => &["http", "allow-ros-http"],
+                  ("https", true, false, false) => &["allow-ros-http", "https"],
+                  _ => unreachable!("unexpected invalid combination {scheme} {allow} {skip} {ca}"),
+                };
+                assert_message(result, subjects);
+              }
             }
           }
         }
@@ -462,16 +472,28 @@ fn transport_cli_precedence_flags_and_invalid_inputs_are_enforced() {
   );
   assert_eq!(parsed.skip_provider_tls_verify, Some(true));
   assert_eq!(parsed.provider_ca_cert.as_deref(), Some("/tmp/ca.pem"));
-  for args in [
-    &["ddns", "--allow-ros-http=yes"][..],
-    &["ddns", "--skip-ros-tls-verify=1"][..],
-    &["ddns", "--allow-provider-http=yes"][..],
-    &["ddns", "--allow-provider-http", "false"][..],
+  for (args, expected_kind) in [
+    (
+      &["ddns", "--allow-ros-http=yes"][..],
+      clap::error::ErrorKind::InvalidValue,
+    ),
+    (
+      &["ddns", "--skip-ros-tls-verify=1"][..],
+      clap::error::ErrorKind::InvalidValue,
+    ),
+    (
+      &["ddns", "--allow-provider-http=yes"][..],
+      clap::error::ErrorKind::InvalidValue,
+    ),
+    (
+      &["ddns", "--allow-provider-http", "false"][..],
+      clap::error::ErrorKind::InvalidSubcommand,
+    ),
   ] {
-    assert!(
-      CLIConfig::try_parse_from(args).is_err(),
-      "accepted {args:?}"
-    );
+    let err = CLIConfig::try_parse_from(args)
+      .err()
+      .unwrap_or_else(|| panic!("accepted {args:?}"));
+    assert_eq!(err.kind(), expected_kind, "{args:?}: {err}");
   }
 }
 
@@ -977,7 +999,10 @@ fn external_database_scope_and_options_validate_every_mode_and_transport() {
   assert!(!format!("{root:?}").contains("db-password-secret"));
   let mut missing_endpoint = base;
   missing_endpoint.endpoint = None;
-  assert!(database_options(&parse_db_config(&missing_endpoint).unwrap()).is_err());
+  assert!(matches!(
+    database_options(&parse_db_config(&missing_endpoint).unwrap()),
+    Err(ConfigError::NotFound(field)) if field == "database.endpoint"
+  ));
 
   let ws = ("ROSDDNS_DATABASE_ENDPOINT", "ws://127.0.0.1:8000");
   let wss = ("ROSDDNS_DATABASE_ENDPOINT", "wss://db.example:8000");
@@ -1098,7 +1123,10 @@ fn only_non_strict_priority_fallback_merges_cross_source_overlaps() {
       .unwrap()
       .annotations
   );
-  assert!(cycle_options(&RawConfig::default()).is_err());
+  assert!(matches!(
+    cycle_options(&RawConfig::default()),
+    Err(ConfigError::NotFound(field)) if field == "strict"
+  ));
 }
 
 #[test]
@@ -1127,8 +1155,20 @@ fn migration_consent_rate_limits_durations_and_write_check_validate() {
       .migrate_db,
     Some(2)
   );
-  assert!(CLIConfig::try_parse_from(["rosddns", "--migrate-db=true"]).is_err());
-  assert!(CLIConfig::try_parse_from(["rosddns", "--migrate-db"]).is_err());
+  assert_eq!(
+    CLIConfig::try_parse_from(["rosddns", "--migrate-db=true"])
+      .err()
+      .expect("non-numeric --migrate-db accepted")
+      .kind(),
+    clap::error::ErrorKind::ValueValidation
+  );
+  assert_eq!(
+    CLIConfig::try_parse_from(["rosddns", "--migrate-db"])
+      .err()
+      .expect("bare --migrate-db accepted")
+      .kind(),
+    clap::error::ErrorKind::NoEquals
+  );
 
   let limit = |requests, per| RequestLimit {
     requests: NonZeroU32::new(requests).unwrap(),

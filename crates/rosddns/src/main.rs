@@ -60,6 +60,19 @@ const ROUTER_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// How often history entries older than the configured retention period are removed.
 const HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
+/// Polling delay between cycles. Defaults to [`ROUTER_POLL_INTERVAL`], with an
+/// internal millisecond override (`ROSDDNS_TEST_POLL_INTERVAL_MS`) used by
+/// integration tests that spawn the binary in loop mode so they do not wait
+/// five seconds per cycle.
+fn router_poll_interval() -> Duration {
+  std::env::var("ROSDDNS_TEST_POLL_INTERVAL_MS")
+    .ok()
+    .and_then(|value| value.parse::<u64>().ok())
+    .filter(|&millis| millis > 0)
+    .map(Duration::from_millis)
+    .unwrap_or(ROUTER_POLL_INTERVAL)
+}
+
 /// Run startup, the polling loop, and graceful shutdown.
 ///
 /// `dump-config` runs after configuration parsing (which checks the TOML file,
@@ -208,6 +221,7 @@ async fn cycles(
 ) -> Result<(), Box<dyn std::error::Error>> {
   let with_loop = config.with_loop;
   let strict = config.cycle_options.strict;
+  let poll_interval = router_poll_interval();
   let mut started = false;
   let mut previous: Option<CycleReport> = None;
   let mut previous_error: Option<String> = None;
@@ -263,7 +277,7 @@ async fn cycles(
     tokio::select! {
       biased;
       () = stop.received() => return Ok(()),
-      () = tokio::time::sleep(ROUTER_POLL_INTERVAL) => {}
+      () = tokio::time::sleep(poll_interval) => {}
     }
   }
 }
@@ -503,10 +517,6 @@ async fn prepare_controller(
   )
 }
 
-#[cfg(test)]
-#[path = "../tests/support/mod.rs"]
-mod support;
-
 /// Serialize the merged configuration with secrets redacted, along with the
 /// command-line and environment record declarations as written and redacted
 /// `OTEL_*` variables.
@@ -603,6 +613,22 @@ fn redact_config(value: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use routeros_ddns::ddns::state::{
+    CurrentState, Declaration, DesiredRecord, HistoryAction, HistoryEntry, HistoryOutcome,
+    Observation, ProviderMetadata, ProviderRecord, RecordKey, Source, unix_millis,
+  };
+  use routeros_ddns::ddns::{RecordAction, Subdomain};
+  use routeros_ddns::routeros::{ROSAuth, TransportPolicy};
+  use serde_json::{Value, json};
+  use std::sync::Mutex;
+  use test_support::TempDir;
+  use test_support::http::{FakeCloudflare, FakeRouterOS, TestServer, cloudflare_credentials};
+  use test_support::otel::opentelemetry::Value as OtelValue;
+  use test_support::otel::opentelemetry::trace::{SpanId, Status};
+  use test_support::otel::{SpanCapture, span_attribute};
+  use tracing::Subscriber;
+  use tracing_subscriber::Layer as _;
+  use tracing_subscriber::layer::SubscriberExt as _;
 
   #[tokio::test]
   async fn the_history_is_pruned_at_startup_and_then_hourly() {
@@ -617,9 +643,6 @@ mod tests {
 
   #[tokio::test]
   async fn pruning_removes_only_the_entries_older_than_the_retention() {
-    use routeros_ddns::ddns::state::{
-      HistoryAction, HistoryEntry, HistoryOutcome, RecordKey, unix_millis,
-    };
     let store = db::SurrealStore::memory().await.unwrap();
     let day = 86_400_000;
     let now = unix_millis(std::time::SystemTime::now());
@@ -661,11 +684,6 @@ mod tests {
       .collect();
     assert_eq!(due, [0, 20, 40]);
   }
-  use routeros_ddns::ddns::state::Declaration;
-  use routeros_ddns::ddns::state::ProviderMetadata;
-  use routeros_ddns::routeros::ROSAuth;
-  use routeros_ddns::routeros::TransportPolicy;
-  use serde_json::{Value, json};
 
   /// An error with a message and an optional cause, for `error_report`.
   #[derive(Debug)]
@@ -775,17 +793,14 @@ mod tests {
 
   #[test]
   fn configuration_dump_hides_secrets_from_the_configuration_file_and_its_secret_files() {
-    let dir = std::env::temp_dir().join(format!("rosddns-dump-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("router-password"), "router-file-secret\n").unwrap();
-    std::fs::write(
-      dir.join("credentials"),
+    let dir = TempDir::new("rosddns-dump");
+    dir.write("router-password", "router-file-secret\n");
+    dir.write(
+      "credentials",
       "global:dump@example.com:provider-file-secret\n",
-    )
-    .unwrap();
-    let path = dir.join("rosddns.toml");
-    std::fs::write(
-      &path,
+    );
+    let path = dir.write(
+      "rosddns.toml",
       r#"
 [routeros]
 endpoint = "https://router.example"
@@ -799,13 +814,11 @@ endpoint = "ws://127.0.0.1:8000"
 user = "root"
 password = "database-inline-secret"
 "#,
-    )
-    .unwrap();
+    );
     let cli = CLIConfig::parse_from(["rosddns", "--config", path.to_str().unwrap(), "dump-config"]);
     let (config, _) =
       configuration::parse_with_env(&cli, &|_| Err(std::env::VarError::NotPresent)).unwrap();
     let output = dump_config(config.raw(), [], &Default::default()).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     for secret in [
       "router-file-secret",
       "provider-file-secret",
@@ -838,7 +851,7 @@ password = "database-inline-secret"
         dns: configuration::RawDnsConfig {
           provider: Some("cloudflare".into()),
           endpoint: Some("https://api.example.com/client/v4".into()),
-          credentials: Some(support::cloudflare_credentials(method, &credentials)),
+          credentials: Some(cloudflare_credentials(method, &credentials)),
         },
         routeros_authentication: configuration::RawRouterOsAuth {
           routeros_user: Some("operator".into()),
@@ -945,7 +958,7 @@ password = "database-inline-secret"
       dns: configuration::RawDnsConfig {
         provider: Some("cloudflare".into()),
         endpoint: Some(format!("{endpoint}/client/v4")),
-        credentials: Some(support::cloudflare_credentials(method, &zones)),
+        credentials: Some(cloudflare_credentials(method, &zones)),
       },
       provider_transport: configuration::RawTransport {
         allow_http: Some(true),
@@ -967,17 +980,7 @@ password = "database-inline-secret"
   /// without the error text or the credentials of the configuration.
   #[tokio::test]
   async fn a_failed_startup_is_one_failed_root_span() {
-    use opentelemetry::trace::{SpanId, Status, TracerProvider as _};
-    use opentelemetry::{Key, Value};
-    use tracing_subscriber::layer::SubscriberExt;
-
-    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
-    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-      .with_simple_exporter(exporter.clone())
-      .build();
-    let subscriber = tracing_subscriber::registry()
-      .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let capture = SpanCapture::start();
     // Unreadable RouterOS CA certificate: startup stops at its first step.
     let mut config = startup_config(
       "http://127.0.0.1:9",
@@ -993,21 +996,20 @@ password = "database-inline-secret"
       .err()
       .expect("startup fails when the RouterOS CA file cannot be read");
 
-    let spans = exporter.get_finished_spans().unwrap();
+    let spans = capture.spans();
     let [span] = &spans[..] else {
       panic!("one span: {spans:?}");
     };
     assert_eq!(span.name, "rosddns.startup");
     assert_eq!(span.parent_span_id, SpanId::INVALID);
-    let attribute = |key: &str| {
-      span
-        .attributes
-        .iter()
-        .find(|attribute| attribute.key == Key::new(key.to_string()))
-        .map(|attribute| attribute.value.clone())
-    };
-    assert_eq!(attribute("rosddns.mode"), Some(Value::from("preview")));
-    assert_eq!(attribute("error.type"), Some(Value::from("startup")));
+    assert_eq!(
+      span_attribute(span, "rosddns.mode"),
+      Some(OtelValue::from("preview"))
+    );
+    assert_eq!(
+      span_attribute(span, "error.type"),
+      Some(OtelValue::from("startup"))
+    );
     assert!(matches!(span.status, Status::Error { .. }));
     let text = format!("{:?} {:?}", span.attributes, span.status);
     assert!(!text.contains("startup-span-token-never-export"), "{text}");
@@ -1016,13 +1018,7 @@ password = "database-inline-secret"
 
   #[tokio::test]
   async fn refused_startup_preserves_retained_state_and_credentials_without_network_reads() {
-    use routeros_ddns::ddns::Subdomain;
-    use routeros_ddns::ddns::state::Source;
-    use routeros_ddns::ddns::state::{
-      CurrentState, DesiredRecord, Observation, ProviderRecord, RecordKey,
-    };
-
-    let endpoint = support::TestServer::http(|_| (500, json!({"unexpected": "request"})));
+    let endpoint = TestServer::http(|_| (500, json!({"unexpected": "request"})));
     let key = RecordKey::new("home.example.com", 4);
     let declaration = Declaration::new(RecordKey::new("home.example.com", 4), "wan", Source::CLI);
     let retained = CurrentState::new(
@@ -1138,7 +1134,7 @@ password = "database-inline-secret"
 
   #[tokio::test]
   async fn provider_client_refuses_http_without_permission_before_any_request() {
-    let endpoint = support::TestServer::http(|_| (500, json!({"unexpected": "request"})));
+    let endpoint = TestServer::http(|_| (500, json!({"unexpected": "request"})));
     // Direct library construction must not bypass the check in configuration parsing.
     for permission in [None, Some(false)] {
       let raw = RawConfig {
@@ -1181,52 +1177,22 @@ password = "database-inline-secret"
 
   #[tokio::test]
   async fn rotated_credential_restart_keeps_retained_values_when_first_provider_read_fails() {
-    use routeros_ddns::ddns::state::RecordKey;
-    use routeros_ddns::ddns::state::Source;
-    use routeros_ddns::ddns::{RecordAction, Subdomain};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let provider_failed = Arc::new(AtomicBool::new(false));
-    let failed = Arc::clone(&provider_failed);
-    let endpoint = support::TestServer::http(move |request| {
-      if request.method != "GET" {
-        return (405, json!({"error": "mutations forbidden"}));
-      }
-      let result = match request.path.as_str() {
-        "/rest/interface" => {
-          return (
-            200,
-            json!([{
-              ".id": "*1", "name": "wan", "disabled": "false", "comment": ""
-            }]),
-          );
-        }
-        "/rest/ip/address" => {
-          return (
-            200,
-            json!([{
-              ".id": "*2", "interface": "wan", "disabled": "false", "address": "192.0.2.10/24"
-            }]),
-          );
-        }
-        "/client/v4/zones" => json!([{"id": "example", "name": "example.com"}]),
-        "/client/v4/zones/example/dns_records" if failed.load(Ordering::Relaxed) => {
-          return (503, json!({"success": false, "errors": [], "result": null}));
-        }
-        "/client/v4/zones/example/dns_records" => json!([{
-          "id": "home-record", "name": "home.example.com", "type": "A",
-          "content": "192.0.2.20", "ttl": 300, "proxied": false, "tags": []
-        }]),
-        _ => return (404, json!({"error": "unexpected fixture path"})),
-      };
-      (
-        200,
-        json!({
-          "success": true, "errors": [], "messages": [], "result": result,
-          "result_info": {"page": 1, "total_pages": 1, "per_page": 100, "count": 1, "total_count": 1}
-        }),
-      )
-    });
+    let router_fake = FakeRouterOS::new("wan", "192.0.2.10/24");
+    router_fake.set_read_only(true);
+    let cloudflare = FakeCloudflare::new(&[("example", "example.com")]);
+    cloudflare.set_read_only(true);
+    cloudflare.add_record(
+      "example",
+      json!({
+        "id": "home-record",
+        "name": "home.example.com",
+        "type": "A",
+        "content": "192.0.2.20",
+        "ttl": 300,
+        "proxied": false,
+      }),
+    );
+    let endpoint = TestServer::router_and_cloudflare(&router_fake, &cloudflare);
     let config = startup_config(
       &endpoint.base(),
       "global_api_key",
@@ -1276,7 +1242,7 @@ password = "database-inline-secret"
     drop(original);
     drop(store);
 
-    provider_failed.store(true, Ordering::Relaxed);
+    cloudflare.set_read_failure(Some(503));
     let start = endpoint.requests().len();
     let store = Arc::new(
       db::SurrealStore::open(Arc::clone(&connection))
@@ -1338,13 +1304,7 @@ password = "database-inline-secret"
 
   #[tokio::test]
   async fn credential_changes_restart_without_confirmation_and_keep_retained_state() {
-    use routeros_ddns::ddns::Subdomain;
-    use routeros_ddns::ddns::state::Source;
-    use routeros_ddns::ddns::state::{
-      CurrentState, DesiredRecord, Observation, ProviderRecord, RecordKey,
-    };
-
-    let endpoint = support::TestServer::http(|_| (500, json!({"unexpected": "request"})));
+    let endpoint = TestServer::http(|_| (500, json!({"unexpected": "request"})));
     let key = RecordKey::new("home.example.com", 4);
     let declaration = Declaration::new(RecordKey::new("home.example.com", 4), "wan", Source::CLI);
     let retained = CurrentState::new(
@@ -1456,66 +1416,25 @@ password = "database-inline-secret"
     }
   }
 
-  /// RouterOS plus Cloudflare with two token zones (example.com, example.net).
-  /// The interface comment can change, and zone example.net's token can be
-  /// rejected (HTTP 401) while `rejected` is set.
-  struct Rd26 {
-    server: support::TestServer,
-    comment: Arc<std::sync::Mutex<String>>,
-    rejected: Arc<std::sync::atomic::AtomicBool>,
+  /// RouterOS plus Cloudflare with two token zones (`example.com` and
+  /// `example.net`). The interface comment can change between cycles, and
+  /// `example.net`'s token can be rejected with HTTP 401 on demand.
+  struct StrictModeFixture {
+    server: TestServer,
+    router: FakeRouterOS,
+    cloudflare: FakeCloudflare,
   }
 
-  impl Rd26 {
+  impl StrictModeFixture {
     fn new(comment: &str) -> Self {
-      use std::sync::atomic::Ordering;
-      let comment = Arc::new(std::sync::Mutex::new(comment.to_string()));
-      let rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
-      let (shown, refused) = (Arc::clone(&comment), Arc::clone(&rejected));
-      let server = support::TestServer::http(move |request| {
-        let ok = |result: Value| {
-          (
-            200,
-            json!({"success": true, "errors": [], "messages": [], "result": result,
-              "result_info": {"page": 1, "total_pages": 1, "per_page": 50, "count": 0, "total_count": 0}}),
-          )
-        };
-        let url = request.url();
-        let zone_name = url
-          .query_pairs()
-          .find(|(key, _)| key == "name")
-          .map(|(_, value)| value.into_owned());
-        match url.path() {
-          "/rest/interface" => (
-            200,
-            json!([{".id": "*1", "name": "wan", "disabled": "false", "comment": *shown.lock().unwrap()}]),
-          ),
-          "/rest/ip/address" => (
-            200,
-            json!([{".id": "*2", "interface": "wan", "disabled": "false", "address": "192.0.2.10/24"}]),
-          ),
-          "/client/v4/zones"
-            if zone_name.as_deref() == Some("example.net") && refused.load(Ordering::SeqCst) =>
-          {
-            (
-              401,
-              json!({"success": false, "errors": [{"code": 10000}], "result": null}),
-            )
-          }
-          "/client/v4/zones" => match zone_name.as_deref() {
-            Some("example.com") => ok(json!([{"id": "zone-com", "name": "example.com"}])),
-            Some("example.net") => ok(json!([{"id": "zone-net", "name": "example.net"}])),
-            _ => ok(json!([])),
-          },
-          "/client/v4/zones/zone-com/dns_records" | "/client/v4/zones/zone-net/dns_records" => {
-            ok(json!([]))
-          }
-          _ => (404, json!({"error": "unexpected fixture path"})),
-        }
-      });
+      let router = FakeRouterOS::new("wan", "192.0.2.10/24").with_comment(comment);
+      let cloudflare =
+        FakeCloudflare::new(&[("zone-com", "example.com"), ("zone-net", "example.net")]);
+      let server = TestServer::router_and_cloudflare(&router, &cloudflare);
       Self {
         server,
-        comment,
-        rejected,
+        router,
+        cloudflare,
       }
     }
 
@@ -1548,7 +1467,6 @@ password = "database-inline-secret"
       strict: bool,
       cli: &[&str],
     ) -> DDNSController<db::SurrealStore, ROSClient, CloudFlareClient> {
-      use routeros_ddns::ddns::state::Source;
       let router = Arc::new(
         ROSClient::new(
           ROSAuth::new(self.server.base(), "fixture".into(), "router-secret".into()),
@@ -1567,7 +1485,7 @@ password = "database-inline-secret"
     }
   }
 
-  fn action(report: &CycleReport, name: &str) -> routeros_ddns::ddns::RecordAction {
+  fn action(report: &CycleReport, name: &str) -> RecordAction {
     report
       .records()
       .iter()
@@ -1579,7 +1497,7 @@ password = "database-inline-secret"
   #[tokio::test]
   async fn a_strict_start_lists_every_problem_of_the_first_cycle() {
     // An unknown setting in the interface comment and a name outside every token zone.
-    let fixture = Rd26::new("uplink @ddns(a.example.com<colour=red>)");
+    let fixture = StrictModeFixture::new("uplink @ddns(a.example.com<colour=red>)");
     let mut controller = fixture
       .controller(true, &["b.example.org", "c.example.com"])
       .await;
@@ -1602,31 +1520,24 @@ password = "database-inline-secret"
       "{message}"
     );
     // The valid record was still reconciled in that first cycle.
-    assert_eq!(
-      action(&report, "c.example.com"),
-      routeros_ddns::ddns::RecordAction::Create
-    );
+    assert_eq!(action(&report, "c.example.com"), RecordAction::Create);
   }
 
   #[tokio::test]
   async fn an_error_after_a_strict_start_is_confined_and_printed_every_cycle_with_the_notice() {
-    let fixture = Rd26::new("uplink @ddns(a.example.com)");
+    let fixture = StrictModeFixture::new("uplink @ddns(a.example.com)");
     let mut controller = fixture.controller(true, &["c.example.com"]).await;
     let first = controller.sync().await.unwrap();
     assert!(first.errors().is_empty());
-    *fixture.comment.lock().unwrap() = "uplink @ddns(a.example.com<colour=red>)".into();
+    fixture
+      .router
+      .set_comment("uplink @ddns(a.example.com<colour=red>)");
     let mut previous = first;
     for _ in 0..2 {
       let report = controller.sync().await.unwrap();
       assert_eq!(report.errors().len(), 1);
-      assert_eq!(
-        action(&report, "a.example.com"),
-        routeros_ddns::ddns::RecordAction::Blocked
-      );
-      assert_eq!(
-        action(&report, "c.example.com"),
-        routeros_ddns::ddns::RecordAction::Create
-      );
+      assert_eq!(action(&report, "a.example.com"), RecordAction::Blocked);
+      assert_eq!(action(&report, "c.example.com"), RecordAction::Create);
       // Printed every cycle, also when nothing else changed.
       let text = report.render(Some(&previous), false);
       assert!(
@@ -1640,22 +1551,15 @@ password = "database-inline-secret"
 
   #[tokio::test]
   async fn a_rejected_token_blocks_only_its_zone_and_recovers_without_restart() {
-    use std::sync::atomic::Ordering;
-    let fixture = Rd26::new("");
-    fixture.rejected.store(true, Ordering::SeqCst);
+    let fixture = StrictModeFixture::new("");
+    fixture.cloudflare.reject_zone("example.net", true);
     let mut controller = fixture
       .controller(false, &["a.example.com", "d.example.net"])
       .await;
     for _ in 0..2 {
       let report = controller.sync().await.unwrap();
-      assert_eq!(
-        action(&report, "d.example.net"),
-        routeros_ddns::ddns::RecordAction::Blocked
-      );
-      assert_eq!(
-        action(&report, "a.example.com"),
-        routeros_ddns::ddns::RecordAction::Create
-      );
+      assert_eq!(action(&report, "d.example.net"), RecordAction::Blocked);
+      assert_eq!(action(&report, "a.example.com"), RecordAction::Create);
       let errors: Vec<_> = report
         .errors()
         .iter()
@@ -1668,22 +1572,14 @@ password = "database-inline-secret"
       assert!(!report.render(None, true).contains("In strict mode"));
     }
     // The token works again: the blocked name is read and reconciled.
-    fixture.rejected.store(false, Ordering::SeqCst);
+    fixture.cloudflare.reject_zone("example.net", false);
     let report = controller.sync().await.unwrap();
     assert!(report.errors().is_empty(), "{:?}", report.errors());
-    assert_eq!(
-      action(&report, "d.example.net"),
-      routeros_ddns::ddns::RecordAction::Create
-    );
+    assert_eq!(action(&report, "d.example.net"), RecordAction::Create);
   }
 
   #[test]
   fn fatal_error_is_emitted_to_tracing_only_after_logging_init() {
-    use std::sync::Mutex;
-    use tracing::Subscriber;
-    use tracing_subscriber::Layer as _;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
     struct Capture(Arc<Mutex<Vec<(tracing::Level, String)>>>);
     impl<S: Subscriber> tracing_subscriber::Layer<S> for Capture {
       fn on_event(

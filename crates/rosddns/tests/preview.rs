@@ -3,12 +3,9 @@
 //! cycle that sends one batch to a stateful fake Cloudflare API while preview
 //! only reads.
 
-mod support;
-
 use rosddns_config::configuration::{self, RawConfig, RawDnsConfig, RawTransport};
 use routeros_ddns::db::{Store, SurrealStore};
-use routeros_ddns::ddns::state::Source;
-use routeros_ddns::ddns::state::{CurrentState, Declaration, RecordKey};
+use routeros_ddns::ddns::state::{CurrentState, Declaration, RecordKey, Source};
 use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, FieldValue, RecordAction, RecordReport, WriteStatus,
 };
@@ -20,86 +17,32 @@ use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::Mutex;
-use support::TestServer;
 use surrealdb::Surreal;
 use surrealdb::engine::any::{self, Any};
+use test_support::http::{FakeCloudflare, FakeRouterOS, Request, TestServer};
 
 const ADDRESS: &str = "198.51.100.10";
 const OLD_ADDRESS: &str = "198.51.100.9";
 
-#[derive(Clone)]
-struct Responses {
-  annotation: String,
-  addresses: Vec<Value>,
-  records: Vec<Value>,
-  provider_failure: bool,
-}
-
-impl Responses {
-  fn new(records: Vec<Value>) -> Self {
-    Self {
-      annotation: String::new(),
-      addresses: vec![json!({".id": "*2", "interface": "wan", "disabled": "false",
-        "address": format!("{ADDRESS}/24")})],
-      records,
-      provider_failure: false,
-    }
-  }
-}
-
 struct Endpoint {
   server: TestServer,
-  responses: Arc<Mutex<Responses>>,
+  router: FakeRouterOS,
+  cloudflare: FakeCloudflare,
 }
 
 impl Endpoint {
-  fn new(responses: Responses) -> Self {
-    let responses = Arc::new(Mutex::new(responses));
-    let server_responses = responses.clone();
-    let server = TestServer::http(move |request| {
-      let url = request.url();
-      let responses = server_responses.lock().unwrap().clone();
-      if request.method != "GET" {
-        (405, json!({"error": "mutations are forbidden"}))
-      } else {
-        match url.path() {
-          "/rest/interface" => (
-            200,
-            json!([{".id": "*1", "name": "wan",
-            "disabled": "false", "comment": responses.annotation}]),
-          ),
-          "/rest/ip/address" => (200, json!(responses.addresses)),
-          "/client/v4/zones" => (
-            200,
-            cloudflare(json!([
-              {"id": "zone-example", "name": "example.com"}
-            ])),
-          ),
-          "/client/v4/zones/zone-example/dns_records" if responses.provider_failure => (
-            503,
-            json!({"success": false, "errors": [{"code": 1000}], "result": null}),
-          ),
-          "/client/v4/zones/zone-example/dns_records" => {
-            let names: Vec<_> = url
-              .query_pairs()
-              .filter(|(key, _)| key == "name" || key == "name.exact")
-              .map(|(_, value)| value.into_owned())
-              .collect();
-            let selected: Vec<_> = responses
-              .records
-              .into_iter()
-              .filter(|record| {
-                names.is_empty() || names.iter().any(|name| record["name"] == name.as_str())
-              })
-              .collect();
-            (200, cloudflare(json!(selected)))
-          }
-          _ => (404, json!({"error": "unexpected fixture path"})),
-        }
-      }
-    });
-    Self { server, responses }
+  fn new(records: Vec<Value>) -> Self {
+    let router = FakeRouterOS::new("wan", &format!("{ADDRESS}/24"));
+    router.set_read_only(true);
+    let cloudflare = FakeCloudflare::new(&[("zone-example", "example.com")]);
+    cloudflare.set_read_only(true);
+    cloudflare.set_records("zone-example", records);
+    let server = TestServer::router_and_cloudflare(&router, &cloudflare);
+    Self {
+      server,
+      router,
+      cloudflare,
+    }
   }
 
   fn base(&self) -> String {
@@ -167,12 +110,6 @@ impl Endpoint {
       "router mutation attempted: {requests:?}"
     );
   }
-}
-
-fn cloudflare(records: Value) -> Value {
-  let count = records.as_array().unwrap().len();
-  json!({"success": true, "errors": [], "messages": [], "result": records,
-    "result_info": {"page": 1, "total_pages": 1, "per_page": 50, "count": count, "total_count": count}})
 }
 
 fn record(name: &str, address: &str, ttl: u32, proxied: bool, comment: &str) -> Value {
@@ -261,7 +198,7 @@ async fn pair(
 #[tokio::test]
 async fn preview_matches_normal_proposals_repeated_reads_and_restart_removal_without_source_writes()
 {
-  let endpoint = Endpoint::new(Responses::new(vec![
+  let endpoint = Endpoint::new(vec![
     record(
       "change.example.com",
       OLD_ADDRESS,
@@ -271,7 +208,7 @@ async fn preview_matches_normal_proposals_repeated_reads_and_restart_removal_wit
     ),
     record("keep.example.com", ADDRESS, 300, true, "provider-owned"),
     record("retired.example.com", ADDRESS, 300, true, "retained"),
-  ]));
+  ]);
   let (db, source) = source().await;
   let credentials = configuration::provider_metadata(&endpoint.config("provider-secret")).unwrap();
   source.check_provider(&credentials).await.unwrap();
@@ -367,16 +304,16 @@ async fn preview_matches_normal_proposals_repeated_reads_and_restart_removal_wit
 
 #[tokio::test]
 async fn preview_matches_normal_annotation_removal_and_keeps_seeded_source_state() {
-  let mut responses = Responses::new(vec![record(
+  let endpoint = Endpoint::new(vec![record(
     "annotation.example.com",
     ADDRESS,
     60,
     false,
     "",
   )]);
-  responses.annotation =
-    "@ddns(annotation.example.com<ttl=60;proxied=false;comment=;NoDelete=false>)".into();
-  let endpoint = Endpoint::new(responses);
+  endpoint
+    .router
+    .set_comment("@ddns(annotation.example.com<ttl=60;proxied=false;comment=;NoDelete=false>)");
   let (db, source) = source().await;
   let mut seed = endpoint.controller(source.clone(), Vec::new()).await;
   assert_eq!(
@@ -393,7 +330,7 @@ async fn preview_matches_normal_annotation_removal_and_keeps_seeded_source_state
     RecordAction::Unchanged
   );
   assert_eq!(source.load().await.unwrap(), before);
-  endpoint.responses.lock().unwrap().annotation.clear();
+  endpoint.router.set_comment("");
   let removed = preview.sync().await.unwrap();
   assert_eq!(removed, normal.sync().await.unwrap());
   let annotation = result(&removed, "annotation.example.com");
@@ -406,13 +343,13 @@ async fn preview_matches_normal_annotation_removal_and_keeps_seeded_source_state
 
 #[tokio::test]
 async fn preview_matches_normal_blocking_for_unavailable_addresses_and_failed_provider_reads() {
-  let endpoint = Endpoint::new(Responses::new(vec![record(
+  let endpoint = Endpoint::new(vec![record(
     "home.example.com",
     OLD_ADDRESS,
     300,
     false,
     "old",
-  )]));
+  )]);
   let (db, source) = source().await;
   let declarations = vec![declaration("home.example.com", None, None, None)];
   let mut seed = endpoint
@@ -422,7 +359,7 @@ async fn preview_matches_normal_blocking_for_unavailable_addresses_and_failed_pr
   drop(seed);
   let before = source.load().await.unwrap();
   let (mut preview, mut normal, _) = pair(&endpoint, db, &before, declarations).await;
-  endpoint.responses.lock().unwrap().addresses.clear();
+  endpoint.router.clear_addresses();
   let unavailable = preview.sync().await.unwrap();
   assert_eq!(unavailable, normal.sync().await.unwrap());
   let home = result(&unavailable, "home.example.com");
@@ -431,11 +368,8 @@ async fn preview_matches_normal_blocking_for_unavailable_addresses_and_failed_pr
   assert!(home.reason().is_some());
   assert!(home.differences().is_empty());
   assert_eq!(source.load().await.unwrap(), before);
-  {
-    let mut responses = endpoint.responses.lock().unwrap();
-    responses.addresses = Responses::new(Vec::new()).addresses;
-    responses.provider_failure = true;
-  }
+  endpoint.router.set_address(&format!("{ADDRESS}/24"));
+  endpoint.cloudflare.set_read_failure(Some(503));
   let failed = preview.sync().await.unwrap();
   assert_eq!(failed, normal.sync().await.unwrap());
   let home = result(&failed, "home.example.com");
@@ -469,15 +403,16 @@ async fn preview_matches_normal_blocking_for_unavailable_addresses_and_failed_pr
 async fn preview_builds_the_update_a_later_epic_will_apply_and_renders_it() {
   // `home.example.com` points to the old address with `comment: old`; the
   // annotation clears the comment and RouterOS reports a new address.
-  let mut responses = Responses::new(vec![record(
+  let endpoint = Endpoint::new(vec![record(
     "home.example.com",
     OLD_ADDRESS,
     60,
     false,
     "old",
   )]);
-  responses.annotation = "@ddns(home.example.com<comment=>)".into();
-  let endpoint = Endpoint::new(responses);
+  endpoint
+    .router
+    .set_comment("@ddns(home.example.com<comment=>)");
   let (db, source) = source().await;
   let before = source.load().await.unwrap();
   let (mut preview, mut normal, _) = pair(&endpoint, db, &before, Vec::new()).await;
@@ -511,9 +446,10 @@ async fn preview_builds_the_update_a_later_epic_will_apply_and_renders_it() {
 
 #[tokio::test]
 async fn preview_builds_the_create_with_the_labelled_provider_defaults() {
-  let mut responses = Responses::new(Vec::new());
-  responses.annotation = "@ddns(new.example.com<comment=;proxied>)".into();
-  let endpoint = Endpoint::new(responses);
+  let endpoint = Endpoint::new(Vec::new());
+  endpoint
+    .router
+    .set_comment("@ddns(new.example.com<comment=;proxied>)");
   let (db, source) = source().await;
   let before = source.load().await.unwrap();
   let (mut preview, _, _) = pair(&endpoint, db, &before, Vec::new()).await;
@@ -538,28 +474,12 @@ async fn preview_builds_the_create_with_the_labelled_provider_defaults() {
   endpoint.assert_read_only();
 }
 
-/// RouterOS answers from fixed data on `wan`; Cloudflare is the stateful fake.
-fn writable_endpoint(fake: &support::FakeCloudflare) -> TestServer {
-  let handler = fake.handler();
-  TestServer::http(move |request| match request.path.as_str() {
-    "/rest/interface" => (
-      200,
-      json!([{".id": "*1", "name": "wan", "disabled": "false", "comment": ""}]),
-    ),
-    "/rest/ip/address" => (
-      200,
-      json!([{".id": "*2", "interface": "wan", "disabled": "false",
-        "address": format!("{ADDRESS}/24")}]),
-    ),
-    _ => handler(request),
-  })
-}
-
 #[tokio::test]
 async fn a_normal_cycle_sends_one_batch_and_preview_only_reads() {
   for apply in [false, true] {
-    let fake = support::FakeCloudflare::new(&[("zone-example", "example.com")]);
-    let server = writable_endpoint(&fake);
+    let fake = FakeCloudflare::new(&[("zone-example", "example.com")]);
+    let router_fake = FakeRouterOS::new("wan", &format!("{ADDRESS}/24"));
+    let server = TestServer::router_and_cloudflare(&router_fake, &fake);
     let config = RawConfig {
       dns: RawDnsConfig {
         provider: Some("cloudflare".into()),
@@ -602,7 +522,7 @@ async fn a_normal_cycle_sends_one_batch_and_preview_only_reads() {
     let report = controller.sync().await.unwrap();
     let home = &report.records()[0];
     assert_eq!(home.action(), RecordAction::Create);
-    let writes = |requests: Vec<support::Request>| -> Vec<support::Request> {
+    let writes = |requests: Vec<Request>| -> Vec<Request> {
       requests
         .into_iter()
         .filter(|request| request.method != "GET")

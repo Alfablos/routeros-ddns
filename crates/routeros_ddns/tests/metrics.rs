@@ -7,9 +7,6 @@
 #[allow(dead_code)]
 mod support;
 
-use opentelemetry::KeyValue;
-use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ScopeMetrics};
-use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
 use routeros_ddns::db::SurrealStore;
 use routeros_ddns::ddns::state::{Declaration, RecordKey, RouterSnapshot, Source};
 use routeros_ddns::ddns::{CycleOptions, DDNSController, RouterReadError, RouterReader, Subdomain};
@@ -20,100 +17,12 @@ use routeros_ddns::provider::{
 use routeros_ddns::telemetry::metrics::{ATTRIBUTES, StoreOperation, record_store_operation};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use support::{Breakage, MemoryProvider};
+use test_support::otel::{MetricCapture, expected_counts};
 
-/// One test at a time: the global meter provider belongs to the whole process.
-static TURN: Mutex<()> = Mutex::new(());
-
-/// The metrics recorded while it lives.
-struct Capture {
-  exporter: InMemoryMetricExporter,
-  provider: SdkMeterProvider,
-  _turn: MutexGuard<'static, ()>,
-}
-
-impl Capture {
-  #[expect(
-    clippy::disallowed_methods,
-    reason = "a test is a program: it installs the meter provider it reads"
-  )]
-  fn start() -> Self {
-    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    let exporter = InMemoryMetricExporter::default();
-    let provider = SdkMeterProvider::builder()
-      .with_periodic_exporter(exporter.clone())
-      .build();
-    opentelemetry::global::set_meter_provider(provider.clone());
-    Self {
-      exporter,
-      provider,
-      _turn: turn,
-    }
-  }
-
-  /// Every series as `name [unit] key=value,…` with its value: a sum, a gauge, or the
-  /// number of measurements and their sum for a histogram. Also checks that every
-  /// attribute key is an allowed one.
-  fn series(&self) -> BTreeMap<String, (u64, f64)> {
-    self.exporter.reset();
-    self.provider.force_flush().expect("flush");
-    let mut series = BTreeMap::new();
-    for resource in self.exporter.get_finished_metrics().expect("metrics") {
-      for metric in resource.scope_metrics().flat_map(ScopeMetrics::metrics) {
-        let mut add = |attributes: Vec<&KeyValue>, value: (u64, f64)| {
-          let mut text: Vec<String> = attributes
-            .iter()
-            .map(|attribute| {
-              let key = attribute.key.as_str();
-              assert!(ATTRIBUTES.contains(&key), "{key} of {}", metric.name());
-              format!("{key}={}", attribute.value)
-            })
-            .collect();
-          text.sort();
-          let name = format!("{} [{}] {}", metric.name(), metric.unit(), text.join(","));
-          series.insert(name.trim_end().to_string(), value);
-        };
-        match metric.data() {
-          AggregatedMetrics::U64(MetricData::Sum(sum)) => {
-            for point in sum.data_points() {
-              add(point.attributes().collect(), (point.value(), 0.0));
-            }
-          }
-          AggregatedMetrics::U64(MetricData::Gauge(gauge)) => {
-            for point in gauge.data_points() {
-              add(point.attributes().collect(), (point.value(), 0.0));
-            }
-          }
-          AggregatedMetrics::F64(MetricData::Histogram(histogram)) => {
-            for point in histogram.data_points() {
-              add(point.attributes().collect(), (point.count(), point.sum()));
-            }
-          }
-          _ => panic!("unexpected instrument type of {}", metric.name()),
-        }
-      }
-    }
-    series
-  }
-
-  /// The series whose name starts with `prefix`, without the sum of histograms.
-  fn counts(&self, prefix: &str) -> Vec<(String, u64)> {
-    self
-      .series()
-      .into_iter()
-      .filter(|(name, _)| name.starts_with(prefix))
-      .map(|(name, (count, _))| (name, count))
-      .collect()
-  }
-}
-
-fn expected(series: &[(&str, u64)]) -> Vec<(String, u64)> {
-  series
-    .iter()
-    .map(|(name, value)| (name.to_string(), *value))
-    .collect()
+fn capture_metrics() -> MetricCapture {
+  MetricCapture::start(ATTRIBUTES)
 }
 
 /// What the router answers in a test.
@@ -174,12 +83,12 @@ async fn controller_of<P: Provider>(
 
 #[tokio::test]
 async fn cycles_are_counted_with_their_records_writes_and_store_operations() {
-  let capture = Capture::start();
+  let capture = capture_metrics();
   let mut controller = controller(Answer::Valid, Breakage::None).await;
   controller.sync().await.unwrap();
   assert_eq!(
     capture.counts("rosddns."),
-    expected(&[
+    expected_counts(&[
       (
         "rosddns.cycle.duration [s] rosddns.cycle.outcome=completed",
         1
@@ -259,12 +168,12 @@ async fn cycles_are_counted_with_their_records_writes_and_store_operations() {
 
 #[tokio::test]
 async fn a_failed_write_is_counted_with_the_kind_of_error() {
-  let capture = Capture::start();
+  let capture = capture_metrics();
   let mut controller = controller(Answer::Valid, Breakage::ApplyDropsOutcome).await;
   controller.sync().await.unwrap();
   assert_eq!(
     capture.counts("rosddns.provider.writes"),
-    expected(&[(
+    expected_counts(&[(
       "rosddns.provider.writes [{change}] error.type=other,rosddns.provider.name=memory,rosddns.record.action=create,rosddns.write.outcome=failed",
       1
     )])
@@ -364,7 +273,7 @@ async fn a_provider_call_that_fails_in_part_differs_from_one_that_fails_as_a_who
       &["credentials_check", "read", "write_check"][..],
     ),
   ] {
-    let capture = Capture::start();
+    let capture = capture_metrics();
     let names = ["home.example.com", FAILING];
     let mut controller = controller_of(Answer::Valid, Failing { whole_calls }, &names).await;
     controller.sync().await.unwrap();
@@ -398,13 +307,13 @@ async fn a_cycle_with_user_errors_and_a_refused_cycle_have_their_own_outcome() {
       "rosddns.cycles [{cycle}] error.type=validation,rosddns.cycle.outcome=failed",
     ),
   ] {
-    let capture = Capture::start();
+    let capture = capture_metrics();
     let mut controller = controller(answer, Breakage::None).await;
     let finished = controller.sync().await.is_ok();
     assert_eq!(finished, answer == Answer::UnreadableComment);
     assert_eq!(
       capture.counts("rosddns.cycles"),
-      expected(&[(expected_series, 1)])
+      expected_counts(&[(expected_series, 1)])
     );
     // A refused cycle has no records to count.
     assert_eq!(capture.counts("rosddns.records").is_empty(), !finished);
@@ -413,7 +322,7 @@ async fn a_cycle_with_user_errors_and_a_refused_cycle_have_their_own_outcome() {
 
 #[test]
 fn a_failed_store_operation_has_an_error_type() {
-  let capture = Capture::start();
+  let capture = capture_metrics();
   record_store_operation(
     StoreOperation::PruneHistory,
     false,
@@ -473,7 +382,7 @@ impl Provider for EmptyWriteOutcome {
 async fn an_empty_create_or_update_outcome_is_recorded_with_errors_not_completed() {
   // Create returning Ok(None).
   {
-    let capture = Capture::start();
+    let capture = capture_metrics();
     let mut controller = controller_of(
       Answer::Valid,
       EmptyWriteOutcome { existing: None },
@@ -483,7 +392,7 @@ async fn an_empty_create_or_update_outcome_is_recorded_with_errors_not_completed
     controller.sync().await.unwrap();
     assert_eq!(
       capture.counts("rosddns.provider.writes"),
-      expected(&[(
+      expected_counts(&[(
         "rosddns.provider.writes [{change}] error.type=other,rosddns.provider.name=empty-outcome,rosddns.record.action=create,rosddns.write.outcome=failed",
         1
       )])
@@ -504,7 +413,7 @@ async fn an_empty_create_or_update_outcome_is_recorded_with_errors_not_completed
 
   // Update returning Ok(None) (adopts existing record with an outdated address).
   {
-    let capture = Capture::start();
+    let capture = capture_metrics();
     let existing = ProviderRecord {
       id: RecordId::new("rec-1".to_string()),
       key: RecordKey::new("home.example.com", 4),
@@ -523,7 +432,7 @@ async fn an_empty_create_or_update_outcome_is_recorded_with_errors_not_completed
     controller.sync().await.unwrap();
     assert_eq!(
       capture.counts("rosddns.provider.writes"),
-      expected(&[(
+      expected_counts(&[(
         "rosddns.provider.writes [{change}] error.type=other,rosddns.provider.name=empty-outcome,rosddns.record.action=update,rosddns.write.outcome=failed",
         1
       )])

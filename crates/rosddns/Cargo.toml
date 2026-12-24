@@ -77,14 +77,13 @@ reqwest = { workspace = true, features = ["blocking", "rustls"], optional = true
 routeros_ddns = { path = "../routeros_ddns", features = ["conformance"] }
 surrealdb = { workspace = true, features = ["kv-mem", "protocol-ws", "rustls"] }
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
-axum-server = { workspace = true, features = ["tls-rustls"] }
 tokio = { workspace = true, features = ["rt", "net", "sync", "time"] }
 # Raw requests of the live Cloudflare cost measurement (tests/cloudflare_live.rs).
 reqwest = { workspace = true, features = ["json", "rustls"] }
-# tests/spans.rs and tests/metrics.rs: observe the clients through in-memory exporters.
-tracing-opentelemetry = { workspace = true }
-opentelemetry = { workspace = true, features = ["trace", "metrics"] }
-opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "testing"] }
+# Shared in-memory OpenTelemetry capture and local HTTP/HTTPS test fixtures.
+test_support = { path = "../test_support", features = ["http"] }
+# Enables in-memory exporters used by src/telemetry/export.rs and OTLP log tests.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

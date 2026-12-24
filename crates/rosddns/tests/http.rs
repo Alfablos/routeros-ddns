@@ -2,12 +2,9 @@
 //! authentication, drift, failure and recovery, and proof that invalid
 //! declarations never reach the provider and that a `DryRun` cycle sends only reads.
 
-mod support;
-
 use rosddns_config::configuration::{self, RawConfig, RawDnsConfig, RawTransport};
 use routeros_ddns::db::{Store, SurrealStore};
-use routeros_ddns::ddns::state::Source;
-use routeros_ddns::ddns::state::{Declaration, RecordKey};
+use routeros_ddns::ddns::state::{Declaration, RecordKey, Source};
 use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, OverlapPolicy, RecordAction, RecordReport,
 };
@@ -17,8 +14,9 @@ use routeros_ddns_providers::cloudflare::CloudFlareClient;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::Mutex;
-use support::{Request, TestServer};
+use test_support::http::{
+  FakeCloudflare, FakeRouterOS, Request, TestServer, cloudflare_credentials,
+};
 
 const ROUTER_PASSWORD: &str = "cli-router-secret-never-log";
 const GLOBAL_KEY: &str = "cli-global-secret-never-log";
@@ -26,73 +24,25 @@ const ZONE_TOKEN: &str = "cli-zone-secret-never-log";
 const TARGET: &str = "198.51.100.10";
 const HOME: &str = "home.example.com";
 
-struct Responses {
-  annotation: String,
-  records: Vec<Value>,
-  provider_failure: bool,
-  router_failure: bool,
-}
-
 struct Endpoint {
   server: TestServer,
-  responses: Arc<Mutex<Responses>>,
+  router: FakeRouterOS,
+  cloudflare: FakeCloudflare,
 }
 
 impl Endpoint {
   fn new(annotation: &str, records: Vec<Value>) -> Self {
-    let responses = Arc::new(Mutex::new(Responses {
-      annotation: annotation.into(),
-      records,
-      provider_failure: false,
-      router_failure: false,
-    }));
-    let replies = responses.clone();
-    let server = TestServer::http(move |request| {
-      let url = request.url();
-      let replies = replies.lock().unwrap();
-      if request.method != "GET" {
-        return (405, json!({"error": "mutations forbidden"}));
-      }
-      match url.path() {
-        "/rest/interface" | "/rest/ip/address" if replies.router_failure => {
-          (503, json!({"error": "controlled router failure"}))
-        }
-        "/rest/interface" => (
-          200,
-          json!([{ ".id": "*1", "name": "wan", "disabled": "false", "comment": replies.annotation }]),
-        ),
-        "/rest/ip/address" => (
-          200,
-          json!([{ ".id": "*2", "interface": "wan", "disabled": "false", "address": format!("{TARGET}/24") }]),
-        ),
-        "/client/v4/zones" => (
-          200,
-          cloudflare(json!([{ "id": "zone-example", "name": "example.com" }])),
-        ),
-        "/client/v4/zones/zone-example/dns_records" if replies.provider_failure => (
-          503,
-          json!({"success": false, "errors": [{"code": 1000, "message": "controlled provider failure"}], "result": null}),
-        ),
-        "/client/v4/zones/zone-example/dns_records" => {
-          let names: Vec<_> = url
-            .query_pairs()
-            .filter(|(key, _)| key == "name" || key == "name.exact")
-            .map(|(_, value)| value.into_owned())
-            .collect();
-          let selected: Vec<_> = replies
-            .records
-            .iter()
-            .filter(|record| {
-              names.is_empty() || names.iter().any(|name| record["name"] == name.as_str())
-            })
-            .cloned()
-            .collect();
-          (200, cloudflare(json!(selected)))
-        }
-        _ => (404, json!({"error": "unexpected fixture path"})),
-      }
-    });
-    Self { server, responses }
+    let router = FakeRouterOS::new("wan", &format!("{TARGET}/24")).with_comment(annotation);
+    router.set_read_only(true);
+    let cloudflare = FakeCloudflare::new(&[("zone-example", "example.com")]);
+    cloudflare.set_read_only(true);
+    cloudflare.set_records("zone-example", records);
+    let server = TestServer::router_and_cloudflare(&router, &cloudflare);
+    Self {
+      server,
+      router,
+      cloudflare,
+    }
   }
 
   async fn controller(
@@ -115,10 +65,7 @@ impl Endpoint {
       dns: RawDnsConfig {
         provider: Some("cloudflare".into()),
         endpoint: Some(format!("{}/client/v4", self.server.base())),
-        credentials: Some(support::cloudflare_credentials(
-          method,
-          &json!({zone: credential}),
-        )),
+        credentials: Some(cloudflare_credentials(method, &json!({zone: credential}))),
       },
       provider_transport: RawTransport {
         allow_http: Some(true),
@@ -170,12 +117,6 @@ impl Endpoint {
       );
     }
   }
-}
-
-fn cloudflare(records: Value) -> Value {
-  let count = records.as_array().unwrap().len();
-  json!({"success": true, "errors": [], "messages": [], "result": records,
-    "result_info": {"page": 1, "total_pages": 1, "per_page": 100, "count": count, "total_count": count}})
 }
 
 fn record(name: &str, address: &str) -> Value {
@@ -275,7 +216,9 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   assert_eq!(result(&initial, HOME).action(), RecordAction::Unchanged);
   endpoint.assert_reads_since(0, &[HOME]);
 
-  endpoint.responses.lock().unwrap().records = vec![record(HOME, "198.51.100.9")];
+  endpoint
+    .cloudflare
+    .set_records("zone-example", vec![record(HOME, "198.51.100.9")]);
   let start = endpoint.server.requests().len();
   let drift = cycle(&mut controller, &store).await;
   assert_eq!(result(&drift, HOME).action(), RecordAction::Update);
@@ -285,7 +228,7 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   );
   endpoint.assert_reads_since(start, &[HOME]);
 
-  endpoint.responses.lock().unwrap().provider_failure = true;
+  endpoint.cloudflare.set_read_failure(Some(503));
   let start = endpoint.server.requests().len();
   let failed = cycle(&mut controller, &store).await;
   assert_eq!(result(&failed, HOME).action(), RecordAction::Blocked);
@@ -297,11 +240,8 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   assert!(result(&failed, HOME).differences().is_empty());
   endpoint.assert_reads_since(start, &[HOME]);
 
-  {
-    let mut replies = endpoint.responses.lock().unwrap();
-    replies.provider_failure = false;
-    replies.records.clear();
-  }
+  endpoint.cloudflare.set_read_failure(None);
+  endpoint.cloudflare.clear_records();
   let start = endpoint.server.requests().len();
   let absent = cycle(&mut controller, &store).await;
   assert_eq!(result(&absent, HOME).action(), RecordAction::Create);
@@ -309,7 +249,7 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   assert!(result(&absent, HOME).observed().error().is_none());
   endpoint.assert_reads_since(start, &[HOME]);
 
-  endpoint.responses.lock().unwrap().router_failure = true;
+  endpoint.router.set_failure(Some(503));
   let start = endpoint.server.requests().len();
   let router_failed = cycle(&mut controller, &store).await;
   assert_eq!(result(&router_failed, HOME).action(), RecordAction::Blocked);
@@ -326,11 +266,10 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   assert!(state.router().error().is_some());
   endpoint.assert_reads_since(start, &[HOME]);
 
-  {
-    let mut replies = endpoint.responses.lock().unwrap();
-    replies.router_failure = false;
-    replies.records = vec![record(HOME, TARGET)];
-  }
+  endpoint.router.set_failure(None);
+  endpoint
+    .cloudflare
+    .set_records("zone-example", vec![record(HOME, TARGET)]);
   let start = endpoint.server.requests().len();
   let recovered = cycle(&mut controller, &store).await;
   assert_eq!(result(&recovered, HOME).action(), RecordAction::Unchanged);
@@ -341,7 +280,7 @@ async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_
   assert!(store.load().await.unwrap().router().error().is_none());
   endpoint.assert_reads_since(start, &[HOME]);
 
-  endpoint.responses.lock().unwrap().annotation.clear();
+  endpoint.router.set_comment("");
   let start = endpoint.server.requests().len();
   let removed = cycle(&mut controller, &store).await;
   assert_eq!(result(&removed, HOME).action(), RecordAction::LeftUnmanaged);

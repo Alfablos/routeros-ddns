@@ -8,11 +8,8 @@
 mod support;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use opentelemetry::trace::{SpanId, Status, TracerProvider as _};
-use opentelemetry::{Key, Value};
-use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
 use routeros_ddns::db::SurrealStore;
 use routeros_ddns::ddns::state::{Declaration, RecordKey, RouterSnapshot, Source};
 use routeros_ddns::ddns::{
@@ -23,68 +20,14 @@ use routeros_ddns::provider::{
   Change, ChangeOutcome, NewRecord, Provider, ProviderError, ProviderRecord, ReadResult,
   RecordChange, RecordId,
 };
-use std::sync::Mutex;
 use support::{Breakage, MemoryProvider};
-use tracing_subscriber::layer::SubscriberExt;
+use test_support::otel::opentelemetry::Value;
+use test_support::otel::opentelemetry::trace::{SpanId, Status};
+use test_support::otel::{
+  SpanCapture, assert_span_failed as failed, span_attribute as attribute, span_named as span,
+};
 
 const NAME: &str = "home.example.com";
-
-/// Spans finished while it lives, on this thread.
-struct Capture {
-  exporter: InMemorySpanExporter,
-  _provider: SdkTracerProvider,
-  _guard: tracing::subscriber::DefaultGuard,
-}
-
-impl Capture {
-  fn start() -> Self {
-    let exporter = InMemorySpanExporter::default();
-    let provider = SdkTracerProvider::builder()
-      .with_simple_exporter(exporter.clone())
-      .build();
-    let subscriber = tracing_subscriber::registry()
-      .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
-    Self {
-      exporter,
-      _provider: provider,
-      _guard: tracing::subscriber::set_default(subscriber),
-    }
-  }
-
-  fn spans(&self) -> Vec<SpanData> {
-    self.exporter.get_finished_spans().expect("finished spans")
-  }
-}
-
-/// The only finished span called `name`.
-fn span<'a>(spans: &'a [SpanData], name: &str) -> &'a SpanData {
-  let found: Vec<&SpanData> = spans.iter().filter(|span| span.name == name).collect();
-  assert_eq!(found.len(), 1, "spans called {name}: {found:?}");
-  found[0]
-}
-
-fn attribute(span: &SpanData, key: &str) -> Option<Value> {
-  span
-    .attributes
-    .iter()
-    .find(|attribute| attribute.key == Key::new(key.to_string()))
-    .map(|attribute| attribute.value.clone())
-}
-
-fn failed(span: &SpanData, error_type: &str) {
-  assert!(
-    matches!(span.status, Status::Error { .. }),
-    "{} status: {:?}",
-    span.name,
-    span.status
-  );
-  assert_eq!(
-    attribute(span, "error.type"),
-    Some(Value::from(error_type.to_string())),
-    "{}",
-    span.name
-  );
-}
 
 /// A router with one interface, `wan`, and no annotations.
 struct Router {
@@ -144,7 +87,7 @@ async fn controller_with_provider<P: Provider>(
 #[tokio::test]
 async fn a_cycle_is_one_root_span_with_each_step_as_a_child() {
   let mut controller = controller(Arc::new(Router::new())).await;
-  let capture = Capture::start();
+  let capture = SpanCapture::start();
   controller.sync().await.unwrap();
   let spans = capture.spans();
 
@@ -216,7 +159,7 @@ async fn a_cycle_is_one_root_span_with_each_step_as_a_child() {
 async fn a_cycle_without_changes_has_no_write_spans() {
   let mut controller = controller(Arc::new(Router::new())).await;
   controller.sync().await.unwrap();
-  let capture = Capture::start();
+  let capture = SpanCapture::start();
   controller.poll(false).await.unwrap();
   let spans = capture.spans();
 
@@ -242,7 +185,7 @@ async fn a_failed_router_read_marks_its_span_and_the_cycle_goes_on() {
   let router = Arc::new(Router::new());
   *router.addresses.lock().unwrap() = Err(RouterReadError::Read("connection refused".into()));
   let mut controller = controller(router).await;
-  let capture = Capture::start();
+  let capture = SpanCapture::start();
   controller.sync().await.unwrap();
   let spans = capture.spans();
 
@@ -262,7 +205,7 @@ async fn a_refused_cycle_marks_the_cycle_span_as_failed() {
   let router = Arc::new(Router::new());
   *router.addresses.lock().unwrap() = Err(RouterReadError::Invalid("not an address".into()));
   let mut controller = controller(router).await;
-  let capture = Capture::start();
+  let capture = SpanCapture::start();
   assert!(matches!(
     controller.sync().await,
     Err(DDNSControllerError::Validation(_))
@@ -280,7 +223,7 @@ async fn an_apply_with_mismatched_outcomes_marks_the_apply_span_as_failed() {
     MemoryProvider::new(Breakage::ApplyDropsOutcome),
   )
   .await;
-  let capture = Capture::start();
+  let capture = SpanCapture::start();
   let report = controller.sync().await.unwrap();
   let spans = capture.spans();
 
@@ -323,7 +266,7 @@ impl Provider for EmptyCreateOutcome {
 #[tokio::test]
 async fn an_empty_create_outcome_fails_the_write_without_marking_the_whole_apply_failed() {
   let mut controller = controller_with_provider(Arc::new(Router::new()), EmptyCreateOutcome).await;
-  let capture = Capture::start();
+  let capture = SpanCapture::start();
   let report = controller.sync().await.unwrap();
   let spans = capture.spans();
 
