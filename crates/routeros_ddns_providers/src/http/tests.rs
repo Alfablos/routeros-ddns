@@ -137,6 +137,69 @@ async fn retry_after_delays_the_next_request_by_exactly_its_seconds() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn concurrent_waiter_inside_limiter_respects_retry_after_block() {
+  // One request per second: Task A takes the slot at t = 0 and holds its
+  // simulated round-trip open for 500 ms before returning HTTP 429 with
+  // Retry-After: 5 (deadline t = 5,500 ms). Task B enters the gate at t = 100 ms
+  // — before any Retry-After exists — and sleeps inside RateLimiter::acquire
+  // waiting for the rate-limit slot at t = 1,000 ms. When Task B wakes up at
+  // t = 1,000 ms, it must observe the Retry-After deadline set by Task A and
+  // wait until at least t = 5,500 ms before sending.
+  let gate = Arc::new(gate(RequestLimits::Custom(vec![limit(
+    1,
+    Duration::from_secs(1),
+  )])));
+  let start = Instant::now();
+
+  let gate_a = Arc::clone(&gate);
+  let task_a = tokio::spawn(async move {
+    let mut attempts = Vec::new();
+    gate_a
+      .run(true, |attempt| {
+        attempts.push((Instant::now() - start).as_millis());
+        async move {
+          if attempt == 1 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Err(status(429, Some(5)))
+          } else {
+            Ok(())
+          }
+        }
+      })
+      .await
+      .unwrap();
+    attempts
+  });
+
+  let gate_b = Arc::clone(&gate);
+  let task_b = tokio::spawn(async move {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut sent_at = None;
+    gate_b
+      .run(true, |_| {
+        sent_at = Some((Instant::now() - start).as_millis());
+        async { Ok::<_, FakeError>(()) }
+      })
+      .await
+      .unwrap();
+    sent_at.expect("task B sent one request")
+  });
+
+  let task_a_attempts = task_a.await.unwrap();
+  let task_b_sent = task_b.await.unwrap();
+
+  assert_eq!(task_a_attempts.len(), 2);
+  assert_eq!(task_a_attempts[0], 0);
+  assert!(
+    task_b_sent >= 5_500,
+    "task B sent at {task_b_sent} ms instead of waiting for the 5,500 ms Retry-After deadline"
+  );
+  let mut after_block = [task_a_attempts[1], task_b_sent];
+  after_block.sort_unstable();
+  assert_eq!(after_block, [5_500, 6_500]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn temporary_failures_are_retried_three_times_with_backoff_then_returned() {
   let gate = gate(RequestLimits::Declared);
   let start = Instant::now();

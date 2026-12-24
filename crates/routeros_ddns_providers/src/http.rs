@@ -105,6 +105,17 @@ pub(crate) enum Explanation {
   NoCount,
 }
 
+/// How [`RequestGate`] enforces rate limits and `Retry-After` blocks.
+enum LimiterMode {
+  /// Sliding-window rate limiting is active; `Retry-After` blocks delegate to
+  /// `RateLimiter::block_until` so tasks already waiting in `acquire` observe
+  /// the block atomically before admission.
+  Active(RateLimiter),
+  /// Rate limiting is disabled; `Retry-After` blocks still apply through this
+  /// fallback deadline.
+  Off(Mutex<Option<Instant>>),
+}
+
 /// Limits, `Retry-After` blocks and retries shared by every request of one provider client.
 ///
 /// `Retry-After` delays up to [`MAX_RETRY_AFTER_WAIT`] block every later request
@@ -114,8 +125,7 @@ pub(crate) enum Explanation {
 pub(crate) struct RequestGate {
   provider: &'static str,
   provider_display: &'static str,
-  limiter: Option<RateLimiter>,
-  blocked_until: Mutex<Option<Instant>>,
+  mode: LimiterMode,
   /// The request timeout; a request admitted this long before a window can still
   /// arrive at the provider inside it, so the 429 check counts it too.
   timeout: Duration,
@@ -137,9 +147,9 @@ impl RequestGate {
       RequestLimits::Custom(limits) => limits.clone(),
       RequestLimits::Off => Vec::new(),
     };
-    let limiter = match limits.iter().map(|limit| limit.per).max() {
-      None => None,
-      Some(longest) => Some(
+    let mode = match limits.iter().map(|limit| limit.per).max() {
+      None => LimiterMode::Off(Mutex::new(None)),
+      Some(longest) => LimiterMode::Active(
         RateLimiter::with_history(limits, longest + timeout)
           .map_err(|error| format!("invalid {provider_display} request limit: {error}"))?,
       ),
@@ -147,48 +157,54 @@ impl RequestGate {
     Ok(Self {
       provider,
       provider_display,
-      limiter,
-      blocked_until: Mutex::new(None),
+      mode,
       timeout,
     })
   }
 
   /// The limits this gate enforces; empty when the limiter is off.
   pub(crate) fn limits(&self) -> Vec<RequestLimit> {
-    self
-      .limiter
-      .as_ref()
-      .map(|limiter| limiter.limits().to_vec())
-      .unwrap_or_default()
-  }
-
-  fn blocked_until_lock(&self) -> MutexGuard<'_, Option<Instant>> {
-    self
-      .blocked_until
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-  }
-
-  /// Wait for any `Retry-After` block, then for the limiter.
-  async fn wait_turn(&self) {
-    loop {
-      let blocked = *self.blocked_until_lock();
-      match blocked {
-        Some(until) if until > Instant::now() => tokio::time::sleep_until(until).await,
-        _ => break,
-      }
+    match &self.mode {
+      LimiterMode::Active(limiter) => limiter.limits().to_vec(),
+      LimiterMode::Off(_) => Vec::new(),
     }
-    if let Some(limiter) = &self.limiter {
-      let started = Instant::now();
-      limiter.acquire().await;
-      metrics::record_limiter_wait(self.provider, started.elapsed());
+  }
+
+  fn blocked_until_lock(blocked_until: &Mutex<Option<Instant>>) -> MutexGuard<'_, Option<Instant>> {
+    blocked_until.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// Wait for any `Retry-After` block and, when enabled, the rate limiter.
+  async fn wait_turn(&self) {
+    match &self.mode {
+      LimiterMode::Active(limiter) => {
+        let started = Instant::now();
+        limiter.acquire().await;
+        metrics::record_limiter_wait(self.provider, started.elapsed());
+      }
+      LimiterMode::Off(blocked_until) => loop {
+        let blocked = *Self::blocked_until_lock(blocked_until);
+        match blocked {
+          Some(until) if until > Instant::now() => tokio::time::sleep_until(until).await,
+          _ => break,
+        }
+      },
     }
   }
 
   /// Send no request before `until`; a later block wins.
+  ///
+  /// When the rate limiter is active, the block is recorded inside the limiter
+  /// itself so concurrent tasks already sleeping inside `RateLimiter::acquire`
+  /// check it before they are admitted.
   fn block_until(&self, until: Instant) {
-    let mut blocked = self.blocked_until_lock();
-    *blocked = Some(blocked.map_or(until, |current| current.max(until)));
+    match &self.mode {
+      LimiterMode::Active(limiter) => limiter.block_until(until),
+      LimiterMode::Off(blocked_until) => {
+        let mut blocked = Self::blocked_until_lock(blocked_until);
+        *blocked = Some(blocked.map_or(until, |current| current.max(until)));
+      }
+    }
   }
 
   /// Whether our own requests explain an HTTP 429, with the warning when they do not.
@@ -198,7 +214,7 @@ impl RequestGate {
   /// the provider inside the window. The 429 is unexplained when every limit still
   /// had room; the message reports the limit with the longest window.
   pub(crate) fn explain_429(&self) -> Explanation {
-    let Some(limiter) = &self.limiter else {
+    let LimiterMode::Active(limiter) = &self.mode else {
       return Explanation::NoCount;
     };
     let mut longest: Option<(RequestLimit, usize)> = None;
