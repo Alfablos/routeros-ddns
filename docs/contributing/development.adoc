@@ -241,7 +241,7 @@ The container runs as root to write the fresh named volume. This OS user is sepa
 [#local-observability-stack]
 === Local observability stack
 
-`compose.observability.yml` runs `rosddns` alongside Grafana Alloy, Tempo, Loki, Prometheus and Grafana (publishing port `3000`, reachable locally at `http://127.0.0.1:3000` with a pre-provisioned `rosddns` dashboard). It uses the static Linux amd64 binary built by `just static` (or `just static-nix x86_64`) and reads your normal `ROSDDNS_*` variables from the shell.
+`compose.observability.yml` runs `rosddns` alongside Grafana Alloy, Tempo, Loki, Prometheus and Grafana (publishing port `3000`, reachable locally at `http://127.0.0.1:3000` with the pre-provisioned `rosddns` OTLP dashboard and `rosddns (Local Docker cAdvisor)` companion dashboard). It uses the static Linux amd64 binary built by `just static` (or `just static-nix x86_64`) and reads your normal `ROSDDNS_*` variables from the shell.
 
 CAUTION: The default command runs `rosddns` in normal mode, so it *writes* the records declared on your router at Cloudflare. Stop any other `rosddns` managing the same records first, or run `preview` instead so nothing is written.
 

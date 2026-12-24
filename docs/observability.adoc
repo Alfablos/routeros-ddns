@@ -247,6 +247,19 @@ rosddns
 
 For OTLP over HTTP, set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and the collector's HTTP endpoint. For a local collector without TLS, use for example `http://127.0.0.1:4318`.
 
+[#grafana-dashboard]
+== Grafana dashboard
+
+`observability/grafana/dashboards/rosddns.json` is a deployment-agnostic Grafana dashboard ready to import into any Grafana instance. It uses only OTLP application metrics (`rosddns_*`, `http_client_*`), Linux OTLP process metrics (`process_*`), and OTLP logs in Loki, with no Docker or cAdvisor dependency, so it works for RouterOS containers, bare-metal binaries, systemd services, Kubernetes, and Docker alike.
+
+Import the file via *Dashboards -> Import* in Grafana and select your Prometheus-compatible metrics datasource (Prometheus, Mimir, or VictoriaMetrics) and Loki datasource from the top template variables:
+
+* `Metrics datasource` (`$prometheus`) -- any Prometheus-compatible datasource receiving OTLP metrics.
+* `Logs datasource` (`$loki`) -- any Loki datasource receiving OTLP logs.
+* `Service` (`$service`) -- populated from `label_values(rosddns_cycles_total, job)`, filtering both PromQL (`job=~"$service"`) and LogQL (`service_name=~"$service"`).
+
+NOTE: When browsing metrics manually in Grafana or Mimir alongside Tempo, filter by `job="<OTEL_SERVICE_NAME>"` rather than `service="<OTEL_SERVICE_NAME>"`. OpenTelemetry-to-Prometheus exporters map `service.name` to `job`, whereas `service` is attached only to Tempo's trace-derived `traces_spanmetrics_*` series.
+
 [#local-stack]
 == Local stack
 
@@ -254,7 +267,9 @@ For OTLP over HTTP, set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and the coll
 
 `rosddns` uses the embedded database. Add `-f compose.observability.surrealdb.yml` to use an external SurrealDB instead, which then sends its own telemetry too. The second file changes the same service, so only one `rosddns` runs at a time.
 
-In the dashboard and in Loki, `{service="rosddns"}` selects the stdout of the container. `{service_name="rosddns-embedded-db"}` (or `rosddns-external-db`) selects the OTLP logs, which carry the level and the trace.
+Grafana provisions both `observability/grafana/dashboards/rosddns.json` (as the default home dashboard) and `observability/grafana/dashboards/rosddns-local-docker.json` (cAdvisor container memory and CPU metrics comparing `rosddns-embedded-db`, `rosddns-external-db`, and `surrealdb`).
+
+In Loki, `{service="rosddns"}` selects container stdout when collected from Docker (the local Alloy config drops `rosddns` stdout so logs are not duplicated), while `{service_name="rosddns-embedded-db"}` (or `rosddns-external-db`) selects the OTLP logs carrying severity level, structured fields, and `trace_id`.
 
 [#queries]
 == Example queries (Prometheus and Loki)

@@ -1,8 +1,9 @@
 # The stack of compose.observability.yml with an external SurrealDB in place of the
 # embedded database. It changes the same rosddns service, so the two variants never
 # run together: they would manage the same records. To compare their memory, run
-# one after the other; the dashboard keeps both, as rosddns-embedded-db and
-# rosddns-external-db (alongside the surrealdb server container).
+# one after the other; the local cAdvisor dashboard (`rosddns-local-docker.json`)
+# keeps both, as rosddns-embedded-db and rosddns-external-db (alongside the
+# surrealdb server container).
 #
 # SurrealDB uses publicly known credentials and listens only on 127.0.0.1.
 #
