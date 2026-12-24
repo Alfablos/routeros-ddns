@@ -255,6 +255,51 @@ impl<P: Provider> Run<'_, P> {
     self.inspect(&error.to_string())
   }
 
+  /// Inspect `error` for leaked secrets before turning it into a failure for `promise`.
+  ///
+  /// Secret inspection runs first so that [`NO_SECRETS_IN_OUTPUT`] takes precedence
+  /// over the functional promise and no leaked secret is copied into the failure detail.
+  fn fail_on_error(
+    &self,
+    error: &ProviderError,
+    promise: &'static str,
+    context: impl std::fmt::Display,
+  ) -> ConformanceFailure {
+    if let Err(secret_failure) = self.inspect_error(error) {
+      return secret_failure;
+    }
+    self.fail(promise, format!("{context}: {error}"))
+  }
+
+  /// Require a provider call to succeed, inspecting any error for secrets before
+  /// blaming `promise`.
+  fn expect_ok<T>(
+    &self,
+    result: Result<T, ProviderError>,
+    promise: &'static str,
+    action: &str,
+  ) -> Result<T, ConformanceFailure> {
+    result.map_err(|error| self.fail_on_error(&error, promise, format_args!("{action} failed")))
+  }
+
+  /// Require a provider call on a deleted record to return [`ProviderError::NotFound`],
+  /// inspecting any unexpected error for secrets first.
+  fn expect_not_found<T>(
+    &self,
+    result: Result<T, ProviderError>,
+    action: &str,
+  ) -> Result<(), ConformanceFailure> {
+    match result {
+      Err(ProviderError::NotFound { .. }) => Ok(()),
+      Err(error) => Err(self.fail_on_error(
+        &error,
+        DELETED_ID_IS_NOT_FOUND,
+        format_args!("{action} returned another error"),
+      )),
+      Ok(_) => Err(self.fail(DELETED_ID_IS_NOT_FOUND, format!("{action} succeeded"))),
+    }
+  }
+
   fn track(&mut self, record: &ProviderRecord) -> Result<(), ConformanceFailure> {
     self.inspect(record.id.as_str())?;
     if !self.created.contains(&record.id) {
@@ -265,18 +310,12 @@ impl<P: Provider> Run<'_, P> {
 
   /// Read the given names and require a successful read without failures.
   async fn read(&self, names: &[RecordKey]) -> Result<Vec<ProviderRecord>, ConformanceFailure> {
-    let result = match self.provider.read(names).await {
-      Ok(result) => result,
-      Err(error) => {
-        self.inspect_error(&error)?;
-        return Err(self.fail(READ_SUCCEEDS, format!("read failed: {error}")));
-      }
-    };
+    let result = self.expect_ok(self.provider.read(names).await, READ_SUCCEEDS, "read")?;
     if let Some((key, error)) = result.failures.iter().next() {
-      self.inspect_error(error)?;
-      return Err(self.fail(
+      return Err(self.fail_on_error(
+        error,
         READ_SUCCEEDS,
-        format!("read of {} failed: {error}", key.name()),
+        format_args!("read of {} failed", key.name()),
       ));
     }
     for record in &result.records {
@@ -305,17 +344,68 @@ impl<P: Provider> Run<'_, P> {
     }
   }
 
+  /// Return the key of the first clearable text setting the provider declares, if any.
+  fn first_clearable_text_setting(&self) -> Option<&'static str> {
+    self
+      .provider
+      .settings()
+      .iter()
+      .find(|spec| matches!(spec.kind, SettingKind::Text { clearable: true }))
+      .map(|spec| spec.key)
+  }
+
   async fn checks(&mut self) -> Result<(), ConformanceFailure> {
+    // Validate the test configuration before sending any request to the provider.
+    self.check_configuration()?;
+
+    // Refuse to write anything if any of the reserved test names already exist.
+    self.check_absent_names_read_empty().await?;
+
     let [a, b, c] = self.config.names.clone();
+    let clearable_setting = self.first_clearable_text_setting();
+
+    // Create record A and read it back to check field fidelity and ID stability.
+    let read_a = self.check_create_and_read(&a, clearable_setting).await?;
+
+    // Create record B, then read A alone to check read isolation and stable IDs.
+    let created_b = self.check_read_isolation_and_stable_id(&read_a, &b).await?;
+
+    // Update only A's address and check that TTL, settings, and ID stay intact.
+    self
+      .check_address_update_preserves_other_fields(&read_a)
+      .await?;
+
+    // If the provider declares a clearable text setting, check that Remove clears it.
+    if let Some(setting_key) = clearable_setting {
+      self
+        .check_remove_clears_setting(&read_a, setting_key)
+        .await?;
+    }
+
+    // Apply a mixed batch (create C, update B, delete B) and check ordered outcomes.
+    self.check_apply_outcomes(&c, &b, &created_b.id).await?;
+
+    // Delete A and check that reads are empty and later mutations return NotFound.
+    self.check_delete_and_not_found(&read_a).await?;
+
+    Ok(())
+  }
+
+  /// Check that the test configuration names three distinct records and two distinct addresses.
+  fn check_configuration(&self) -> Result<(), ConformanceFailure> {
+    let [a, b, c] = &self.config.names;
     if self.config.first_address == self.config.second_address || a == b || b == c || a == c {
       return Err(self.fail(
         VALID_CONFIGURATION,
         "the configuration needs three distinct names and two different addresses",
       ));
     }
+    Ok(())
+  }
 
-    // Absent names: no record and no failure.
-    let records = self.read(&[a.clone(), b.clone(), c.clone()]).await?;
+  /// Check that reading unused names returns no records and no failures.
+  async fn check_absent_names_read_empty(&self) -> Result<(), ConformanceFailure> {
+    let records = self.read(&self.config.names).await?;
     if !records.is_empty() {
       return Err(self.fail(
         ABSENT_NAMES_READ_EMPTY,
@@ -325,105 +415,130 @@ impl<P: Provider> Run<'_, P> {
         ),
       ));
     }
+    Ok(())
+  }
 
-    // Create, then read back the same record.
-    let clearable = self
-      .provider
-      .settings()
-      .iter()
-      .find(|spec| matches!(spec.kind, SettingKind::Text { clearable: true }))
-      .map(|spec| spec.key);
+  /// Create the first test record and verify that a subsequent read returns the same
+  /// identifier, address, TTL, and settings.
+  async fn check_create_and_read(
+    &mut self,
+    key: &RecordKey,
+    clearable_setting: Option<&str>,
+  ) -> Result<ProviderRecord, ConformanceFailure> {
+    // Attach the first clearable text setting (if any) so later update and removal
+    // checks can verify setting preservation and clearing on the same record.
     let mut settings = BTreeMap::new();
-    if let Some(key) = clearable {
+    if let Some(setting_key) = clearable_setting {
       settings.insert(
-        key.to_string(),
+        setting_key.to_string(),
         SettingValue::Text(self.config.text_setting_value.clone()),
       );
     }
-    let new_a = NewRecord {
-      key: a.clone(),
+    let new_record = NewRecord {
+      key: key.clone(),
       address: self.config.first_address,
       ttl: self.config.ttl,
       settings,
     };
-    let created_a = match self.provider.create(&new_a).await {
-      Ok(record) => record,
-      Err(error) => {
-        self.inspect_error(&error)?;
-        return Err(self.fail(CREATE_THEN_READ_MATCHES, format!("create failed: {error}")));
-      }
-    };
-    self.track(&created_a)?;
-    if created_a.key != a || created_a.address != self.config.first_address {
+
+    // Create the record and immediately track its identifier for guaranteed cleanup.
+    let created = self.expect_ok(
+      self.provider.create(&new_record).await,
+      CREATE_THEN_READ_MATCHES,
+      "create",
+    )?;
+    self.track(&created)?;
+
+    // Check that the record returned by create matches what was requested.
+    if created.key != *key || created.address != self.config.first_address {
       return Err(self.fail(
         CREATE_THEN_READ_MATCHES,
         "the record returned by create has another name or address",
       ));
     }
-    if self.config.ttl.is_some() && created_a.ttl != self.config.ttl {
+    if self.config.ttl.is_some() && created.ttl != self.config.ttl {
       return Err(self.fail(
         CREATE_THEN_READ_MATCHES,
         "the record returned by create has another TTL",
       ));
     }
-    let read_a = self.read_one(&a, CREATE_THEN_READ_MATCHES).await?;
-    if read_a.id != created_a.id {
+
+    // Read the record back and confirm its identifier and fields match create.
+    let read_back = self.read_one(key, CREATE_THEN_READ_MATCHES).await?;
+    if read_back.id != created.id {
       return Err(self.fail(
         STABLE_RECORD_ID,
         "read returned another identifier than create",
       ));
     }
-    if read_a.address != created_a.address
-      || read_a.ttl != created_a.ttl
-      || read_a.settings != created_a.settings
+    if read_back.address != created.address
+      || read_back.ttl != created.ttl
+      || read_back.settings != created.settings
     {
       return Err(self.fail(
         CREATE_THEN_READ_MATCHES,
         "read returned another address, TTL or settings than create",
       ));
     }
+    Ok(read_back)
+  }
 
-    // Privacy: with B present, reading A returns only A.
-    let new_b = NewRecord {
-      key: b.clone(),
+  /// Create a second record and verify that reading the first name returns only
+  /// that name and keeps the same record identifier across repeated reads.
+  async fn check_read_isolation_and_stable_id(
+    &mut self,
+    existing: &ProviderRecord,
+    other_key: &RecordKey,
+  ) -> Result<ProviderRecord, ConformanceFailure> {
+    // Create a second record in the zone so a provider that leaks extra records
+    // during read has another record to return.
+    let new_other = NewRecord {
+      key: other_key.clone(),
       address: self.config.first_address,
       ttl: self.config.ttl,
       settings: BTreeMap::new(),
     };
-    let created_b = match self.provider.create(&new_b).await {
-      Ok(record) => record,
-      Err(error) => {
-        self.inspect_error(&error)?;
-        return Err(self.fail(CREATE_THEN_READ_MATCHES, format!("create failed: {error}")));
-      }
-    };
-    self.track(&created_b)?;
-    let records = self.read(std::slice::from_ref(&a)).await?;
-    if records.iter().any(|record| record.key != a) {
+    let created_other = self.expect_ok(
+      self.provider.create(&new_other).await,
+      CREATE_THEN_READ_MATCHES,
+      "create",
+    )?;
+    self.track(&created_other)?;
+
+    // Reading only the first name must not include the second record.
+    let records = self.read(std::slice::from_ref(&existing.key)).await?;
+    if records.iter().any(|record| record.key != existing.key) {
       return Err(self.fail(
         READ_ONLY_REQUESTED_NAMES,
         "reading one name returned records of other names",
       ));
     }
-    let again = self.read_one(&a, CREATE_THEN_READ_MATCHES).await?;
-    if again.id != read_a.id {
+
+    // A second read of the same name must keep the same identifier.
+    let again = self
+      .read_one(&existing.key, CREATE_THEN_READ_MATCHES)
+      .await?;
+    if again.id != existing.id {
       return Err(self.fail(STABLE_RECORD_ID, "two reads returned different identifiers"));
     }
+    Ok(created_other)
+  }
 
-    // An address-only update keeps TTL and settings.
-    let change = RecordChange {
-      address: Some(self.config.second_address),
-      ..RecordChange::default()
-    };
-    if let Err(error) = self.provider.update(&read_a.id, &change).await {
-      self.inspect_error(&error)?;
-      return Err(self.fail(
-        UPDATE_CHANGES_ONLY_REQUESTED_FIELDS,
-        format!("update failed: {error}"),
-      ));
-    }
+  /// Check that an address-only update changes the address while leaving TTL,
+  /// settings, and the record identifier unchanged.
+  async fn check_address_update_preserves_other_fields(
+    &self,
+    record: &ProviderRecord,
+  ) -> Result<(), ConformanceFailure> {
+    let change = change_address(self.config.second_address);
+    self.expect_ok(
+      self.provider.update(&record.id, &change).await,
+      UPDATE_CHANGES_ONLY_REQUESTED_FIELDS,
+      "update",
+    )?;
+
     let updated = self
-      .read_one(&a, UPDATE_CHANGES_ONLY_REQUESTED_FIELDS)
+      .read_one(&record.key, UPDATE_CHANGES_ONLY_REQUESTED_FIELDS)
       .await?;
     if updated.address != self.config.second_address {
       return Err(self.fail(
@@ -431,63 +546,81 @@ impl<P: Provider> Run<'_, P> {
         "the address did not change",
       ));
     }
-    if updated.ttl != read_a.ttl || updated.settings != read_a.settings {
+    if updated.ttl != record.ttl || updated.settings != record.settings {
       return Err(self.fail(
         UPDATE_CHANGES_ONLY_REQUESTED_FIELDS,
         "an address-only update changed the TTL or the settings",
       ));
     }
-    if updated.id != read_a.id {
+    if updated.id != record.id {
       return Err(self.fail(STABLE_RECORD_ID, "an update changed the identifier"));
     }
+    Ok(())
+  }
 
-    // Removing a clearable setting makes it absent.
-    if let Some(key) = clearable {
-      let change = RecordChange {
-        settings: BTreeMap::from([(key.to_string(), SettingChange::Remove)]),
-        ..RecordChange::default()
-      };
-      if let Err(error) = self.provider.update(&read_a.id, &change).await {
-        self.inspect_error(&error)?;
-        return Err(self.fail(REMOVE_CLEARS_SETTING, format!("update failed: {error}")));
-      }
-      let cleared = self.read_one(&a, REMOVE_CLEARS_SETTING).await?;
-      if cleared.settings.contains_key(key) {
-        return Err(self.fail(
-          REMOVE_CLEARS_SETTING,
-          format!("setting {key} is still present after Remove"),
-        ));
-      }
+  /// Check that [`SettingChange::Remove`] clears a previously set clearable setting.
+  async fn check_remove_clears_setting(
+    &self,
+    record: &ProviderRecord,
+    setting_key: &str,
+  ) -> Result<(), ConformanceFailure> {
+    let change = RecordChange {
+      settings: BTreeMap::from([(setting_key.to_string(), SettingChange::Remove)]),
+      ..RecordChange::default()
+    };
+    self.expect_ok(
+      self.provider.update(&record.id, &change).await,
+      REMOVE_CLEARS_SETTING,
+      "update",
+    )?;
+
+    let cleared = self.read_one(&record.key, REMOVE_CLEARS_SETTING).await?;
+    if cleared.settings.contains_key(setting_key) {
+      return Err(self.fail(
+        REMOVE_CLEARS_SETTING,
+        format!("setting {setting_key} is still present after Remove"),
+      ));
     }
+    Ok(())
+  }
 
-    // apply: one outcome per change, in order.
+  /// Check that [`Provider::apply`] returns one outcome per change in input order
+  /// and that a deletion inside `apply` removes the record.
+  async fn check_apply_outcomes(
+    &mut self,
+    create_key: &RecordKey,
+    target_key: &RecordKey,
+    target_id: &RecordId,
+  ) -> Result<(), ConformanceFailure> {
+    // Submit a three-step batch covering create, update, and delete in order.
     let changes = [
       Change::Create(NewRecord {
-        key: c.clone(),
+        key: create_key.clone(),
         address: self.config.first_address,
         ttl: self.config.ttl,
         settings: BTreeMap::new(),
       }),
       Change::Update(
-        created_b.id.clone(),
-        RecordChange {
-          address: Some(self.config.second_address),
-          ..RecordChange::default()
-        },
+        target_id.clone(),
+        change_address(self.config.second_address),
       ),
-      Change::Delete(created_b.id.clone()),
+      Change::Delete(target_id.clone()),
     ];
-    let outcomes = match self.provider.apply(&changes).await {
-      Ok(outcomes) => outcomes,
-      Err(error) => {
-        self.inspect_error(&error)?;
-        return Err(self.fail(
-          APPLY_ONE_OUTCOME_PER_CHANGE,
-          format!("apply failed: {error}"),
-        ));
+    let outcomes = self.expect_ok(
+      self.provider.apply(&changes).await,
+      APPLY_ONE_OUTCOME_PER_CHANGE,
+      "apply",
+    )?;
+
+    // Inspect every per-change error for leaked secrets before checking outcome shape
+    // so secret leaks always take precedence over functional failures.
+    for outcome in &outcomes {
+      if let Err(error) = outcome {
+        self.inspect_error(error)?;
       }
-    };
-    if outcomes.len() != changes.len() {
+    }
+
+    let [first, second, third] = outcomes.as_slice() else {
       return Err(self.fail(
         APPLY_ONE_OUTCOME_PER_CHANGE,
         format!(
@@ -496,14 +629,12 @@ impl<P: Provider> Run<'_, P> {
           outcomes.len()
         ),
       ));
-    }
-    for outcome in &outcomes {
-      if let Err(error) = outcome {
-        self.inspect_error(error)?;
-      }
-    }
-    match &outcomes[0] {
-      Ok(Some(record)) if record.key == c => self.track(record)?,
+    };
+
+    // Verify each outcome matches its corresponding change in order and track
+    // the newly created record for cleanup.
+    match first {
+      Ok(Some(record)) if record.key == *create_key => self.track(record)?,
       other => {
         return Err(self.fail(
           APPLY_ONE_OUTCOME_PER_CHANGE,
@@ -514,72 +645,65 @@ impl<P: Provider> Run<'_, P> {
         ));
       }
     }
-    if !matches!(&outcomes[1], Ok(Some(record)) if record.key == b) {
+    if !matches!(second, Ok(Some(record)) if record.key == *target_key) {
       return Err(self.fail(
         APPLY_ONE_OUTCOME_PER_CHANGE,
         format!(
           "the second outcome is not the updated record: {}",
-          describe(&outcomes[1])
+          describe(second)
         ),
       ));
     }
-    if !matches!(&outcomes[2], Ok(None)) {
+    if !matches!(third, Ok(None)) {
       return Err(self.fail(
         APPLY_ONE_OUTCOME_PER_CHANGE,
-        format!(
-          "the third outcome is not a deletion: {}",
-          describe(&outcomes[2])
-        ),
+        format!("the third outcome is not a deletion: {}", describe(third)),
       ));
     }
-    if !self.read(std::slice::from_ref(&b)).await?.is_empty() {
+
+    // Confirm the record deleted by the third batch item is no longer readable.
+    if !self
+      .read(std::slice::from_ref(target_key))
+      .await?
+      .is_empty()
+    {
       return Err(self.fail(
         DELETE_REMOVES_RECORD,
         "the record deleted by apply is still read",
       ));
     }
+    Ok(())
+  }
 
-    // delete, then NotFound for the deleted identifier.
-    if let Err(error) = self.provider.delete(&read_a.id).await {
-      self.inspect_error(&error)?;
-      return Err(self.fail(DELETE_REMOVES_RECORD, format!("delete failed: {error}")));
-    }
-    if !self.read(std::slice::from_ref(&a)).await?.is_empty() {
+  /// Check that deleting a record removes it from reads and that later delete or
+  /// update calls using the deleted identifier return [`ProviderError::NotFound`].
+  async fn check_delete_and_not_found(
+    &self,
+    record: &ProviderRecord,
+  ) -> Result<(), ConformanceFailure> {
+    // Delete the record and verify a subsequent read returns nothing.
+    self.expect_ok(
+      self.provider.delete(&record.id).await,
+      DELETE_REMOVES_RECORD,
+      "delete",
+    )?;
+    if !self
+      .read(std::slice::from_ref(&record.key))
+      .await?
+      .is_empty()
+    {
       return Err(self.fail(DELETE_REMOVES_RECORD, "a deleted record is still read"));
     }
-    match self.provider.delete(&read_a.id).await {
-      Err(ProviderError::NotFound { .. }) => {}
-      Err(error) => {
-        self.inspect_error(&error)?;
-        return Err(self.fail(
-          DELETED_ID_IS_NOT_FOUND,
-          format!("a second delete returned another error: {error}"),
-        ));
-      }
-      Ok(()) => {
-        return Err(self.fail(DELETED_ID_IS_NOT_FOUND, "a second delete succeeded"));
-      }
-    }
-    match self
-      .provider
-      .update(&read_a.id, &change_address(self.config.first_address))
-      .await
-    {
-      Err(ProviderError::NotFound { .. }) => {}
-      Err(error) => {
-        self.inspect_error(&error)?;
-        return Err(self.fail(
-          DELETED_ID_IS_NOT_FOUND,
-          format!("an update of a deleted record returned another error: {error}"),
-        ));
-      }
-      Ok(_) => {
-        return Err(self.fail(
-          DELETED_ID_IS_NOT_FOUND,
-          "an update of a deleted record succeeded",
-        ));
-      }
-    }
+
+    // Both a repeated delete and an update against the deleted ID must report NotFound.
+    self.expect_not_found(self.provider.delete(&record.id).await, "a second delete")?;
+    self.expect_not_found(
+      self
+        .provider
+        .update(&record.id, &change_address(self.config.first_address))
+        .await,
+      "an update of a deleted record",
+    )?;
     Ok(())
   }
 }
