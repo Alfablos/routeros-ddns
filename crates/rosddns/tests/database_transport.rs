@@ -7,8 +7,6 @@
 //! certificate verification reaches it as a WebSocket upgrade request and then
 //! fails at the WebSocket step; a refused certificate never reaches it.
 
-mod support;
-
 use routeros_ddns::db::{
   self, AuthScope, DatabaseOptions, Error, ExternalDatabase, MigrationPolicy,
 };
@@ -16,7 +14,7 @@ use routeros_ddns::transport::{TransportError, TransportPolicy};
 use secrecy::SecretString;
 use serde_json::json;
 use std::time::Duration;
-use support::{Certificate, TestServer, asset_path};
+use test_support::http::{Certificate, TestServer, asset_path};
 
 const PASSWORD: &str = "db-transport-test-password";
 

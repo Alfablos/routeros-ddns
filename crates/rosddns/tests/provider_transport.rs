@@ -4,12 +4,10 @@
 //! startup sequence and polling loop: the refusal before any request, and the
 //! warning that startup prints once and polling never repeats.
 
-mod support;
-
-use serde_json::{Value, json};
+use rosddns_config::configuration::{RawConfig, RawDnsConfig, RawTransport};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
-use support::{Certificate, Request, TestServer};
+use test_support::http::{Certificate, FakeCloudflare, FakeRouterOS, TestServer};
 
 const PROVIDER_WARNING: &str = "The DNS provider API uses plain HTTP";
 const PROVIDER_SECRET: &str = "provider-secret-key";
@@ -17,28 +15,16 @@ const ROUTER_SECRET: &str = "router-secret";
 const DEADLINE: Duration = Duration::from_secs(30);
 
 /// Serve RouterOS and Cloudflare paths so one HTTP server records every request.
-fn fixture(request: Request) -> (u16, Value) {
-  let result = match request.path.as_str() {
-    "/rest/interface" => {
-      return (
-        200,
-        json!([{".id": "*1", "name": "wan", "disabled": "false", "comment": ""}]),
-      );
-    }
-    "/rest/ip/address" => {
-      return (
-        200,
-        json!([{".id": "*2", "interface": "wan", "disabled": "false", "address": "192.0.2.10/24"}]),
-      );
-    }
-    "/client/v4/zones" => json!([{"id": "example", "name": "example.com"}]),
-    "/client/v4/zones/example/dns_records" => json!([]),
-    _ => return (404, json!({"error": "unexpected fixture path"})),
-  };
-  (
-    200,
-    json!({"success": true, "errors": [], "messages": [], "result": result,
-      "result_info": {"page": 1, "total_pages": 1}}),
+fn http_fixture() -> TestServer {
+  let router = FakeRouterOS::new("wan", "192.0.2.10/24");
+  let cloudflare = FakeCloudflare::new(&[("example", "example.com")]);
+  TestServer::router_and_cloudflare(&router, &cloudflare)
+}
+
+fn https_cloudflare(certificate: Certificate) -> TestServer {
+  TestServer::https(
+    certificate,
+    FakeCloudflare::new(&[("example", "example.com")]).handler(),
   )
 }
 
@@ -153,14 +139,14 @@ fn run_cycles(server: &TestServer, mut child: Child, cycles: usize) -> Output {
 
 #[test]
 fn provider_http_without_permission_stops_startup_before_any_request() {
-  let server = TestServer::http(fixture);
+  let server = http_fixture();
   let child = rosddns(&server, &server.base(), &[], &[]);
   assert_refused_before_any_request(&server, child);
 }
 
 #[test]
 fn explicit_cli_false_overrides_environment_permission() {
-  let server = TestServer::http(fixture);
+  let server = http_fixture();
   let child = rosddns(
     &server,
     &server.base(),
@@ -172,12 +158,18 @@ fn explicit_cli_false_overrides_environment_permission() {
 
 /// Start with the given permission and require one warning across two polling cycles.
 fn assert_permitted_http_warns_once(args: &[&str], env: &[(&str, &str)]) {
-  let server = TestServer::http(fixture);
-  // Read the provider at every 5-second poll, so two cycles mean two reads.
+  let server = http_fixture();
+  // Shorten both the router poll interval and the provider read interval (with
+  // the request-budget limiter disabled for this transport check) so two
+  // complete polling cycles execute quickly without sleeping 10 seconds.
   let env: Vec<(&str, &str)> = env
     .iter()
     .copied()
-    .chain([("ROSDDNS_PROVIDER_READ_INTERVAL", "1s")])
+    .chain([
+      ("ROSDDNS_TEST_POLL_INTERVAL_MS", "20"),
+      ("ROSDDNS_PROVIDER_READ_INTERVAL", "10ms"),
+      ("ROSDDNS_PROVIDER_RATE_LIMIT", "off"),
+    ])
     .collect();
   let child = rosddns(&server, &server.base(), args, &env);
   let output = run_cycles(&server, child, 2);
@@ -217,14 +209,20 @@ fn environment_provider_http_permission_warns_once_while_polling_continues() {
 /// startup nor the HTTP clients. The Nix build sandbox sets one, for example.
 #[test]
 fn plain_http_ignores_an_unreadable_root_bundle() {
-  let server = TestServer::http(fixture);
+  let server = http_fixture();
   let child = rosddns(
     &server,
     &server.base(),
-    &["--allow-provider-http"],
+    &["--allow-provider-http", "--loop=false"],
     &[("SSL_CERT_FILE", "/does-not-exist/bundle.pem")],
   );
-  let output = run_cycles(&server, child, 1);
+  let output = child.wait_with_output().unwrap();
+  assert!(
+    output.status.success(),
+    "rosddns exited with {}; stderr: {}",
+    output.status,
+    String::from_utf8_lossy(&output.stderr)
+  );
   assert!(
     server
       .requests()
@@ -237,9 +235,7 @@ fn plain_http_ignores_an_unreadable_root_bundle() {
 
 #[test]
 fn library_provider_construction_refuses_http_without_permission() {
-  use rosddns_config::configuration::{RawConfig, RawDnsConfig, RawTransport};
-
-  let server = TestServer::http(fixture);
+  let server = http_fixture();
   let config = |permission: Option<bool>| RawConfig {
     dns: RawDnsConfig {
       provider: Some("cloudflare".into()),
@@ -271,14 +267,19 @@ fn library_provider_construction_refuses_http_without_permission() {
 
 #[test]
 fn https_provider_endpoint_needs_no_permission_and_prints_no_warning() {
-  let router = TestServer::http(fixture);
+  let router = http_fixture();
   // The test CA is not trusted for the provider, so the cycle's provider read fails
   // during the TLS handshake and the fixture records no request. Startup must not fail.
-  let provider = TestServer::https(Certificate::Valid, fixture);
-  let child = rosddns(&router, &provider.base(), &[], &[]);
-  let output = run_cycles(&router, child, 1);
+  let provider = https_cloudflare(Certificate::Valid);
+  let child = rosddns(&router, &provider.base(), &["--loop=false"], &[]);
+  let output = child.wait_with_output().unwrap();
   let stdout = String::from_utf8_lossy(&output.stdout);
   let stderr = String::from_utf8_lossy(&output.stderr);
+  assert!(
+    output.status.success(),
+    "rosddns exited with {}; stderr: {stderr}",
+    output.status
+  );
   assert!(!stdout.contains(PROVIDER_WARNING), "stdout: {stdout}");
   assert!(!stderr.contains(PROVIDER_WARNING), "stderr: {stderr}");
   assert!(
@@ -293,13 +294,16 @@ const UNVERIFIED_WARNING: &str = "The DNS provider API TLS certificate verificat
 /// Skipped provider verification works over HTTPS and warns once, not every cycle.
 #[test]
 fn skipped_provider_tls_verification_warns_once_while_polling_continues() {
-  let router = TestServer::http(fixture);
-  let provider = TestServer::https(Certificate::SelfSigned, fixture);
+  let router = http_fixture();
+  let provider = https_cloudflare(Certificate::SelfSigned);
   let child = rosddns(
     &router,
     &provider.base(),
     &[],
-    &[("ROSDDNS_PROVIDER_SKIP_TLS_VERIFY", "true")],
+    &[
+      ("ROSDDNS_PROVIDER_SKIP_TLS_VERIFY", "true"),
+      ("ROSDDNS_TEST_POLL_INTERVAL_MS", "20"),
+    ],
   );
   let output = run_cycles(&router, child, 2);
   let stdout = String::from_utf8_lossy(&output.stdout);

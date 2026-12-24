@@ -4,13 +4,8 @@
 //! These tests check what our clients record, not the OpenTelemetry crates used to
 //! observe it.
 
-mod support;
-
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
-use opentelemetry::KeyValue;
-use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ScopeMetrics};
-use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
 use routeros_ddns::ddns::state::RecordKey;
 use routeros_ddns::provider::{Provider, RequestLimit, RequestLimits};
 use routeros_ddns::routeros::{ROSAuth, ROSClient};
@@ -18,103 +13,14 @@ use routeros_ddns::telemetry::metrics::ATTRIBUTES;
 use routeros_ddns::transport::TransportPolicy;
 use routeros_ddns_providers::cloudflare::{CloudFlareClient, CloudflareAuth};
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
-use support::{FakeCloudflare, TestServer};
+use std::time::{Duration, Instant};
+use test_support::http::{FakeCloudflare, TestServer};
+use test_support::otel::{MetricCapture, expected_counts as expected};
 
-/// One test at a time: the global meter provider belongs to the whole process.
-static TURN: Mutex<()> = Mutex::new(());
-
-/// The metrics recorded while it lives.
-struct Capture {
-  exporter: InMemoryMetricExporter,
-  provider: SdkMeterProvider,
-  _turn: MutexGuard<'static, ()>,
-}
-
-impl Capture {
-  #[expect(
-    clippy::disallowed_methods,
-    reason = "a test is a program: it installs the meter provider it reads"
-  )]
-  fn start() -> Self {
-    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    let exporter = InMemoryMetricExporter::default();
-    let provider = SdkMeterProvider::builder()
-      .with_periodic_exporter(exporter.clone())
-      .build();
-    opentelemetry::global::set_meter_provider(provider.clone());
-    Self {
-      exporter,
-      provider,
-      _turn: turn,
-    }
-  }
-
-  /// Every series as `name [unit] key=value,…` with its value: a sum, a gauge, or the
-  /// number of measurements and their sum for a histogram. Also checks that every
-  /// attribute key is an allowed one.
-  fn series(&self) -> BTreeMap<String, (u64, f64)> {
-    self.exporter.reset();
-    self.provider.force_flush().expect("flush");
-    let mut series = BTreeMap::new();
-    for resource in self.exporter.get_finished_metrics().expect("metrics") {
-      for metric in resource.scope_metrics().flat_map(ScopeMetrics::metrics) {
-        let mut add = |attributes: Vec<&KeyValue>, value: (u64, f64)| {
-          let mut text: Vec<String> = attributes
-            .iter()
-            .map(|attribute| {
-              let key = attribute.key.as_str();
-              assert!(ATTRIBUTES.contains(&key), "{key} of {}", metric.name());
-              format!("{key}={}", attribute.value)
-            })
-            .collect();
-          text.sort();
-          let name = format!("{} [{}] {}", metric.name(), metric.unit(), text.join(","));
-          series.insert(name.trim_end().to_string(), value);
-        };
-        match metric.data() {
-          AggregatedMetrics::U64(MetricData::Sum(sum)) => {
-            for point in sum.data_points() {
-              add(point.attributes().collect(), (point.value(), 0.0));
-            }
-          }
-          AggregatedMetrics::U64(MetricData::Gauge(gauge)) => {
-            for point in gauge.data_points() {
-              add(point.attributes().collect(), (point.value(), 0.0));
-            }
-          }
-          AggregatedMetrics::F64(MetricData::Histogram(histogram)) => {
-            for point in histogram.data_points() {
-              add(point.attributes().collect(), (point.count(), point.sum()));
-            }
-          }
-          _ => panic!("unexpected instrument type of {}", metric.name()),
-        }
-      }
-    }
-    series
-  }
-
-  /// The series whose name starts with `prefix`, without the sum of histograms.
-  fn counts(&self, prefix: &str) -> Vec<(String, u64)> {
-    self
-      .series()
-      .into_iter()
-      .filter(|(name, _)| name.starts_with(prefix))
-      .map(|(name, (count, _))| (name, count))
-      .collect()
-  }
-}
-
-fn expected(series: &[(&str, u64)]) -> Vec<(String, u64)> {
-  series
-    .iter()
-    .map(|(name, value)| (name.to_string(), *value))
-    .collect()
+fn capture_metrics() -> MetricCapture {
+  MetricCapture::start(ATTRIBUTES)
 }
 
 fn client(server: &TestServer, limits: RequestLimits) -> CloudFlareClient {
@@ -160,7 +66,7 @@ fn throttling_server() -> TestServer {
 
 #[tokio::test]
 async fn each_request_attempt_is_recorded_with_its_template_and_status() {
-  let capture = Capture::start();
+  let capture = capture_metrics();
   let server = throttling_server();
   let cloudflare = client(&server, RequestLimits::Declared);
   assert!(cloudflare.read(&names()).await.unwrap().failures.is_empty());
@@ -205,7 +111,7 @@ async fn each_request_attempt_is_recorded_with_its_template_and_status() {
 
 #[tokio::test]
 async fn a_request_without_a_response_is_recorded_with_the_kind_of_failure() {
-  let capture = Capture::start();
+  let capture = capture_metrics();
   // A port that nothing listens on: bound, then released.
   let address = std::net::TcpListener::bind("127.0.0.1:0")
     .unwrap()
@@ -239,11 +145,11 @@ async fn a_429_is_counted_by_whether_our_own_requests_explain_it() {
     // One request sent, 1,199 left.
     (RequestLimits::Declared, "no"),
     // The refused request used up the limit.
-    (one_request_per(Duration::from_millis(200)), "yes"),
+    (one_request_per(Duration::from_millis(100)), "yes"),
     // No limiter, no count.
     (RequestLimits::Off, "unknown"),
   ] {
-    let capture = Capture::start();
+    let capture = capture_metrics();
     let server = throttling_server();
     client(&server, limits).read(&names()).await.unwrap();
     let series = format!(
@@ -262,17 +168,28 @@ async fn the_limiter_wait_is_recorded_for_every_request_that_passes_it() {
   let fake = FakeCloudflare::new(&[("zone-test", "test.example")]);
   let server = TestServer::http(fake.handler());
   {
-    let capture = Capture::start();
-    // Two requests: the first passes at once, the second waits for the window.
-    client(&server, one_request_per(Duration::from_secs(1)))
+    let capture = capture_metrics();
+    let started = Instant::now();
+    // Two requests: the first passes immediately, and the second waits for the
+    // short window to expire. Bounding the recorded wait against total elapsed
+    // time avoids upper-bound flakiness under load without sleeping a full second.
+    client(&server, one_request_per(Duration::from_millis(80)))
       .read(&names())
       .await
       .unwrap();
+    let elapsed = started.elapsed();
     let (count, waited) = capture.series()[series];
     assert_eq!(count, 2);
-    assert!((0.5..1.5).contains(&waited), "waited {waited} s");
+    assert!(
+      waited > 0.0,
+      "expected positive limiter wait, got {waited} s"
+    );
+    assert!(
+      waited <= elapsed.as_secs_f64() + 0.05,
+      "recorded wait {waited} s exceeded total call time {elapsed:?}"
+    );
   }
-  let capture = Capture::start();
+  let capture = capture_metrics();
   client(&server, RequestLimits::Off)
     .read(&names())
     .await

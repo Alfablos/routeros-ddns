@@ -5,96 +5,26 @@
 //! These tests check what our clients emit, not the OpenTelemetry crates used to
 //! observe it.
 
-mod support;
-
-use opentelemetry::trace::{SpanKind, Status, TracerProvider as _};
-use opentelemetry::{Key, Value};
-use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
 use routeros_ddns::ddns::state::RecordKey;
 use routeros_ddns::provider::{Change, NewRecord, Provider, ProviderError};
 use routeros_ddns::routeros::{ROSAuth, ROSClient};
 use routeros_ddns::transport::TransportPolicy;
 use routeros_ddns_providers::cloudflare::{CloudFlareClient, CloudflareAuth};
 use serde_json::json;
-use support::{FakeCloudflare, TestServer};
-use tracing_subscriber::Layer as _;
-use tracing_subscriber::layer::SubscriberExt;
+use test_support::http::{FakeCloudflare, TestServer};
+use test_support::otel::opentelemetry::Value;
+use test_support::otel::opentelemetry::trace::{SpanId, SpanKind, Status};
+use test_support::otel::{
+  SpanCapture, SpanData, span_attribute as attribute, span_children as children, span_text as text,
+  spans_named as named,
+};
 
 const TOKEN: &str = "span-test-token-never-export";
 const PASSWORD: &str = "span-test-password-never-export";
+const FORBIDDEN: &[&str] = &[TOKEN, PASSWORD, "Bearer", "Basic", "name.exact", "per_page"];
 
-/// Spans finished while it lives, on this thread.
-struct Capture {
-  exporter: InMemorySpanExporter,
-  _provider: SdkTracerProvider,
-  _guard: tracing::subscriber::DefaultGuard,
-}
-
-impl Capture {
-  fn start() -> Self {
-    let exporter = InMemorySpanExporter::default();
-    let provider = SdkTracerProvider::builder()
-      .with_simple_exporter(exporter.clone())
-      .build();
-    let subscriber = tracing_subscriber::registry().with(
-      tracing_opentelemetry::layer()
-        .with_tracer(provider.tracer("test"))
-        .with_error_events_to_status(false)
-        .with_error_events_to_exceptions(false)
-        .with_error_records_to_exceptions(false)
-        .with_error_fields_to_exceptions(false)
-        .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
-          metadata.is_span()
-        })),
-    );
-    Self {
-      exporter,
-      _provider: provider,
-      _guard: tracing::subscriber::set_default(subscriber),
-    }
-  }
-
-  /// The finished spans, after checking that none holds a secret, a URL query,
-  /// or copied tracing events.
-  fn spans(&self) -> Vec<SpanData> {
-    let spans = self.exporter.get_finished_spans().expect("finished spans");
-    for span in &spans {
-      assert!(
-        span.events.is_empty(),
-        "unexpected span events on {}: {:?}",
-        span.name,
-        span.events
-      );
-      let text = format!("{} {:?} {:?}", span.name, span.attributes, span.status);
-      for forbidden in [TOKEN, PASSWORD, "Bearer", "Basic", "name.exact", "per_page"] {
-        assert!(!text.contains(forbidden), "{forbidden} in {text}");
-      }
-    }
-    spans
-  }
-}
-
-fn attribute(span: &SpanData, key: &str) -> Option<Value> {
-  span
-    .attributes
-    .iter()
-    .find(|attribute| attribute.key == Key::new(key.to_string()))
-    .map(|attribute| attribute.value.clone())
-}
-
-fn text(value: &str) -> Option<Value> {
-  Some(Value::from(value.to_string()))
-}
-
-fn named<'a>(spans: &'a [SpanData], name: &str) -> Vec<&'a SpanData> {
-  spans.iter().filter(|span| span.name == name).collect()
-}
-
-fn children<'a>(spans: &'a [SpanData], parent: &SpanData) -> Vec<&'a SpanData> {
-  spans
-    .iter()
-    .filter(|span| span.parent_span_id == parent.span_context.span_id())
-    .collect()
+fn spans_of(capture: &SpanCapture) -> Vec<SpanData> {
+  capture.spans_without_secrets(FORBIDDEN)
 }
 
 fn cloudflare() -> (FakeCloudflare, TestServer, CloudFlareClient) {
@@ -122,12 +52,12 @@ fn create(name: &str) -> Change {
 #[tokio::test]
 async fn a_cloudflare_read_has_a_zone_span_a_record_span_and_one_span_per_request() {
   let (_fake, server, client) = cloudflare();
-  let capture = Capture::start();
+  let capture = SpanCapture::start_spans_only();
   client
     .read(&[RecordKey::new("home.test.example", 4)])
     .await
     .unwrap();
-  let spans = capture.spans();
+  let spans = spans_of(&capture);
 
   let [zone] = named(&spans, "rosddns.provider.zone.read")[..] else {
     panic!("one zone span: {spans:?}");
@@ -179,17 +109,17 @@ async fn a_cloudflare_read_has_a_zone_span_a_record_span_and_one_span_per_reques
 #[tokio::test]
 async fn a_cloudflare_create_is_a_write_span_with_its_request_inside() {
   let (_fake, _server, client) = cloudflare();
-  let capture = Capture::start();
+  let capture = SpanCapture::start_spans_only();
   let Change::Create(record) = create("new.test.example") else {
     unreachable!()
   };
   client.create(&record).await.unwrap();
-  let spans = capture.spans();
+  let spans = spans_of(&capture);
 
   let [write] = named(&spans, "rosddns.provider.write")[..] else {
     panic!("one write span: {spans:?}");
   };
-  assert_eq!(write.parent_span_id, opentelemetry::trace::SpanId::INVALID);
+  assert_eq!(write.parent_span_id, SpanId::INVALID);
   assert_eq!(attribute(write, "rosddns.record.action"), text("create"));
   assert_eq!(
     attribute(write, "rosddns.record.name"),
@@ -220,12 +150,12 @@ async fn a_cloudflare_create_is_a_write_span_with_its_request_inside() {
 async fn a_refused_batch_marks_its_span_and_holds_the_writes_sent_one_by_one() {
   let (fake, _server, client) = cloudflare();
   fake.fail_batches(400);
-  let capture = Capture::start();
+  let capture = SpanCapture::start_spans_only();
   client
     .apply(&[create("a.test.example"), create("b.test.example")])
     .await
     .unwrap();
-  let spans = capture.spans();
+  let spans = spans_of(&capture);
 
   let [batch] = named(&spans, "rosddns.provider.batch")[..] else {
     panic!("one batch span: {spans:?}");
@@ -268,7 +198,7 @@ async fn a_refused_batch_marks_its_span_and_holds_the_writes_sent_one_by_one() {
 async fn a_refused_write_marks_its_span_with_the_kind_of_error() {
   let (fake, _server, client) = cloudflare();
   fake.deny_writes();
-  let capture = Capture::start();
+  let capture = SpanCapture::start_spans_only();
   let Change::Create(record) = create("denied.test.example") else {
     unreachable!()
   };
@@ -277,7 +207,7 @@ async fn a_refused_write_marks_its_span_with_the_kind_of_error() {
     matches!(error, ProviderError::AccessDenied { .. }),
     "{error:?}"
   );
-  let spans = capture.spans();
+  let spans = spans_of(&capture);
 
   let [write] = named(&spans, "rosddns.provider.write")[..] else {
     panic!("one write span: {spans:?}");
@@ -294,9 +224,9 @@ async fn a_routeros_read_is_one_request_span_without_the_credentials() {
     TransportPolicy::Http,
   )
   .unwrap();
-  let capture = Capture::start();
+  let capture = SpanCapture::start_spans_only();
   client.get_addresses().await.unwrap();
-  let spans = capture.spans();
+  let spans = spans_of(&capture);
 
   let [request] = &spans[..] else {
     panic!("one span: {spans:?}");
@@ -320,9 +250,9 @@ async fn a_routeros_error_status_marks_the_request_span() {
     TransportPolicy::Http,
   )
   .unwrap();
-  let capture = Capture::start();
+  let capture = SpanCapture::start_spans_only();
   assert!(client.get_addresses().await.is_err());
-  let spans = capture.spans();
+  let spans = spans_of(&capture);
 
   let [request] = &spans[..] else {
     panic!("one span: {spans:?}");

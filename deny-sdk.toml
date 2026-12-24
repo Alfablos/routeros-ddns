@@ -13,12 +13,14 @@ all-features = true
 # deny.toml reports duplicate versions.
 multiple-versions = "allow"
 # A library records through the `opentelemetry` API and leaves the SDK and the
-# exporters to the program.
+# exporters to the program. `test_support` is a dev-only workspace crate (never
+# listed under `[dependencies]` of any library or binary) that centralizes the
+# in-memory exporters used by integration tests.
 deny = [
-  # The exporter and its messages use the SDK themselves; only the executable may use them.
-  { crate = "opentelemetry_sdk", wrappers = ["rosddns", "opentelemetry-otlp", "opentelemetry-proto"], reason = "libraries use the opentelemetry API only" },
+  # The exporter and its messages use the SDK themselves; only the executable and test_support may use them.
+  { crate = "opentelemetry_sdk", wrappers = ["rosddns", "test_support", "opentelemetry-otlp", "opentelemetry-proto"], reason = "libraries use the opentelemetry API only" },
   { crate = "opentelemetry-otlp", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
   { crate = "opentelemetry-appender-tracing", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
   { crate = "opentelemetry-instrumentation-process", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
-  { crate = "tracing-opentelemetry", wrappers = ["rosddns"], reason = "only the executable exports telemetry" },
+  { crate = "tracing-opentelemetry", wrappers = ["rosddns", "test_support"], reason = "only the executable exports telemetry" },
 ]

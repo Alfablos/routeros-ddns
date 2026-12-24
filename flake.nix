@@ -67,8 +67,8 @@
               name: type:
               let
                 baseName = baseNameOf name;
-                # tests/ is needed too: the check phase compiles src/main.rs, which
-                # includes tests/support/mod.rs, and the tests read tests/assets/.
+                # tests/ is needed too: the check phase runs integration tests
+                # that read TLS fixtures from crates/rosddns/tests/assets/.
                 # examples/ too: routeros_ddns declares its example in Cargo.toml.
                 isInSrc = (builtins.match ".*/(src|tests|examples)($|/.*)" (toString name)) != null;
                 # Keep crates/ and each crates/<package>/ so the filter can reach their files.

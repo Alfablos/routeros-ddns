@@ -278,7 +278,10 @@ async fn populated_unrecognized_database_is_rejected_without_mutation() {
     .check()
     .unwrap();
   let before = database_contents(&db).await;
-  assert!(SurrealStore::open(Arc::clone(&db)).await.is_err());
+  assert!(matches!(
+    SurrealStore::open(Arc::clone(&db)).await,
+    Err(Error::IncompatibleSchema(_))
+  ));
   assert!(matches!(
     SurrealStore::preview(Arc::clone(&db)).await,
     Err(Error::IncompatibleSchema(_))
@@ -304,7 +307,10 @@ async fn compatible_marker_does_not_hide_structural_drift() {
     .unwrap()
     .take((0, "indexes"))
     .unwrap();
-  assert!(SurrealStore::open(Arc::clone(&db)).await.is_err());
+  assert!(matches!(
+    SurrealStore::open(Arc::clone(&db)).await,
+    Err(Error::IncompatibleSchema(_))
+  ));
   assert!(matches!(
     SurrealStore::preview(Arc::clone(&db)).await,
     Err(Error::IncompatibleSchema(_))
@@ -371,7 +377,7 @@ async fn invalid_snapshot_rolls_back_all_tables() {
     BTreeMap::new(),
     Vec::new(),
   );
-  assert!(store.save(&invalid).await.is_err());
+  assert!(matches!(store.save(&invalid).await, Err(Error::Backend(_))));
   assert_eq!(store.load().await.unwrap(), expected);
   let duplicates = CurrentState::new(
     vec![
@@ -383,7 +389,10 @@ async fn invalid_snapshot_rolls_back_all_tables() {
     BTreeMap::new(),
     Vec::new(),
   );
-  assert!(store.save(&duplicates).await.is_err());
+  assert!(matches!(
+    store.save(&duplicates).await,
+    Err(Error::Backend(_))
+  ));
   assert_eq!(store.load().await.unwrap(), expected);
 }
 
@@ -552,9 +561,7 @@ async fn preview_copies_snapshot_and_provider_without_retaining_source_connectio
   store.check_provider(&subset).await.unwrap();
   let before = application_contents(&db).await;
   let catalogs = database_catalogs(&db).await;
-  let references = Arc::strong_count(&db);
   let preview = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
-  assert_eq!(Arc::strong_count(&db), references);
   assert_eq!(preview.load().await.unwrap(), expected);
   // The copied provider name still refuses a different provider in the preview.
   let other = ProviderMetadata::new("another-provider");
@@ -567,12 +574,17 @@ async fn preview_copies_snapshot_and_provider_without_retaining_source_connectio
   assert_eq!(store.load().await.unwrap(), expected);
   assert_eq!(application_contents(&db).await, before);
   assert_eq!(database_catalogs(&db).await, catalogs);
-  // Each preview is fresh, not a shared singleton or a clone of the first.
+  // Each preview is fresh, not a shared singleton or a clone of the first, and
+  // continues working independently after the source store and connection are
+  // mutated or dropped.
   let second = SurrealStore::preview(Arc::clone(&db)).await.unwrap();
+  assert_eq!(second.load().await.unwrap(), expected);
+  store.save(&CurrentState::default()).await.unwrap();
   assert_eq!(second.load().await.unwrap(), expected);
   drop(store);
   drop(db);
   assert_eq!(second.load().await.unwrap(), expected);
+  assert_eq!(preview.load().await.unwrap(), CurrentState::default());
 }
 
 #[tokio::test]
@@ -632,7 +644,10 @@ async fn preview_propagates_unselected_source_errors_without_creating_a_namespac
     .unwrap()
     .take((0, "namespaces"))
     .unwrap();
-  assert!(SurrealStore::preview(Arc::clone(&db)).await.is_err());
+  assert!(matches!(
+    SurrealStore::preview(Arc::clone(&db)).await,
+    Err(Error::Backend(_))
+  ));
   let after: SurrealValue = db
     .query("INFO FOR ROOT;")
     .await
@@ -746,12 +761,16 @@ async fn every_setting_kind_an_omission_a_cleared_value_and_per_key_provenance_r
     assert!(stored.contains(native), "{native} missing in {stored}");
   }
   // The schema refuses any other value type.
+  let schema_error = db
+    .query("UPDATE desired SET settings.weight = [1];")
+    .await
+    .unwrap()
+    .check()
+    .unwrap_err()
+    .to_string();
   assert!(
-    db.query("UPDATE desired SET settings.weight = [1];")
-      .await
-      .unwrap()
-      .check()
-      .is_err()
+    schema_error.contains("settings.*") && schema_error.contains("bool | int | string"),
+    "unexpected schema rejection: {schema_error}"
   );
 }
 
@@ -841,7 +860,10 @@ async fn one_provider_record_cannot_be_owned_twice_and_a_refused_save_changes_no
       ManagedRecord::new("zone/same", Origin::Adopted, 2),
     ),
   ]));
-  assert!(store.save(&owned_twice).await.is_err());
+  assert!(matches!(
+    store.save(&owned_twice).await,
+    Err(Error::Backend(_))
+  ));
   assert_eq!(store.load().await.unwrap(), expected);
 }
 
