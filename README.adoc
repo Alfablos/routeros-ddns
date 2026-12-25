@@ -129,7 +129,7 @@ NOTE: Multiple `@ddns(...)` blocks are allowed in the same comment, so `@ddns(vp
 == Supported architectures and RouterOS models
 
 `rosddns` can run either directly on a Linux host or as a container on RouterOS 7.
-Pre-configured container builds (static `musl` on `scratch` and dynamically linked `glibc` on Debian 13 distroless) cover `arm64`, `arm` (ARMv7), and `x86_64`.
+Pre-configured container builds cover `arm64`, `arm` (ARMv7), and `x86_64` in two families: static `musl` images on `scratch`, and dynamically linked `glibc` images built either with Docker on Debian 13 (`trixie`, glibc 2.41) or with Nix (`dockerTools.buildLayeredImage`, using the flake's pinned `nixpkgs` glibc 2.42 closure).
 
 Tested setups:
 
@@ -236,7 +236,7 @@ For a router with an ARM CPU, use the target `aarch64-unknown-linux-musl` or `ar
 
 === With Docker
 
-Two Dockerfiles are provided: `Dockerfile` packages a pre-built static `musl` binary into `FROM scratch`, and `Dockerfile.glibc` compiles inside Docker for `linux/amd64`, `linux/arm64`, and `linux/arm/v7` (natively on the build host, without running `rustc` under QEMU) on top of Debian 13 runtimes.
+Two Dockerfiles are provided: `Dockerfile` packages a pre-built static `musl` binary into `FROM scratch`, and `Dockerfile.glibc` compiles inside Docker for `linux/amd64`, `linux/arm64`, and `linux/arm/v7` (natively on the build host, without running `rustc` under QEMU) against **Debian 13 (`trixie`, glibc 2.41)** so the binary always matches the Debian 13 runtime libraries regardless of the host OS.
 
 ==== Scratch image (static musl)
 
@@ -256,7 +256,7 @@ RouterOS imports these `.tar` archives directly: the xref:{doc-guides}/quickstar
 
 ==== Distroless image (glibc)
 
-`Dockerfile.glibc` builds a dynamically linked glibc binary and copies it into `gcr.io/distroless/cc-debian13:nonroot` (minimal runtime, non-root user `65532:65532`, no shell):
+`Dockerfile.glibc` compiles against Debian 13 (`trixie`, **glibc 2.41**) and copies the binary into `gcr.io/distroless/cc-debian13:nonroot` (minimal runtime with matching glibc 2.41, non-root user `65532:65532`, no shell):
 
 [source,shell]
 ----
@@ -274,7 +274,7 @@ docker buildx build -f Dockerfile.glibc \
 
 ==== Debug images
 
-`Dockerfile.glibc` exposes two debug targets in addition to the default minimal `runtime` target:
+`Dockerfile.glibc` exposes two debug targets in addition to the default minimal `runtime` target, both built on Debian 13 (`trixie`, glibc 2.41):
 
 * **`--target debug`** (`gcr.io/distroless/cc-debian13:debug-nonroot`): adds only BusyBox (`/busybox/sh`, `wget`, `nc`, `ping`, `traceroute`, `ip`, `netstat`, `ps`, `env`, and `busybox nslookup`) on top of the production distroless image. Use it for lightweight checks such as firewall reachability, DNS resolution, mounted CA files, or `/proc`.
 * **`--target debug-full`** (`debian:trixie-slim`): ships a full diagnostic toolbox (`bash`, `curl`, `jq`, `dig`/`nslookup`, `openssl`, `ca-certificates`, `ip`, `ping`, `nc`, `ps`/`top`, `less`) under the same `nonroot` user (`65532:65532`). Use it to inspect RouterOS REST API or DNS provider responses and TLS handshakes from inside the container, or use it as a `FROM` base image to install additional tools with `apt-get`.
@@ -292,17 +292,44 @@ docker run --rm -it --entrypoint /bin/bash rosddns:glibc-debug-full
 
 === With Nix (optional)
 
-Nothing in this project needs Nix. Use it if you want a reproducible build: the flake pins the Rust toolchain and every tool, so the same revision gives the same binary on every machine. Enable flakes, then run the commands from the repository root.
+Nothing in this project needs Nix. Use it if you want a reproducible build without Docker or host cross-compilers: the flake pins the Rust toolchain, C cross-compilers, and container layers so the same revision produces the same artifacts on every machine. Enable flakes before running the commands below.
+
+==== Try it out without cloning
+
+If you want to try `rosddns` or load a container image straight from GitHub without cloning the repository, use `nix run`. For container images, `nix run` streams an uncompressed Docker-loadable tar to stdout so you can pipe directly into `docker load` (or redirect to a `.tar` file for RouterOS):
 
 [source,shell]
 ----
-nix build                     # release binary at result/bin/rosddns; the test suite runs too
-nix run . -- --help           # build and run, with the arguments after --
-nix build .#static-aarch64    # static binary for arm64 (also static-x86_64, static-armv7)
-nix build .#image-aarch64     # FROM scratch container image (also image-x86_64, image-armv7)
+# Run rosddns directly on your machine
+nix run github:Alfablos/routeros-ddns -- --help
+
+# Load container images for your host architecture straight into Docker
+nix run github:Alfablos/routeros-ddns#image | docker load                   # FROM scratch (static musl)
+nix run github:Alfablos/routeros-ddns#image-glibc | docker load             # minimal layered glibc (no shell)
+nix run github:Alfablos/routeros-ddns#image-glibc-debug | docker load       # layered glibc + BusyBox (/bin/sh)
+nix run github:Alfablos/routeros-ddns#image-glibc-debug-full | docker load  # layered glibc + curl, jq, dig, openssl
+
+# Export a cross-compiled image archive for a RouterOS ARM64 or ARMv7 router
+nix run github:Alfablos/routeros-ddns#image-aarch64 > rosddns-aarch64.tar
+nix run github:Alfablos/routeros-ddns#image-glibc-aarch64 > rosddns-glibc-aarch64.tar
 ----
 
-The images are tars in the format of `docker save`, as the ones of `just images`.
+==== Build from a local checkout
+
+From the repository root, `nix build` writes binaries under `result/bin/` and uncompressed `docker save`-compatible container archives at `result` (ready for `docker load -i result` or RouterOS import):
+
+[source,shell]
+----
+nix build                                # release binary at result/bin/rosddns; runs the test suite
+nix run . -- --help                      # build and run, passing arguments after --
+nix build .#static-aarch64               # static musl binary (also static-x86_64, static-armv7)
+nix build .#image-aarch64                # FROM scratch musl image (also image, image-x86_64, image-armv7)
+nix build .#image-glibc-aarch64          # minimal layered glibc image (also image-glibc, image-glibc-x86_64, image-glibc-armv7)
+nix build .#image-glibc-debug-x86_64     # lightweight BusyBox debug image (also -aarch64, -armv7, or omit arch for host)
+nix build .#image-glibc-debug-full-x86_64 # full diagnostic debug image (also -aarch64, -armv7, or omit arch for host)
+----
+
+The Nix glibc images are assembled with `dockerTools.buildLayeredImage` instead of pulling Debian or Google distroless base images: each image bundles only the exact `/nix/store` closure referenced by `rosddns` (currently `nixpkgs`'s **glibc 2.42** and `libgcc`) plus, in the debug variants, the tools from `nixpkgs`. Both debug variants run as `nonroot` (`65532:65532`); `image-glibc-debug` provides BusyBox at `/bin/sh` (and direct `/bin/nslookup`, `/bin/wget`, `/bin/nc`, `/bin/ping`, `/bin/ip`), while `image-glibc-debug-full` provides `/bin/bash`, `curl`, `jq`, `dig`/`nslookup`, `openssl`, Mozilla CA certificates, `ip`, `ping`, `nc`, `ps`, `less`, `grep`, and `sed`.
 
 To work on the code, open the development shell with `nix develop`, or let direnv load `.envrc`. It has the toolchain, `just` and every tool the checks use.
 
@@ -317,11 +344,11 @@ just test       # every automated test
 just check      # every check a change must pass before it is done
 just static       # static binary for this machine's architecture, in dist/linux/<platform>/
 just images       # FROM scratch musl container image, in dist/images/
-just images-glibc # Debian 13 distroless glibc container image, in dist/images/
+just images-glibc # Debian 13 (glibc 2.41) distroless container image, in dist/images/
 just docs         # the guides and the API reference, as HTML
 ----
 
-`just check` also needs `cargo-nextest`, `cargo-hack` and `asciidoctor`. The recipes with the suffix `-nix` (`static-nix`, `images-nix`, `check-nix`) do the same work with the flake, and only they need Nix. The xref:{doc-guides}/contributing/development.adoc#static-binaries[contributor guide] explains why we ship static binaries.
+`just check` also needs `cargo-nextest`, `cargo-hack` and `asciidoctor`. The recipes with the suffix `-nix` (`static-nix`, `images-nix`, `images-glibc-nix`, `check-nix`) do the same work with the flake, and only they need Nix. The xref:{doc-guides}/contributing/development.adoc#static-binaries[contributor guide] explains why we ship static binaries.
 
 == Quick start
 
