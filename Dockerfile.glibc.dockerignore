@@ -1,0 +1,7 @@
+# Build context for Dockerfile.glibc: only Cargo manifests and workspace crates.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+crates/*/target
+**/*.profraw

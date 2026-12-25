@@ -129,7 +129,7 @@ NOTE: Multiple `@ddns(...)` blocks are allowed in the same comment, so `@ddns(vp
 == Supported architectures and RouterOS models
 
 `rosddns` can run either directly on a Linux host or as a container on RouterOS 7.
-Pre-configured static `musl` container builds cover `arm64`, `arm` (ARMv7), and `x86_64`.
+Pre-configured container builds (static `musl` on `scratch` and dynamically linked `glibc` on Debian 13 distroless) cover `arm64`, `arm` (ARMv7), and `x86_64`.
 
 Tested setups:
 
@@ -234,9 +234,61 @@ The binary is `target/x86_64-unknown-linux-musl/release/rosddns`. With `--profil
 
 For a router with an ARM CPU, use the target `aarch64-unknown-linux-musl` or `armv7-unknown-linux-musleabihf` and install its cross compiler, `aarch64-linux-musl-gcc` or `arm-linux-musleabihf-gcc`. If your distribution has neither, install `zig` and `cargo-zigbuild`, and write `cargo zigbuild` in place of `cargo build`. `just static aarch64 armv7` builds both with the cross compilers.
 
-==== Container images with Docker
+=== With Docker
 
-`just images` builds the static binary and puts it in an empty image, saved as `dist/images/rosddns-<arch>.tar`. RouterOS imports this tar directly: the xref:{doc-guides}/quickstart.adoc[quickstart] shows how to install it on a router. It takes the same architectures as `just static`.
+Two Dockerfiles are provided: `Dockerfile` packages a pre-built static `musl` binary into `FROM scratch`, and `Dockerfile.glibc` compiles inside Docker for `linux/amd64`, `linux/arm64`, and `linux/arm/v7` (natively on the build host, without running `rustc` under QEMU) on top of Debian 13 runtimes.
+
+==== Scratch image (static musl)
+
+Build the static binary first with `just static` (or `cargo build --profile dist --locked --package rosddns --target <musl-target>` placed at `dist/linux/<platform>/rosddns`), then build the `FROM scratch` image:
+
+[source,shell]
+----
+# Build the binary, package the scratch image, and export dist/images/rosddns-<arch>.tar
+just images            # host architecture (or: just images x86_64 aarch64 armv7)
+
+# Or invoke BuildKit directly after `just static`
+docker buildx build --platform linux/arm64 --tag rosddns:arm64 --load .
+docker save rosddns:arm64 --output dist/images/rosddns-arm64.tar
+----
+
+RouterOS imports these `.tar` archives directly: the xref:{doc-guides}/quickstart.adoc[quickstart] shows how to install one on a router.
+
+==== Distroless image (glibc)
+
+`Dockerfile.glibc` builds a dynamically linked glibc binary and copies it into `gcr.io/distroless/cc-debian13:nonroot` (minimal runtime, non-root user `65532:65532`, no shell):
+
+[source,shell]
+----
+# Build and export dist/images/rosddns-glibc-<arch>.tar
+just images-glibc      # host architecture (or: just images-glibc x86_64 aarch64 armv7)
+
+# Or invoke BuildKit directly
+docker buildx build -f Dockerfile.glibc --platform linux/arm64 --tag rosddns:glibc-arm64 --load .
+
+# Faster local iteration (skips fat LTO from the default `dist` profile)
+docker buildx build -f Dockerfile.glibc \
+  --build-arg CARGO_PROFILE=release \
+  --platform linux/amd64 --tag rosddns:glibc-dev --load .
+----
+
+==== Debug images
+
+`Dockerfile.glibc` exposes two debug targets in addition to the default minimal `runtime` target:
+
+* **`--target debug`** (`gcr.io/distroless/cc-debian13:debug-nonroot`): adds only BusyBox (`/busybox/sh`, `wget`, `nc`, `ping`, `traceroute`, `ip`, `netstat`, `ps`, `env`, and `busybox nslookup`) on top of the production distroless image. Use it for lightweight checks such as firewall reachability, DNS resolution, mounted CA files, or `/proc`.
+* **`--target debug-full`** (`debian:trixie-slim`): ships a full diagnostic toolbox (`bash`, `curl`, `jq`, `dig`/`nslookup`, `openssl`, `ca-certificates`, `ip`, `ping`, `nc`, `ps`/`top`, `less`) under the same `nonroot` user (`65532:65532`). Use it to inspect RouterOS REST API or DNS provider responses and TLS handshakes from inside the container, or use it as a `FROM` base image to install additional tools with `apt-get`.
+
+[source,shell]
+----
+# Lightweight BusyBox debug image
+docker buildx build -f Dockerfile.glibc --target debug --platform linux/amd64 --tag rosddns:glibc-debug --load .
+docker run --rm -it --entrypoint /busybox/sh rosddns:glibc-debug
+
+# Full diagnostic debug image
+docker buildx build -f Dockerfile.glibc --target debug-full --platform linux/amd64 --tag rosddns:glibc-debug-full --load .
+docker run --rm -it --entrypoint /bin/bash rosddns:glibc-debug-full
+----
 
 === With Nix (optional)
 
@@ -263,9 +315,10 @@ To work on the code, open the development shell with `nix develop`, or let diren
 just build      # debug build of every package (cargo build)
 just test       # every automated test
 just check      # every check a change must pass before it is done
-just static     # static binary for this machine's architecture, in dist/linux/<platform>/
-just images     # container image of that binary, in dist/images/
-just docs       # the guides and the API reference, as HTML
+just static       # static binary for this machine's architecture, in dist/linux/<platform>/
+just images       # FROM scratch musl container image, in dist/images/
+just images-glibc # Debian 13 distroless glibc container image, in dist/images/
+just docs         # the guides and the API reference, as HTML
 ----
 
 `just check` also needs `cargo-nextest`, `cargo-hack` and `asciidoctor`. The recipes with the suffix `-nix` (`static-nix`, `images-nix`, `check-nix`) do the same work with the flake, and only they need Nix. The xref:{doc-guides}/contributing/development.adoc#static-binaries[contributor guide] explains why we ship static binaries.
