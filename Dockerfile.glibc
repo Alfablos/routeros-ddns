@@ -1,0 +1,151 @@
+# syntax=docker/dockerfile:1
+#
+# Multi-stage glibc container image for rosddns using native cross-compilation
+# on the build host ($BUILDPLATFORM) and Debian 13 runtimes.
+#
+# Supported target platforms: linux/amd64, linux/arm64, linux/arm/v7.
+#
+# Build targets:
+#   runtime (default) — minimal gcr.io/distroless/cc-debian13:nonroot (no shell)
+#   debug             — gcr.io/distroless/cc-debian13:debug-nonroot (+ BusyBox shell & basic network tools)
+#   debug-full        — debian:trixie-slim with curl, jq, dig/nslookup, openssl, ca-certificates, ip, ping, nc
+#
+# Examples:
+#   docker buildx build -f Dockerfile.glibc --platform linux/amd64 --tag rosddns:glibc-amd64 --load .
+#   docker buildx build -f Dockerfile.glibc --platform linux/arm64 --tag rosddns:glibc-arm64 --load .
+#   docker buildx build -f Dockerfile.glibc --platform linux/arm/v7 --tag rosddns:glibc-armv7 --load .
+#   docker buildx build -f Dockerfile.glibc --target debug --platform linux/amd64 --tag rosddns:glibc-debug --load .
+#   docker buildx build -f Dockerfile.glibc --target debug-full --platform linux/amd64 --tag rosddns:glibc-debug-full --load .
+#
+# Faster local iteration (skips fat LTO from the `dist` profile):
+#   docker buildx build -f Dockerfile.glibc \
+#     --build-arg CARGO_PROFILE=release \
+#     --platform linux/amd64 --tag rosddns:glibc-dev --load .
+
+ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot
+
+# Run Cargo and rustc natively on the build host so cross-platform builds for
+# arm64 and arm/v7 never execute the compiler under QEMU emulation.
+FROM --platform=$BUILDPLATFORM lukemathwalker/cargo-chef:latest-rust-1.96.1-trixie AS chef
+WORKDIR /app
+
+FROM chef AS planner
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+ARG BUILDARCH
+ARG TARGETARCH
+ARG TARGETVARIANT
+ARG CARGO_PROFILE=dist
+
+# Install cmake (for aws-lc-sys) and, when cross-compiling, the Debian 13
+# cross-compiler for the target platform so linked glibc symbols match
+# Debian 13 (trixie) runtimes.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    set -eu; \
+    rm -f /etc/apt/apt.conf.d/docker-clean; \
+    case "${TARGETARCH}${TARGETVARIANT}" in \
+      amd64) \
+        rust_target="x86_64-unknown-linux-gnu"; \
+        triple="x86_64-linux-gnu"; \
+        env_upper="X86_64_UNKNOWN_LINUX_GNU"; \
+        env_lower="x86_64_unknown_linux_gnu"; \
+        ;; \
+      arm64) \
+        rust_target="aarch64-unknown-linux-gnu"; \
+        triple="aarch64-linux-gnu"; \
+        env_upper="AARCH64_UNKNOWN_LINUX_GNU"; \
+        env_lower="aarch64_unknown_linux_gnu"; \
+        ;; \
+      armv7) \
+        rust_target="armv7-unknown-linux-gnueabihf"; \
+        triple="arm-linux-gnueabihf"; \
+        env_upper="ARMV7_UNKNOWN_LINUX_GNUEABIHF"; \
+        env_lower="armv7_unknown_linux_gnueabihf"; \
+        ;; \
+      *) \
+        echo "Unsupported target platform: ${TARGETARCH}${TARGETVARIANT}" >&2; \
+        exit 1; \
+        ;; \
+    esac; \
+    apt_pkgs="cmake"; \
+    if [ "${TARGETARCH}" != "${BUILDARCH}" ]; then \
+      apt_pkgs="${apt_pkgs} gcc-${triple} g++-${triple}"; \
+      cc="${triple}-gcc"; \
+      cxx="${triple}-g++"; \
+      ar="${triple}-ar"; \
+    else \
+      cc="gcc"; \
+      cxx="g++"; \
+      ar="ar"; \
+    fi; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${apt_pkgs}; \
+    rustup target add "${rust_target}"; \
+    { \
+      echo "export RUST_TARGET='${rust_target}'"; \
+      echo "export CARGO_TARGET_${env_upper}_LINKER='${cc}'"; \
+      echo "export CC_${env_lower}='${cc}'"; \
+      echo "export CXX_${env_lower}='${cxx}'"; \
+      echo "export AR_${env_lower}='${ar}'"; \
+    } > /tmp/cross.env
+
+COPY --from=planner /app/recipe.json recipe.json
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=rosddns-target-${TARGETARCH}${TARGETVARIANT}-${CARGO_PROFILE},target=/app/target,sharing=locked \
+    set -eu; \
+    . /tmp/cross.env; \
+    cargo chef cook --profile "${CARGO_PROFILE}" --target "${RUST_TARGET}" --package rosddns --recipe-path recipe.json
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=rosddns-target-${TARGETARCH}${TARGETVARIANT}-${CARGO_PROFILE},target=/app/target,sharing=locked \
+    set -eu; \
+    . /tmp/cross.env; \
+    cargo build --locked --profile "${CARGO_PROFILE}" --target "${RUST_TARGET}" --package rosddns; \
+    profile_dir="${CARGO_PROFILE}"; \
+    if [ "${profile_dir}" = "dev" ]; then profile_dir="debug"; fi; \
+    install -D -m 0755 "/app/target/${RUST_TARGET}/${profile_dir}/rosddns" /out/rosddns
+
+# Lightweight debug target: distroless + BusyBox (/busybox/sh, wget, nc, ping, ip, busybox nslookup).
+FROM gcr.io/distroless/cc-debian13:debug-nonroot AS debug
+COPY --from=builder /out/rosddns /bin/rosddns
+USER nonroot:nonroot
+ENTRYPOINT ["/bin/rosddns"]
+
+# Full diagnostic target: Debian 13 slim with API, DNS, TLS, and network inspection tools.
+# Users can also `FROM` this image (switching to `USER root` for apt-get) to add custom tools.
+FROM debian:trixie-slim AS debug-full
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    set -eu; \
+    rm -f /etc/apt/apt.conf.d/docker-clean; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      dnsutils \
+      iproute2 \
+      iputils-ping \
+      jq \
+      less \
+      netcat-openbsd \
+      openssl \
+      procps; \
+    groupadd --gid 65532 nonroot; \
+    useradd --uid 65532 --gid 65532 --create-home --shell /bin/bash nonroot
+COPY --from=builder /out/rosddns /bin/rosddns
+USER nonroot:nonroot
+ENTRYPOINT ["/bin/rosddns"]
+
+# Default production target: minimal non-root Debian 13 distroless runtime.
+FROM ${RUNTIME_IMAGE} AS runtime
+COPY --from=builder /out/rosddns /bin/rosddns
+USER nonroot:nonroot
+ENTRYPOINT ["/bin/rosddns"]

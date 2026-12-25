@@ -1260,6 +1260,19 @@ images *archs=arch(): (static archs)
     echo "dist/images/rosddns-$arch.tar: $(wc -c < "dist/images/rosddns-$arch.tar") bytes"
   done
 
+# Build the glibc distroless images with Docker into dist/images/rosddns-glibc-<arch>.tar.
+[group('release')]
+images-glibc *archs=arch():
+  #!/usr/bin/env bash
+  set -euo pipefail
+  declare -A platform=([x86_64]=linux/amd64 [aarch64]=linux/arm64 [armv7]=linux/arm/v7)
+  mkdir -p dist/images
+  for arch in {{ archs }}; do
+    docker buildx build -f Dockerfile.glibc --platform "${platform[$arch]}" --tag "rosddns:glibc-$arch" --load .
+    docker save "rosddns:glibc-$arch" --output "dist/images/rosddns-glibc-$arch.tar"
+    echo "dist/images/rosddns-glibc-$arch.tar: $(wc -c < "dist/images/rosddns-glibc-$arch.tar") bytes"
+  done
+
 # As `static`, reproducible and with the compilers of the flake: links result-static-<arch>
 # too. Needs Nix.
 # Build static release binaries with Nix into dist/linux/<platform>/.
