@@ -149,6 +149,62 @@
             );
           };
 
+          # Dynamically linked glibc binaries for container images built with
+          # `dockerTools.buildLayeredImage`. Unlike `staticPackage`, these link
+          # against nixpkgs's glibc and record a `/nix/store` dynamic linker path,
+          # so they travel with their Nix closure inside a layered image rather
+          # than being copied standalone onto another Linux distribution.
+          glibcPackage =
+            target: targetPkgs:
+            let
+              toolchain = pkgs.rust-bin.stable."${rustVersion}".minimal.override {
+                targets = [ target ];
+              };
+              targetCraneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
+              cc = "${targetPkgs.stdenv.cc}/bin/${targetPkgs.stdenv.cc.targetPrefix}cc";
+              cxx = "${targetPkgs.stdenv.cc}/bin/${targetPkgs.stdenv.cc.targetPrefix}c++";
+              ar = "${targetPkgs.stdenv.cc}/bin/${targetPkgs.stdenv.cc.targetPrefix}ar";
+              envUpper = pkgs.lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] target);
+              envLower = builtins.replaceStrings [ "-" ] [ "_" ] target;
+              args = releaseBuildArgs // {
+                pname = "rosddns-${target}";
+                CARGO_BUILD_TARGET = target;
+                "CARGO_TARGET_${envUpper}_LINKER" = cc;
+                "CC_${envLower}" = cc;
+                "CXX_${envLower}" = cxx;
+                "AR_${envLower}" = ar;
+                nativeBuildInputs = [ pkgs.cmake ];
+                CARGO_PROFILE_RELEASE_STRIP = "symbols";
+                CARGO_PROFILE_RELEASE_LTO = "fat";
+                CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
+                # Cargo already strips symbols; skipping stdenv's host strip avoids
+                # running native strip on cross-compiled foreign-architecture ELFs.
+                dontStrip = true;
+                doCheck = false;
+              };
+            in
+            targetCraneLib.buildPackage (args // { cargoArtifacts = targetCraneLib.buildDepsOnly args; });
+
+          glibcTargets = {
+            x86_64 = {
+              target = "x86_64-unknown-linux-gnu";
+              architecture = "amd64";
+              pkgs = if pkgs.stdenv.hostPlatform.isx86_64 then pkgs else pkgs.pkgsCross.gnu64;
+            };
+            aarch64 = {
+              target = "aarch64-unknown-linux-gnu";
+              architecture = "arm64";
+              pkgs = if pkgs.stdenv.hostPlatform.isAarch64 then pkgs else pkgs.pkgsCross.aarch64-multiplatform;
+            };
+            armv7 = {
+              target = "armv7-unknown-linux-gnueabihf";
+              architecture = "arm";
+              pkgs = pkgs.pkgsCross.armv7l-hf-multiplatform;
+            };
+          };
+
+          glibc = pkgs.lib.mapAttrs (_: cfg: glibcPackage cfg.target cfg.pkgs) glibcTargets;
+
           # A FROM scratch image that holds only the static binary, as
           # /bin/rosddns. The tar is uncompressed, like `docker save` output,
           # which RouterOS imports. The fixed creation date keeps it reproducible.
@@ -172,6 +228,110 @@
                 User = "65534:65534";
               };
             };
+
+          nonrootNss =
+            shell:
+            pkgs.dockerTools.fakeNss.override {
+              extraPasswdLines = [ "nonroot:x:65532:65532:nonroot:/home/nonroot:${shell}" ];
+              extraGroupLines = [ "nonroot:x:65532:" ];
+            };
+
+          # Layered glibc images built with Nix instead of pulling Debian or
+          # distroless base images. `buildLayeredImage` includes only the exact
+          # Nix store closure referenced by `contents` (glibc, libgcc, and any
+          # requested debug tools) as separate content-addressed layers.
+          # `compressor = "none"` matches `docker save` output for RouterOS.
+          glibcImage =
+            {
+              binary,
+              architecture,
+              tagSuffix ? "",
+              extraContents ? [ ],
+              shell ? "/sbin/nologin",
+              extraEnv ? [ ],
+            }:
+            pkgs.dockerTools.buildLayeredImage {
+              name = "rosddns";
+              tag = "${binary.version}-glibc${tagSuffix}";
+              inherit architecture;
+              compressor = "none";
+              contents = [
+                binary
+                (nonrootNss shell)
+              ]
+              ++ extraContents;
+              # `/tmp` (sticky bit 1777) is used by the embedded SurrealDB spill
+              # directory; `/home/nonroot` gives interactive debug shells a writable HOME.
+              fakeRootCommands = ''
+                mkdir -p tmp home/nonroot
+                chmod 1777 tmp
+                chown 65532:65532 home/nonroot
+              '';
+              config = {
+                Entrypoint = [ "/bin/rosddns" ];
+                User = "65532:65532";
+                Env = [ "HOME=/home/nonroot" ] ++ extraEnv;
+              };
+            };
+
+          glibcDebugContents = targetPkgs: [ targetPkgs.busybox ];
+
+          glibcDebugFullContents = targetPkgs: [
+            targetPkgs.bashInteractive
+            targetPkgs.coreutils
+            targetPkgs.curl
+            targetPkgs.jq
+            targetPkgs.dig
+            targetPkgs.openssl
+            pkgs.dockerTools.caCertificates
+            targetPkgs.iproute2
+            targetPkgs.iputils
+            targetPkgs.netcat-openbsd
+            targetPkgs.procps
+            targetPkgs.less
+            targetPkgs.gnugrep
+            targetPkgs.gnused
+          ];
+
+          scratchImages = {
+            x86_64 = image static.x86_64 "amd64";
+            aarch64 = image static.aarch64 "arm64";
+            armv7 = image static.armv7 "arm";
+          };
+
+          glibcImages = pkgs.lib.mapAttrs (
+            arch: cfg:
+            glibcImage {
+              binary = glibc.${arch};
+              inherit (cfg) architecture;
+            }
+          ) glibcTargets;
+
+          glibcDebugImages = pkgs.lib.mapAttrs (
+            arch: cfg:
+            glibcImage {
+              binary = glibc.${arch};
+              inherit (cfg) architecture;
+              tagSuffix = "-debug";
+              extraContents = glibcDebugContents cfg.pkgs;
+              shell = "/bin/sh";
+              extraEnv = [ "PATH=/bin" ];
+            }
+          ) glibcTargets;
+
+          glibcDebugFullImages = pkgs.lib.mapAttrs (
+            arch: cfg:
+            glibcImage {
+              binary = glibc.${arch};
+              inherit (cfg) architecture;
+              tagSuffix = "-debug-full";
+              extraContents = glibcDebugFullContents cfg.pkgs;
+              shell = "/bin/bash";
+              extraEnv = [ "PATH=/bin" ];
+            }
+          ) glibcTargets;
+
+          hostArch = if pkgs.stdenv.hostPlatform.isAarch64 then "aarch64" else "x86_64";
         in
         {
           default = releasePackage;
@@ -179,22 +339,81 @@
           static-x86_64 = static.x86_64;
           static-aarch64 = static.aarch64;
           static-armv7 = static.armv7;
-          image-x86_64 = image static.x86_64 "amd64";
-          image-aarch64 = image static.aarch64 "arm64";
-          image-armv7 = image static.armv7 "arm";
+          glibc-x86_64 = glibc.x86_64;
+          glibc-aarch64 = glibc.aarch64;
+          glibc-armv7 = glibc.armv7;
+          image = scratchImages.${hostArch};
+          image-x86_64 = scratchImages.x86_64;
+          image-aarch64 = scratchImages.aarch64;
+          image-armv7 = scratchImages.armv7;
+          image-glibc = glibcImages.${hostArch};
+          image-glibc-x86_64 = glibcImages.x86_64;
+          image-glibc-aarch64 = glibcImages.aarch64;
+          image-glibc-armv7 = glibcImages.armv7;
+          image-glibc-debug = glibcDebugImages.${hostArch};
+          image-glibc-debug-x86_64 = glibcDebugImages.x86_64;
+          image-glibc-debug-aarch64 = glibcDebugImages.aarch64;
+          image-glibc-debug-armv7 = glibcDebugImages.armv7;
+          image-glibc-debug-full = glibcDebugFullImages.${hostArch};
+          image-glibc-debug-full-x86_64 = glibcDebugFullImages.x86_64;
+          image-glibc-debug-full-aarch64 = glibcDebugFullImages.aarch64;
+          image-glibc-debug-full-armv7 = glibcDebugFullImages.armv7;
         }
       );
 
-      apps = forAllSystems (pkgs: {
-        default = {
-          type = "app";
-          program = "${self.packages.${pkgs.system}.default}/bin/rosddns";
-        };
-        debug = {
-          type = "app";
-          program = "${self.packages.${pkgs.system}.debug}/bin/rosddns";
-        };
-      });
+      apps = forAllSystems (
+        { pkgs, ... }:
+        let
+          packages = self.packages.${pkgs.stdenv.hostPlatform.system};
+          # Wrap each container image as a `nix run` app that streams an
+          # uncompressed Docker-loadable tar to stdout without storing a
+          # duplicate tarball in `/nix/store` for layered images.
+          streamImageApp = name: pkg: {
+            type = "app";
+            program = toString (
+              pkgs.writeShellScript "stream-${name}" ''
+                if [ -t 1 ]; then
+                  echo "Refusing to write a container image tar to a terminal." >&2
+                  echo "Pipe to 'docker load' or redirect to a .tar file, for example:" >&2
+                  echo "  nix run github:Alfablos/routeros-ddns#${name} | docker load" >&2
+                  echo "  nix run github:Alfablos/routeros-ddns#${name} > ${name}.tar" >&2
+                  exit 1
+                fi
+                ${if pkg ? stream then "exec ${pkg.stream}" else "exec cat ${pkg}"}
+              ''
+            );
+          };
+          imageNames = [
+            "image"
+            "image-x86_64"
+            "image-aarch64"
+            "image-armv7"
+            "image-glibc"
+            "image-glibc-x86_64"
+            "image-glibc-aarch64"
+            "image-glibc-armv7"
+            "image-glibc-debug"
+            "image-glibc-debug-x86_64"
+            "image-glibc-debug-aarch64"
+            "image-glibc-debug-armv7"
+            "image-glibc-debug-full"
+            "image-glibc-debug-full-x86_64"
+            "image-glibc-debug-full-aarch64"
+            "image-glibc-debug-full-armv7"
+          ];
+        in
+        {
+          default = {
+            type = "app";
+            program = "${packages.default}/bin/rosddns";
+          };
+          debug = {
+            type = "app";
+            program = "${packages.debug}/bin/rosddns";
+          };
+        }
+        // pkgs.lib.genAttrs imageNames (name: streamImageApp name packages.${name})
+      );
 
       devShells = forAllSystems (
         { pkgs, rustToolchain, ... }: # ... ignores the other arguments the function is called with (craneLib)

@@ -1297,6 +1297,16 @@ images-nix *archs=arch():
     echo "result-image-$arch: $(stat -L -c %s "result-image-$arch") bytes"
   done
 
+# Build the layered glibc images with Nix, without Docker, into result-image-glibc-<arch> (tar).
+[group('nix')]
+images-glibc-nix *archs=arch():
+  #!/usr/bin/env bash
+  set -euo pipefail
+  for arch in {{ archs }}; do
+    nix build ".#image-glibc-$arch" --out-link "result-image-glibc-$arch"
+    echo "result-image-glibc-$arch: $(stat -L -c %s "result-image-glibc-$arch") bytes"
+  done
+
 # Regenerate every generated diagram with the Mermaid CLI of the dev shell.
 [group('docs')]
 diagrams:

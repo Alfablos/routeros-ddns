@@ -970,9 +970,9 @@ The tests do not run for these targets. To try an ARM binary on an x86_64 machin
 
 There is no build for `armv5te` (RouterOS devices with the EN7562CT CPU, such as the hEX refresh). The embedded SurrealDB engine uses 64-bit atomics, which armv5te does not have.
 
-=== Glibc distroless container images
+=== Glibc container images (Docker and Nix)
 
-`Dockerfile.glibc` builds dynamically linked glibc container images on top of `gcr.io/distroless/cc-debian13:nonroot` for `linux/amd64`, `linux/arm64`, and `linux/arm/v7`. Unlike the `FROM scratch` musl `Dockerfile`, it compiles inside Docker using `FROM --platform=$BUILDPLATFORM` with Debian 13 cross-compilers, `cargo-chef`, and BuildKit cache mounts so `rustc` always runs natively on the build host instead of under QEMU emulation. `Dockerfile.glibc.dockerignore` limits the build context to `Cargo.toml`, `Cargo.lock`, and `crates/` so changes to documentation or Compose files do not invalidate the build cache.
+`Dockerfile.glibc` builds dynamically linked glibc container images on top of `gcr.io/distroless/cc-debian13:nonroot` for `linux/amd64`, `linux/arm64`, and `linux/arm/v7`. Unlike the `FROM scratch` musl `Dockerfile`, it compiles inside Docker using `FROM --platform=$BUILDPLATFORM` with **Debian 13 (`trixie`, glibc 2.41)** cross-compilers, `cargo-chef`, and BuildKit cache mounts so `rustc` always runs natively on the build host instead of under QEMU emulation and links against the exact glibc version present in the Debian 13 runtime images. `Dockerfile.glibc.dockerignore` limits the build context to `Cargo.toml`, `Cargo.lock`, and `crates/` so changes to documentation or Compose files do not invalidate the build cache.
 
 [cols="1,2,2",options="header"]
 |===
@@ -1010,6 +1010,8 @@ docker run --rm -it --entrypoint /busybox/sh rosddns:glibc-debug
 docker buildx build -f Dockerfile.glibc --target debug-full --platform linux/amd64 --tag rosddns:glibc-debug-full --load .
 docker run --rm -it --entrypoint /bin/bash rosddns:glibc-debug-full
 ----
+
+The flake builds the same three glibc variants (`image-glibc-*`, `image-glibc-debug-*`, and `image-glibc-debug-full-*`, plus host-architecture aliases without the suffix) with `pkgs.dockerTools.buildLayeredImage` and `compressor = "none"`, without Docker or external base images. Each image carries only the exact `/nix/store` closure of the compiled binary (using the flake's pinned `nixpkgs` **glibc 2.42** and `libgcc`) plus, in the debug variants, BusyBox (`/bin/sh`) or the full diagnostic toolset (`bash`, `curl`, `jq`, `dig`/`nslookup`, `openssl`, Mozilla CA certificates, `iproute2`, `iputils`, `netcat-openbsd`, `procps`, `less`, `grep`, `sed`). Use `just images-glibc-nix ARCH...` to build `result-image-glibc-<arch>`, or stream any image directly into Docker with `nix run .#image-glibc | docker load` (and `nix run github:Alfablos/routeros-ddns#image-glibc | docker load` without cloning).
 
 [#documentation]
 == Build guides and Rustdoc together
