@@ -64,8 +64,9 @@ lint:
 
 # Run every check a change must pass before it is done.
 [group('dev')]
-check: check-env-names e2e-guide-check
+check: check-env-names
   cargo fmt --all --check
+  {{ just_executable() }} --justfile {{ justfile() }} e2e-guide-check
   {{ just_executable() }} --justfile {{ justfile() }} lint
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --features routeros_ddns/conformance

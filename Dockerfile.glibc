@@ -9,6 +9,7 @@
 #   runtime (default) — minimal gcr.io/distroless/cc-debian13:nonroot (no shell)
 #   debug             — gcr.io/distroless/cc-debian13:debug-nonroot (+ BusyBox shell & basic network tools)
 #   debug-full        — debian:trixie-slim with curl, jq, dig/nslookup, openssl, ca-certificates, ip, ping, nc
+#   binary            — scratch export stage holding only /rosddns (for packaging standalone glibc tarballs)
 #
 # Examples:
 #   docker buildx build -f Dockerfile.glibc --platform linux/amd64 --tag rosddns:glibc-amd64 --load .
@@ -112,6 +113,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     profile_dir="${CARGO_PROFILE}"; \
     if [ "${profile_dir}" = "dev" ]; then profile_dir="debug"; fi; \
     install -D -m 0755 "/app/target/${RUST_TARGET}/${profile_dir}/rosddns" /out/rosddns
+
+# Standalone binary export stage (used by CI to package glibc release tarballs
+# from the exact same cached builder stage as the distroless images).
+FROM scratch AS binary
+COPY --from=builder /out/rosddns /rosddns
 
 # Lightweight debug target: distroless + BusyBox (/busybox/sh, wget, nc, ping, ip, busybox nslookup).
 FROM gcr.io/distroless/cc-debian13:debug-nonroot AS debug
