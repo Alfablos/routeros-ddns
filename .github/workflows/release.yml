@@ -123,6 +123,11 @@ jobs:
             platform: linux/arm/v7
             rust_target: armv7-unknown-linux-gnueabihf
     steps:
+      - name: Free unused runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Checkout tagged commit
         uses: actions/checkout@v4
 
@@ -269,6 +274,8 @@ jobs:
             musl_image: armv7-musleabihf
     container:
       image: ghcr.io/rust-cross/rust-musl-cross:${{ matrix.musl_image }}
+    env:
+      CARGO_INCREMENTAL: 0
     steps:
       - name: Checkout tagged commit
         uses: actions/checkout@v4
