@@ -200,6 +200,18 @@ Watch out for mixed-architecture families (`CRS5xx`, `CRS3xx`, `hEX S`, `Chateau
 
 NOTE: When OTLP metrics export is enabled on RouterOS (whose kernel does not expose `/proc/self/io`), `rosddns` drops `process.disk.io` via an OpenTelemetry SDK view so it never logs repeated collection warnings. The SDK logs one startup `ERROR` line (`InstrumentCreationFailed` for `process.disk.io`), which is expected and safe to ignore; see xref:{doc-guides}/observability.adoc#process-metrics[Process metrics (Linux)].
 
+[#releases]
+== Pre-built container images and releases
+
+Multi-architecture container images (`linux/amd64`, `linux/arm64`, `linux/arm/v7`) are published to GitHub Container Registry at `ghcr.io/alfablos/rosddns`:
+
+* **Default (distroless `glibc`):** `ghcr.io/alfablos/rosddns:latest` (or pinned `:0.1.0`, `:0.1`, `:0`)
+* **Static `musl` (`FROM scratch`):** `ghcr.io/alfablos/rosddns:latest-static` (or `:0.1.0-static`)
+* **Debug images:** `:latest-debug` (distroless + BusyBox) and `:latest-debug-full` (Debian 13 slim + `curl`, `jq`, `dig`, `openssl`)
+* **Pre-release and development channels:** `:beta`, `:rc`, and `:edge` (plus `-static`, `-debug`, `-debug-full` variants); none of these channels moves `:latest`.
+
+Standalone binary archives (`x86_64`, `aarch64`, and `armv7`, both static `musl` and dynamically linked Debian 13 `glibc`) and their `SHA256SUMS` are attached to each GitHub Release. See xref:{doc-guides}/contributing/development.adoc#git-workflow-and-releases[Git workflow, CI, and releases] for the full tag and release policy.
+
 [#building]
 == Building
 

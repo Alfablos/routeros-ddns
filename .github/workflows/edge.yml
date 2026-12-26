@@ -1,0 +1,350 @@
+name: Edge Images
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+
+concurrency:
+  group: edge-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  prepare:
+    name: Resolve target commit and image metadata
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'master' &&
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - name: Resolve commit SHA and GHCR image name
+        id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          WORKFLOW_SHA: ${{ github.event.workflow_run.head_sha }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          sha="${WORKFLOW_SHA:-$CURRENT_SHA}"
+          short_sha="${sha:0:7}"
+          owner_lower="$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "sha=${sha}"
+            echo "short_sha=${short_sha}"
+            echo "image=ghcr.io/${owner_lower}/rosddns"
+          } >> "$GITHUB_OUTPUT"
+
+  build-glibc:
+    name: Build glibc images (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+          - arch: arm64
+            platform: linux/arm64
+          - arch: armv7
+            platform: linux/arm/v7
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Edge builds use CARGO_PROFILE=release (skipping fat LTO) for faster
+      # turnaround on master merges; tagged releases use the default `dist`
+      # profile. provenance and sbom are disabled so RouterOS container pulls
+      # receive standard multi-arch image manifests without unknown/unknown
+      # attestation entries.
+      - name: Build and push distroless runtime image by digest
+        id: runtime
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.glibc
+          platforms: ${{ matrix.platform }}
+          target: runtime
+          build-args: CARGO_PROFILE=release
+          cache-from: type=gha,scope=glibc-edge-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=glibc-edge-${{ matrix.arch }}
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.short_sha }}-edge
+            org.opencontainers.image.title=rosddns
+            org.opencontainers.image.description=Dynamic DNS reconciler for MikroTik RouterOS and DNS providers
+          outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Build and push debug image by digest
+        id: debug
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.glibc
+          platforms: ${{ matrix.platform }}
+          target: debug
+          build-args: CARGO_PROFILE=release
+          cache-from: type=gha,scope=glibc-edge-${{ matrix.arch }}
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.short_sha }}-edge
+            org.opencontainers.image.title=rosddns
+            org.opencontainers.image.description=Dynamic DNS reconciler for MikroTik RouterOS (BusyBox debug image)
+          outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Build and push debug-full image by digest
+        id: debug_full
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.glibc
+          platforms: ${{ matrix.platform }}
+          target: debug-full
+          build-args: CARGO_PROFILE=release
+          cache-from: type=gha,scope=glibc-edge-${{ matrix.arch }}
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.short_sha }}-edge
+            org.opencontainers.image.title=rosddns
+            org.opencontainers.image.description=Dynamic DNS reconciler for MikroTik RouterOS (full diagnostic image)
+          outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Record pushed digests
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          ARCH: ${{ matrix.arch }}
+          DIGEST_RUNTIME: ${{ steps.runtime.outputs.digest }}
+          DIGEST_DEBUG: ${{ steps.debug.outputs.digest }}
+          DIGEST_DEBUG_FULL: ${{ steps.debug_full.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p digests/runtime digests/debug digests/debug-full
+          printf '%s@%s\n' "$IMAGE" "$DIGEST_RUNTIME" > "digests/runtime/${ARCH}.digest"
+          printf '%s@%s\n' "$IMAGE" "$DIGEST_DEBUG" > "digests/debug/${ARCH}.digest"
+          printf '%s@%s\n' "$IMAGE" "$DIGEST_DEBUG_FULL" > "digests/debug-full/${ARCH}.digest"
+
+      - name: Upload image digests
+        uses: actions/upload-artifact@v4
+        with:
+          name: edge-glibc-digests-${{ matrix.arch }}
+          path: digests/
+          retention-days: 1
+
+  merge-glibc:
+    name: Publish multi-arch glibc edge manifests
+    needs: [prepare, build-glibc]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download image digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: edge-glibc-digests-*
+          path: digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifests
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          publish_manifest() {
+            local variant="$1"
+            shift
+            local tags=("$@")
+            local tag_args=()
+            for tag in "${tags[@]}"; do
+              tag_args+=(-t "${IMAGE}:${tag}")
+            done
+            docker buildx imagetools create \
+              --annotation "index:org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+              --annotation "index:org.opencontainers.image.revision=${SHA}" \
+              --annotation "index:org.opencontainers.image.version=${SHORT_SHA}-edge" \
+              --annotation "index:org.opencontainers.image.title=rosddns" \
+              "${tag_args[@]}" \
+              "$(cat "digests/${variant}/amd64.digest")" \
+              "$(cat "digests/${variant}/arm64.digest")" \
+              "$(cat "digests/${variant}/armv7.digest")"
+          }
+
+          publish_manifest runtime edge "sha-${SHORT_SHA}"
+          publish_manifest debug edge-debug "sha-${SHORT_SHA}-debug"
+          publish_manifest debug-full edge-debug-full "sha-${SHORT_SHA}-debug-full"
+
+  build-static:
+    name: Build static musl binary (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            rust_target: x86_64-unknown-linux-musl
+            musl_image: x86_64-musl
+          - arch: arm64
+            rust_target: aarch64-unknown-linux-musl
+            musl_image: aarch64-musl
+          - arch: armv7
+            rust_target: armv7-unknown-linux-musleabihf
+            musl_image: armv7-musleabihf
+    container:
+      image: ghcr.io/rust-cross/rust-musl-cross:${{ matrix.musl_image }}
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Install cmake and file if missing
+        run: |
+          set -euo pipefail
+          if ! command -v cmake >/dev/null || ! command -v file >/dev/null; then
+            apt-get update
+            apt-get install -y --no-install-recommends cmake file
+          fi
+
+      - name: Ensure pinned Rust target is installed
+        run: rustup target add "${{ matrix.rust_target }}"
+
+      - name: Cache Cargo registry and target directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            /root/.cargo/registry/index
+            /root/.cargo/registry/cache
+            /root/.cargo/git/db
+            target
+          key: musl-edge-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: musl-edge-${{ matrix.arch }}-
+
+      - name: Build static musl binary (release profile, stripped)
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          ARCH: ${{ matrix.arch }}
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          set -euo pipefail
+          env_lower="${RUST_TARGET//-/_}"
+          env_upper="$(printf '%s' "$env_lower" | tr '[:lower:]' '[:upper:]')"
+          export "CARGO_TARGET_${env_upper}_LINKER=${TARGET_CC}"
+          export "CARGO_TARGET_${env_upper}_RUSTFLAGS=-C target-feature=+crt-static"
+          export "CC_${env_lower}=${TARGET_CC}"
+          export "CXX_${env_lower}=${TARGET_CXX}"
+          export "AR_${env_lower}=${TARGET_AR}"
+          export "RANLIB_${env_lower}=${TARGET_RANLIB}"
+
+          cargo build --locked --profile release --package rosddns --target "$RUST_TARGET"
+          bin="target/${RUST_TARGET}/release/rosddns"
+          file "$bin"
+          file "$bin" | grep -Eq 'statically linked|static-pie linked'
+          install -D -m 0755 "$bin" "dist/linux/${ARCH}/rosddns"
+
+      - name: Upload static binary for container packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: edge-static-bin-${{ matrix.arch }}
+          path: dist/linux/${{ matrix.arch }}/rosddns
+          retention-days: 1
+
+  push-static:
+    name: Publish multi-arch static scratch edge image
+    needs: [prepare, build-static]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Download static binaries into dist/linux/
+        uses: actions/download-artifact@v4
+        with:
+          pattern: edge-static-bin-*
+          path: dist/linux
+          merge-multiple: false
+
+      - name: Arrange binaries for Dockerfile context
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64 armv7; do
+            install -D -m 0755 "dist/linux/edge-static-bin-${arch}/rosddns" "dist/linux/${arch}/rosddns"
+          done
+          rm -rf dist/linux/edge-static-bin-*
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch scratch image (-static)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ needs.prepare.outputs.image }}:edge-static
+            ${{ needs.prepare.outputs.image }}:sha-${{ needs.prepare.outputs.short_sha }}-static
+          annotations: |
+            index:org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            index:org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+            index:org.opencontainers.image.version=${{ needs.prepare.outputs.short_sha }}-edge
+            index:org.opencontainers.image.title=rosddns
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.short_sha }}-edge
+            org.opencontainers.image.title=rosddns
+            org.opencontainers.image.description=Dynamic DNS reconciler for MikroTik RouterOS (static musl scratch image)

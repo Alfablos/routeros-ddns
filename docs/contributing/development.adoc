@@ -1013,6 +1013,85 @@ docker run --rm -it --entrypoint /bin/bash rosddns:glibc-debug-full
 
 The flake builds the same three glibc variants (`image-glibc-*`, `image-glibc-debug-*`, and `image-glibc-debug-full-*`, plus host-architecture aliases without the suffix) with `pkgs.dockerTools.buildLayeredImage` and `compressor = "none"`, without Docker or external base images. Each image carries only the exact `/nix/store` closure of the compiled binary (using the flake's pinned `nixpkgs` **glibc 2.42** and `libgcc`) plus, in the debug variants, BusyBox (`/bin/sh`) or the full diagnostic toolset (`bash`, `curl`, `jq`, `dig`/`nslookup`, `openssl`, Mozilla CA certificates, `iproute2`, `iputils`, `netcat-openbsd`, `procps`, `less`, `grep`, `sed`). Use `just images-glibc-nix ARCH...` to build `result-image-glibc-<arch>`, or stream any image directly into Docker with `nix run .#image-glibc | docker load` (and `nix run github:Alfablos/routeros-ddns#image-glibc | docker load` without cloning).
 
+[#git-workflow-and-releases]
+== Git workflow, CI, and releases
+
+This repository uses trunk-based development on a single long-living branch (`master`) with SemVer Git tags driving pre-releases and stable releases.
+
+=== Branching and pull requests
+
+* Open short-lived branches from `master` (for example `feat/<topic>`, `fix/<problem>`, `refactor/<area>`, `ci/<change>`, `docs/<topic>`) and merge them back via pull request.
+* Every pull request and push to `master` runs `.github/workflows/ci.yml`, which executes `just check` and `just deny` on `ubuntu-latest` with the toolchain pinned in `rust-toolchain.toml`.
+* Do not maintain permanent `dev` or `staging` branches. If an older release series ever needs a maintenance hotfix after `master` has moved on (for example `v0.1.1` while `master` targets `0.2.0`), create a `release/<major>.<minor>` branch on demand from that release tag.
+
+=== Channels and container image tags
+
+Container images are published to GitHub Container Registry at `ghcr.io/alfablos/rosddns` for `linux/amd64`, `linux/arm64`, and `linux/arm/v7`, without OCI provenance or SBOM attestation entries so MikroTik RouterOS `/container` pulls standard multi-arch manifests cleanly.
+
+Bare tags select the Debian 13 distroless `glibc` runtime image; suffixes select the other variants:
+
+[cols="1,2,3",options="header"]
+|===
+|Variant |Base image |Purpose
+
+|*(bare tag)*
+|`gcr.io/distroless/cc-debian13:nonroot`
+|Default production runtime (`glibc 2.41`, non-root, no shell)
+
+|`-static`
+|`scratch`
+|Statically linked `musl` binary only (`USER 65534:65534`, zero runtime libraries)
+
+|`-debug`
+|`gcr.io/distroless/cc-debian13:debug-nonroot`
+|Distroless runtime plus BusyBox (`/busybox/sh`, `wget`, `nc`, `ping`, `ip`, `busybox nslookup`)
+
+|`-debug-full`
+|`debian:trixie-slim`
+|Full diagnostic toolbox (`bash`, `curl`, `jq`, `dig`/`nslookup`, `openssl`, `ca-certificates`, `ip`, `ping`, `nc`)
+|===
+
+Each trigger updates a separate channel so development and pre-release builds never touch `:latest`:
+
+[cols="2,2,3,3",options="header"]
+|===
+|Trigger |Workflow |GHCR tags (plus `-static`, `-debug`, `-debug-full`) |GitHub Release
+
+|Green `CI` on `master` (or manual dispatch)
+|`.github/workflows/edge.yml`
+|`:edge`, `:sha-<7char>` (`CARGO_PROFILE=release` for faster turnaround)
+|None
+
+|Tag `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N`, or `vX.Y.Z-rc.N`
+|`.github/workflows/release.yml`
+|`:X.Y.Z-<pre>`, `:alpha` / `:beta` / `:rc` (`CARGO_PROFILE=dist`)
+|GitHub Pre-release with 6 binary tarballs (`musl` + `glibc` across `x86_64`, `aarch64`, `armv7`) and `SHA256SUMS`
+
+|Tag `vX.Y.Z` (highest stable tag)
+|`.github/workflows/release.yml`
+|`:X.Y.Z`, `:X.Y`, `:X`, `:latest` (`CARGO_PROFILE=dist`)
+|GitHub Release with 6 binary tarballs and `SHA256SUMS`
+
+|Tag `vX.Y.Z` (hotfix on an older series)
+|`.github/workflows/release.yml`
+|`:X.Y.Z`, `:X.Y`, `:X` (`:latest` is left unchanged)
+|GitHub Release marked `--latest=false` with 6 binary tarballs and `SHA256SUMS`
+|===
+
+=== Cutting a release
+
+. Update `version` in `crates/rosddns/Cargo.toml` (and matching workspace crates when bumping together) to match the target version without the leading `v` (for example `0.1.0-beta.1`, `0.1.0-rc.1`, or `0.1.0`). `.github/workflows/release.yml` verifies that the tag matches `crates/rosddns/Cargo.toml` and stops immediately on a mismatch.
+. Run `just check` and `just deny` locally, merge the version bump PR into `master`, and wait for `CI` to turn green.
+. Create and push an annotated SemVer tag on the merged `master` commit:
++
+[source,shell]
+----
+git checkout master && git pull --ff-only
+git tag -a v0.1.0-beta.1 -m "Release v0.1.0-beta.1"
+git push origin v0.1.0-beta.1
+----
+. `.github/workflows/release.yml` runs the full `CI` gate, compiles all three `glibc` targets (`Dockerfile.glibc`, `CARGO_PROFILE=dist`) and all three static `musl` targets (`ghcr.io/rust-cross/rust-musl-cross`, `--profile dist`), publishes the multi-arch GHCR manifests, and creates the GitHub Release (or Pre-release) with the six `.tar.gz` archives and `SHA256SUMS`.
+
 [#documentation]
 == Build guides and Rustdoc together
 
