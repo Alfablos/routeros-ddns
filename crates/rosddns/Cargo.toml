@@ -1,6 +1,6 @@
 [package]
 name = "rosddns"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 edition = "2024"
 description = "Command-line DDNS updater from RouterOS to DNS providers"
 publish = false
