@@ -238,6 +238,9 @@ jobs:
             musl_image: armv7-musleabihf
     container:
       image: ghcr.io/rust-cross/rust-musl-cross:${{ matrix.musl_image }}
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: 0
     steps:
