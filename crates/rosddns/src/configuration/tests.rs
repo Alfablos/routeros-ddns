@@ -1525,3 +1525,137 @@ fn version_shows_the_program_and_the_database_schema_version() {
   );
   assert!(err.to_string().contains(&expected), "{err}");
 }
+
+#[test]
+fn http_api_options_merge_across_file_env_and_cli_and_validate_inputs() {
+  // 1. Omitted by default: runtime HTTP config is None and dump-config omits `http`.
+  let default_cfg = env_cfg(&[]);
+  assert_eq!(default_cfg.http, None);
+  let default_json = serde_json::to_value(default_cfg.raw()).unwrap();
+  assert!(default_json.get("http").is_none(), "{default_json}");
+
+  // 2. TOML `[http]` loads listen and resolves relative `export_dir` against the config directory.
+  let dir = FileDir::new();
+  let file_path = dir.write(
+    "http.toml",
+    "[routeros]\nendpoint = \"https://router.example\"\n\
+     [provider]\nname = \"cloudflare\"\ncredentials = \"global:a@example.com:k\"\n\
+     [http]\nlisten = \"127.0.0.1:8080\"\nexport_dir = \"exports\"\n",
+  );
+  let (file_cfg, _) = parse_with_env(&with_file(&file_path), &bare_env(&[])).unwrap();
+  let expected_rel_dir = dir.0.join("exports");
+  assert_eq!(
+    file_cfg.http,
+    Some(HttpApiConfig {
+      listen: "127.0.0.1:8080".parse().unwrap(),
+      export_dir: Some(expected_rel_dir.clone()),
+    })
+  );
+  let file_json = serde_json::to_value(file_cfg.raw()).unwrap();
+  assert_eq!(file_json["http"]["listen"], "127.0.0.1:8080");
+  assert_eq!(
+    file_json["http"]["export_dir"],
+    expected_rel_dir.to_string_lossy().as_ref()
+  );
+
+  // 3. Environment overrides TOML, and CLI overrides both (including IPv6 addresses).
+  let env_overrides = [
+    ("ROSDDNS_HTTP_LISTEN", "127.0.0.1:8081"),
+    ("ROSDDNS_HTTP_EXPORT_DIR", "/var/lib/rosddns/env-exports"),
+  ];
+  let (env_over_file, _) =
+    parse_with_env(&with_file(&file_path), &bare_env(&env_overrides)).unwrap();
+  assert_eq!(
+    env_over_file.http,
+    Some(HttpApiConfig {
+      listen: "127.0.0.1:8081".parse().unwrap(),
+      export_dir: Some(PathBuf::from("/var/lib/rosddns/env-exports")),
+    })
+  );
+
+  let cli_override = CLIConfig::try_parse_from([
+    "rosddns",
+    "--config",
+    &file_path,
+    "--http-listen",
+    "[::1]:8082",
+    "--http-export-dir",
+    "/var/lib/rosddns/cli-exports",
+  ])
+  .unwrap();
+  let (cli_over_all, _) = parse_with_env(&cli_override, &bare_env(&env_overrides)).unwrap();
+  assert_eq!(
+    cli_over_all.http,
+    Some(HttpApiConfig {
+      listen: "[::1]:8082".parse().unwrap(),
+      export_dir: Some(PathBuf::from("/var/lib/rosddns/cli-exports")),
+    })
+  );
+  let cli_json = serde_json::to_value(cli_over_all.raw()).unwrap();
+  assert_eq!(cli_json["http"]["listen"], "[::1]:8082");
+  assert_eq!(
+    cli_json["http"]["export_dir"],
+    "/var/lib/rosddns/cli-exports"
+  );
+
+  // 4. `export_dir` without `listen` stays disabled at runtime but preserved for `dump-config`.
+  let export_only = env_cfg(&[("ROSDDNS_HTTP_EXPORT_DIR", "/var/lib/rosddns/unused")]);
+  assert_eq!(export_only.http, None);
+  let export_only_json = serde_json::to_value(export_only.raw()).unwrap();
+  assert!(export_only_json["http"].get("listen").is_none());
+  assert_eq!(
+    export_only_json["http"]["export_dir"],
+    "/var/lib/rosddns/unused"
+  );
+
+  // 5. Invalid listen addresses and empty/whitespace values are rejected with clear messages.
+  for bad_listen in [
+    "not-an-addr",
+    "127.0.0.1",
+    "localhost:8000",
+    "127.0.0.1:99999",
+  ] {
+    err_env(
+      &[("ROSDDNS_HTTP_LISTEN", bad_listen)],
+      &["--http-listen", "rosddns_http_listen", "[http] listen"],
+    );
+  }
+  for empty in ["", "   "] {
+    err_env(
+      &[("ROSDDNS_HTTP_LISTEN", empty)],
+      &["--http-listen", "must not be empty"],
+    );
+    err_env(
+      &[("ROSDDNS_HTTP_EXPORT_DIR", empty)],
+      &["--http-export-dir", "must not be empty"],
+    );
+    let mut cli = auth_cli();
+    cli.http_export_dir = Some(empty.to_owned());
+    assert_message(
+      parse_env(&cli, &[]),
+      &["--http-export-dir", "must not be empty"],
+    );
+  }
+
+  let empty_dir_toml = dir.write(
+    "empty-export-dir.toml",
+    "[routeros]\nendpoint = \"https://router.example\"\n\
+     [provider]\nname = \"cloudflare\"\ncredentials = \"global:a@example.com:k\"\n\
+     [http]\nexport_dir = \"  \"\n",
+  );
+  assert_message(
+    parse_with_env(&with_file(&empty_dir_toml), &bare_env(&[])),
+    &["http.export_dir", "must not be empty"],
+  );
+
+  let unknown_key_toml = dir.write(
+    "unknown-http-key.toml",
+    "[routeros]\nendpoint = \"https://router.example\"\n\
+     [provider]\nname = \"cloudflare\"\ncredentials = \"global:a@example.com:k\"\n\
+     [http]\nport = 8000\n",
+  );
+  assert_message(
+    parse_with_env(&with_file(&unknown_key_toml), &bare_env(&[])),
+    &["unknown field", "port"],
+  );
+}

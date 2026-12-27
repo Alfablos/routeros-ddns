@@ -1,6 +1,6 @@
 use super::{
-  ConfigError, RawConfig, RawDatabaseConfig, RawDnsConfig, RawRouterOsAuth, RawTransport, Result,
-  Source,
+  ConfigError, RawConfig, RawDatabaseConfig, RawDnsConfig, RawHttpConfig, RawRouterOsAuth,
+  RawTransport, Result, Source,
 };
 use clap::builder::PossibleValue;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -77,6 +77,12 @@ pub struct CLIConfig {
   /// Database selection and login options.
   #[command(flatten)]
   pub db_config: DBConfig,
+  /// Listen address for the optional read-only HTTP API (for example `127.0.0.1:8000` or `[::1]:8000`). Disabled when omitted.
+  #[arg(long, value_name = "ADDR")]
+  pub http_listen: Option<String>,
+  /// Directory where `POST /export` is permitted to write JSON exports (disabled when omitted).
+  #[arg(long, value_name = "DIR")]
+  pub http_export_dir: Option<String>,
   /// TOML configuration file (or ROSDDNS_CONFIG); the environment and the command line override its values.
   #[arg(long, value_name = "PATH", global = true)]
   pub config: Option<String>,
@@ -254,6 +260,10 @@ pub fn from_cli(cli: &CLIConfig) -> Result<(RawConfig, Vec<Subdomain>)> {
       ca_cert: cli.db_config.db_ca_cert.clone(),
       skip_tls_verify: cli.db_config.skip_db_tls_verify,
       ..Default::default()
+    },
+    http: RawHttpConfig {
+      listen: cli.http_listen.clone(),
+      export_dir: cli.http_export_dir.clone(),
     },
     ..Default::default()
   };

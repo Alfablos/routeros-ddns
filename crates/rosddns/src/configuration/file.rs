@@ -34,8 +34,8 @@
 //! See the [operator guide](../../../operator-guide.html#configuration-file).
 
 use super::{
-  ConfigError, RawConfig, RawDatabaseConfig, RawDnsConfig, RawRouterOsAuth, RawTransport, Result,
-  env,
+  ConfigError, RawConfig, RawDatabaseConfig, RawDnsConfig, RawHttpConfig, RawRouterOsAuth,
+  RawTransport, Result, env,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -59,6 +59,8 @@ struct FileRoot {
   provider: ProviderSection,
   #[serde(default)]
   database: DatabaseSection,
+  #[serde(default)]
+  http: HttpSection,
 }
 
 #[derive(Deserialize, Default)]
@@ -111,6 +113,13 @@ struct DatabaseSection {
   ca_cert: Option<String>,
   skip_tls_verify: Option<bool>,
   migrate: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct HttpSection {
+  listen: Option<String>,
+  export_dir: Option<String>,
 }
 
 /// Return the configuration file path from `--config` or `ROSDDNS_CONFIG`, if either is set.
@@ -193,6 +202,7 @@ pub(crate) fn load(path: &Path) -> Result<RawConfig> {
   let routeros = root.routeros;
   let provider = root.provider;
   let database = root.database;
+  let http = root.http;
   Ok(RawConfig {
     log_level: root.log_level,
     r#loop: root.r#loop,
@@ -249,6 +259,10 @@ pub(crate) fn load(path: &Path) -> Result<RawConfig> {
       auth_type: database.auth_type,
       ca_cert: resolve("database.ca_cert", database.ca_cert)?,
       skip_tls_verify: database.skip_tls_verify,
+    },
+    http: RawHttpConfig {
+      listen: http.listen,
+      export_dir: resolve("http.export_dir", http.export_dir)?,
     },
     ..Default::default()
   })

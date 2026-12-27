@@ -15,6 +15,7 @@ use tokio::sync::watch;
 pub const CYCLE_LIMIT: Duration = Duration::from_secs(4);
 
 /// Tells the parts of the program that it must end.
+#[derive(Clone)]
 pub struct StopSignal(watch::Receiver<bool>);
 
 impl StopSignal {

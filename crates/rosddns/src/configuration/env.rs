@@ -2,8 +2,8 @@
 //! configuration layer.
 
 use super::{
-  ConfigError, RawConfig, RawDatabaseConfig, RawDnsConfig, RawRouterOsAuth, RawTransport, Result,
-  Source,
+  ConfigError, RawConfig, RawDatabaseConfig, RawDnsConfig, RawHttpConfig, RawRouterOsAuth,
+  RawTransport, Result, Source,
 };
 use routeros_ddns::ddns::Subdomain;
 use routeros_ddns::parser::parse_interface_mapping;
@@ -156,6 +156,14 @@ pub(crate) fn from_env_with(
         env,
       )?,
       skip_tls_verify: read_bool("ROSDDNS_DATABASE_SKIP_TLS_VERIFY", env)?,
+    },
+    http: RawHttpConfig {
+      listen: read_env("ROSDDNS_HTTP_LISTEN", env)?,
+      export_dir: read_non_empty_path(
+        "ROSDDNS_HTTP_EXPORT_DIR",
+        "--http-export-dir / ROSDDNS_HTTP_EXPORT_DIR",
+        env,
+      )?,
     },
   };
   Ok((raw, mapping))

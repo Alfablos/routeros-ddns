@@ -33,6 +33,7 @@ use log::LevelFilter;
 use rosddns_config::configuration;
 use rosddns_config::configuration::cli::CLIConfig;
 use rosddns_config::configuration::{AppConfig, RawConfig};
+use rosddns_config::http_api::HttpServer;
 use routeros_ddns::db;
 use routeros_ddns::db::Store;
 use routeros_ddns::ddns::{
@@ -62,6 +63,8 @@ mod telemetry;
 const ROUTER_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// How often history entries older than the configured retention period are removed.
 const HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
+/// Maximum time to wait for the optional HTTP API server to drain on shutdown.
+const HTTP_SHUTDOWN_LIMIT: Duration = Duration::from_secs(2);
 
 /// Polling delay between cycles. Defaults to [`ROUTER_POLL_INTERVAL`], with an
 /// internal millisecond override (`ROSDDNS_TEST_POLL_INTERVAL_MS`) used by
@@ -198,12 +201,16 @@ async fn run(
   tracing::info!("rosddns {}", *configuration::cli::VERSION);
   let preview = matches!(cli.command, Some(configuration::cli::Cmd::Preview));
   let stop = stop::StopSignal::listen()?;
-  let started = tokio::select! {
+  let mut started = tokio::select! {
     biased;
     () = stop.received() => return Ok(()),
     started = start(&config, subdomains, preview) => started?,
   };
-  tokio::select! {
+  let http_task = started
+    .http
+    .take()
+    .map(|server| spawn_http_server(server, stop.clone()));
+  let outcome = tokio::select! {
     outcome = cycles(&config, started, preview, log_level >= LevelFilter::Debug, &stop) => outcome,
     () = stop.overdue() => {
       tracing::warn!(
@@ -212,14 +219,69 @@ async fn run(
       );
       Ok(())
     }
+  };
+  if let Some((shutdown_tx, mut handle)) = http_task {
+    let _ = shutdown_tx.send(());
+    if tokio::time::timeout(HTTP_SHUTDOWN_LIMIT, &mut handle)
+      .await
+      .is_err()
+    {
+      tracing::warn!(
+        "HTTP API server did not shut down within {} seconds and was aborted.",
+        HTTP_SHUTDOWN_LIMIT.as_secs()
+      );
+      handle.abort();
+    }
   }
+  outcome
+}
+
+/// Spawn the bound read-only HTTP server and log its listen address,
+/// non-loopback exposure warning, and optional disk export directory.
+fn spawn_http_server(
+  server: HttpServer,
+  stop: stop::StopSignal,
+) -> (
+  tokio::sync::oneshot::Sender<()>,
+  tokio::task::JoinHandle<()>,
+) {
+  let addr = server.local_addr();
+  tracing::info!("HTTP API listening on http://{addr}");
+  if !addr.ip().is_loopback() {
+    tracing::warn!(
+      "HTTP API is bound to non-loopback address {addr} without authentication or TLS; restrict access at the network level."
+    );
+  }
+  if let Some(dir) = server.export_dir() {
+    tracing::info!("HTTP API disk export enabled in {}", dir.display());
+  }
+  let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+  let handle = tokio::spawn(async move {
+    if let Err(error) = server
+      .serve(async move {
+        tokio::select! {
+          () = stop.received() => {}
+          _ = shutdown_rx => {}
+        }
+      })
+      .await
+    {
+      tracing::error!("HTTP API server stopped with an error: {error}");
+    }
+  });
+  (shutdown_tx, handle)
 }
 
 /// One cycle, or with `loop` cycles until `stop`. A cycle in progress ends before
 /// the function returns.
 async fn cycles(
   config: &AppConfig,
-  (mut controller, history, retention): Started,
+  Started {
+    mut controller,
+    history,
+    retention,
+    ..
+  }: Started,
   preview: bool,
   debug: bool,
   stop: &stop::StopSignal,
@@ -287,13 +349,13 @@ async fn cycles(
   }
 }
 
-/// What startup returns: the controller, the store that keeps the history, and
-/// the history retention.
-type Started = (
-  DDNSController<db::AnyStore, ROSClient, CloudFlareClient>,
-  Arc<db::AnyStore>,
-  Duration,
-);
+/// Resources initialized during startup and handed to the polling loop.
+struct Started {
+  controller: DDNSController<db::AnyStore, ROSClient, CloudFlareClient>,
+  history: Arc<db::AnyStore>,
+  retention: Duration,
+  http: Option<HttpServer>,
+}
 
 /// Startup in a root span, `rosddns.startup`, with `rosddns.mode` set to `run` or
 /// `preview`. A failed startup marks the span as failed; the error text stays
@@ -379,13 +441,23 @@ async fn start_steps(
   }
   let history = Arc::clone(&store);
   let retention = config.history_retention;
-  let controller = prepare_controller(config, store, router, subdomains, !preview).await?;
+  let controller =
+    prepare_controller(config, Arc::clone(&store), router, subdomains, !preview).await?;
+  let http = match &config.http {
+    Some(http_config) => Some(HttpServer::bind(http_config, store).await?),
+    None => None,
+  };
   if preview {
     tracing::info!(
       "Preview: no DNS changes are applied; the persistent database is unchanged. Results describe current observations, not a saved execution plan."
     );
   }
-  Ok((controller, history, retention))
+  Ok(Started {
+    controller,
+    history,
+    retention,
+    http,
+  })
 }
 
 /// Where this run keeps its state, for the log.

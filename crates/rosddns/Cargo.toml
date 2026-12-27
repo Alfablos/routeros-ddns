@@ -75,7 +75,8 @@ log = "0.4.34"
 serde = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }
+axum = { workspace = true, features = ["http1", "json", "query", "tokio"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "signal", "sync", "time"] }
 secrecy = { workspace = true }
 thiserror = { workspace = true }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
@@ -93,8 +94,6 @@ reqwest = { workspace = true, features = ["blocking", "rustls"], optional = true
 # Run the provider conformance suite against Cloudflare and the fake API.
 routeros_ddns = { path = "../routeros_ddns", features = ["conformance"] }
 surrealdb = { workspace = true, features = ["kv-mem", "protocol-ws", "rustls"] }
-axum = { workspace = true, features = ["http1", "json", "tokio"] }
-tokio = { workspace = true, features = ["rt", "net", "sync", "time"] }
 # Raw requests of the live Cloudflare cost measurement (tests/cloudflare_live.rs).
 reqwest = { workspace = true, features = ["json", "rustls"] }
 # Shared in-memory OpenTelemetry capture and local HTTP/HTTPS test fixtures.
