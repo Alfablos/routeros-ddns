@@ -94,10 +94,12 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       echo "export AR_${env_lower}='${ar}'"; \
     } > /tmp/cross.env
 
+# Keep /app/target in the builder layer (not a BuildKit cache mount) so
+# `cache-to: type=gha,mode=max` in CI persists the dependencies cooked by
+# `cargo chef cook`; final stages only COPY /out/rosddns so image size is unaffected.
 COPY --from=planner /app/recipe.json recipe.json
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=rosddns-target-${TARGETARCH}${TARGETVARIANT}-${CARGO_PROFILE},target=/app/target,sharing=locked \
     set -eu; \
     . /tmp/cross.env; \
     cargo chef cook --profile "${CARGO_PROFILE}" --target "${RUST_TARGET}" --package rosddns --recipe-path recipe.json
@@ -106,7 +108,6 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=rosddns-target-${TARGETARCH}${TARGETVARIANT}-${CARGO_PROFILE},target=/app/target,sharing=locked \
     set -eu; \
     . /tmp/cross.env; \
     cargo build --locked --profile "${CARGO_PROFILE}" --target "${RUST_TARGET}" --package rosddns; \
