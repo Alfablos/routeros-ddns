@@ -183,6 +183,7 @@ mod connect;
 mod memory;
 #[cfg(feature = "surrealdb")]
 mod migration;
+mod portable;
 #[cfg(feature = "surrealdb")]
 mod rows;
 #[cfg(feature = "surrealdb")]
@@ -191,6 +192,10 @@ mod schema;
 mod surreal;
 
 pub use memory::MemoryStore;
+pub use portable::{
+  DEFAULT_EXPORT_PATH, StoreExport, export_store, export_store_to_file, import_store,
+  import_store_from_file,
+};
 #[cfg(feature = "surrealdb")]
 pub use surreal::SurrealStore;
 
@@ -367,6 +372,9 @@ pub trait Store: Send + Sync {
   /// metadata, and write history intact.
   /// An error must not expose a partially replaced snapshot.
   fn save(&self, state: &CurrentState) -> impl Future<Output = Result<()>> + Send;
+  /// Read the stored DNS provider metadata, or `None` when no provider has been
+  /// recorded yet.
+  fn provider(&self) -> impl Future<Output = Result<Option<ProviderMetadata>>> + Send;
   /// Refuse a different stored provider and, on acceptance, persist the metadata.
   ///
   /// Call before accepting provider observations. Credential changes (rotation,
@@ -423,6 +431,29 @@ impl AnyStore {
       Self::Surreal(store) => store.migration(),
     }
   }
+
+  /// Export this store as a portable versioned [`StoreExport`].
+  ///
+  /// For [`Self::Memory`], provider metadata, snapshot state, and write history
+  /// are captured together under a single read lock for point-in-time consistency.
+  pub async fn export_snapshot(&self) -> Result<StoreExport> {
+    match self {
+      Self::Memory(store) => Ok(store.export_snapshot()),
+      #[cfg(feature = "surrealdb")]
+      Self::Surreal(store) => export_store(store).await,
+    }
+  }
+
+  /// Export this store as pretty-printed JSON.
+  pub async fn export_json(&self) -> Result<String> {
+    self.export_snapshot().await?.to_json_pretty()
+  }
+
+  /// Export this store as pretty-printed JSON and write it atomically to `path`,
+  /// or to [`DEFAULT_EXPORT_PATH`] when `path` is `None`.
+  pub async fn export(&self, path: Option<&std::path::Path>) -> Result<std::path::PathBuf> {
+    self.export_snapshot().await?.write_to_file(path)
+  }
 }
 
 impl Store for AnyStore {
@@ -439,6 +470,14 @@ impl Store for AnyStore {
       Self::Memory(store) => store.save(state).await,
       #[cfg(feature = "surrealdb")]
       Self::Surreal(store) => store.save(state).await,
+    }
+  }
+
+  async fn provider(&self) -> Result<Option<ProviderMetadata>> {
+    match self {
+      Self::Memory(store) => store.provider().await,
+      #[cfg(feature = "surrealdb")]
+      Self::Surreal(store) => store.provider().await,
     }
   }
 

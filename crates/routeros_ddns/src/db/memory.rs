@@ -6,10 +6,11 @@
 //! [`MemoryStore`] shares the same underlying state so callers (such as tests
 //! or a future read-only API) can observe one store from multiple handles.
 
-use super::{Error, Result, Store};
+use super::{Error, Result, Store, StoreExport};
 use crate::ddns::state::{CurrentState, HistoryAction, HistoryEntry, ProviderMetadata};
 use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Validation failure raised when a snapshot violates a [`Store`] uniqueness
@@ -57,6 +58,27 @@ impl MemoryStore {
 
   fn write_lock(&self) -> RwLockWriteGuard<'_, Inner> {
     self.inner.write().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// Capture a consistent portable [`StoreExport`] under a single read lock so
+  /// `provider`, `state`, and `history` reflect the same instant.
+  #[must_use]
+  pub fn export_snapshot(&self) -> StoreExport {
+    let guard = self.read_lock();
+    let mut history = guard.history.clone();
+    sort_history(&mut history);
+    StoreExport::new(guard.provider.clone(), guard.state.clone(), history)
+  }
+
+  /// Serialize this store as pretty-printed portable JSON.
+  pub fn export_json(&self) -> Result<String> {
+    self.export_snapshot().to_json_pretty()
+  }
+
+  /// Export this store as pretty-printed portable JSON and write it atomically
+  /// to `path`, or to [`super::DEFAULT_EXPORT_PATH`] when `path` is `None`.
+  pub fn export(&self, path: Option<&Path>) -> Result<PathBuf> {
+    self.export_snapshot().write_to_file(path)
   }
 }
 
@@ -124,6 +146,17 @@ fn action_sort_key(action: HistoryAction) -> &'static str {
   }
 }
 
+/// Sort history entries identically to SQL `ORDER BY at, key.name, action`.
+fn sort_history(entries: &mut [HistoryEntry]) {
+  entries.sort_by(|left, right| {
+    (left.at(), left.key().name(), action_sort_key(left.action())).cmp(&(
+      right.at(),
+      right.key().name(),
+      action_sort_key(right.action()),
+    ))
+  });
+}
+
 impl Store for MemoryStore {
   async fn load(&self) -> Result<CurrentState> {
     Ok(self.read_lock().state.clone())
@@ -136,6 +169,10 @@ impl Store for MemoryStore {
     let snapshot = state.clone();
     self.write_lock().state = snapshot;
     Ok(())
+  }
+
+  async fn provider(&self) -> Result<Option<ProviderMetadata>> {
+    Ok(self.read_lock().provider.clone())
   }
 
   async fn check_provider(&self, provider: &ProviderMetadata) -> Result<()> {
@@ -161,13 +198,7 @@ impl Store for MemoryStore {
 
   async fn history(&self) -> Result<Vec<HistoryEntry>> {
     let mut entries = self.read_lock().history.clone();
-    entries.sort_by(|left, right| {
-      (left.at(), left.key().name(), action_sort_key(left.action())).cmp(&(
-        right.at(),
-        right.key().name(),
-        action_sort_key(right.action()),
-      ))
-    });
+    sort_history(&mut entries);
     Ok(entries)
   }
 

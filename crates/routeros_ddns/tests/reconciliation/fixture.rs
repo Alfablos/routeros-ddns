@@ -582,6 +582,10 @@ impl Store for SaveFailureStore {
     self.inner.save(state).await
   }
 
+  async fn provider(&self) -> db::Result<Option<ProviderMetadata>> {
+    self.inner.provider().await
+  }
+
   async fn check_provider(&self, provider: &ProviderMetadata) -> db::Result<()> {
     self.inner.check_provider(provider).await
   }
