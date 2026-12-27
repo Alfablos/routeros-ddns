@@ -244,6 +244,16 @@ impl Store for SurrealStore {
     Ok(())
   }
 
+  /// Read the stored provider name from `credentials:current`, if recorded.
+  async fn provider(&self) -> Result<Option<ProviderMetadata>> {
+    let mut response = self
+      .db
+      .query("SELECT * OMIT id FROM ONLY credentials:current;")
+      .await?
+      .check()?;
+    take(&mut response, 0)
+  }
+
   /// Refuse a different stored provider without erasing application state.
   ///
   /// First use records the provider name. Later calls compare only that name;
@@ -254,12 +264,7 @@ impl Store for SurrealStore {
   /// sequence assumes the module's single-writer model; it is not a
   /// multi-writer claim.
   async fn check_provider(&self, provider: &ProviderMetadata) -> Result<()> {
-    let mut response = self
-      .db
-      .query("SELECT * OMIT id FROM ONLY credentials:current;")
-      .await?
-      .check()?;
-    let previous: Option<ProviderMetadata> = take(&mut response, 0)?;
+    let previous = self.provider().await?;
     if previous.is_some_and(|previous| previous.provider != provider.provider) {
       return Err(Error::ProviderMismatch);
     }
