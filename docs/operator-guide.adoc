@@ -111,13 +111,17 @@ endpoint = "wss://db.lan:8000"
 user = "ddns"
 password_file = "/run/secrets/surrealdb"
 # also: type, namespace, name, auth_type, ca_cert, skip_tls_verify, migrate = 2
+
+[http]
+listen = "127.0.0.1:8000"   # optional read-only HTTP API; disabled when omitted
+export_dir = "exports"      # optional directory for POST /export (must exist)
 ----
 
 Each key has the meaning and the rules of the environment variable with the same role in <<environment-reference>>; for example `[database] skip_tls_verify` is `ROSDDNS_DATABASE_SKIP_TLS_VERIFY`, and `migrate` is `ROSDDNS_MIGRATE_DB`.
 
 * *Precedence:* defaults < file < environment < command line. An environment variable replaces the file value for that key only; the other file values stay. The provider credentials are replaced as a whole: with `ROSDDNS_DNS_PROVIDER_CREDENTIALS` set, the file's `credentials` are ignored, not merged entry by entry.
 * *Secrets:* write a password or the provider credentials in place, or name a file that holds only the secret with `password_file` or `credentials_file`. This is how Docker and Kubernetes provide secrets. A trailing newline in a secret file is removed. Giving both `password` and `password_file` is an error.
-* *Paths:* a relative path in the file (`ca_cert`, `*_file`) is resolved against the directory of the configuration file, not the working directory.
+* *Paths:* a relative path in the file (`ca_cert`, `*_file`, and `http.export_dir`) is resolved against the directory of the configuration file, not the working directory.
 * *No record declarations:* interface mappings stay in `--interface-mapping`, `ROSDDNS_INTERFACE_MAPPING` and RouterOS annotations. A `interface_mapping` key, like any unknown key or misspelling, is an error that names the key and the line.
 * *Errors stop startup:* a named file that is missing or unreadable, invalid TOML, an unknown key, an empty path, and a secret file that cannot be read. Messages name the file and, for a TOML problem, the line; they do not quote the line, so a secret on it is not shown.
 
@@ -429,7 +433,7 @@ The normal command records every write it attempts in the `history` table of the
 
 Entries older than the retention are removed at startup and then once an hour. The retention is `30d` unless you set `--history-retention`, `ROSDDNS_HISTORY_RETENTION` or `history_retention` in the configuration file (command line over environment over file), as a positive number of minutes, hours or days: `90m`, `12h`, `30d`.
 
-NOTE: With the default in-memory database, the history lives only as long as the process. Use an external database (<<database-authentication>>) to keep it across restarts.
+NOTE: With the default in-memory database, the history lives only as long as the process. Use an external database (<<database-authentication>>) to keep it across restarts, or inspect and export it while `rosddns` is running with the optional <<http-api>>.
 
 A history entry that cannot be written is a warning; the changes of the cycle stay applied and the snapshot stays saved.
 
@@ -884,6 +888,119 @@ Stdout logging and OTLP log filtering are controlled by `--log-level` / `ROSDDNS
 
 See xref:observability.adoc[Observability] for the complete span tree, application and process metrics, structured log fields, full variable rules and example Prometheus/Loki queries.
 
+[#http-api]
+== Read-only HTTP API
+
+By default, `rosddns` opens no listening port. When you configure a listen address with `--http-listen`, `ROSDDNS_HTTP_LISTEN`, or `[http] listen` in the configuration file (<<configuration-file>>), it starts a lightweight HTTP server that lets you inspect live state, read write history, and export the store as portable JSON while the process runs.
+
+The server shares the same store instance as the reconciler (including the temporary in-memory copy when running <<preview>>) and shuts down gracefully alongside it when `SIGTERM` or `SIGINT` arrives (waiting up to 2 seconds for in-flight requests to drain after the polling loop stops).
+
+=== Security model
+
+* *Unauthenticated plaintext HTTP:* The server provides no TLS and no built-in authentication (no bearer tokens or Basic auth). Bind it to a loopback address such as `127.0.0.1:8000` or `[::1]:8000`, or restrict access at the network level with firewall rules or a reverse proxy that adds authentication and TLS.
+* *Non-loopback warning:* If you bind to a non-loopback address (for example `0.0.0.0:8000`), startup logs a `WARN` message reminding you that the server has no authentication or TLS and that network-level access control is required.
+* *No credentials exposed:* Inspection endpoints return DNS record names, interface names, IPv4 addresses, record settings, and write history. RouterOS passwords, database passwords, and DNS provider credentials are never stored in the reconciliation snapshot, history, or export format, so the HTTP API does not expose them.
+* *Fail-closed disk export:* `POST /export` is disabled unless you explicitly configure `--http-export-dir`, `ROSDDNS_HTTP_EXPORT_DIR`, or `[http] export_dir`. Without it, `POST /export` always returns `403 Forbidden`.
+
+=== Endpoints
+
+All endpoints return JSON. Error responses use the structure `{"error":"<message>"}` with an appropriate HTTP status code.
+
+[cols="2,1,4",options="header"]
+|===
+|Endpoint |Status |Description
+
+|`GET /health`
+|`200 OK`
+|Lightweight liveness probe returning `{"status":"ok"}`.
+
+|`GET /state`
+|`200 OK`
+|Returns the current reconciliation snapshot (`CurrentState`) as JSON: `declarations`, `desired`, `router`, `provider`, `unmanaged`, `managed`, and `pending_deletions`.
+
+|`GET /history`
+|`200 OK`
+|Returns all recorded write history entries (`Vec<HistoryEntry>`) as a JSON array (ordered oldest first by time, record name, and action).
+
+|`GET /export`
+|`200 OK`
+|Returns the full portable, versioned `StoreExport` JSON document (pretty-printed with a trailing newline) directly in the HTTP response.
+
+|`POST /export`
+|`200 OK`, `400 Bad Request`, `403 Forbidden`
+|Writes the pretty-printed `StoreExport` JSON atomically inside the configured export directory and returns `{"path":"<relative_path>"}`. Accepts an optional `?path=<relative_path>` query parameter (default: `rosddns-export.json`). Returns `403 Forbidden` if no export directory is configured, or `400 Bad Request` if the query string or path fails validation.
+|===
+
+If reading from the store, serializing the JSON payload, or writing the export file fails unexpectedly, the server logs the details and returns `500 Internal Server Error` with a generic error message.
+
+==== Choosing between `/state`, `/history`, and `/export`
+
+Each inspection endpoint returns a different slice of the store so callers only fetch what they need:
+
+* *`/state`* returns only the current reconciliation snapshot (`CurrentState`): what declarations are active, what desired records were computed, what RouterOS and the DNS provider last returned, which records are managed or unmanaged, and which deletions are pending. It does not include past writes or the schema version.
+* *`/history`* returns only the write log (`Vec<HistoryEntry>`): every create, update, adoption, and deletion attempted within the configured retention window (<<history>>). It does not include unchanged records, current observations, or declarations.
+* *`/export`* returns the complete portable, versioned snapshot (`StoreExport`) that combines `schema_version`, optional `provider` metadata (provider name only), `state` (`CurrentState`), and `history` (`Vec<HistoryEntry>`). Use `/export` when you want a self-contained JSON backup, want to capture the contents of an in-memory store before restart, or want to move data between storage backends.
+
+=== Disk export rules (`POST /export`)
+
+Disk export is designed so an HTTP caller can never overwrite arbitrary files outside the operator's chosen directory:
+
+* *Startup validation:* When `listen` and `export_dir` are both configured, startup checks that the export directory already exists and is a directory, then canonicalizes its path and binds the TCP listener before reconciliation begins. A missing directory, non-directory path, or occupied port stops startup immediately.
+* *Relative file paths only:* The optional `?path=` parameter defaults to `rosddns-export.json`. Empty or whitespace-only paths, invalid UTF-8, NUL bytes, absolute paths (leading `/` or root/prefix components), parent-directory traversals (`..`), trailing slashes (`/` or `\`), and directory-only endings (such as `.` or `sub/.`) are rejected with `400 Bad Request`.
+* *No auto-created directories:* The target's parent directory must already exist inside the configured export directory; `POST /export` does not create missing subdirectories and rejects them with `400 Bad Request`.
+* *No symlink escapes:* At write time, the server re-canonicalizes the export root and the target's parent directory, verifies that the parent stays inside the export root, and inspects the final destination with `symlink_metadata`. Writing through a symlinked subdirectory outside the export directory or overwriting an existing symbolic link or directory is rejected with `400 Bad Request`.
+* *Atomic writes:* The JSON payload is written to a unique sibling temporary file on a blocking worker thread, synced to disk, and renamed into place so a crash or I/O failure never leaves a half-written export file.
+
+=== Configuration and `curl` examples
+
+Start `rosddns` with the HTTP API bound to loopback and an existing export directory:
+
+[source,shell]
+----
+rosddns \
+  --http-listen 127.0.0.1:8000 \
+  --http-export-dir /var/lib/rosddns/exports \
+  <other-options>
+----
+
+Or with environment variables:
+
+[source,shell]
+----
+export ROSDDNS_HTTP_LISTEN=127.0.0.1:8000
+export ROSDDNS_HTTP_EXPORT_DIR=/var/lib/rosddns/exports
+----
+
+Query the running instance with `curl`:
+
+[source,shell]
+----
+# Liveness check
+curl -s http://127.0.0.1:8000/health
+# {"status":"ok"}
+
+# Current reconciliation snapshot
+curl -s http://127.0.0.1:8000/state | jq .
+
+# Recorded write history
+curl -s http://127.0.0.1:8000/history | jq .
+
+# Stream a portable JSON export over HTTP
+curl -s http://127.0.0.1:8000/export -o rosddns-backup.json
+
+# Write a portable JSON export atomically to /var/lib/rosddns/exports/rosddns-export.json
+curl -s -X POST http://127.0.0.1:8000/export
+# {"path":"rosddns-export.json"}
+
+# Write to a relative path inside an existing subdirectory
+curl -s -X POST "http://127.0.0.1:8000/export?path=daily/2026-12-27.json"
+# {"path":"daily/2026-12-27.json"}
+----
+
+TIP: An empty or whitespace-only `ROSDDNS_HTTP_EXPORT_DIR`, `--http-export-dir`, or `[http] export_dir` is rejected even when no listen address is set. A non-empty export directory without a listen address is accepted and remains unused until a listen address is configured (and still appears in `dump-config`).
+
+See link:generated/rosddns_config/http_api/index.html[`http_api`] for the server implementation details.
+
 [#environment-reference]
 == Environment reference
 
@@ -929,6 +1046,8 @@ Application-specific environment variables start with `ROSDDNS_`, so that generi
 |`ROSDDNS_PROVIDER_RATE_LIMIT` |Comma-separated `REQUESTS/DURATION` limits (units `ms`, `s`, `m`, `h`, `d`), or `off` |Unset: the provider's declared limits (Cloudflare `1200/5m,200/1s`). See <<provider-request-limits>>.
 |`ROSDDNS_PROVIDER_READ_INTERVAL` |A duration in `ms`, `s`, `m`, `h` or `d`, such as `20s` or `1m` |Unset: the provider's interval (Cloudflare `20s`). How often the provider is read; see <<polling-recovery>>.
 |`ROSDDNS_MIGRATE_DB` |Schema version number, for example `2` |Unset: an older database is refused. Only the application's version migrates; see <<database-migrations>>.
+|`ROSDDNS_HTTP_LISTEN` |Socket address (`IP:PORT`), for example `127.0.0.1:8000` or `[::1]:8000` |Unset: HTTP API disabled. Unauthenticated plaintext HTTP; see <<http-api>>.
+|`ROSDDNS_HTTP_EXPORT_DIR` |Path to an existing directory |Unset: `POST /export` fails closed with `403 Forbidden`. Empty values are rejected even when `ROSDDNS_HTTP_LISTEN` is unset; see <<http-api>>.
 |===
 
 See link:generated/rosddns_config/configuration/fn.from_env.html[`configuration::from_env`] for the recognized environment inputs.
@@ -971,6 +1090,8 @@ Most options also accept other names, listed by `rosddns --help`; the guides use
 |`--db-ca-cert` |Path |PEM CA added to the trusted roots (<<trusted-roots>>). `wss://` only.
 |`--skip-db-tls-verify` |Boolean; false |Optional value with `=`; bare flag means true. `wss://` only.
 |`--migrate-db` |Schema version number; unset |Use `--migrate-db=2`. Consent to migrate an older database; see <<database-migrations>>.
+|`--http-listen` |Socket address (`IP:PORT`); unset |Enables the optional read-only HTTP API (for example `127.0.0.1:8000` or `[::1]:8000`). Disabled when omitted; see <<http-api>>.
+|`--http-export-dir` |Directory path; unset |Directory where `POST /export` is permitted to write JSON exports (must exist). Disabled when omitted; see <<http-api>>.
 |`--help` |Presence flag |Shows command usage, with the other names of each option.
 |`--version` |Presence flag |Shows the program version and the database schema version.
 |===
@@ -984,7 +1105,7 @@ The `preview` subcommand accepts `--loop`. See <<preview>> for examples and the 
 
 The application does not support:
 
-* Audit logs or machine-readable reconciliation output. The history (<<history>>) is stored, not exported. The configuration JSON dump is not a report API.
+* Built-in authentication, TLS, or audit logs for the optional read-only HTTP API (<<http-api>>), or structured report-event exports outside log lines. The configuration JSON dump is not a report API.
 * Database reset or repair, downgrades to an older schema version, alternate storage backends, or concurrent writers to one application database. Migrations to a newer schema version run only with consent (<<database-migrations>>).
 * IPv6, multiple addresses per interface, interface failover, or built-in DNS providers other than Cloudflare. You can write your own provider with the library: see xref:provider-guide.adoc[the provider guide].
 * Several instances on the same zones (<<zones-and-instances>>).

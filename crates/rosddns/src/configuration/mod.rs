@@ -23,6 +23,7 @@ use routeros_ddns_providers::cloudflare::{CloudFlareClient, DNSProviderError};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use std::fmt::{Debug, Formatter};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -157,6 +158,40 @@ impl Debug for RawDnsConfig {
   }
 }
 
+/// Optional read-only HTTP API settings before validation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RawHttpConfig {
+  /// Socket address to bind the HTTP server to (for example `127.0.0.1:8000`).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub listen: Option<String>,
+  /// Directory where `POST /export` is permitted to write JSON exports.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub export_dir: Option<String>,
+}
+
+impl RawHttpConfig {
+  fn or(self, fallback: Self) -> Self {
+    Self {
+      listen: self.listen.or(fallback.listen),
+      export_dir: self.export_dir.or(fallback.export_dir),
+    }
+  }
+
+  fn is_empty(&self) -> bool {
+    *self == Self::default()
+  }
+}
+
+/// Validated settings for the optional read-only HTTP API server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpApiConfig {
+  /// Socket address the HTTP server binds to (for example `127.0.0.1:8000`).
+  pub listen: SocketAddr,
+  /// Optional directory where `POST /export` is permitted to write JSON exports.
+  /// When `None`, `POST /export` refuses writes with `403 Forbidden`.
+  pub export_dir: Option<PathBuf>,
+}
+
 /// Unvalidated configuration values collected from one source before merging.
 /// Field names match the redacted JSON schema produced by `dump-config`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -212,6 +247,9 @@ pub struct RawConfig {
   /// Database mode, endpoint, login, and transport fields.
   #[serde(default, skip_serializing_if = "RawDatabaseConfig::is_empty")]
   pub database: RawDatabaseConfig,
+  /// Optional read-only HTTP API listen address and disk export directory.
+  #[serde(default, skip_serializing_if = "RawHttpConfig::is_empty")]
+  pub http: RawHttpConfig,
 }
 
 impl RawConfig {
@@ -261,6 +299,7 @@ impl RawConfig {
       dns: self.dns.or(fallback.dns),
       provider_transport: self.provider_transport.or(fallback.provider_transport),
       database: self.database.or(fallback.database),
+      http: self.http.or(fallback.http),
     }
   }
 }
@@ -306,6 +345,8 @@ pub struct AppConfig {
   pub request_limits: RequestLimits,
   /// Merged raw database settings, validated later by [`parse_db_config`].
   pub database: RawDatabaseConfig,
+  /// Validated read-only HTTP API server configuration, or `None` when disabled.
+  pub http: Option<HttpApiConfig>,
   raw: RawConfig,
 }
 
@@ -338,6 +379,7 @@ impl AppConfig {
     let migration_policy = raw
       .migrate_db
       .map_or(MigrationPolicy::Refuse, MigrationPolicy::MigrateTo);
+    let http = parse_http_config(&raw.http)?;
     let ros_endpoint = raw
       .routeros_authentication
       .routeros_endpoint
@@ -375,6 +417,7 @@ impl AppConfig {
       provider_transport,
       request_limits,
       database: raw.database.clone(),
+      http,
       raw,
     })
   }
@@ -497,4 +540,37 @@ pub(crate) fn root_bundle_from_raw(raw: &RawConfig) -> Result<Option<PathBuf>> {
     Some(path) => Ok(Some(PathBuf::from(path))),
     None => Ok(None),
   }
+}
+
+/// Validate the optional read-only HTTP API listen address and disk export directory.
+///
+/// An empty or whitespace-only `export_dir` is always rejected even when
+/// `listen` is omitted, while a non-empty `export_dir` without `listen` is
+/// accepted and stays unused until `listen` is set (preserving it in
+/// [`AppConfig::raw`] for `dump-config`).
+fn parse_http_config(raw: &RawHttpConfig) -> Result<Option<HttpApiConfig>> {
+  let export_dir = match raw.export_dir.as_deref() {
+    Some(dir) if dir.trim().is_empty() => {
+      return Err(ConfigError::Message(
+        "--http-export-dir / ROSDDNS_HTTP_EXPORT_DIR / [http] export_dir must not be empty".into(),
+      ));
+    }
+    Some(dir) => Some(PathBuf::from(dir)),
+    None => None,
+  };
+  let Some(listen_raw) = raw.listen.as_deref() else {
+    return Ok(None);
+  };
+  let trimmed = listen_raw.trim();
+  if trimmed.is_empty() {
+    return Err(ConfigError::Message(
+      "--http-listen / ROSDDNS_HTTP_LISTEN / [http] listen must not be empty".into(),
+    ));
+  }
+  let listen: SocketAddr = trimmed.parse().map_err(|_| {
+    ConfigError::Message(format!(
+      "Invalid HTTP listen address {listen_raw:?} for --http-listen / ROSDDNS_HTTP_LISTEN / [http] listen; expected IP:PORT such as 127.0.0.1:8000 or [::1]:8000"
+    ))
+  })?;
+  Ok(Some(HttpApiConfig { listen, export_dir }))
 }
