@@ -62,7 +62,11 @@ jobs:
     steps:
       - name: Free unused runner disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /opt/ghc &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          wait
           df -h /
 
       - name: Checkout target commit
@@ -94,8 +98,8 @@ jobs:
           platforms: ${{ matrix.platform }}
           target: runtime
           build-args: CARGO_PROFILE=release
-          cache-from: type=gha,scope=glibc-edge-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=glibc-edge-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ needs.prepare.outputs.image }}:buildcache-glibc-edge-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ needs.prepare.outputs.image }}:buildcache-glibc-edge-${{ matrix.arch }},mode=max
           provenance: false
           sbom: false
           labels: |
@@ -115,7 +119,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           target: debug
           build-args: CARGO_PROFILE=release
-          cache-from: type=gha,scope=glibc-edge-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ needs.prepare.outputs.image }}:buildcache-glibc-edge-${{ matrix.arch }}
           provenance: false
           sbom: false
           labels: |
@@ -135,7 +139,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           target: debug-full
           build-args: CARGO_PROFILE=release
-          cache-from: type=gha,scope=glibc-edge-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ needs.prepare.outputs.image }}:buildcache-glibc-edge-${{ matrix.arch }}
           provenance: false
           sbom: false
           labels: |
@@ -243,6 +247,7 @@ jobs:
         shell: bash
     env:
       CARGO_INCREMENTAL: 0
+      CARGO_HOME: /root/.cargo
     steps:
       - name: Checkout target commit
         uses: actions/checkout@v4
@@ -260,16 +265,11 @@ jobs:
       - name: Ensure pinned Rust target is installed
         run: rustup target add "${{ matrix.rust_target }}"
 
-      - name: Cache Cargo registry and target directory
-        uses: actions/cache@v4
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            /root/.cargo/registry/index
-            /root/.cargo/registry/cache
-            /root/.cargo/git/db
-            target
-          key: musl-edge-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: musl-edge-${{ matrix.arch }}-
+          shared-key: musl-edge-${{ matrix.arch }}
+          save-if: true
 
       - name: Build static musl binary (release profile, stripped)
         env:

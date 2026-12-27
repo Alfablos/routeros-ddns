@@ -1021,7 +1021,7 @@ This repository uses trunk-based development on a single long-living branch (`ma
 === Branching and pull requests
 
 * Open short-lived branches from `master` (for example `feat/<topic>`, `fix/<problem>`, `refactor/<area>`, `ci/<change>`, `docs/<topic>`) and merge them back via pull request.
-* Every pull request and push to `master` runs `.github/workflows/ci.yml`, which splits the full `just check` and `just deny` suite into parallel jobs (`quick`, `lint`, `docs`, `test`, `feature-matrix`) plus a `coverage` job (`cargo-llvm-cov nextest`, writing a per-file summary table to the GitHub Actions Job Summary, uploading the browsable HTML report as a 14-day artifact, and enforcing an 85% line-coverage floor), gated by a single final `CI` check.
+* Every pull request and push to `master` runs `.github/workflows/ci.yml`, which splits the full `just check` and `just deny` suite into parallel jobs (`quick`, `lint-and-docs`, `test`, `feature-matrix`) plus a `coverage` job (`cargo-llvm-cov nextest`, writing a per-file summary table to the GitHub Actions Job Summary, uploading the browsable HTML report as a 14-day artifact, and enforcing an 85% line-coverage floor), gated by a single final `CI` check.
 * Do not maintain permanent `dev` or `staging` branches. If an older release series ever needs a maintenance hotfix after `master` has moved on (for example `v0.1.1` while `master` targets `0.2.0`), create a `release/<major>.<minor>` branch on demand from that release tag.
 
 === Channels and container image tags

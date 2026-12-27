@@ -58,8 +58,8 @@ jobs:
       - name: Check dependency advisories, licenses, and bans (just deny)
         run: just deny
 
-  lint:
-    name: Clippy
+  lint-and-docs:
+    name: Clippy & Rustdoc
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
@@ -83,35 +83,13 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-lint
+          shared-key: ci-lint-docs
 
       - name: Run workspace clippy (default and live-cloudflare)
         run: just lint
 
       - name: Run rosddns clippy without OTLP
         run: cargo clippy --package rosddns --all-targets --no-default-features --features cloudflare -- -D warnings
-
-  docs:
-    name: Rustdoc
-    runs-on: ubuntu-latest
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake mold
-
-      - name: Set up Rust toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci-docs
 
       - name: Build public Rustdoc (warnings as errors)
         env:
@@ -223,6 +201,8 @@ jobs:
 
       - name: Run tests with LLVM source coverage
         run: |
+          # Remove stale cached workspace binaries while keeping cached third-party deps.
+          cargo llvm-cov clean --workspace
           cargo llvm-cov nextest --workspace \
             --features routeros_ddns_providers/cloudflare,routeros_ddns/conformance \
             --no-report
@@ -258,22 +238,21 @@ jobs:
 
   ci:
     name: CI
-    needs: [quick, lint, docs, test, feature-matrix, coverage]
+    needs: [quick, lint-and-docs, test, feature-matrix, coverage]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Verify all required CI jobs passed
         env:
           QUICK: ${{ needs.quick.result }}
-          LINT: ${{ needs.lint.result }}
-          DOCS: ${{ needs.docs.result }}
+          LINT_DOCS: ${{ needs.lint-and-docs.result }}
           TEST: ${{ needs.test.result }}
           FEATURES: ${{ needs.feature-matrix.result }}
           COVERAGE: ${{ needs.coverage.result }}
         run: |
           set -euo pipefail
-          echo "quick=${QUICK} lint=${LINT} docs=${DOCS} test=${TEST} feature-matrix=${FEATURES} coverage=${COVERAGE}"
-          for result in "$QUICK" "$LINT" "$DOCS" "$TEST" "$FEATURES"; do
+          echo "quick=${QUICK} lint-and-docs=${LINT_DOCS} test=${TEST} feature-matrix=${FEATURES} coverage=${COVERAGE}"
+          for result in "$QUICK" "$LINT_DOCS" "$TEST" "$FEATURES"; do
             if [ "$result" != "success" ]; then
               echo "error: required CI job did not succeed (${result})" >&2
               exit 1

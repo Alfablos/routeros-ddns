@@ -107,7 +107,7 @@ jobs:
 
   build-glibc:
     name: Build glibc release images and binary (${{ matrix.arch }})
-    needs: [prepare, verify]
+    needs: [prepare]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -125,7 +125,11 @@ jobs:
     steps:
       - name: Free unused runner disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /opt/ghc &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          wait
           df -h /
 
       - name: Checkout tagged commit
@@ -152,8 +156,8 @@ jobs:
           platforms: ${{ matrix.platform }}
           target: runtime
           build-args: CARGO_PROFILE=dist
-          cache-from: type=gha,scope=glibc-dist-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=glibc-dist-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ needs.prepare.outputs.image }}:buildcache-glibc-dist-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ needs.prepare.outputs.image }}:buildcache-glibc-dist-${{ matrix.arch }},mode=max
           provenance: false
           sbom: false
           labels: |
@@ -173,7 +177,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           target: debug
           build-args: CARGO_PROFILE=dist
-          cache-from: type=gha,scope=glibc-dist-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ needs.prepare.outputs.image }}:buildcache-glibc-dist-${{ matrix.arch }}
           provenance: false
           sbom: false
           labels: |
@@ -193,7 +197,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           target: debug-full
           build-args: CARGO_PROFILE=dist
-          cache-from: type=gha,scope=glibc-dist-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ needs.prepare.outputs.image }}:buildcache-glibc-dist-${{ matrix.arch }}
           provenance: false
           sbom: false
           labels: |
@@ -212,7 +216,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           target: binary
           build-args: CARGO_PROFILE=dist
-          cache-from: type=gha,scope=glibc-dist-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ needs.prepare.outputs.image }}:buildcache-glibc-dist-${{ matrix.arch }}
           outputs: type=local,dest=out-binary
 
       - name: Package glibc release tarball and record digests
@@ -257,7 +261,7 @@ jobs:
 
   build-static:
     name: Build static musl release binary (${{ matrix.arch }})
-    needs: [prepare, verify]
+    needs: [prepare]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -279,6 +283,7 @@ jobs:
         shell: bash
     env:
       CARGO_INCREMENTAL: 0
+      CARGO_HOME: /root/.cargo
     steps:
       - name: Checkout tagged commit
         uses: actions/checkout@v4
@@ -294,16 +299,11 @@ jobs:
       - name: Ensure pinned Rust target is installed
         run: rustup target add "${{ matrix.rust_target }}"
 
-      - name: Cache Cargo registry and target directory
-        uses: actions/cache@v4
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            /root/.cargo/registry/index
-            /root/.cargo/registry/cache
-            /root/.cargo/git/db
-            target
-          key: musl-dist-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: musl-dist-${{ matrix.arch }}-
+          shared-key: musl-dist-${{ matrix.arch }}
+          save-if: true
 
       - name: Build static musl binary (dist profile) and package tarball
         env:
@@ -354,7 +354,7 @@ jobs:
 
   publish-images:
     name: Publish multi-arch release container images
-    needs: [prepare, build-glibc, build-static]
+    needs: [prepare, verify, build-glibc, build-static]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout tagged commit
@@ -464,7 +464,7 @@ jobs:
 
   publish-release:
     name: Create GitHub Release with binaries and checksums
-    needs: [prepare, build-glibc, build-static, publish-images]
+    needs: [prepare, verify, build-glibc, build-static, publish-images]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout tagged commit
