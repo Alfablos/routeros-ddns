@@ -237,7 +237,7 @@ fn write_observed_record(output: &mut String, record: &ProviderRecord) {
 mod tests {
   use super::*;
   use crate::logging::{LineFormat, filter};
-  use routeros_ddns::db::SurrealStore;
+  use routeros_ddns::db::MemoryStore;
   use routeros_ddns::ddns::state::{Declaration, RecordKey, RouterSnapshot, Source};
   use routeros_ddns::ddns::{CycleOptions, DDNSController, RouterReadError, RouterReader};
   use routeros_ddns::provider::{
@@ -376,7 +376,7 @@ mod tests {
 
   #[tokio::test]
   async fn records_emit_with_matching_levels_and_unchanged_cycles_stay_silent() {
-    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let store = Arc::new(MemoryStore::new());
     let router = Arc::new(FixedRouter {
       interfaces: vec![
         ("wan", Ok("198.51.100.10")),
@@ -435,7 +435,7 @@ mod tests {
 
   #[tokio::test]
   async fn failed_writes_emit_at_error_level_on_every_cycle() {
-    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let store = Arc::new(MemoryStore::new());
     let router = Arc::new(FixedRouter {
       interfaces: vec![("wan", Ok("198.51.100.10"))],
     });
@@ -494,7 +494,7 @@ mod tests {
       }
     }
 
-    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let store = Arc::new(MemoryStore::new());
     let router = Arc::new(FixedRouter {
       interfaces: vec![("wan", Ok("198.51.100.10"))],
     });
@@ -528,7 +528,7 @@ mod tests {
 
   #[tokio::test]
   async fn external_change_emits_single_warn_event_and_repeats_on_consecutive_cycles() {
-    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let store = Arc::new(MemoryStore::new());
     let router = Arc::new(FixedRouter {
       interfaces: vec![("wan", Ok("198.51.100.10"))],
     });
@@ -604,7 +604,7 @@ mod tests {
   #[tokio::test]
   async fn unsupported_write_check_emits_a_single_warn_event_through_report_emit() {
     colored::control::set_override(false);
-    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let store = Arc::new(MemoryStore::new());
     let router = Arc::new(FixedRouter {
       interfaces: vec![("wan", Ok("198.51.100.10"))],
     });
@@ -687,7 +687,7 @@ mod tests {
       }
     }
 
-    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let store = Arc::new(MemoryStore::new());
     let router = Arc::new(MutableAnnotationRouter {
       annotation_error: Mutex::new(None),
     });

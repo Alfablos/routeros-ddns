@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use routeros_ddns::db::{self, Store, SurrealStore};
+use routeros_ddns::db::{self, AnyStore, MemoryStore, Store};
 use routeros_ddns::ddns::state::{
   CurrentState, Declaration, DesiredRecord, HistoryEntry, ProviderMetadata, ProviderRecord,
   RecordKey, RouterSnapshot, Source,
@@ -535,17 +535,17 @@ impl ProviderTrait for Provider {
   }
 }
 
-/// Wrapper around [`SurrealStore`] that injects save/history failures and
+/// Wrapper around [`AnyStore`] that injects save/history failures and
 /// counts save attempts.
 pub struct SaveFailureStore {
-  inner: Arc<SurrealStore>,
+  inner: Arc<AnyStore>,
   reject: Mutex<bool>,
   reject_history: Mutex<bool>,
   saves: Mutex<usize>,
 }
 
 impl SaveFailureStore {
-  pub fn new(inner: Arc<SurrealStore>) -> Self {
+  pub fn new(inner: Arc<AnyStore>) -> Self {
     Self {
       inner,
       reject: Mutex::new(false),
@@ -614,7 +614,7 @@ impl Store for SaveFailureStore {
 }
 
 pub struct Fixture {
-  store: Arc<SurrealStore>,
+  store: Arc<AnyStore>,
   router: Arc<Router>,
   provider: Arc<Provider>,
 }
@@ -625,14 +625,14 @@ impl Fixture {
   }
 
   pub async fn with_provider(provider: Provider) -> Self {
-    Self::build(SurrealStore::memory().await.unwrap(), provider)
+    Self::build(AnyStore::Memory(MemoryStore::new()), provider)
   }
 
-  pub fn with_store(store: SurrealStore) -> Self {
+  pub fn with_store(store: AnyStore) -> Self {
     Self::build(store, Provider::new())
   }
 
-  fn build(store: SurrealStore, provider: Provider) -> Self {
+  fn build(store: AnyStore, provider: Provider) -> Self {
     Self {
       store: Arc::new(store),
       router: Arc::new(Router {
@@ -740,7 +740,7 @@ impl Fixture {
     &self,
     options: CycleOptions,
     decls: impl IntoIterator<Item = impl Into<Declaration>>,
-  ) -> Result<DDNSController<SurrealStore, Router, Provider>, DDNSControllerError> {
+  ) -> Result<DDNSController<AnyStore, Router, Provider>, DDNSControllerError> {
     DDNSController::new(
       self.store.clone(),
       self.router.clone(),
@@ -755,21 +755,21 @@ impl Fixture {
     &self,
     options: CycleOptions,
     decls: impl IntoIterator<Item = impl Into<Declaration>>,
-  ) -> DDNSController<SurrealStore, Router, Provider> {
+  ) -> DDNSController<AnyStore, Router, Provider> {
     self.controller(options, decls).await.unwrap()
   }
 
   pub async fn start_applying(
     &self,
     decls: impl IntoIterator<Item = impl Into<Declaration>>,
-  ) -> DDNSController<SurrealStore, Router, Provider> {
+  ) -> DDNSController<AnyStore, Router, Provider> {
     self.start(applying(), decls).await
   }
 
   pub async fn start_preview(
     &self,
     decls: impl IntoIterator<Item = impl Into<Declaration>>,
-  ) -> DDNSController<SurrealStore, Router, Provider> {
+  ) -> DDNSController<AnyStore, Router, Provider> {
     self.start(CycleOptions::default(), decls).await
   }
 
@@ -795,7 +795,7 @@ impl Fixture {
   pub async fn created_by_annotation(
     &self,
     no_delete: Option<bool>,
-  ) -> DDNSController<SurrealStore, Router, Provider> {
+  ) -> DDNSController<AnyStore, Router, Provider> {
     let mut decl = Decl::annotation(HOME);
     if let Some(value) = no_delete {
       decl = decl.no_delete(value);

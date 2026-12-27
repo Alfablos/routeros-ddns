@@ -802,7 +802,7 @@ mod tests {
     use opentelemetry::trace::Status;
     use opentelemetry_sdk::logs::InMemoryLogExporter;
     use opentelemetry_sdk::trace::InMemorySpanExporter;
-    use routeros_ddns::db::SurrealStore;
+    use routeros_ddns::db::MemoryStore;
     use routeros_ddns::ddns::state::{Declaration, RecordKey, Source};
     use routeros_ddns::ddns::{CycleOptions, DDNSController};
     use tracing::instrument::WithSubscriber as _;
@@ -833,7 +833,7 @@ mod tests {
 
     let subscriber = tracing_subscriber::registry().with(telemetry.layer(LevelFilter::INFO, &[]));
 
-    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let store = Arc::new(MemoryStore::new());
     let router = Arc::new(StaticRouter);
     let provider = Arc::new(RefusingProvider {
       remote_error: REMOTE_ERROR,

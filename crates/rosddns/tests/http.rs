@@ -3,7 +3,7 @@
 //! declarations never reach the provider and that a `DryRun` cycle sends only reads.
 
 use rosddns_config::configuration::{self, RawConfig, RawDnsConfig, RawTransport};
-use routeros_ddns::db::{Store, SurrealStore};
+use routeros_ddns::db::{MemoryStore, Store};
 use routeros_ddns::ddns::state::{Declaration, RecordKey, Source};
 use routeros_ddns::ddns::{
   CycleOptions, CycleReport, DDNSController, OverlapPolicy, RecordAction, RecordReport,
@@ -50,8 +50,8 @@ impl Endpoint {
     token: bool,
     options: CycleOptions,
     declarations: Vec<Declaration>,
-    store: Arc<SurrealStore>,
-  ) -> DDNSController<SurrealStore, ROSClient, CloudFlareClient> {
+    store: Arc<MemoryStore>,
+  ) -> DDNSController<MemoryStore, ROSClient, CloudFlareClient> {
     let (method, zone, credential) = if token {
       ("api_token", "example.com", ZONE_TOKEN.to_owned())
     } else {
@@ -152,8 +152,8 @@ fn result<'a>(report: &'a CycleReport, name: &str) -> &'a RecordReport {
 }
 
 async fn cycle(
-  controller: &mut DDNSController<SurrealStore, ROSClient, CloudFlareClient>,
-  store: &SurrealStore,
+  controller: &mut DDNSController<MemoryStore, ROSClient, CloudFlareClient>,
+  store: &MemoryStore,
 ) -> CycleReport {
   let report = controller.sync().await.unwrap();
   let rendered = report.render(None, true);
@@ -169,7 +169,7 @@ async fn cycle(
 async fn global_and_token_reads_authenticate_matching_explicit_settings_without_writes() {
   for token in [false, true] {
     let endpoint = Endpoint::new("", vec![record(HOME, TARGET)]);
-    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let store = Arc::new(MemoryStore::new());
     let mut controller = endpoint
       .controller(
         token,
@@ -208,7 +208,7 @@ async fn global_and_token_reads_authenticate_matching_explicit_settings_without_
 #[tokio::test]
 async fn real_http_cycles_distinguish_drift_failure_absence_and_router_recovery_then_removal() {
   let endpoint = Endpoint::new("@ddns(home.example.com)", vec![record(HOME, TARGET)]);
-  let store = Arc::new(SurrealStore::memory().await.unwrap());
+  let store = Arc::new(MemoryStore::new());
   let mut controller = endpoint
     .controller(true, CycleOptions::default(), Vec::new(), store.clone())
     .await;
@@ -303,7 +303,7 @@ async fn invalid_live_overlap_and_competing_interfaces_never_reach_provider_http
     (merge_by_priority(), "other"),
   ] {
     let endpoint = Endpoint::new("@ddns(home.example.com)", Vec::new());
-    let store = Arc::new(SurrealStore::memory().await.unwrap());
+    let store = Arc::new(MemoryStore::new());
     let mut controller = endpoint
       .controller(
         false,

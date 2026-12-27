@@ -187,7 +187,7 @@ jobs:
           shared-key: ci-features
 
       - name: Check each feature combination (cargo hack)
-        run: cargo hack check --each-feature --exclude-no-default-features --exclude-features otlp --workspace
+        run: cargo hack check --each-feature --exclude-no-default-features --exclude-features otlp,surrealdb --workspace
 
   coverage:
     name: Coverage (cargo-llvm-cov)

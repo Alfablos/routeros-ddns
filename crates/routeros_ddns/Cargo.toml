@@ -47,7 +47,7 @@ conformance = ["dep:tracing-core"]
 
 [dev-dependencies]
 # The integration tests run the conformance suite against MemoryProvider.
-routeros_ddns = { path = ".", features = ["conformance"] }
+routeros_ddns = { path = ".", default-features = false, features = ["conformance"] }
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
 # tests/spans.rs and tests/metrics.rs: observe a cycle through in-memory exporters.
 test_support = { path = "../test_support" }
