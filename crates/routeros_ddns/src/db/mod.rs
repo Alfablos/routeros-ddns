@@ -10,10 +10,13 @@
 //! reports. Storage preserves those decisions; it does not resolve priorities
 //! or contact a DNS provider.
 //!
-//! The default-enabled `surrealdb` Cargo feature provides the built-in
-//! SurrealDB backend ([`SurrealStore`], [`open`], and [`open_preview`]).
-//! Disabling default features compiles the core contract without pulling in
-//! SurrealDB so callers can supply an alternative [`Store`] implementation.
+//! The built-in pure-Rust [`MemoryStore`] is always available and backs
+//! [`DatabaseOptions::Memory`] with zero external database engine overhead.
+//! The default-enabled `surrealdb` Cargo feature adds the external SurrealDB
+//! backend (`SurrealStore`). Disabling default features compiles the core
+//! contract, [`MemoryStore`], [`AnyStore`], [`open`], and [`open_preview`]
+//! without pulling in SurrealDB so minimal builds (or custom [`Store`]
+//! implementations) have no database-engine dependency.
 //!
 //! There are two different kinds of authentication here. [`AuthScope`] chooses
 //! how external storage signs in to **SurrealDB**. **DNS provider** credentials
@@ -32,21 +35,25 @@
 //!
 //! 1. The caller chooses the storage with a [`DatabaseOptions`] value. The library
 //!    never reads CLI flags or environment variables; `rosddns` builds the value.
-//! 2. [`open`] connects, authenticates when external, selects a namespace
-//!    and database, and calls [`SurrealStore::open_with`].
-//! 3. Opening initializes an empty database or checks the entire existing schema
-//!    without repairing it. Unknown or incompatible databases are rejected. A
-//!    database at an older schema version is migrated only when the caller's
-//!    [`MigrationPolicy`] names the application's version; see
+//! 2. [`open`] returns [`AnyStore::Memory`] (backed by [`MemoryStore`]) for
+//!    [`DatabaseOptions::Memory`], or connects to an external SurrealDB server
+//!    (when compiled with the `surrealdb` feature), authenticates, selects a
+//!    namespace and database, and calls `SurrealStore::open_with`.
+//! 3. Opening an external SurrealDB database initializes an empty database or
+//!    checks the entire existing schema without repairing it. Unknown or
+//!    incompatible databases are rejected. A database at an older schema
+//!    version is migrated only when the caller's [`MigrationPolicy`] names the
+//!    application's version; see
 //!    [Schema versions and migrations](#schema-versions-and-migrations).
 //! 4. Startup calls [`Store::check_provider`] before accepting provider
 //!    observations, then the controller loads state and saves accepted cycles.
 //!
-//! Each [`SurrealStore::memory`] call creates an isolated, temporary database.
-//! Retaining its connection permits reopening that same state in tests. External
-//! state can survive application restarts, but persisted declarations are not
-//! automatically authoritative: the controller replaces them with current
-//! CLI and environment input and a successful annotation baseline.
+//! Each [`MemoryStore::new`] call creates an isolated, temporary in-memory
+//! store; cloning a handle shares that state (useful in tests or for read-only
+//! observers). External SurrealDB state can survive application restarts, but
+//! persisted declarations are not automatically authoritative: the controller
+//! replaces them with current CLI and environment input and a successful
+//! annotation baseline.
 //!
 //! # What is stored
 //!
@@ -150,7 +157,7 @@
 //! cancels the transaction, definitions included, and leaves the database at
 //! its old version, unchanged ([`Error::MigrationFailed`]). Downgrades are not
 //! possible, so operators back up an external database first.
-//! [`SurrealStore::preview`] migrates its in-memory copy without consent, so the
+//! `SurrealStore::preview` migrates its in-memory copy without consent, so the
 //! operator can see the result first.
 //!
 //! Maintenance checks live in `tests/storage.rs` (round trips, rollback,
@@ -173,6 +180,7 @@ use std::fmt::{Display, Formatter};
 
 #[cfg(feature = "surrealdb")]
 mod connect;
+mod memory;
 #[cfg(feature = "surrealdb")]
 mod migration;
 #[cfg(feature = "surrealdb")]
@@ -182,8 +190,7 @@ mod schema;
 #[cfg(feature = "surrealdb")]
 mod surreal;
 
-#[cfg(feature = "surrealdb")]
-pub use connect::{open, open_preview};
+pub use memory::MemoryStore;
 #[cfg(feature = "surrealdb")]
 pub use surreal::SurrealStore;
 
@@ -286,6 +293,10 @@ pub enum Error {
   /// before any connection attempt.
   #[error("Database transport: {0}")]
   Transport(#[from] crate::transport::TransportError),
+  /// The requested storage backend is not enabled in this build (for example an
+  /// external SurrealDB connection when built without the `surrealdb` feature).
+  #[error("Unsupported database backend: {0}")]
+  UnsupportedBackend(String),
 }
 
 impl Error {
@@ -384,6 +395,147 @@ pub trait Store: Send + Sync {
   /// Storage problems that appear only later (a full disk) are reported when
   /// they happen.
   fn check_writes(&self) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Concrete store returned by [`open`] and [`open_preview`].
+///
+/// Wraps the built-in pure-Rust [`MemoryStore`] and, when compiled with the
+/// `surrealdb` Cargo feature, `SurrealStore`. Callers interact with it
+/// through [`Store`] and inspect [`Self::migration`] after opening.
+#[derive(Clone)]
+pub enum AnyStore {
+  /// Pure-Rust in-memory store; zero external database engine, state is lost on
+  /// restart.
+  Memory(MemoryStore),
+  /// SurrealDB-backed store; available when the `surrealdb` feature is enabled.
+  #[cfg(feature = "surrealdb")]
+  Surreal(SurrealStore),
+}
+
+impl AnyStore {
+  /// The schema migration performed when opening or previewing this store, if
+  /// any. Always `None` for [`Self::Memory`].
+  #[must_use]
+  pub fn migration(&self) -> Option<SchemaMigration> {
+    match self {
+      Self::Memory(_) => None,
+      #[cfg(feature = "surrealdb")]
+      Self::Surreal(store) => store.migration(),
+    }
+  }
+}
+
+impl Store for AnyStore {
+  async fn load(&self) -> Result<CurrentState> {
+    match self {
+      Self::Memory(store) => store.load().await,
+      #[cfg(feature = "surrealdb")]
+      Self::Surreal(store) => store.load().await,
+    }
+  }
+
+  async fn save(&self, state: &CurrentState) -> Result<()> {
+    match self {
+      Self::Memory(store) => store.save(state).await,
+      #[cfg(feature = "surrealdb")]
+      Self::Surreal(store) => store.save(state).await,
+    }
+  }
+
+  async fn check_provider(&self, provider: &ProviderMetadata) -> Result<()> {
+    match self {
+      Self::Memory(store) => store.check_provider(provider).await,
+      #[cfg(feature = "surrealdb")]
+      Self::Surreal(store) => store.check_provider(provider).await,
+    }
+  }
+
+  async fn append_history(&self, entries: &[HistoryEntry]) -> Result<()> {
+    match self {
+      Self::Memory(store) => store.append_history(entries).await,
+      #[cfg(feature = "surrealdb")]
+      Self::Surreal(store) => store.append_history(entries).await,
+    }
+  }
+
+  async fn history(&self) -> Result<Vec<HistoryEntry>> {
+    match self {
+      Self::Memory(store) => store.history().await,
+      #[cfg(feature = "surrealdb")]
+      Self::Surreal(store) => store.history().await,
+    }
+  }
+
+  async fn prune_history(&self, before: u64) -> Result<()> {
+    match self {
+      Self::Memory(store) => store.prune_history(before).await,
+      #[cfg(feature = "surrealdb")]
+      Self::Surreal(store) => store.prune_history(before).await,
+    }
+  }
+
+  async fn check_writes(&self) -> Result<()> {
+    match self {
+      Self::Memory(store) => store.check_writes().await,
+      #[cfg(feature = "surrealdb")]
+      Self::Surreal(store) => store.check_writes().await,
+    }
+  }
+}
+
+/// Open the configured store.
+///
+/// [`DatabaseOptions::Memory`] returns a fresh pure-Rust [`MemoryStore`] with
+/// no external database engine; `policy` has no effect on it.
+/// [`DatabaseOptions::External`] connects to an external SurrealDB server (when
+/// compiled with the `surrealdb` feature), signs in at the selected scope,
+/// selects the namespace and database, and applies the schema gate with
+/// `policy`. Without the `surrealdb` feature, external options fail with
+/// [`Error::UnsupportedBackend`].
+///
+/// This does not check the stored DNS provider: startup must separately call
+/// [`Store::check_provider`] before the first provider observation. Connection
+/// and login failures are returned without retrying or exiting the process.
+/// Before connecting, [`ExternalDatabase::transport`] is checked against the
+/// endpoint and its CA file is loaded; a problem is [`Error::Transport`].
+pub async fn open(options: &DatabaseOptions, policy: MigrationPolicy) -> Result<AnyStore> {
+  match options {
+    DatabaseOptions::Memory => Ok(AnyStore::Memory(MemoryStore::new())),
+    #[cfg(feature = "surrealdb")]
+    DatabaseOptions::External(external) => connect::open_external(external, policy)
+      .await
+      .map(AnyStore::Surreal),
+    #[cfg(not(feature = "surrealdb"))]
+    DatabaseOptions::External(_) => {
+      let _ = policy;
+      Err(Error::UnsupportedBackend(
+        "external SurrealDB storage requires building with the `surrealdb` feature".into(),
+      ))
+    }
+  }
+}
+
+/// Create an isolated preview store from the configured source.
+///
+/// [`DatabaseOptions::Memory`] returns a fresh pure-Rust [`MemoryStore`]. For
+/// [`DatabaseOptions::External`] (when compiled with the `surrealdb` feature),
+/// compatible persisted state and provider metadata seed the returned isolated
+/// store, migrated there when the source uses an older schema version; an empty
+/// or absent source stays unmodified and yields a fresh [`MemoryStore`].
+///
+/// No schema initialization, snapshot save or provider metadata update is issued
+/// against the configured source. Call [`Store::check_provider`] on the result
+/// before observing providers; its metadata update remains isolated.
+pub async fn open_preview(options: &DatabaseOptions) -> Result<AnyStore> {
+  match options {
+    DatabaseOptions::Memory => Ok(AnyStore::Memory(MemoryStore::new())),
+    #[cfg(feature = "surrealdb")]
+    DatabaseOptions::External(external) => connect::open_external_preview(external).await,
+    #[cfg(not(feature = "surrealdb"))]
+    DatabaseOptions::External(_) => Err(Error::UnsupportedBackend(
+      "external SurrealDB storage requires building with the `surrealdb` feature".into(),
+    )),
+  }
 }
 
 /// Where the application keeps its state, chosen by the caller.

@@ -1,14 +1,18 @@
 [package]
 name = "rosddns"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 edition = "2024"
 description = "Command-line DDNS updater from RouterOS to DNS providers"
 publish = false
 
 [features]
-default = ["cloudflare", "otlp"]
+default = ["cloudflare", "otlp", "surrealdb"]
 cloudflare = ["routeros_ddns_providers/cloudflare"]
 all-providers = ["cloudflare"]
+# External SurrealDB storage backend (`--db-type external`). Without it, `rosddns`
+# still supports in-memory mode via the pure-Rust `MemoryStore` with zero
+# SurrealDB dependencies.
+surrealdb = ["routeros_ddns/surrealdb"]
 # Export of traces, metrics and logs over OTLP (src/telemetry). Without it the binary
 # holds no OpenTelemetry SDK and no exporter.
 otlp = [
@@ -38,13 +42,26 @@ path = "src/main.rs"
 name = "cloudflare_live"
 required-features = ["live-cloudflare"]
 
+# SurrealDB storage, preview copy, and external database TLS transport tests.
+[[test]]
+name = "storage"
+required-features = ["surrealdb"]
+
+[[test]]
+name = "preview"
+required-features = ["surrealdb"]
+
+[[test]]
+name = "database_transport"
+required-features = ["surrealdb"]
+
 # Prepares and deletes the records of the end-to-end recipes (`just e2e-cleanup`).
 [[example]]
 name = "e2e_records"
 required-features = ["cloudflare"]
 
 [dependencies]
-routeros_ddns = { path = "../routeros_ddns" }
+routeros_ddns = { path = "../routeros_ddns", default-features = false }
 routeros_ddns_providers = { path = "../routeros_ddns_providers" }
 clap = { version = "4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "suggestions"] }
 tracing = { workspace = true }

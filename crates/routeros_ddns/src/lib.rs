@@ -1,5 +1,5 @@
 //! Core library for reconciling MikroTik RouterOS IPv4 addresses with a DNS
-//! provider while keeping current state in SurrealDB.
+//! provider while persisting current state through a [`db::Store`].
 //!
 //! `routeros_ddns` reads interface comments and IPv4 addresses from a RouterOS
 //! router, merges them with declarations supplied by the caller, compares the
@@ -24,7 +24,7 @@
 //!
 //! # Example
 //!
-//! The function below wires an in-memory [`db::SurrealStore`], a read-only
+//! The function below wires a pure-Rust [`db::MemoryStore`], a read-only
 //! [`routeros::ROSClient`], and any [`provider::Provider`] implementation into
 //! a [`ddns::DDNSController`], runs a single reconciliation cycle, and prints
 //! the human-readable report.
@@ -32,7 +32,7 @@
 //! ```no_run
 //! use std::sync::Arc;
 //!
-//! use routeros_ddns::db::{Store, SurrealStore};
+//! use routeros_ddns::db::{MemoryStore, Store};
 //! use routeros_ddns::ddns::state::{Declaration, ProviderMetadata, RecordKey, Source};
 //! use routeros_ddns::ddns::{CycleOptions, DDNSController};
 //! use routeros_ddns::provider::Provider;
@@ -42,8 +42,8 @@
 //!   provider: Arc<P>,
 //! ) -> Result<(), Box<dyn std::error::Error>> {
 //!   // Open storage (use `db::open` for an external SurrealDB server) and record
-//!   // which DNS provider owns this database.
-//!   let store = Arc::new(SurrealStore::memory().await?);
+//!   // which DNS provider owns this store.
+//!   let store = Arc::new(MemoryStore::new());
 //!   store
 //!     .check_provider(&ProviderMetadata::new(provider.name()))
 //!     .await?;
@@ -85,8 +85,9 @@
 //!   and write history.
 //! - [`provider`]: the [`provider::Provider`] trait and error taxonomy shared by
 //!   built-in and custom DNS providers.
-//! - [`db`]: SurrealDB persistence, schema checks, opt-in migrations, and
-//!   in-memory preview stores.
+//! - [`db`]: backend-agnostic [`db::Store`] contract, pure-Rust
+//!   [`db::MemoryStore`], optional SurrealDB backend (feature `surrealdb`),
+//!   schema checks, opt-in migrations, and isolated preview stores.
 //! - [`routeros`]: read-only RouterOS REST client for reading interfaces,
 //!   `@ddns(...)` annotations, and IPv4 addresses.
 //! - [`parser`]: declaration syntax shared by CLI mappings, environment

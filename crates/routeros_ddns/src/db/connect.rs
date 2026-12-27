@@ -3,8 +3,8 @@
 
 use super::rows::take;
 use super::{
-  AuthScope, DatabaseOptions, Error, ExternalDatabase, MINIMUM_SERVER_VERSION, MigrationPolicy,
-  Result, SurrealStore,
+  AnyStore, AuthScope, Error, ExternalDatabase, MINIMUM_SERVER_VERSION, MemoryStore,
+  MigrationPolicy, Result, SurrealStore,
 };
 use crate::transport::TransportError;
 use secrecy::ExposeSecret;
@@ -64,50 +64,24 @@ impl DBAuthType {
   }
 }
 
-/// Open the configured store.
-///
-/// [`DatabaseOptions::Memory`] creates an isolated embedded store; `policy` has
-/// no effect on it. [`DatabaseOptions::External`] signs in at the selected
-/// scope, selects the namespace and database, then applies the
-/// [`SurrealStore::open_with`] schema gate with `policy`.
-///
-/// This does not check the stored DNS provider: startup must separately call
-/// [`super::Store::check_provider`] before the first provider observation.
-/// Connection and login failures are returned without retrying or exiting the
-/// process. Before connecting, [`ExternalDatabase::transport`] is checked
-/// against the endpoint and its CA file is loaded; a problem is
-/// [`Error::Transport`].
-pub async fn open(options: &DatabaseOptions, policy: MigrationPolicy) -> Result<SurrealStore> {
-  match options {
-    DatabaseOptions::Memory => SurrealStore::memory().await,
-    DatabaseOptions::External(external) => match connect(external, false).await? {
-      Some(db) => SurrealStore::open_with(db, policy).await,
-      None => unreachable!("a writable connection always selects its location"),
-    },
+/// Connect to an external SurrealDB server and open the store with `policy`.
+pub(super) async fn open_external(
+  external: &ExternalDatabase,
+  policy: MigrationPolicy,
+) -> Result<SurrealStore> {
+  match connect(external, false).await? {
+    Some(db) => SurrealStore::open_with(db, policy).await,
+    None => unreachable!("a writable connection always selects its location"),
   }
 }
 
-/// Create an isolated preview store from the configured source.
-///
-/// Compatible persisted state and provider metadata seed the returned
-/// in-memory store, migrated there when the source uses an older schema
-/// version; an empty or absent source stays unmodified. Root logins
-/// inspect namespace and database catalogs before selecting them, and namespace
-/// logins inspect the database catalog. Database-scoped login already requires
-/// both locations to exist. Missing locations yield an empty preview only when
-/// catalog introspection positively confirms absence; permission, connection,
-/// authentication and malformed-introspection failures propagate.
-///
-/// No schema initialization, snapshot save or provider metadata update is issued
-/// against the configured source. Call [`super::Store::check_provider`] on the
-/// result before observing providers; its metadata update remains isolated.
-pub async fn open_preview(options: &DatabaseOptions) -> Result<SurrealStore> {
-  match options {
-    DatabaseOptions::Memory => SurrealStore::memory().await,
-    DatabaseOptions::External(external) => match connect(external, true).await? {
-      Some(db) => SurrealStore::preview(db).await,
-      None => SurrealStore::memory().await,
-    },
+/// Connect read-only to an external SurrealDB server and return an isolated
+/// preview store (a fresh [`MemoryStore`] when the namespace or database does
+/// not exist yet, or an isolated [`SurrealStore::preview`] copy otherwise).
+pub(super) async fn open_external_preview(external: &ExternalDatabase) -> Result<AnyStore> {
+  match connect(external, true).await? {
+    Some(db) => SurrealStore::preview(db).await.map(AnyStore::Surreal),
+    None => Ok(AnyStore::Memory(MemoryStore::new())),
   }
 }
 

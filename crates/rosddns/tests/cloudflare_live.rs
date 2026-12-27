@@ -504,7 +504,7 @@ async fn full_write_cycle(
   cycle_key: RecordKey,
   adopt_key: RecordKey,
 ) {
-  use routeros_ddns::db::{Store, SurrealStore};
+  use routeros_ddns::db::{MemoryStore, Store};
   use routeros_ddns::ddns::{CycleOptions, CycleReport, DDNSController, RecordAction, WriteStatus};
   let address = |key: &RecordKey, records: &[ProviderRecord]| -> Vec<String> {
     records
@@ -514,7 +514,7 @@ async fn full_write_cycle(
       .collect()
   };
   let keys = [cycle_key.clone(), adopt_key.clone()];
-  let store = std::sync::Arc::new(SurrealStore::memory().await.unwrap());
+  let store = std::sync::Arc::new(MemoryStore::new());
   let router = std::sync::Arc::new(ScriptedRouter {
     annotations: std::sync::Mutex::new(vec![(cycle_key.name().to_string(), Some(false))]),
     address: std::sync::Mutex::new("192.0.2.60".into()),

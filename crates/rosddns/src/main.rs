@@ -42,6 +42,9 @@ use routeros_ddns::provider::Provider;
 use routeros_ddns::routeros::ROSClient;
 use routeros_ddns::telemetry::metrics::{StoreOperation, record_store_operation};
 use routeros_ddns_providers::cloudflare::CloudFlareClient;
+// Synchronous file I/O is used only by one-shot `dump-config` before exiting,
+// when no concurrent async tasks exist yet, avoiding Tokio's `fs` feature.
+use std::fs;
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::time::{Duration, Instant};
@@ -174,7 +177,9 @@ async fn run(
     let text = dump_config(config.raw(), &subdomains, &environment)?;
     match path {
       None => println!("{text}"),
-      Some(path) => tokio::fs::write(path, text).await?,
+      // Synchronous write is intentional: `dump-config` exits immediately and
+      // runs before any polling loop or telemetry tasks are started.
+      Some(path) => fs::write(path, text)?,
     }
     return Ok(());
   }
@@ -285,8 +290,8 @@ async fn cycles(
 /// What startup returns: the controller, the store that keeps the history, and
 /// the history retention.
 type Started = (
-  DDNSController<db::SurrealStore, ROSClient, CloudFlareClient>,
-  Arc<db::SurrealStore>,
+  DDNSController<db::AnyStore, ROSClient, CloudFlareClient>,
+  Arc<db::AnyStore>,
   Duration,
 );
 
@@ -387,7 +392,7 @@ async fn start_steps(
 fn database_text(options: &db::DatabaseOptions) -> String {
   match options {
     db::DatabaseOptions::Memory => {
-      "Database: embedded, in memory; the state is lost when the program ends".to_string()
+      "Database: in-memory; state is lost when the program ends".to_string()
     }
     db::DatabaseOptions::External(external) => format!(
       "Database: external SurrealDB at {}, namespace {}, database {}",
@@ -401,7 +406,7 @@ fn database_text(options: &db::DatabaseOptions) -> String {
 /// Remove the history entries older than `retention`. A failure is logged and
 /// the run goes on: the next pruning tries again.
 /// The pruning is a root span, `rosddns.store.history.prune`, outside the cycles.
-async fn prune_history(store: &db::SurrealStore, retention: Duration) {
+async fn prune_history<S: Store>(store: &S, retention: Duration) {
   let before = std::time::SystemTime::now()
     .checked_sub(retention)
     .map_or(0, routeros_ddns::ddns::state::unix_millis);
@@ -487,14 +492,13 @@ fn database_error(error: db::Error) -> Box<dyn std::error::Error> {
 ///
 /// No RouterOS or provider observations are made until the returned controller is polled.
 /// `apply_changes` is true for the normal run and false for `preview`.
-async fn prepare_controller(
+async fn prepare_controller<S: Store>(
   config: &AppConfig,
-  store: Arc<db::SurrealStore>,
+  store: Arc<S>,
   router: Arc<ROSClient>,
   subdomains: Vec<Subdomain>,
   apply_changes: bool,
-) -> Result<DDNSController<db::SurrealStore, ROSClient, CloudFlareClient>, Box<dyn std::error::Error>>
-{
+) -> Result<DDNSController<S, ROSClient, CloudFlareClient>, Box<dyn std::error::Error>> {
   let provider = Arc::new(config.build_provider()?);
   // The provider declares its settings, so CLI and environment declarations are
   // checked here, before the stored provider name is touched.
@@ -613,9 +617,12 @@ fn redact_config(value: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[cfg(feature = "surrealdb")]
   use routeros_ddns::ddns::state::{
-    CurrentState, Declaration, DesiredRecord, HistoryAction, HistoryEntry, HistoryOutcome,
-    Observation, ProviderMetadata, ProviderRecord, RecordKey, Source, unix_millis,
+    CurrentState, Declaration, DesiredRecord, Observation, ProviderMetadata, ProviderRecord,
+  };
+  use routeros_ddns::ddns::state::{
+    HistoryAction, HistoryEntry, HistoryOutcome, RecordKey, Source, unix_millis,
   };
   use routeros_ddns::ddns::{RecordAction, Subdomain};
   use routeros_ddns::routeros::{ROSAuth, TransportPolicy};
@@ -643,7 +650,7 @@ mod tests {
 
   #[tokio::test]
   async fn pruning_removes_only_the_entries_older_than_the_retention() {
-    let store = db::SurrealStore::memory().await.unwrap();
+    let store = db::MemoryStore::new();
     let day = 86_400_000;
     let now = unix_millis(std::time::SystemTime::now());
     let entry = |at: u64, name: &str| {
@@ -1016,6 +1023,7 @@ password = "database-inline-secret"
     assert!(!text.contains(&error.to_string()), "{text}");
   }
 
+  #[cfg(feature = "surrealdb")]
   #[tokio::test]
   async fn refused_startup_preserves_retained_state_and_credentials_without_network_reads() {
     let endpoint = TestServer::http(|_| (500, json!({"unexpected": "request"})));
@@ -1175,6 +1183,7 @@ password = "database-inline-secret"
     assert!(endpoint.requests().is_empty());
   }
 
+  #[cfg(feature = "surrealdb")]
   #[tokio::test]
   async fn rotated_credential_restart_keeps_retained_values_when_first_provider_read_fails() {
     let router_fake = FakeRouterOS::new("wan", "192.0.2.10/24");
@@ -1302,6 +1311,7 @@ password = "database-inline-secret"
     }
   }
 
+  #[cfg(feature = "surrealdb")]
   #[tokio::test]
   async fn credential_changes_restart_without_confirmation_and_keep_retained_state() {
     let endpoint = TestServer::http(|_| (500, json!({"unexpected": "request"})));
@@ -1466,7 +1476,7 @@ password = "database-inline-secret"
       &self,
       strict: bool,
       cli: &[&str],
-    ) -> DDNSController<db::SurrealStore, ROSClient, CloudFlareClient> {
+    ) -> DDNSController<db::MemoryStore, ROSClient, CloudFlareClient> {
       let router = Arc::new(
         ROSClient::new(
           ROSAuth::new(self.server.base(), "fixture".into(), "router-secret".into()),
@@ -1474,7 +1484,7 @@ password = "database-inline-secret"
         )
         .unwrap(),
       );
-      let store = Arc::new(db::SurrealStore::memory().await.unwrap());
+      let store = Arc::new(db::MemoryStore::new());
       let subdomains = cli
         .iter()
         .map(|name| Subdomain::new(name.to_string(), "wan".into(), Source::CLI))

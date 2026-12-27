@@ -30,7 +30,7 @@ Key capabilities:
 
 * **Polling and updates:** Each polling cycle reads RouterOS interfaces and IPv4 addresses, refreshes DNS provider observations on schedule (or immediately when an address or declaration changes), compares desired records with observed records, and applies creates, updates, and allowed deletions in one Cloudflare batch request per zone. When the state changes, `rosddns` saves a complete snapshot to the database. A failed write is not retried inside the same cycle; the record is read again before the next attempt.
 * **Structured reporting:** Every record is reported as `created`, `updated`, `deleted`, `create failed`, `update failed`, `delete failed`, `unchanged (matches requested state)`, `blocked`, or `left unmanaged`. Updates show field-level differences, and every create, update, and deletion prints the exact change attempted. Existing single records that `rosddns` takes over are marked as adopted. In `preview`, changes are never applied and are reported as `create (proposed, unapplied)`, `update (proposed, unapplied)`, or `delete (proposed, unapplied)`.
-* **State storage:** By default, `rosddns` keeps its state in an isolated in-memory SurrealDB instance that resets on restart. For state and history that survive restarts, connect to an external SurrealDB server (version 3.3 or later). Fresh databases are initialized automatically; compatible databases are reopened; when a future release changes the schema, older databases migrate only with explicit consent (`--migrate-db=<version>`); incompatible databases are refused without modification.
+* **State storage:** By default, `rosddns` keeps its state in a lightweight pure-Rust in-memory store (`MemoryStore`) that resets on restart with no database engine overhead. For state and history that survive restarts, connect to an external SurrealDB server (version 3.3 or later). Fresh databases are initialized automatically; compatible databases are reopened; when a future release changes the schema, older databases migrate only with explicit consent (`--migrate-db=<version>`); incompatible databases are refused without modification. Building `rosddns` without the `surrealdb` Cargo feature omits SurrealDB altogether while keeping in-memory mode.
 
 == Configuration examples
 
@@ -154,7 +154,7 @@ Tested setups:
 
 |`arm` (ARMv5te, EN7562CT)
 |Yes (`arm32v5` only; ARMv7 binaries crash with `SIGILL`)
-|No (embedded SurrealDB requires 64-bit atomics)
+|No pre-built release (the `surrealdb` Cargo feature requires 64-bit atomics; custom builds without `surrealdb` support in-memory mode)
 |—
 |hEX refresh (`E50UG`), hEX S 2025 (`E60iUGS`)
 

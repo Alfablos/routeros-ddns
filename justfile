@@ -70,8 +70,9 @@ check: check-env-names
   {{ just_executable() }} --justfile {{ justfile() }} lint
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --features routeros_ddns/conformance
-  # `otlp` needs a provider feature: the build with `cloudflare` alone covers its absence.
-  cargo hack check --each-feature --exclude-no-default-features --exclude-features otlp --workspace
+  # `otlp` and `surrealdb` on `rosddns` still need a provider feature: the build
+  # with `cloudflare` alone covers their absence, and `default` covers both.
+  cargo hack check --each-feature --exclude-no-default-features --exclude-features otlp,surrealdb --workspace
   cargo clippy --package rosddns --all-targets --no-default-features --features cloudflare -- -D warnings
   cargo nextest run --package rosddns --bin rosddns --no-default-features --features cloudflare telemetry
   cargo nextest run --workspace

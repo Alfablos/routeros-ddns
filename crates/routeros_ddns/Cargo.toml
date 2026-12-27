@@ -1,6 +1,6 @@
 [package]
 name = "routeros_ddns"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 edition = "2024"
 description = "Core library: reconciliation cycle, storage, RouterOS client and the DNS provider contract"
 publish = false
@@ -47,7 +47,7 @@ conformance = ["dep:tracing-core"]
 
 [dev-dependencies]
 # The integration tests run the conformance suite against MemoryProvider.
-routeros_ddns = { path = ".", features = ["conformance"] }
+routeros_ddns = { path = ".", default-features = false, features = ["conformance"] }
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
 # tests/spans.rs and tests/metrics.rs: observe a cycle through in-memory exporters.
 test_support = { path = "../test_support" }

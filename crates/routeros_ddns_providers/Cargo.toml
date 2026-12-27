@@ -10,7 +10,7 @@ default = []
 cloudflare = ["dep:reqwest", "dep:serde_json", "dep:sliding_log_limiter", "dep:tokio", "dep:tracing"]
 
 [dependencies]
-routeros_ddns = { path = "../routeros_ddns" }
+routeros_ddns = { path = "../routeros_ddns", default-features = false }
 serde = { workspace = true }
 thiserror = { workspace = true }
 # `query` is needed by `RequestBuilder::query` (Cloudflare `page`/`per_page`); `json` does not enable it.

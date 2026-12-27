@@ -617,7 +617,7 @@ The cost limits how many names one instance can read. Cloudflare is read every 2
 [#database-authentication]
 == Database selection, authentication and reuse
 
-With no DB options, the application uses an isolated in-memory SurrealDB. No external service is required and stored state does not survive restart. Explicit `--db-type internal` also chooses memory, but unlike the implicit default it asserts that no external connection/authentication options may be present.
+With no DB options, the application uses a pure-Rust in-memory store (`MemoryStore`). No external service or database engine is started, and stored state does not survive restart. Explicit `--db-type internal` also chooses memory, but unlike the implicit default it asserts that no external connection/authentication options may be present.
 
 Any supplied endpoint, username, password, namespace, database name *or auth type* changes the implicit internal default to external. This is based on presence, not whether the combination is complete. Consequently `--db-auth-type root` alone selects the external path and is rejected for missing credentials; it is not ignored in memory mode. Explicit `--db-type internal --db-auth-type root` conflicts, just like explicit internal plus an endpoint or namespace.
 

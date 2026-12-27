@@ -10,7 +10,7 @@ mod support;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use routeros_ddns::db::SurrealStore;
+use routeros_ddns::db::MemoryStore;
 use routeros_ddns::ddns::state::{Declaration, RecordKey, RouterSnapshot, Source};
 use routeros_ddns::ddns::{
   CycleOptions, DDNSController, DDNSControllerError, RouterReadError, RouterReader, Subdomain,
@@ -60,17 +60,17 @@ impl RouterReader for Router {
   }
 }
 
-async fn controller(router: Arc<Router>) -> DDNSController<SurrealStore, Router, MemoryProvider> {
+async fn controller(router: Arc<Router>) -> DDNSController<MemoryStore, Router, MemoryProvider> {
   controller_with_provider(router, MemoryProvider::new(Breakage::None)).await
 }
 
 async fn controller_with_provider<P: Provider>(
   router: Arc<Router>,
   provider: P,
-) -> DDNSController<SurrealStore, Router, P> {
+) -> DDNSController<MemoryStore, Router, P> {
   let options = CycleOptions::default().applying(true);
   DDNSController::new(
-    Arc::new(SurrealStore::memory().await.unwrap()),
+    Arc::new(MemoryStore::new()),
     router,
     Arc::new(provider),
     options,

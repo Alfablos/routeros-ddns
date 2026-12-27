@@ -473,8 +473,17 @@ async fn every_attempted_write_adds_one_history_entry() {
       .starts_with(&format!("create: address {ADDRESS}"))
   );
 
+  let first_cycle_at = fixture.raw_history().await[0].at();
   fixture.cycle(&mut controller).await;
   assert_eq!(fixture.history().await.len(), 3);
+
+  // `Store::history()` orders by `(at, key.name, action)`. Because `MemoryStore`
+  // can finish consecutive cycles inside the same millisecond, wait for the
+  // next millisecond tick before running the second write cycle so its entries
+  // strictly follow the first cycle's entries.
+  while routeros_ddns::ddns::state::unix_millis(std::time::SystemTime::now()) <= first_cycle_at {
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+  }
 
   fixture.refuse(OTHER, Refusal::Temporary);
   fixture.set_address(OLD_ADDRESS);

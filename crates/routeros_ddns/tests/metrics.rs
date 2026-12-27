@@ -7,7 +7,7 @@
 #[allow(dead_code)]
 mod support;
 
-use routeros_ddns::db::SurrealStore;
+use routeros_ddns::db::MemoryStore;
 use routeros_ddns::ddns::state::{Declaration, RecordKey, RouterSnapshot, Source};
 use routeros_ddns::ddns::{CycleOptions, DDNSController, RouterReadError, RouterReader, Subdomain};
 use routeros_ddns::provider::{
@@ -57,7 +57,7 @@ impl RouterReader for Router {
 async fn controller(
   answer: Answer,
   breakage: Breakage,
-) -> DDNSController<SurrealStore, Router, MemoryProvider> {
+) -> DDNSController<MemoryStore, Router, MemoryProvider> {
   controller_of(answer, MemoryProvider::new(breakage), &["home.example.com"]).await
 }
 
@@ -65,10 +65,10 @@ async fn controller_of<P: Provider>(
   answer: Answer,
   provider: P,
   names: &[&str],
-) -> DDNSController<SurrealStore, Router, P> {
+) -> DDNSController<MemoryStore, Router, P> {
   let options = CycleOptions::default().applying(true);
   DDNSController::new(
-    Arc::new(SurrealStore::memory().await.unwrap()),
+    Arc::new(MemoryStore::new()),
     Arc::new(Router(answer)),
     Arc::new(provider),
     options,
