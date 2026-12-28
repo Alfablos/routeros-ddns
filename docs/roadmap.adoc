@@ -1,0 +1,330 @@
+= Roadmap
+:toc:
+:toclevels: 3
+
+This document records planned design changes and upcoming capabilities that are **not yet implemented** in the current release. It exists so operators and contributors can see where the storage model and feature set are heading before breaking changes land.
+
+For current behavior, configuration flags, and operational guarantees, see the xref:operator-guide.adoc[Operator Guide] and xref:architecture.adoc[Architecture].
+
+[#storage-schema-v2]
+== Storage Schema v2 and Unified Export/API JSON Format
+
+[#why-unified-schema-v2]
+=== Why change internal structs and SurrealDB together
+
+In Schema v1 (releases `0.1.0` through `0.2.0`), `routeros_ddns` uses one set of Rust state types—`CurrentState`, `Declaration`, `DesiredRecord`, `ProviderRecord`, `ManagedRecord`, `PendingDeletion`, `HistoryEntry`, and `ProviderMetadata`—and serializes those same types across three places:
+
+* external SurrealDB tables (through thin row adapters in `db::rows`),
+* portable JSON exports (`StoreExport`, written to disk or served by `GET /export`), and
+* the optional read-only HTTP API (`GET /state` and `GET /export`).
+
+When improving how exported state looks in JSON, one option would be to add a JSON-only wire adapter that reshapes `/state` and `/export` output while leaving the Rust state structs and SurrealDB tables on the v1 layout. That approach would make JSON exports easier to read, but it would split the data model in two: anyone inspecting SurrealDB directly, writing SurrealQL queries, reading Rustdoc, or debugging persisted rows would still face the older field names and nested shapes, while the codebase would have to maintain and test a separate translation layer.
+
+Instead, Schema v2 updates the internal Rust types (`routeros_ddns`), the SurrealDB schema (`SCHEMA_VERSION = 2`), portable JSON exports, and the HTTP API together. Because all three surfaces change in lockstep, reading live state over HTTP, archiving or inspecting an exported JSON file, and querying or manipulating rows in SurrealDB all use the same field names and object shapes.
+
+[IMPORTANT]
+====
+Schema v2 is a **breaking storage change deferred past `0.2.0`**. Because it renames columns, updates indexes, and adds fields to persisted tables, an existing Schema v1 SurrealDB database will not be modified automatically on upgrade. Moving from v1 to v2 will require either explicit operator consent (`--migrate-db=2`, following the consent policy described in xref:operator-guide.adoc#database-migrations[database schema migrations]) or an explicit export-and-import migration path once Schema v2 is released.
+====
+
+[#schema-v2-changes]
+=== Planned schema changes
+
+[#v2-flat-provider]
+==== 1. Flat provider name in exports (`"provider": "cloudflare"`)
+
+In Schema v1, `StoreExport.provider` serializes `Option<ProviderMetadata>`, where `ProviderMetadata` is a single-field struct containing `{ provider: String }`. As a result, a v1 JSON export wraps the provider name inside an extra object:
+
+[source,json]
+----
+"provider": {
+  "provider": "cloudflare"
+}
+----
+
+In Schema v2, `StoreExport.provider` serializes as a plain lowercase string and continues to be omitted when no provider has been recorded yet:
+
+[source,json]
+----
+"provider": "cloudflare"
+----
+
+SurrealDB table rows are always objects, so the `credentials:current` row in SurrealDB remains `{ provider: "cloudflare" }`. Only the redundant object wrapper in the portable JSON export is removed so the top-level `"provider"` field carries the provider name directly.
+
+[#v2-router-snapshot-keys]
+==== 2. Symmetric router snapshot keys (`available` and `unavailable`)
+
+`CurrentState.router` stores an `Observation<RouterSnapshot>` whose outer fields—`value` and `error`—separate the last successful router read from any subsequent polling failure. Inside `RouterSnapshot`, Schema v1 stores interfaces with usable IPv4 addresses under `addresses` and interfaces that cannot be used (for example disabled or missing an address) under `unavailable`.
+
+Schema v2 renames `RouterSnapshot.addresses` to `available` (in the Rust struct, in SurrealDB's `router_observation.value` object, and in JSON exports and HTTP responses) so the two sibling maps form a clear, symmetric pair:
+
+* `available`: interface name to its current usable IP address.
+* `unavailable`: interface name to the explanation of why its address cannot be used.
+
+The outer `Observation` wrapper (`value` and `error`) remains unchanged because the controller relies on its four distinct combinations:
+
+* `value: null, error: null` — no router read has been recorded yet.
+* `value: { ... }, error: null` — the latest read succeeded.
+* `value: null, error: "..."` — reading failed before any successful snapshot was captured.
+* `value: { ... }, error: "..."` — the latest read failed, while retaining the last successful snapshot as explicitly stale data for reporting (never as a usable DNS target).
+
+[#v2-declaration-annotation]
+==== 3. Original `@ddns(...)` directive on annotation-sourced `Declaration`
+
+A RouterOS interface comment can contain arbitrary operator notes alongside one or more `@ddns(...)` blocks—for example circuit identifiers, maintenance reminders, or internal ticket numbers. In Schema v1, `Declaration` retains only the parsed fields (`key`, `interface`, `source`, `ttl`, `no_delete`, `settings`) and discards the directive text that produced them.
+
+Schema v2 adds an optional field (illustrated as `annotation` below, `Option<String>` in Rust and `option<string>` in SurrealDB) on `Declaration` to store the original `@ddns(...)` directive string for annotation-sourced declarations:
+
+* **Strict privacy boundary:** Only the literal `@ddns(...)` directive—including its `@ddns(...)` wrapper—is stored. All unrelated free-form text elsewhere in the RouterOS interface comment is excluded so private or operational notes are never saved to the database or exposed in `/state` or `/export`.
+* **Kept current on every router read:** Whenever a polling cycle reads RouterOS interfaces, each annotation-sourced `Declaration` refreshes its stored directive text and persists it in the `declarations` table. Declarations coming from the CLI, environment variables, or configuration files have no annotation directive, so the field is `null` or omitted for those sources.
+* **One directive per annotation declaration:** Each valid `(key, Source::Annotation)` pair maps to at most one `Declaration`. Duplicate declarations for the same record on the same interface fail parsing immediately, and competing declarations across different interfaces are flagged and blocked during merging. Every accepted annotation declaration therefore has a single `@ddns(...)` directive that produced it.
+* **Self-evident syntax comparison:** Keeping the literal `@ddns(...)` wrapper makes it straightforward to compare a RouterOS interface comment against `/state` or a JSON export and see exactly which directive `rosddns` parsed. If a comment contains text outside `@ddns(...)` (for example a mistyped `ddns(...)` missing the leading `@`), comparing the router comment against the stored `@ddns(...)` directives immediately shows why that text was ignored as ordinary comment prose.
+
+[#v2-object-lists-with-key]
+==== 4. Object lists with `"key"` instead of tuple arrays (`provider`, `managed`, `pending_deletions`)
+
+In `CurrentState`, `declarations`, `desired`, and `history` already serialize as JSON arrays of objects where each object includes a `"key"` field (`{ "name": "...", "ip_version": 4 }`). By contrast, `provider`, `managed`, and `pending_deletions` are Rust `BTreeMap<RecordKey, V>` fields serialized in Schema v1 through a custom `keyed_map` adapter. Because JSON object property names must be strings and `RecordKey` is a compound struct, `keyed_map` emits each entry as a positional two-element tuple array: `[[key_object, value_object], ...]`.
+
+SurrealDB does not use tuple arrays at all: its `provider_observations`, `managed`, and `pending_deletion` tables already store uniform row objects with a `"key"` column beside the entry's fields (via `KeyedRow` in `db::rows`).
+
+Schema v2 replaces those `[key, value]` tuple arrays with arrays of uniform objects carrying a `"key"` field in `provider`, `managed`, and `pending_deletions`. This aligns every collection in `CurrentState` with `declarations`, `desired`, `history`, and SurrealDB's own tables, and makes `jq` queries and schema inspection uniform across the entire document. Deserialization continues to reject duplicate `key` entries so an import cannot silently overwrite an earlier record.
+
+[#v2-provider-record-id]
+==== 5. Rename `provider_id` to `provider_record_id`
+
+In Schema v1, the opaque DNS record identifier assigned by the provider (such as Cloudflare's `zone-id/record-id`) is stored under the field name `provider_id` across `ProviderRecord`, `ManagedRecord`, `PendingDeletion`, the SurrealDB `managed` and `pending_deletion` tables (including the unique index `managed_provider_id`), and JSON/HTTP payloads.
+
+Next to the top-level `"provider": "cloudflare"` field, `provider_id` can easily be misread as an identifier for the DNS provider itself rather than the identifier that the provider assigned to one DNS record. Schema v2 renames `provider_id` to `provider_record_id` everywhere—in `ProviderRecord`, `ManagedRecord`, `PendingDeletion`, the SurrealDB tables and unique index (`managed_provider_record_id`), and all JSON export and HTTP API payloads—so the field's meaning is unambiguous.
+
+[#schema-v2-example]
+=== Target JSON example (Schema v2)
+
+The example below shows a complete Schema v2 portable export (`StoreExport`) combining all five planned changes above:
+
+* flat `"provider": "cloudflare"`,
+* `"annotation"` holding the literal `@ddns(...)` directive on the annotation-sourced declaration (and omitted on the CLI declaration),
+* symmetric `router.value.available` and `router.value.unavailable` maps inside the unchanged `Observation` (`value` / `error`) wrapper,
+* uniform object arrays with `"key"` for `provider`, `managed`, and `pending_deletions`, and
+* `provider_record_id` in observed provider records, managed ownership records, and pending deletions.
+
+All domains, addresses, timestamps, and identifiers below are synthetic documentation values.
+
+[source,json]
+----
+{
+  "schema_version": 2,
+  "provider": "cloudflare",
+  "state": {
+    "declarations": [
+      {
+        "key": {
+          "name": "home.example.com",
+          "ip_version": 4
+        },
+        "interface": "wan",
+        "source": "Annotation",
+        "annotation": "@ddns(home.example.com<ttl=300;proxied=true>)",
+        "ttl": 300,
+        "no_delete": null,
+        "settings": {
+          "proxied": true
+        }
+      },
+      {
+        "key": {
+          "name": "vpn.example.com",
+          "ip_version": 4
+        },
+        "interface": "wan2",
+        "source": "CLI",
+        "ttl": null,
+        "no_delete": false,
+        "settings": {
+          "comment": "home vpn"
+        }
+      }
+    ],
+    "desired": [
+      {
+        "key": {
+          "name": "home.example.com",
+          "ip_version": 4
+        },
+        "interface": "wan",
+        "address": "198.51.100.10",
+        "ttl": 300,
+        "no_delete": true,
+        "settings": {
+          "proxied": true
+        },
+        "sources": {
+          "address": "Annotation",
+          "interface": "Annotation",
+          "proxied": "Annotation",
+          "ttl": "Annotation"
+        },
+        "blocked": null
+      },
+      {
+        "key": {
+          "name": "vpn.example.com",
+          "ip_version": 4
+        },
+        "interface": "wan2",
+        "address": null,
+        "ttl": null,
+        "no_delete": false,
+        "settings": {
+          "comment": "home vpn"
+        },
+        "sources": {
+          "comment": "CLI",
+          "interface": "CLI",
+          "no_delete": "CLI"
+        },
+        "blocked": "Interface wan2 is disabled"
+      }
+    ],
+    "router": {
+      "value": {
+        "available": {
+          "wan": "198.51.100.10"
+        },
+        "unavailable": {
+          "wan2": "Interface wan2 is disabled"
+        }
+      },
+      "error": null
+    },
+    "provider": [
+      {
+        "key": {
+          "name": "home.example.com",
+          "ip_version": 4
+        },
+        "value": [
+          {
+            "key": {
+              "name": "home.example.com",
+              "ip_version": 4
+            },
+            "provider_record_id": "zone-id-example/record-id-001",
+            "address": "198.51.100.10",
+            "ttl": 300,
+            "settings": {
+              "proxied": true
+            }
+          }
+        ],
+        "error": null
+      },
+      {
+        "key": {
+          "name": "legacy.example.com",
+          "ip_version": 4
+        },
+        "value": [
+          {
+            "key": {
+              "name": "legacy.example.com",
+              "ip_version": 4
+            },
+            "provider_record_id": "zone-id-example/record-id-002",
+            "address": "192.0.2.1",
+            "ttl": 600,
+            "settings": {}
+          }
+        ],
+        "error": null
+      }
+    ],
+    "unmanaged": [
+      {
+        "name": "legacy.example.com",
+        "ip_version": 4
+      }
+    ],
+    "managed": [
+      {
+        "key": {
+          "name": "home.example.com",
+          "ip_version": 4
+        },
+        "provider_record_id": "zone-id-example/record-id-001",
+        "origin": "created",
+        "since": 1767225600000
+      },
+      {
+        "key": {
+          "name": "temp.example.com",
+          "ip_version": 4
+        },
+        "provider_record_id": "zone-id-example/record-id-003",
+        "origin": "adopted",
+        "since": 1767225000000
+      }
+    ],
+    "pending_deletions": [
+      {
+        "key": {
+          "name": "temp.example.com",
+          "ip_version": 4
+        },
+        "provider_record_id": "zone-id-example/record-id-003",
+        "authorized_at": 1767229200000,
+        "failed_attempts": 1,
+        "last_error": "temporary provider timeout"
+      }
+    ]
+  },
+  "history": [
+    {
+      "at": 1767225600000,
+      "key": {
+        "name": "home.example.com",
+        "ip_version": 4
+      },
+      "action": "create",
+      "change": "address \"198.51.100.10\", ttl 300, proxied true",
+      "outcome": "applied"
+    },
+    {
+      "at": 1767229205000,
+      "key": {
+        "name": "temp.example.com",
+        "ip_version": 4
+      },
+      "action": "delete",
+      "change": "delete record zone-id-example/record-id-003",
+      "outcome": "failed",
+      "detail": "temporary provider timeout"
+    }
+  ]
+}
+----
+
+[#planned-capabilities]
+== Other Planned Capabilities
+
+Beyond Storage Schema v2, the following capabilities are under consideration or planned for future releases.
+
+[#embedded-file-store]
+=== Optional embedded persistent file store
+
+Today `rosddns` offers two storage extremes: the default pure-Rust `MemoryStore`, which adds no database engine overhead but resets state and history on every restart, and the optional external `SurrealStore`, which survives restarts but requires running a separate SurrealDB server and carries a heavier build and runtime footprint.
+
+We are evaluating a lightweight local file-backed `Store` backend—such as SQLite/libSQL or `redb`—as a middle ground for single-node hosts and RouterOS containers with mounted external storage. Because every backend implements the same `Store` contract, the portable versioned JSON export and import format (`StoreExport`) acts as the migration bridge between `MemoryStore`, a local file store, and external SurrealDB without needing backend-to-backend converters.
+
+[#notifications-webhooks]
+=== Notifications and webhook support
+
+Today, operators learn about DNS updates, failed provider writes, or blocked records by inspecting stdout logs, querying the optional HTTP API, or wiring up external alerting over OTLP telemetry.
+
+We plan to add a pluggable notification and messaging trait—starting with HTTP webhooks—so `rosddns` can push alerts directly when records change, reconciliation writes fail, or configuration and interface issues block updates, without requiring operators to scrape logs or run a separate metrics stack.
+
+[#ipv6-aaaa-support]
+=== IPv6 (`AAAA`) support
+
+`RecordKey` already carries an `ip_version` field (`4` or `6`), so the state and storage models can represent IPv6 records, but RouterOS address collection, reconciliation, and provider writes currently support IPv4 `A` records only.
+
+We plan to extend RouterOS address reading, reconciliation rules, and DNS provider clients beyond IPv4 `A` records so `rosddns` can manage IPv6 `AAAA` records as well.

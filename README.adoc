@@ -388,6 +388,7 @@ Generate the documentation with `just docs`, which needs `asciidoctor` and `jq`,
 * xref:{doc-guides}/architecture.adoc[Architecture]: follows startup and a complete cycle, including decisions, failure boundaries and storage ownership.
 * xref:{doc-guides}/provider-guide.adoc[Provider Guide]: explains how to write your own DNS provider: the rules of the provider contract, a worked example that compiles, and the conformance suite.
 * xref:{doc-guides}/observability.adoc[Observability]: stdout logs, OTLP export, spans, metrics, and example queries.
+* xref:{doc-guides}/roadmap.adoc[Roadmap]: planned design changes and upcoming capabilities not yet implemented, including Storage Schema v2.
 * xref:{doc-guides}/contributing/development.adoc[Contributor Guide]: explains the testing strategy, LLM-assisted contribution guidelines, and how to build the guides and Rustdoc as one linked documentation set.
 
 The guides introduce the process and then link to the exact API contracts; Rustdoc repeats useful context and links back. The xref:{doc-guides}/generated/routeros_ddns/index.adoc[crate documentation] contains the low-level API reference.

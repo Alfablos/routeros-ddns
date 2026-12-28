@@ -1124,6 +1124,7 @@ docs/
   architecture.html
   provider-guide.html
   observability.html
+  roadmap.html
   contributing/
     development.html
     COLLABORATION_GUIDELINES.md
